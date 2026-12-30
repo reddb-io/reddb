@@ -345,6 +345,24 @@
         "commitPolicy": { "type": "string" },
         "routingPolicy": { "type": "string" },
         "failoverMs": { "type": ["integer", "string"] },
+        "spreadKey": {
+          "type": "string",
+          "pattern": "^$|^[a-z0-9_-]+$"
+        },
+        "region": { "type": "string" },
+        "zones": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "failureDomains": { "type": "string" },
+        "voters": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "topologySpreadPreset": {
+          "type": "string",
+          "enum": ["none", "zone", "hostname"]
+        },
         "resources": { "type": "object" },
         "persistence": { "type": "object" },
         "service": {

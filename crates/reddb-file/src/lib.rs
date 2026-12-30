@@ -178,6 +178,9 @@ pub use column_block::{
     COLUMN_BLOCK_DIR_ENTRY_LEN, COLUMN_BLOCK_FOOTER_LEN, COLUMN_BLOCK_HEADER_LEN,
 };
 pub use control_store::{
+    bind_or_verify_cluster_identity, cluster_identity_path, load_cluster_identity,
+    persist_cluster_identity, ClusterIdentityBindError, ClusterIdentityMismatch,
+    ClusterIdentityValidationError, ClusterMemberKind, ClusterNodeIdentityRecord,
     DurableControlPlaneEntry, DurableControlPlaneKind, DurableControlPlaneLogState,
     DurableLastVote, FileControlPlaneLog, FileLastVoteStore, FileTermStore, FileWatermarkStore,
     CONTROL_PLANE_LOG_TEMP_EXTENSION, DEFAULT_FILE_TERM, LAST_VOTE_TEMP_EXTENSION,

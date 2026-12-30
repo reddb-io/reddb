@@ -56,9 +56,10 @@ spec:
       affinity:
         {{- $clusterAffinity | nindent 8 }}
       {{- end }}
-      {{- with .Values.cluster.topologySpreadConstraints }}
+      {{- $clusterSpread := include "reddb.cluster.topologySpreadConstraints" . }}
+      {{- if $clusterSpread }}
       topologySpreadConstraints:
-        {{- toYaml . | nindent 8 }}
+        {{- $clusterSpread | nindent 8 }}
       {{- end }}
       containers:
         - name: reddb

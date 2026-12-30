@@ -375,6 +375,98 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if not (and (regexMatch "^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([EPTGMK]i|[EPTGMkmun]|[eE][+-]?[0-9]+)?$" $size) (regexMatch "^[+0.]*[1-9]" $size)) -}}
 {{- fail "cluster.persistence.size must be a positive storage quantity per member, for example 20Gi" -}}
 {{- end -}}
+{{- $rf := int .Values.cluster.replicationFactor -}}
+{{- $replicas := int .Values.cluster.replicaCount -}}
+{{- if gt $rf $replicas -}}
+{{- fail (printf "cluster.replicationFactor (%d) cannot exceed cluster.replicaCount (%d)" $rf $replicas) -}}
+{{- end -}}
+{{- $voters := default (list) .Values.cluster.voters -}}
+{{- if gt (len $voters) 0 -}}
+{{- $uniqueVoters := uniq $voters -}}
+{{- if ne (len $uniqueVoters) (len $voters) -}}
+{{- fail "cluster.voters must contain distinct member IDs" -}}
+{{- end -}}
+{{- if or (lt (len $voters) 3) (eq (int (mod (len $voters) 2)) 0) -}}
+{{- fail (printf "cluster.voters must have an odd count of at least 3 voters (got %d)" (len $voters)) -}}
+{{- end -}}
+{{- if gt (len $voters) $replicas -}}
+{{- fail (printf "cluster.voters count (%d) cannot exceed cluster.replicaCount (%d)" (len $voters) $replicas) -}}
+{{- end -}}
+{{- end -}}
+{{- $spreadPreset := default "none" .Values.cluster.topologySpreadPreset -}}
+{{- if not (has $spreadPreset (list "none" "zone" "hostname")) -}}
+{{- fail (printf "cluster.topologySpreadPreset must be 'none', 'zone', or 'hostname' (got %q)" $spreadPreset) -}}
+{{- end -}}
+{{- $spreadKey := trim (default "" .Values.cluster.spreadKey) -}}
+{{- if $spreadKey -}}
+{{- $explicitDomains := trim (default "" .Values.cluster.failureDomains) -}}
+{{- $zones := default (list) .Values.cluster.zones -}}
+{{- if $explicitDomains -}}
+{{- $entries := list -}}
+{{- if contains ";" $explicitDomains -}}
+{{- $entries = splitList ";" $explicitDomains -}}
+{{- else -}}
+{{- $entries = splitList "," $explicitDomains -}}
+{{- end -}}
+{{- $distinctVals := list -}}
+{{- range $entry := $entries -}}
+{{- $trimmed := trim $entry -}}
+{{- if $trimmed -}}
+{{- $eqParts := splitn "=" 2 $trimmed -}}
+{{- if hasKey $eqParts "_1" -}}
+{{- $spec := trim $eqParts._1 -}}
+{{- if contains "=" $spec -}}
+{{- $pairs := ternary (splitList "," $spec) (splitList ":" $spec) (contains "," $spec) -}}
+{{- range $pair := $pairs -}}
+{{- $kv := splitn "=" 2 (trim $pair) -}}
+{{- if and (hasKey $kv "_1") (eq (trim $kv._0) $spreadKey) (ne (trim $kv._1) "") -}}
+{{- $distinctVals = append $distinctVals (trim $kv._1) -}}
+{{- end -}}
+{{- end -}}
+{{- else if eq $spreadKey "host" -}}
+{{- $hd := splitn "/" 2 $spec -}}
+{{- if ne (trim $hd._0) "" -}}
+{{- $distinctVals = append $distinctVals (trim $hd._0) -}}
+{{- end -}}
+{{- else if eq $spreadKey "disk" -}}
+{{- $hd := splitn "/" 2 $spec -}}
+{{- if and (hasKey $hd "_1") (ne (trim $hd._1) "") -}}
+{{- $distinctVals = append $distinctVals (trim $hd._1) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $uniqueDomains := uniq $distinctVals -}}
+{{- if lt (len $uniqueDomains) $rf -}}
+{{- fail (printf "cluster.spreadKey=%q requires at least %d distinct domains in cluster.failureDomains (found %d)" $spreadKey $rf (len $uniqueDomains)) -}}
+{{- end -}}
+{{- else if gt (len $zones) 0 -}}
+{{- if eq $spreadKey "zone" -}}
+{{- $assignedZones := list -}}
+{{- range $i := until $replicas -}}
+{{- $assignedZones = append $assignedZones (index $zones (int (mod $i (len $zones)))) -}}
+{{- end -}}
+{{- $uniqueZones := uniq $assignedZones -}}
+{{- if lt (len $uniqueZones) $rf -}}
+{{- fail (printf "cluster.spreadKey=%q requires at least %d distinct cluster.zones across %d pods (found %d)" $spreadKey $rf $replicas (len $uniqueZones)) -}}
+{{- end -}}
+{{- else if eq $spreadKey "region" -}}
+{{- $regionCount := ternary 1 0 (ne (trim (default "" .Values.cluster.region)) "") -}}
+{{- if lt $regionCount $rf -}}
+{{- fail (printf "cluster.spreadKey=%q requires at least %d distinct regions; configure cluster.failureDomains for multi-region spread" $spreadKey $rf) -}}
+{{- end -}}
+{{- else if ne $spreadKey "host" -}}
+{{- fail (printf "cluster.spreadKey=%q requires cluster.failureDomains with at least %d distinct %q domains" $spreadKey $rf $spreadKey) -}}
+{{- end -}}
+{{- else -}}
+{{- if eq $spreadKey "zone" -}}
+{{- fail (printf "cluster.spreadKey=%q requires cluster.zones (with at least %d distinct zones) or cluster.failureDomains" $spreadKey $rf) -}}
+{{- else if ne $spreadKey "host" -}}
+{{- fail (printf "cluster.spreadKey=%q requires cluster.failureDomains with at least %d distinct %q domains" $spreadKey $rf $spreadKey) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $packaging := default "" .Values.storage.packaging -}}
 {{- if and $packaging (not (has $packaging (list "single-file" "operational-directory"))) -}}
@@ -607,6 +699,30 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- end -}}
 {{- end -}}
 
+{{- define "reddb.clusterFailureDomains" -}}
+{{- $explicit := trim (default "" .Values.cluster.failureDomains) -}}
+{{- if $explicit -}}
+{{- $explicit -}}
+{{- else -}}
+{{- $zones := default (list) .Values.cluster.zones -}}
+{{- $region := trim (default "" .Values.cluster.region) -}}
+{{- if gt (len $zones) 0 -}}
+{{- $fullname := include "reddb.cluster.fullname" . -}}
+{{- $entries := list -}}
+{{- range $i := until (int .Values.cluster.replicaCount) -}}
+{{- $pod := printf "%s-%d" $fullname $i -}}
+{{- $zone := index $zones (int (mod $i (len $zones))) -}}
+{{- if $region -}}
+{{- $entries = append $entries (printf "%s=region=%s,zone=%s" $pod $region $zone) -}}
+{{- else -}}
+{{- $entries = append $entries (printf "%s=zone=%s" $pod $zone) -}}
+{{- end -}}
+{{- end -}}
+{{- join ";" $entries -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "reddb.clusterEnv" -}}
 {{- $headless := include "reddb.cluster.headless" . -}}
 {{- $namespace := .Release.Namespace -}}
@@ -649,6 +765,19 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- with .Values.cluster.failoverMs }}
 - name: REDDB_CLUSTER_FAILOVER_MS
   value: {{ . | quote }}
+{{- end }}
+{{- with .Values.cluster.spreadKey }}
+- name: REDDB_CLUSTER_SPREAD_KEY
+  value: {{ . | quote }}
+{{- end }}
+{{- $clusterFailureDomains := include "reddb.clusterFailureDomains" . }}
+{{- if $clusterFailureDomains }}
+- name: REDDB_CLUSTER_FAILURE_DOMAINS
+  value: {{ $clusterFailureDomains | quote }}
+{{- end }}
+{{- with .Values.cluster.voters }}
+- name: REDDB_CLUSTER_VOTERS
+  value: {{ join "," . | quote }}
 {{- end }}
 - name: REDDB_GRPC_ADVERTISE_ADDR
   value: {{ printf "%s://$(POD_NAME).%s.%s.svc.cluster.local:%v" $grpcScheme $headless $namespace $grpcPort | quote }}
@@ -1110,5 +1239,26 @@ Usage:
 {{- end -}}
 {{- if gt (len $result) 0 -}}
 {{ toYaml $result }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Regional / host-level topologySpreadConstraints for cluster StatefulSet pods.
+Combines the optional `cluster.topologySpreadPreset` ("zone" | "hostname") with
+any explicit `cluster.topologySpreadConstraints`.
+*/}}
+{{- define "reddb.cluster.topologySpreadConstraints" -}}
+{{- $preset := default "none" .Values.cluster.topologySpreadPreset -}}
+{{- $constraints := list -}}
+{{- if eq $preset "zone" -}}
+{{- $constraints = append $constraints (dict "maxSkew" 1 "topologyKey" "topology.kubernetes.io/zone" "whenUnsatisfiable" "DoNotSchedule" "labelSelector" (dict "matchLabels" (fromYaml (include "reddb.cluster.selectorLabels" .)))) -}}
+{{- else if eq $preset "hostname" -}}
+{{- $constraints = append $constraints (dict "maxSkew" 1 "topologyKey" "kubernetes.io/hostname" "whenUnsatisfiable" "DoNotSchedule" "labelSelector" (dict "matchLabels" (fromYaml (include "reddb.cluster.selectorLabels" .)))) -}}
+{{- end -}}
+{{- range .Values.cluster.topologySpreadConstraints -}}
+{{- $constraints = append $constraints . -}}
+{{- end -}}
+{{- if gt (len $constraints) 0 -}}
+{{ toYaml $constraints }}
 {{- end -}}
 {{- end -}}
