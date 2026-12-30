@@ -208,7 +208,7 @@ impl Plan {
             lower_bucket(group)?;
         }
         query.columns = effective_table_projections(query);
-        let bindings = prepare_aggregate_group_bindings(query).map_err(|reason| error(reason))?;
+        let bindings = prepare_aggregate_group_bindings(query).map_err(error)?;
         let mut groups = outputs
             .iter()
             .enumerate()

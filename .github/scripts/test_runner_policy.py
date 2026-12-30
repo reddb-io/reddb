@@ -21,6 +21,15 @@ RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 
 
 class RunnerPolicy(unittest.TestCase):
+    def test_nightly_clippy_precedes_native_and_feature_tests(self):
+        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        steps = ci['jobs']['quality']['steps']
+        commands = [step.get('run', '') for step in steps]
+        lint = 'cargo clippy --locked --all -- -D warnings'
+        self.assertEqual(commands.count(lint), 1)
+        first_test = next(i for i, command in enumerate(commands) if 'cargo test ' in command)
+        self.assertLess(commands.index(lint), first_test)
+
     def check_workflow(self, workflow, name='fixture.yml'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

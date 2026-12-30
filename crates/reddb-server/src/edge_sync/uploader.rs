@@ -15,6 +15,7 @@
 //!   [`RelayEnvelope`] (`RelayStatus::ForwardedOnly`), buffers and forwards
 //!   them upstream, and structurally carries NO [`CustodyAuthority`].
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -517,7 +518,7 @@ impl RedundantGatewayCluster {
             });
         }
 
-        statuses.sort_by(|a, b| b.last_contiguous_seq.cmp(&a.last_contiguous_seq));
+        statuses.sort_by_key(|status| Reverse(status.last_contiguous_seq));
         let quorum_status = &statuses[self.min_quorum_replicas - 1];
         let last_contact_ms = statuses
             .iter()
@@ -575,7 +576,7 @@ impl RedundantGatewayCluster {
             });
         }
 
-        acked.sort_by(|a, b| b.contiguous_seq.cmp(&a.contiguous_seq));
+        acked.sort_by_key(|outcome| Reverse(outcome.contiguous_seq));
         let quorum_outcome = &acked[self.min_quorum_replicas - 1];
         let quorum_contiguous_seq = quorum_outcome.contiguous_seq;
         let known_gaps = quorum_outcome.known_gaps.clone();
