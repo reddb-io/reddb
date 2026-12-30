@@ -338,6 +338,18 @@ fn collection_of_rows(action: &StoreWalAction) -> Option<&str> {
     }
 }
 
+/// Returns `true` when any WAL action touches `red.cluster.op_dedup`.
+/// Op-dedup state MUST always remain strictly synchronous and never inherit
+/// per-collection `ASYNC_WINDOW` overrides (ADR 0089 Step 4).
+fn actions_touch_op_dedup(actions: &[StoreWalAction]) -> bool {
+    actions.iter().any(|action| {
+        collection_of_rows(action).is_some_and(|collection| {
+            UnifiedStore::canonical_collection(collection)
+                == super::op_dedup_store::OP_DEDUP_COLLECTION
+        })
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
@@ -1435,6 +1447,13 @@ impl StoreCommitCoordinator {
     /// Register or clear a per-collection opt-in `ASYNC_WINDOW(ms)` override.
     pub(crate) fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = UnifiedStore::canonical_collection(collection).to_string();
+        // ADR 0089 Step 4: `red.cluster.op_dedup` must never opt into async
+        // durability; keep it strictly synchronous with user rows & cursors.
+        let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
+            None
+        } else {
+            window_ms
+        };
         let (has_any, min_ms) = {
             let mut map = self.collection_async_windows.write();
             match window_ms {
@@ -1475,10 +1494,14 @@ impl StoreCommitCoordinator {
     /// atomic hot-mirror WAL batch inherit the data batch's async window so
     /// mirror data and its range cursor commit together without forcing a
     /// synchronous `fdatasync` per mirror frame. Standalone cursor updates
-    /// (reset/rollback), other system (`red.*`) writes, and DDL always stay
-    /// strictly synchronous.
+    /// (reset/rollback), `red.cluster.op_dedup` records/floors (ADR 0089
+    /// Step 4), other system (`red.*`) writes, and DDL always stay strictly
+    /// synchronous.
     fn collection_async_window_for_actions(&self, actions: &[StoreWalAction]) -> Option<u64> {
-        if !self.has_collection_async_overrides.load(Ordering::Relaxed) || actions.is_empty() {
+        if !self.has_collection_async_overrides.load(Ordering::Relaxed)
+            || actions.is_empty()
+            || actions_touch_op_dedup(actions)
+        {
             return None;
         }
         let overrides = self.collection_async_windows.read();
@@ -2053,8 +2076,11 @@ impl StoreCommitCoordinator {
         super::checkpoint_wal::CheckpointWalBatch,
     )> {
         self.check_write_error()?;
-        let async_override_ms =
-            forced_async_override_ms.or_else(|| self.collection_async_window_for_actions(actions));
+        let async_override_ms = if actions_touch_op_dedup(actions) {
+            None
+        } else {
+            forced_async_override_ms.or_else(|| self.collection_async_window_for_actions(actions))
+        };
         let lane_id = forced_lane_id
             .filter(|&id| id < self.lanes.len())
             .unwrap_or_else(|| self.select_lane_for_actions(actions));
@@ -5181,14 +5207,21 @@ impl UnifiedStore {
 
     /// Register or clear an opt-in per-collection `ASYNC_WINDOW(ms)` override.
     pub fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
+        let canonical = Self::canonical_collection(collection);
+        // ADR 0089 Step 4: `red.cluster.op_dedup` must never inherit or accept
+        // an `ASYNC_WINDOW` override.
+        let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
+            None
+        } else {
+            window_ms
+        };
         if let Some(commit) = &self.commit {
-            commit.set_collection_async_window_ms(collection, window_ms);
+            commit.set_collection_async_window_ms(canonical, window_ms);
         } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
             let session = self
                 .embedded_commit_session
                 .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            session
-                .set_collection_async_window_ms(Self::canonical_collection(collection), window_ms);
+            session.set_collection_async_window_ms(canonical, window_ms);
         }
     }
 
@@ -5284,6 +5317,9 @@ impl UnifiedStore {
         &self,
         actions: &[StoreWalAction],
     ) -> Option<u64> {
+        if actions_touch_op_dedup(actions) {
+            return None;
+        }
         let session = self.embedded_commit_session.get()?;
         let mut min_window: Option<u64> = None;
         let mut has_user_action = false;
@@ -5456,14 +5492,20 @@ impl UnifiedStore {
         if actions.actions.is_empty() {
             return Ok(None);
         }
-        let owner_async_ms = self.collection_async_window_ms(owner_collection);
+        let touches_op_dedup = actions_touch_op_dedup(&actions.actions);
+        let owner_async_ms = if touches_op_dedup {
+            None
+        } else {
+            self.collection_async_window_ms(owner_collection)
+        };
         let mode = self.effective_durability_mode();
         if matches!(
             mode,
             DurabilityMode::WalDurableGrouped | DurabilityMode::Async
         ) {
             if let Some(path) = self.config.embedded_wal_path.as_deref() {
-                if mode == DurabilityMode::Async || owner_async_ms.is_some() {
+                if (mode == DurabilityMode::Async && !touches_op_dedup) || owner_async_ms.is_some()
+                {
                     let _publication = self.vault_publication_lock.lock();
                     let mut extra_actions = Vec::new();
                     let epoch_guard = self.append_result_cache_epoch_action_for(
@@ -11323,6 +11365,105 @@ mod bounded_wal_replay_tests {
         assert!(
             store.wal_fsync_count().saturating_sub(before_strict) >= 3,
             "strict collection hot-mirror batches must remain synchronously durable"
+        );
+    }
+
+    #[test]
+    fn op_dedup_collection_never_inherits_async_window() {
+        use crate::cluster::op_dedup::{
+            compute_request_fingerprint, OpDedupRecord, OpOutcomeSummary, OperationId,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("op_dedup_sync_guard.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(&db_path)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("open persistent runtime");
+        rt.execute_query(
+            "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) \
+             WITH (durability = 'async_window(1000)')",
+        )
+        .expect("create fast_tbl");
+        let store = rt.db().store();
+
+        // Direct override registration on red.cluster.op_dedup must be ignored.
+        store.set_collection_async_window_ms(
+            super::super::op_dedup_store::OP_DEDUP_COLLECTION,
+            Some(500),
+        );
+        assert_eq!(
+            store.collection_async_window_ms(super::super::op_dedup_store::OP_DEDUP_COLLECTION),
+            None
+        );
+
+        let before = store.wal_fsync_count();
+        for seq in 1u64..=3 {
+            let entity = UnifiedEntity::new(
+                EntityId::new(30_000 + seq),
+                EntityKind::TableRow {
+                    table: std::sync::Arc::from("fast_tbl"),
+                    row_id: seq,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![
+                        reddb_types::Value::Integer(i64::try_from(seq).expect("test seq fits i64")),
+                        reddb_types::Value::text(format!("op-{seq}")),
+                    ],
+                    vec!["id".to_string(), "body".to_string()],
+                )),
+            );
+            let op_rec = OpDedupRecord {
+                operation_id: OperationId::new(format!("op-{seq}"), 1_000 + seq)
+                    .expect("valid test op"),
+                request_fingerprint_blake3: compute_request_fingerprint("fast_tbl", 1, b"payload"),
+                outcome: OpOutcomeSummary {
+                    applied_lsn: seq,
+                    ownership_epoch: 1,
+                    affected_rows: 1,
+                    result_digest_blake3: [u8::try_from(seq).expect("seq fits u8"); 32],
+                },
+            };
+            let pending = {
+                let _pub_guard = store.vault_publication_lock.lock();
+                let capture = StoreWalCaptureGuard::begin(None);
+                store.insert("fast_tbl", entity).expect("insert fast row");
+                store
+                    .stage_op_dedup_record("fast_tbl", 1, &op_rec)
+                    .expect("stage op dedup");
+                store
+                    .stage_range_cursor(
+                        "fast_tbl",
+                        1,
+                        Some(super::super::range_cursor::RangeCursor {
+                            epoch: 1,
+                            term: 1,
+                            lsn: seq,
+                            tail: None,
+                        }),
+                    )
+                    .expect("stage cursor");
+                let actions = capture.finish();
+                if seq == 1 {
+                    store
+                        .enqueue_deferred_store_wal_actions(actions)
+                        .expect("enqueue op-dedup batch")
+                } else {
+                    store
+                        .enqueue_deferred_store_wal_actions_for_collection(actions, "fast_tbl")
+                        .expect("enqueue op-dedup batch for owner collection")
+                }
+            };
+            if let Some((mut pending, fallback)) = pending {
+                store
+                    .complete_grouped_actions(&mut pending, &fallback)
+                    .expect("complete sync op-dedup batch");
+            }
+        }
+        assert!(
+            store.wal_fsync_count().saturating_sub(before) >= 3,
+            "batches touching red.cluster.op_dedup must never inherit fast_tbl ASYNC_WINDOW"
         );
     }
 

@@ -618,15 +618,73 @@ impl UnifiedStore {
     /// Record how far this node has applied one cluster range, or `None` when
     /// that is about to become unknown. Inside a WAL capture the position
     /// joins the group of the batch that reached it.
+    ///
+    /// Preserves any previously persisted `committed_lsn` watermark (clamped to
+    /// `cursor.lsn`) so legacy callers updating `RangeCursor` never regress or
+    /// erase durable commit watermarks.
     pub(crate) fn stage_range_cursor(
         &self,
         collection: &str,
         range_id: u64,
         cursor: Option<RangeCursor>,
     ) -> Result<(), StoreError> {
+        self.stage_range_cursor_inner(collection, range_id, cursor.map(|cursor| (cursor, None)))
+    }
+
+    /// Stage a cluster range cursor together with an explicit durable
+    /// `committed_lsn` watermark (clamped to `cursor.lsn`) using the v2 binary
+    /// codec (`0x00`/`0x01` when `committed_lsn == 0`, `0x02`/`0x03` otherwise).
+    pub(crate) fn stage_range_cursor_with_committed_lsn(
+        &self,
+        collection: &str,
+        range_id: u64,
+        cursor: Option<(RangeCursor, u64)>,
+    ) -> Result<(), StoreError> {
+        self.stage_range_cursor_inner(
+            collection,
+            range_id,
+            cursor.map(|(cursor, committed_lsn)| (cursor, Some(committed_lsn))),
+        )
+    }
+
+    /// Monotonically advance the persisted `committed_lsn` watermark for an
+    /// existing range cursor, clamping to `cursor.lsn` and refusing to regress.
+    /// Returns the resulting durable `committed_lsn` (`0` if no cursor exists).
+    pub(crate) fn stage_range_committed_lsn(
+        &self,
+        collection: &str,
+        range_id: u64,
+        committed_lsn: u64,
+    ) -> Result<u64, StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let Some((cursor, prev_committed_lsn)) =
+            self.range_cursor_with_committed_lsn(collection, range_id)?
+        else {
+            return Ok(0);
+        };
+        let next_committed_lsn = prev_committed_lsn.max(committed_lsn).min(cursor.lsn);
+        if next_committed_lsn == prev_committed_lsn {
+            return Ok(next_committed_lsn);
+        }
+        self.stage_range_cursor_with_committed_lsn(
+            collection,
+            range_id,
+            Some((cursor, next_committed_lsn)),
+        )?;
+        assert!(
+            next_committed_lsn >= prev_committed_lsn && next_committed_lsn <= cursor.lsn,
+            "invariant: range committed_lsn is monotonic and bounded by applied lsn"
+        );
+        Ok(next_committed_lsn)
+    }
+
+    fn stage_range_cursor_inner(
+        &self,
+        collection: &str,
+        range_id: u64,
+        cursor: Option<(RangeCursor, Option<u64>)>,
+    ) -> Result<(), StoreError> {
         let key = RangeCursor::key(collection, range_id);
-        let value =
-            reddb_types::Value::Blob(cursor.map(RangeCursor::encode_binary).unwrap_or_default());
         if Self::deferred_store_wal_capture_active() {
             let cached_id = self.range_cursor_ids.read().get(&key).copied();
             if let Some(existing_id) = cached_id {
@@ -640,7 +698,24 @@ impl UnifiedStore {
                                 row.get_field("key"),
                                 Some(reddb_types::Value::Text(k)) if k.as_ref() == key.as_str()
                             ) {
-                                if row.get_field("value") == Some(&value) {
+                                let existing_value = row.get_field("value");
+                                let value = match cursor {
+                                    None => reddb_types::Value::Blob(Vec::new()),
+                                    Some((cursor, committed_override)) => {
+                                        let committed_lsn = match committed_override {
+                                            Some(explicit) => explicit.min(cursor.lsn),
+                                            None => Self::decode_range_cursor_value(
+                                                existing_value.cloned(),
+                                            )
+                                            .map_or(0, |(_, prev_committed)| prev_committed)
+                                            .min(cursor.lsn),
+                                        };
+                                        reddb_types::Value::Blob(
+                                            cursor.encode_binary_v2(committed_lsn),
+                                        )
+                                    }
+                                };
+                                if existing_value == Some(&value) {
                                     return Ok(());
                                 }
                                 let replacement = UnifiedEntity::new(
@@ -681,6 +756,19 @@ impl UnifiedStore {
                 self.range_cursor_ids.write().remove(&key);
             }
         }
+        let value = match cursor {
+            None => reddb_types::Value::Blob(Vec::new()),
+            Some((cursor, committed_override)) => {
+                let committed_lsn = match committed_override {
+                    Some(explicit) => explicit.min(cursor.lsn),
+                    None => self
+                        .range_cursor_with_committed_lsn(collection, range_id)?
+                        .map_or(0, |(_, prev_committed)| prev_committed)
+                        .min(cursor.lsn),
+                };
+                reddb_types::Value::Blob(cursor.encode_binary_v2(committed_lsn))
+            }
+        };
         self.try_set_key_value_pairs(
             super::range_cursor::RANGE_CURSOR_COLLECTION,
             &key,
@@ -714,14 +802,19 @@ impl UnifiedStore {
         Ok(())
     }
 
-    pub(crate) fn range_cursor(
-        &self,
-        collection: &str,
-        range_id: u64,
-    ) -> Result<Option<RangeCursor>, StoreError> {
-        let key = RangeCursor::key(collection, range_id);
-        let cached_id = self.range_cursor_ids.read().get(&key).copied();
-        let value = if let Some(id) = cached_id {
+    fn decode_range_cursor_value(value: Option<reddb_types::Value>) -> Option<(RangeCursor, u64)> {
+        match value {
+            Some(reddb_types::Value::Blob(bytes)) => RangeCursor::decode_binary_v2(&bytes),
+            Some(reddb_types::Value::Text(text)) => {
+                RangeCursor::decode(&text).map(|cursor| (cursor, 0))
+            }
+            _ => None,
+        }
+    }
+
+    fn read_range_cursor_raw(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
+        let cached_id = self.range_cursor_ids.read().get(key).copied();
+        if let Some(id) = cached_id {
             if let Some(manager) = self.get_collection(super::range_cursor::RANGE_CURSOR_COLLECTION)
             {
                 match manager.get(id) {
@@ -729,36 +822,61 @@ impl UnifiedStore {
                         EntityData::Row(row)
                             if matches!(
                                 row.get_field("key"),
-                                Some(reddb_types::Value::Text(k)) if k.as_ref() == key.as_str()
+                                Some(reddb_types::Value::Text(k)) if k.as_ref() == key
                             ) =>
                         {
-                            row.get_field("value").cloned()
+                            Ok(row.get_field("value").cloned())
                         }
                         _ => {
-                            self.range_cursor_ids.write().remove(&key);
+                            self.range_cursor_ids.write().remove(key);
                             self.try_get_key_value(
                                 super::range_cursor::RANGE_CURSOR_COLLECTION,
-                                &key,
-                            )?
+                                key,
+                            )
                         }
                     },
                     None => {
-                        self.range_cursor_ids.write().remove(&key);
-                        self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, &key)?
+                        self.range_cursor_ids.write().remove(key);
+                        self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, key)
                     }
                 }
             } else {
-                self.range_cursor_ids.write().remove(&key);
-                None
+                self.range_cursor_ids.write().remove(key);
+                Ok(None)
             }
         } else {
-            self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, &key)?
-        };
-        Ok(match value {
-            Some(reddb_types::Value::Blob(bytes)) => RangeCursor::decode_binary(&bytes),
-            Some(reddb_types::Value::Text(text)) => RangeCursor::decode(&text),
-            _ => None,
-        })
+            self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, key)
+        }
+    }
+
+    pub(crate) fn range_cursor_with_committed_lsn(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> Result<Option<(RangeCursor, u64)>, StoreError> {
+        let key = RangeCursor::key(collection, range_id);
+        let value = self.read_range_cursor_raw(&key)?;
+        Ok(Self::decode_range_cursor_value(value))
+    }
+
+    pub(crate) fn range_cursor(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> Result<Option<RangeCursor>, StoreError> {
+        Ok(self
+            .range_cursor_with_committed_lsn(collection, range_id)?
+            .map(|(cursor, _)| cursor))
+    }
+
+    pub(crate) fn range_committed_lsn(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> Result<u64, StoreError> {
+        Ok(self
+            .range_cursor_with_committed_lsn(collection, range_id)?
+            .map_or(0, |(_, committed_lsn)| committed_lsn))
     }
 
     /// Publish replica config keys and an optional relay manifest in one durable write.
