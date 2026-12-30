@@ -54,6 +54,14 @@ service RedDbSupervisor {
   // Probe a recovering mirror's range or apply a WAL suffix to a verified base.
   rpc RecoverRangeWal(ClusterRangeWalRequest) returns (ClusterRangeWalReply);
 
+  // Probe a range replica's durable cursor, tail digest, gap-free state, and
+  // durability class for strict manual recovery and opt-in regional failover (ADR 0089).
+  rpc ProbeRangeCursor(ClusterRangeCursorProbeRequest) returns (ClusterRangeCursorProbeReply);
+
+  // Fetch a contiguous WAL delta `(after_lsn..=through_lsn]` retained by a
+  // surviving sibling replica before regional failover promotion (ADR 0089).
+  rpc FetchRangeWalTail(ClusterFetchRangeWalTailRequest) returns (ClusterFetchRangeWalTailReply);
+
   // Idempotent DDL schema synchronization across cluster data members so every
   // range owner and hot-mirror has the collection schema contract installed.
   rpc ReplicateRangeDdl(ClusterDdlSyncRequest) returns (ClusterDdlSyncReply);
@@ -133,6 +141,7 @@ message RangeWatermark {
   uint64 applied_epoch = 5;
   // Advisory repair priority only. Never evidence of ownership or progress.
   bool pending_write = 6;
+  uint64 indexed_lsn = 7;
 }
 
 message SupervisorHeartbeatReply {
@@ -237,6 +246,7 @@ message ClusterPeerEndpoint {
   string http_addr = 3;
   string redwire_addr = 4;
   bool is_witness = 5;
+  string region_id = 6;
 }
 
 message ClusterTopologyMirror {
@@ -268,6 +278,11 @@ message ClusterTopologyRange {
   repeated ClusterTopologyMirror hot_mirror_states = 14;
   // Current owner's applied LSN for lag comparison (0 if unknown).
   uint64 owner_applied_lsn = 15;
+  bytes lower_bound = 16;
+  bytes upper_bound = 17;
+  string logical_partition_id = 18;
+  bool has_lower_bound = 19;
+  bool has_upper_bound = 20;
 }
 
 message ClusterTopologyRequest {
@@ -318,6 +333,13 @@ message ClusterForwardRequest {
   // Address of the client connection at the ingress node, for `source_ip`
   // policy conditions. Empty when unknown.
   string client_ip = 17;
+  bool allow_partial_regions = 18;
+  string min_bookmark = 19;
+  uint64 bookmark_wait_timeout_ms = 20;
+  string causal_fallback = 21;
+  string operation_id = 22;
+  uint64 operation_created_at_ms = 23;
+  string origin_region = 24;
 }
 
 message ClusterForwardReply {
@@ -360,6 +382,8 @@ message ClusterRangeBatchRequest {
   // epoch of the position before it. Zero when the owner doesn't know.
   uint64 epoch_first_lsn = 12;
   uint64 previous_epoch = 13;
+  uint64 known_committed_lsn = 20;
+  bytes op_dedup_snapshot = 21;
 }
 
 message ClusterRangeBatchReply {
@@ -367,6 +391,8 @@ message ClusterRangeBatchReply {
   uint64 range_applied_lsn = 2;
   bool fenced = 3;
   string error = 4;
+  uint32 durability_class = 20;
+  bool gap_free = 21;
 }
 
 message ClusterRangeStreamFrame {
@@ -382,6 +408,7 @@ message ClusterRangeStreamFrame {
   // epoch of the position before it. Zero when the owner doesn't know.
   uint64 epoch_first_lsn = 8;
   uint64 previous_epoch = 9;
+  uint64 known_committed_lsn = 20;
 }
 
 message ClusterRangeStreamAck {
@@ -390,6 +417,8 @@ message ClusterRangeStreamAck {
   uint64 range_applied_lsn = 3;
   bool fenced = 4;
   string error = 5;
+  uint32 durability_class = 20;
+  bool gap_free = 21;
 }
 
 message ClusterRangeWalRequest {
@@ -419,6 +448,46 @@ message ClusterRangeWalReply {
   // Probe reply for by_position: the last record this mirror applied.
   uint64 position_lsn = 4;
   bytes position_hash = 5;
+}
+
+message ClusterRangeCursorProbeRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 expected_epoch = 3;
+}
+
+message ClusterRangeCursorProbeReply {
+  bool ok = 1;
+  string node_id = 2;
+  string region = 3;
+  string durability_class = 4;
+  uint64 epoch = 5;
+  uint64 term = 6;
+  uint64 durable_lsn = 7;
+  uint64 applied_lsn = 8;
+  uint64 known_committed_lsn = 9;
+  bytes tail_hash_blake3 = 10;
+  bool gap_free = 11;
+  string error = 12;
+}
+
+message ClusterFetchRangeWalTailRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 ownership_epoch = 3;
+  uint64 after_lsn = 4;
+  uint64 through_lsn = 5;
+  bytes expected_tail_hash = 6;
+}
+
+message ClusterFetchRangeWalTailReply {
+  bool ok = 1;
+  uint64 first_lsn = 2;
+  uint64 last_lsn = 3;
+  bytes tail_hash_blake3 = 4;
+  bytes wal = 5;
+  bool needs_snapshot = 6;
+  string error = 7;
 }
 
 message ClusterDdlSyncRequest {
