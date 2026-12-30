@@ -41,16 +41,16 @@ pub(crate) fn query_explain_json(
         JsonValue::Bool(result.is_universal),
     );
 
-    let mut cost = Map::new();
-    cost.insert("cpu".to_string(), estimate_json(result.plan_cost.cpu));
-    cost.insert("io".to_string(), estimate_json(result.plan_cost.io));
-    cost.insert(
-        "network".to_string(),
-        estimate_json(result.plan_cost.network),
+    object.insert(
+        "cost".to_string(),
+        crate::json!({
+            "cpu": estimate_json(result.plan_cost.cpu),
+            "io": estimate_json(result.plan_cost.io),
+            "network": estimate_json(result.plan_cost.network),
+            "memory": estimate_json(result.plan_cost.memory),
+            "total": estimate_json(result.plan_cost.total),
+        }),
     );
-    cost.insert("memory".to_string(), estimate_json(result.plan_cost.memory));
-    cost.insert("total".to_string(), estimate_json(result.plan_cost.total));
-    object.insert("cost".to_string(), JsonValue::Object(cost));
     object.insert(
         "estimated_rows".to_string(),
         estimate_json(result.estimated_rows),
@@ -86,48 +86,24 @@ pub(crate) fn query_explain_json(
 }
 
 pub(crate) fn logical_plan_json(node: &CanonicalLogicalNode) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "operator".to_string(),
-        JsonValue::String(node.operator.clone()),
-    );
-    object.insert(
-        "source".to_string(),
-        node.source
+    crate::json!({
+        "operator": node.operator.clone(),
+        "source": node.source
             .clone()
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "details".to_string(),
-        JsonValue::Object(
+        "details": JsonValue::Object(
             node.details
                 .iter()
                 .map(|(key, value)| (key.clone(), JsonValue::String(value.clone())))
                 .collect(),
         ),
-    );
-    object.insert(
-        "estimated_rows".to_string(),
-        estimate_json(node.estimated_rows),
-    );
-    object.insert(
-        "estimated_selectivity".to_string(),
-        estimate_json(node.estimated_selectivity),
-    );
-    object.insert(
-        "estimated_confidence".to_string(),
-        estimate_json(node.estimated_confidence),
-    );
-    object.insert(
-        "operator_cost".to_string(),
-        estimate_json(node.operator_cost),
-    );
-    object.insert(
-        "children".to_string(),
-        JsonValue::Array(node.children.iter().map(logical_plan_json).collect()),
-    );
-    JsonValue::Object(object)
+        "estimated_rows": estimate_json(node.estimated_rows),
+        "estimated_selectivity": estimate_json(node.estimated_selectivity),
+        "estimated_confidence": estimate_json(node.estimated_confidence),
+        "operator_cost": estimate_json(node.operator_cost),
+        "children": JsonValue::Array(node.children.iter().map(logical_plan_json).collect()),
+    })
 }
 
 pub(crate) fn logical_plan_uses_universal_mode(node: &CanonicalLogicalNode) -> bool {

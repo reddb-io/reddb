@@ -911,7 +911,7 @@ impl RedDBRuntime {
                 for op in node_type_ops {
                     context_index_dirty = true;
                     let value = op.value.ok_or_else(|| {
-                        crate::RedDBError::Query("node_type operations require a value".to_string())
+                        crate::RedDBError::Query("node_type operations require a value".into())
                     })?;
 
                     match op.op {
@@ -1017,7 +1017,7 @@ impl RedDBRuntime {
                 for op in weight_ops {
                     context_index_dirty = true;
                     let value = op.value.ok_or_else(|| {
-                        crate::RedDBError::Query("weight operations require a value".to_string())
+                        crate::RedDBError::Query("weight operations require a value".into())
                     })?;
 
                     match op.op {
@@ -1872,7 +1872,7 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id),
             applied.metadata.as_ref(),
         )? {
-            return Err(crate::RedDBError::NotFound("entity not found".to_string()));
+            return Err(crate::RedDBError::NotFound("entity not found".into()));
         }
         self.validate_entity_changes(
             &applied.collection,

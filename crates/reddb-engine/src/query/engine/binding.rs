@@ -490,7 +490,7 @@ mod tests {
     fn test_binding_builder() {
         let b = BindingBuilder::new()
             .add_named("x", Value::Integer(1))
-            .add_named("y", Value::String("hello".to_string()))
+            .add_named("y", Value::String("hello".into()))
             .build();
 
         assert_eq!(b.size(), 2);
@@ -500,10 +500,7 @@ mod tests {
     #[test]
     fn test_value_display() {
         assert_eq!(format!("{}", Value::Integer(42)), "42");
-        assert_eq!(
-            format!("{}", Value::String("hello".to_string())),
-            "\"hello\""
-        );
+        assert_eq!(format!("{}", Value::String("hello".into())), "\"hello\"");
         assert_eq!(format!("{}", Value::Null), "NULL");
     }
 }

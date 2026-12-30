@@ -109,17 +109,17 @@ impl StreamConfig {
         }
         if let Some(v) = read_u64("stream.chunk.min_pages")? {
             cfg.chunk_min_pages = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.chunk.min_pages exceeds platform size".to_string())
+                crate::RedDBError::Query("stream.chunk.min_pages exceeds platform size".into())
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.max_pages")? {
             cfg.chunk_max_pages = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.chunk.max_pages exceeds platform size".to_string())
+                crate::RedDBError::Query("stream.chunk.max_pages exceeds platform size".into())
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.max_rows")? {
             cfg.chunk_max_rows = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.chunk.max_rows exceeds platform size".to_string())
+                crate::RedDBError::Query("stream.chunk.max_rows exceeds platform size".into())
             })?;
         }
         if let Some(v) = read_u64("stream.chunk.max_latency_ms")? {
@@ -127,7 +127,7 @@ impl StreamConfig {
         }
         if let Some(v) = read_u64("stream.max_global")? {
             cfg.max_global_streams = usize::try_from(v).map_err(|_| {
-                crate::RedDBError::Query("stream.max_global exceeds platform size".to_string())
+                crate::RedDBError::Query("stream.max_global exceeds platform size".into())
             })?;
         }
         if let Some(v) = read_u64("stream.max_per_principal")? {
@@ -894,19 +894,11 @@ pub fn audit_stream_opened(
     query_hash: &str,
 ) {
     use crate::json::{Map, Value as JsonValue};
-    let mut detail = Map::new();
-    detail.insert(
-        "lease_handle".to_string(),
-        JsonValue::String(lease_handle.to_string()),
-    );
-    detail.insert(
-        "snapshot_lsn".to_string(),
-        JsonValue::Number(snapshot_lsn as f64),
-    );
-    detail.insert(
-        "query_hash".to_string(),
-        JsonValue::String(query_hash.to_string()),
-    );
+    let detail = crate::json_map!({
+        "lease_handle": lease_handle.to_string(),
+        "snapshot_lsn": snapshot_lsn as f64,
+        "query_hash": query_hash.to_string(),
+    });
     let event = crate::runtime::audit_log::AuditEvent::builder("stream.opened")
         .principal(principal)
         .resource(lease_handle.to_string())
@@ -925,22 +917,13 @@ pub fn audit_stream_closed(
     bytes_written: u64,
 ) {
     use crate::json::{Map, Value as JsonValue};
-    let mut stats = Map::new();
-    stats.insert("row_count".to_string(), JsonValue::Number(row_count as f64));
-    stats.insert(
-        "bytes_written".to_string(),
-        JsonValue::Number(bytes_written as f64),
-    );
-    let mut detail = Map::new();
-    detail.insert(
-        "lease_handle".to_string(),
-        JsonValue::String(lease_handle.to_string()),
-    );
-    detail.insert(
-        "reason".to_string(),
-        JsonValue::String(reason.as_str().to_string()),
-    );
-    detail.insert("stats".to_string(), JsonValue::Object(stats));
+    let stats =
+        crate::json_map!({ "row_count": row_count as f64, "bytes_written": bytes_written as f64 });
+    let detail = crate::json_map!({
+        "lease_handle": lease_handle.to_string(),
+        "reason": reason.as_str().to_string(),
+        "stats": JsonValue::Object(stats),
+    });
     let outcome = match reason {
         CloseReason::Ok => crate::runtime::audit_log::Outcome::Success,
         CloseReason::CapacityRefused => crate::runtime::audit_log::Outcome::Denied,
@@ -962,16 +945,11 @@ pub fn audit_token_expired_during_lease(
     token_expiry_ms: u64,
 ) {
     use crate::json::{Map, Value as JsonValue};
-    let mut detail = Map::new();
-    detail.insert(
-        "lease_handle".to_string(),
-        JsonValue::String(lease_handle.to_string()),
-    );
-    detail.insert(
-        "token_expiry".to_string(),
-        JsonValue::Number(token_expiry_ms as f64),
-    );
-    detail.insert("lease_continued".to_string(), JsonValue::Bool(true));
+    let detail = crate::json_map!({
+        "lease_handle": lease_handle.to_string(),
+        "token_expiry": token_expiry_ms as f64,
+        "lease_continued": true,
+    });
     let event = crate::runtime::audit_log::AuditEvent::builder("stream.token_expired_during_lease")
         .principal(principal)
         .resource(lease_handle.to_string())
@@ -989,14 +967,12 @@ pub fn audit_stream_capacity_refused(
     current: usize,
 ) {
     use crate::json::{Map, Value as JsonValue};
-    let mut detail = Map::new();
-    detail.insert(
-        "reason".to_string(),
-        JsonValue::String(CloseReason::CapacityRefused.as_str().to_string()),
-    );
-    detail.insert("code".to_string(), JsonValue::String(code.to_string()));
-    detail.insert("limit".to_string(), JsonValue::Number(limit as f64));
-    detail.insert("current".to_string(), JsonValue::Number(current as f64));
+    let detail = crate::json_map!({
+        "reason": CloseReason::CapacityRefused.as_str().to_string(),
+        "code": code.to_string(),
+        "limit": limit as f64,
+        "current": current as f64,
+    });
     let event = crate::runtime::audit_log::AuditEvent::builder("stream.closed")
         .principal(principal)
         .outcome(crate::runtime::audit_log::Outcome::Denied)

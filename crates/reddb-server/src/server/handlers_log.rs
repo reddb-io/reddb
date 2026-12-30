@@ -54,14 +54,14 @@ fn handle_log_append_with_store(
         }
     };
 
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("id".to_string(), JsonValue::Number(id.raw() as f64));
-    out.insert(
-        "timestamp_ms".to_string(),
-        JsonValue::Number(id.timestamp_ms() as f64),
-    );
-    json_response(200, JsonValue::Object(out))
+    json_response(
+        200,
+        crate::json!({
+            "ok": true,
+            "id": id.raw() as f64,
+            "timestamp_ms": id.timestamp_ms() as f64,
+        }),
+    )
 }
 
 pub(crate) fn handle_log_query(
@@ -118,12 +118,10 @@ fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
     let items: Vec<JsonValue> = entries
         .iter()
         .map(|entry| {
-            let mut obj = Map::new();
-            obj.insert("id".to_string(), JsonValue::Number(entry.id.raw() as f64));
-            obj.insert(
-                "timestamp_ms".to_string(),
-                JsonValue::Number(entry.id.timestamp_ms() as f64),
-            );
+            let mut obj = crate::json_map!({
+                "id": entry.id.raw() as f64,
+                "timestamp_ms": entry.id.timestamp_ms() as f64,
+            });
             for (k, v) in &entry.fields {
                 obj.insert(k.clone(), storage_value_to_json(v));
             }
@@ -131,11 +129,14 @@ fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
         })
         .collect();
 
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("count".to_string(), JsonValue::Number(items.len() as f64));
-    out.insert("entries".to_string(), JsonValue::Array(items));
-    json_response(200, JsonValue::Object(out))
+    json_response(
+        200,
+        crate::json!({
+            "ok": true,
+            "count": items.len() as f64,
+            "entries": JsonValue::Array(items),
+        }),
+    )
 }
 
 pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> HttpResponse {
@@ -151,11 +152,10 @@ pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> 
     let log = get_or_create_log(runtime, collection);
     let deleted = log.apply_retention();
 
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("deleted".to_string(), JsonValue::Number(deleted as f64));
-    out.insert("remaining".to_string(), JsonValue::Number(log.len() as f64));
-    json_response(200, JsonValue::Object(out))
+    json_response(
+        200,
+        crate::json!({ "ok": true, "deleted": deleted as f64, "remaining": log.len() as f64 }),
+    )
 }
 
 fn runtime_error(error: &crate::RedDBError) -> HttpResponse {

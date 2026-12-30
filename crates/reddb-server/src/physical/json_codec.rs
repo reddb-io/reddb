@@ -464,19 +464,16 @@ mod tests {
 
     fn minimal_contract_object(with_ctx_enabled: Option<bool>) -> JsonValue {
         let mut obj = Map::new();
-        obj.insert("name".to_string(), JsonValue::String("docs".to_string()));
+        obj.insert("name".to_string(), JsonValue::String("docs".into()));
         obj.insert(
             "declared_model".to_string(),
-            JsonValue::String("table".to_string()),
+            JsonValue::String("table".into()),
         );
         obj.insert(
             "schema_mode".to_string(),
-            JsonValue::String("dynamic".to_string()),
+            JsonValue::String("dynamic".into()),
         );
-        obj.insert(
-            "origin".to_string(),
-            JsonValue::String("explicit".to_string()),
-        );
+        obj.insert("origin".to_string(), JsonValue::String("explicit".into()));
         obj.insert("version".to_string(), JsonValue::Number(1.0));
         obj.insert("created_at_unix_ms".to_string(), JsonValue::Number(0.0));
         obj.insert("updated_at_unix_ms".to_string(), JsonValue::Number(0.0));
@@ -564,11 +561,8 @@ mod tests {
         };
         let mut cfg = Map::new();
         cfg.insert("columnar".to_string(), JsonValue::Bool(true));
-        cfg.insert("time_key".to_string(), JsonValue::String("ts".to_string()));
-        cfg.insert(
-            "order_by_key".to_string(),
-            JsonValue::String("host".to_string()),
-        );
+        cfg.insert("time_key".to_string(), JsonValue::String("ts".into()));
+        cfg.insert("order_by_key".to_string(), JsonValue::String("host".into()));
         obj.insert("analytical_storage".to_string(), JsonValue::Object(cfg));
         let contract = collection_contract_from_json(&JsonValue::Object(obj)).expect("dec");
         let cfg = contract.analytical_storage.expect("present");

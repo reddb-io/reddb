@@ -278,7 +278,7 @@ fn update_migration<const N: usize>(
     changes: [(&str, Value); N],
 ) -> RedDBResult<()> {
     let manager = store.get_collection(mc::MIGRATIONS).ok_or_else(|| {
-        RedDBError::Internal("red.migration.definitions collection not found".to_string())
+        RedDBError::Internal("red.migration.definitions collection not found".into())
     })?;
     let (mut entity, mut fields) = find_migration(store, name)?
         .ok_or_else(|| RedDBError::NotFound(format!("migration '{name}' not found")))?;

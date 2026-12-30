@@ -391,7 +391,7 @@ impl RedDBRuntime {
 
     pub fn vault_kv_try_set(&self, key: String, value: String) -> RedDBResult<()> {
         let store = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("secret storage requires an enabled, unsealed vault".to_string())
+            RedDBError::Query("secret storage requires an enabled, unsealed vault".into())
         })?;
         store
             .vault_kv_try_set(key, value)

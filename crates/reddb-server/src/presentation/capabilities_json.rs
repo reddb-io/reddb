@@ -60,20 +60,11 @@ pub(crate) struct SystemCapabilitiesInputs {
 }
 
 pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> JsonValue {
-    let mut object = Map::new();
-
-    object.insert(
-        "snapshot_at_unix_ms".to_string(),
-        JsonValue::Number(inputs.snapshot_at_unix_ms as f64),
-    );
-    object.insert(
-        "version".to_string(),
-        JsonValue::String(inputs.version.clone()),
-    );
-    object.insert(
-        "discovery_version".to_string(),
-        JsonValue::Number(DISCOVERY_VERSION as f64),
-    );
+    let mut object = crate::json_map!({
+        "snapshot_at_unix_ms": inputs.snapshot_at_unix_ms as f64,
+        "version": inputs.version.clone(),
+        "discovery_version": DISCOVERY_VERSION as f64,
+    });
     let mut build = Map::new();
     for (name, enabled) in &inputs.build {
         build.insert(
@@ -85,35 +76,29 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     let mut vector = Map::new();
     let simd = match &inputs.simd_level {
         Some(level) => {
-            let mut o = Map::new();
-            o.insert(
-                "state".to_string(),
-                JsonValue::String(CapabilityState::Supported.as_str().to_string()),
-            );
-            o.insert("level".to_string(), JsonValue::String(level.clone()));
-            JsonValue::Object(o)
+            crate::json!({
+                "state": CapabilityState::Supported.as_str().to_string(),
+                "level": level.clone(),
+            })
         }
         None => state_json(CapabilityState::Unavailable, Some("simd_probe_unavailable")),
     };
     vector.insert("simd".to_string(), simd);
     object.insert("vector".to_string(), JsonValue::Object(vector));
     let mut ai = Map::new();
-    let mut models = Map::new();
-    models.insert(
-        "count".to_string(),
-        JsonValue::Number(inputs.ai_model_names.len() as f64),
+    ai.insert(
+        "models".to_string(),
+        crate::json!({
+            "count": inputs.ai_model_names.len() as f64,
+            "names": JsonValue::Array(
+                inputs
+                    .ai_model_names
+                    .iter()
+                    .map(|n| JsonValue::String(n.clone()))
+                    .collect(),
+            ),
+        }),
     );
-    models.insert(
-        "names".to_string(),
-        JsonValue::Array(
-            inputs
-                .ai_model_names
-                .iter()
-                .map(|n| JsonValue::String(n.clone()))
-                .collect(),
-        ),
-    );
-    ai.insert("models".to_string(), JsonValue::Object(models));
     let mut providers = Map::new();
     for provider in &inputs.ai_providers {
         providers.insert(
@@ -131,17 +116,14 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     }
     auth.insert("methods".to_string(), JsonValue::Object(methods));
     object.insert("auth".to_string(), JsonValue::Object(auth));
-    let mut replication = Map::new();
-    replication.insert(
-        "role".to_string(),
-        JsonValue::String(inputs.replication_role.clone()),
+    object.insert(
+        "replication".to_string(),
+        crate::json!({
+            "role": inputs.replication_role.clone(),
+            "commit_policy": inputs.commit_policy.clone(),
+            "read_only": inputs.read_only,
+        }),
     );
-    replication.insert(
-        "commit_policy".to_string(),
-        JsonValue::String(inputs.commit_policy.clone()),
-    );
-    replication.insert("read_only".to_string(), JsonValue::Bool(inputs.read_only));
-    object.insert("replication".to_string(), JsonValue::Object(replication));
     let mut contracts = Map::new();
     for transport in &inputs.transports_active {
         contracts.insert(
@@ -180,38 +162,20 @@ pub(crate) struct PrincipalCapabilitiesInputs {
 }
 
 pub(crate) fn principal_capabilities_json(inputs: &PrincipalCapabilitiesInputs) -> JsonValue {
-    let mut object = Map::new();
-
-    object.insert(
-        "snapshot_at_unix_ms".to_string(),
-        JsonValue::Number(inputs.snapshot_at_unix_ms as f64),
-    );
-    object.insert(
-        "auth_enabled".to_string(),
-        JsonValue::Bool(inputs.auth_enabled),
-    );
-    object.insert(
-        "authenticated".to_string(),
-        JsonValue::Bool(inputs.authenticated),
-    );
-    object.insert(
-        "principal".to_string(),
-        JsonValue::String(inputs.principal.clone()),
-    );
-    object.insert(
-        "tenant".to_string(),
-        match &inputs.tenant {
+    let mut object = crate::json_map!({
+        "snapshot_at_unix_ms": inputs.snapshot_at_unix_ms as f64,
+        "auth_enabled": inputs.auth_enabled,
+        "authenticated": inputs.authenticated,
+        "principal": inputs.principal.clone(),
+        "tenant": match &inputs.tenant {
             Some(t) => JsonValue::String(t.clone()),
             None => JsonValue::Null,
         },
-    );
-    object.insert(
-        "role".to_string(),
-        match &inputs.role {
+        "role": match &inputs.role {
             Some(r) => JsonValue::String(r.clone()),
             None => JsonValue::Null,
         },
-    );
+    });
 
     let mut effective = Map::new();
     effective.insert(

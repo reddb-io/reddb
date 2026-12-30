@@ -16,9 +16,9 @@ pub(crate) fn search_selection_json(
     object.insert(
         "scope".to_string(),
         if has_filter {
-            JsonValue::String("filtered".to_string())
+            JsonValue::String("filtered".into())
         } else {
-            JsonValue::String("any".to_string())
+            JsonValue::String("any".into())
         },
     );
     if let Some(entity_types) = entity_types {

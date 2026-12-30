@@ -299,7 +299,7 @@ impl RedDBServer {
                     .unwrap_or_else(|| "default".to_string());
                 if headers.contains_key("x-reddb-tenant") {
                     let auth_store = self.auth_store.as_ref().ok_or_else(|| {
-                        RedDBError::ReadOnly("metrics tenant selection requires auth".to_string())
+                        RedDBError::ReadOnly("metrics tenant selection requires auth".into())
                     })?;
                     let resource = crate::auth::policies::ResourceRef::new("metrics", &tenant)
                         .with_tenant(tenant.clone());

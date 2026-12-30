@@ -49,30 +49,15 @@ pub struct KvWatchEvent {
 
 impl KvWatchEvent {
     pub fn to_json_value(&self) -> JsonValue {
-        let mut object = Map::new();
-        object.insert("key".to_string(), JsonValue::String(self.key.clone()));
-        object.insert(
-            "op".to_string(),
-            JsonValue::String(self.op.as_str().to_string()),
-        );
-        object.insert(
-            "before".to_string(),
-            self.before.clone().unwrap_or(JsonValue::Null),
-        );
-        object.insert(
-            "after".to_string(),
-            self.after.clone().unwrap_or(JsonValue::Null),
-        );
-        object.insert("lsn".to_string(), JsonValue::Number(self.lsn as f64));
-        object.insert(
-            "committed_at".to_string(),
-            JsonValue::Number(self.committed_at as f64),
-        );
-        object.insert(
-            "dropped_event_count".to_string(),
-            JsonValue::Number(self.dropped_event_count as f64),
-        );
-        JsonValue::Object(object)
+        crate::json!({
+            "key": self.key.clone(),
+            "op": self.op.as_str().to_string(),
+            "before": self.before.clone().unwrap_or(JsonValue::Null),
+            "after": self.after.clone().unwrap_or(JsonValue::Null),
+            "lsn": self.lsn as f64,
+            "committed_at": self.committed_at as f64,
+            "dropped_event_count": self.dropped_event_count as f64,
+        })
     }
 }
 

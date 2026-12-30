@@ -118,7 +118,7 @@ fn redact_map(map: &Map<String, JsonValue>) -> JsonValue {
     let mut out = Map::new();
     for (k, v) in map {
         let v = if is_sensitive_key(k) {
-            JsonValue::String("***REDACTED***".to_string())
+            JsonValue::String("***REDACTED***".into())
         } else {
             v.clone()
         };
@@ -191,13 +191,14 @@ fn build_record(
     progress: Option<JsonValue>,
     summary: Option<JsonValue>,
 ) -> Map<String, JsonValue> {
-    let mut m = Map::new();
-    m.insert("id".to_string(), JsonValue::String(id.to_string()));
-    m.insert("op".to_string(), JsonValue::String(op.as_str().to_string()));
-    m.insert("phase".to_string(), JsonValue::String(phase.as_str()));
-    m.insert("ts".to_string(), JsonValue::Number(ts as f64));
-    m.insert("actor".to_string(), JsonValue::String(actor.to_string()));
-    m.insert("args".to_string(), args.clone());
+    let mut m = crate::json_map!({
+        "id": id.to_string(),
+        "op": op.as_str().to_string(),
+        "phase": phase.as_str(),
+        "ts": ts as f64,
+        "actor": actor.to_string(),
+        "args": args.clone(),
+    });
     if let Some(p) = progress {
         m.insert("progress".to_string(), p);
     }
@@ -702,8 +703,8 @@ mod tests {
         let path = tmp_path("redact");
         let log = AdminIntentLog::open(&path).unwrap();
         let args = IntentArgs::new()
-            .insert("password", JsonValue::String("hunter2".to_string()))
-            .insert("host", JsonValue::String("db.internal".to_string()));
+            .insert("password", JsonValue::String("hunter2".into()))
+            .insert("host", JsonValue::String("db.internal".into()));
         let h = log
             .begin(IntentOp::ReplicaBootstrap, "admin", args)
             .unwrap();

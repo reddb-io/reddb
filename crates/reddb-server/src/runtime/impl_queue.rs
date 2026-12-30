@@ -1011,7 +1011,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         if query.dlq.as_deref() == Some(query.name.as_str()) {
             return Err(RedDBError::Query(
@@ -1237,7 +1237,7 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         self.vcs_reject_destructive_ddl(&query.name)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {

@@ -651,36 +651,24 @@ pub(super) fn metadata_value_to_json(value: &MetadataValue) -> crate::json::Valu
             JV::Object(entries)
         }
         MetadataValue::Geo { lat, lon } => {
-            let mut object = Map::new();
-            object.insert("lat".to_string(), JV::Number(*lat));
-            object.insert("lon".to_string(), JV::Number(*lon));
+            let object = crate::json_map!({ "lat": JV::Number(*lat), "lon": JV::Number(*lon) });
             JV::Object(object)
         }
         MetadataValue::Reference(target) => {
-            let mut object = Map::new();
-            object.insert(
-                "collection".to_string(),
-                JV::String(target.collection().to_string()),
-            );
-            object.insert(
-                "entity_id".to_string(),
-                JV::Number(target.entity_id().raw() as f64),
-            );
+            let object = crate::json_map!({
+                "collection": JV::String(target.collection().to_string()),
+                "entity_id": JV::Number(target.entity_id().raw() as f64),
+            });
             JV::Object(object)
         }
         MetadataValue::References(values) => {
             let refs = values
                 .iter()
                 .map(|target| {
-                    let mut object = Map::new();
-                    object.insert(
-                        "collection".to_string(),
-                        JV::String(target.collection().to_string()),
-                    );
-                    object.insert(
-                        "entity_id".to_string(),
-                        JV::Number(target.entity_id().raw() as f64),
-                    );
+                    let object = crate::json_map!({
+                        "collection": JV::String(target.collection().to_string()),
+                        "entity_id": JV::Number(target.entity_id().raw() as f64),
+                    });
                     JV::Object(object)
                 })
                 .collect();

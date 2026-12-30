@@ -76,7 +76,7 @@ impl RedDBRuntime {
             self.with_deferred_store_wal_if_transaction(|| {
                 write().map_err(|error| {
                     refused = Some(error);
-                    RedDBError::InvalidOperation("an item of the list was refused".to_string())
+                    RedDBError::InvalidOperation("an item of the list was refused".into())
                 })
             })
         })?;

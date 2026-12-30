@@ -562,10 +562,10 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Alice".to_string()))));
+            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Alice".into()))));
         assert!(results
             .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Bob".to_string()))));
+            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Bob".into()))));
     }
 
     #[test]
@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert!(results
             .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Charlie".to_string()))));
+            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Charlie".into()))));
     }
 
     #[test]

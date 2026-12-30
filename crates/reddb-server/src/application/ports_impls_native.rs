@@ -46,7 +46,7 @@ impl RuntimeNativePort for RedDBRuntime {
     fn physical_metadata(&self) -> RedDBResult<PhysicalMetadataFile> {
         self.db()
             .physical_metadata()
-            .ok_or_else(|| crate::RedDBError::NotFound("physical metadata".to_string()))
+            .ok_or_else(|| crate::RedDBError::NotFound("physical metadata".into()))
     }
 
     fn manifest_events_filtered(

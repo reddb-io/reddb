@@ -1958,7 +1958,7 @@ pub(crate) fn backfill_event_payload(
     let subject_id = event_subject_id(after, redact_fields, raw_entity_id);
     let event_id = backfill_event_id(collection, &subject_id, subscription_id);
     object.insert("event_id".to_string(), JsonValue::String(event_id.clone()));
-    object.insert("op".to_string(), JsonValue::String("insert".to_string()));
+    object.insert("op".to_string(), JsonValue::String("insert".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2007,7 +2007,7 @@ fn insert_event_payload(
             "insert",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("insert".to_string()));
+    object.insert("op".to_string(), JsonValue::String("insert".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2141,7 +2141,7 @@ fn redact_json_object(mut value: JsonValue, redact_fields: &[String], kind: &str
 }
 
 fn redacted_value() -> JsonValue {
-    JsonValue::String("[REDACTED]".to_string())
+    JsonValue::String("[REDACTED]".into())
 }
 
 fn redact_path(value: &mut JsonValue, path: &str) {
@@ -2436,7 +2436,7 @@ fn update_event_payload(
             "update",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("update".to_string()));
+    object.insert("op".to_string(), JsonValue::String("update".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2548,7 +2548,7 @@ fn truncate_event_payload(collection: &str, lsn: u64, entities_count: u64) -> Re
             collection, "truncate", lsn, "truncate",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("truncate".to_string()));
+    object.insert("op".to_string(), JsonValue::String("truncate".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2589,7 +2589,7 @@ fn collection_dropped_event_payload(
     );
     object.insert(
         "op".to_string(),
-        JsonValue::String("collection_dropped".to_string()),
+        JsonValue::String("collection_dropped".into()),
     );
     object.insert(
         "collection".to_string(),
@@ -2635,7 +2635,7 @@ fn delete_event_payload(
             "delete",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("delete".to_string()));
+    object.insert("op".to_string(), JsonValue::String("delete".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),

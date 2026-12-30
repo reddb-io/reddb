@@ -118,7 +118,7 @@ pub(crate) fn parse_similar_search_input(
     payload: &JsonValue,
 ) -> RedDBResult<SearchSimilarInput> {
     if collection.trim().is_empty() {
-        return Err(RedDBError::Query("collection cannot be empty".to_string()));
+        return Err(RedDBError::Query("collection cannot be empty".into()));
     }
 
     let text = payload
@@ -152,7 +152,7 @@ pub(crate) fn parse_ivf_search_input(
     payload: &JsonValue,
 ) -> RedDBResult<SearchIvfInput> {
     if collection.trim().is_empty() {
-        return Err(RedDBError::Query("collection cannot be empty".to_string()));
+        return Err(RedDBError::Query("collection cannot be empty".into()));
     }
     Ok(SearchIvfInput {
         collection,
@@ -436,7 +436,7 @@ fn parse_lookup_object(
     match payload.get("lookup") {
         None | Some(JsonValue::Null) => Ok(None),
         Some(value) => value.as_object().map(Some).ok_or_else(|| {
-            RedDBError::Query("field 'lookup' must be an object when present".to_string())
+            RedDBError::Query("field 'lookup' must be an object when present".into())
         }),
     }
 }
@@ -498,7 +498,7 @@ fn parse_required_query_or_key(payload: &JsonValue) -> RedDBResult<String> {
     if let Some(key) = payload.get("key").and_then(JsonValue::as_str) {
         let key = key.trim();
         if key.is_empty() {
-            return Err(RedDBError::Query("field 'key' cannot be empty".to_string()));
+            return Err(RedDBError::Query("field 'key' cannot be empty".into()));
         }
         return Ok(key.to_string());
     }

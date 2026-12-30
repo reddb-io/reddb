@@ -315,15 +315,10 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         }
     }
 
-    let mut envelope = Map::new();
-    envelope.insert(
-        "statement".to_string(),
-        JsonValue::String(result.statement_type.to_string()),
-    );
-    envelope.insert(
-        "affected".to_string(),
-        JsonValue::Number(result.affected_rows as f64),
-    );
+    let mut envelope = crate::json_map!({
+        "statement": result.statement_type.to_string(),
+        "affected": result.affected_rows as f64,
+    });
 
     let columns = UnifiedRecord::names_of_all(&result.result.records)
         .into_iter()
@@ -413,7 +408,7 @@ pub(crate) fn tagged_value(value: &Value) -> JsonValue {
         Value::Decimal(n) => exact_decimal_to_json(Value::Decimal(*n).display_string()),
         Value::DecimalText(n) => exact_decimal_to_json(n.clone()),
         Value::Timestamp(n) => single_key_object("$ts", JsonValue::String(n.to_string())),
-        Value::Password(_) | Value::Secret(_) => JsonValue::String("***".to_string()),
+        Value::Password(_) | Value::Secret(_) => JsonValue::String("***".into()),
         Value::Text(s) => JsonValue::String(s.to_string()),
         Value::Blob(bytes) => single_key_object("$bytes", JsonValue::String(base64_encode(bytes))),
         Value::Json(bytes) => super::entity_json::storage_json_bytes_to_json(bytes),
@@ -1008,19 +1003,16 @@ mod tests {
         assert_eq!(row["ts_ms"], JsonValue::Integer(1_700_000_000_123));
         assert_eq!(row["date"], JsonValue::Integer(19_723));
         assert_eq!(row["time"], JsonValue::Integer(43_200_000));
-        assert_eq!(row["dec"], JsonValue::String("123.4500".to_string()));
+        assert_eq!(row["dec"], JsonValue::String("123.4500".into()));
         assert_eq!(
             row["arr"],
-            JsonValue::Array(vec![
-                JsonValue::Integer(1),
-                JsonValue::String("two".to_string()),
-            ])
+            JsonValue::Array(vec![JsonValue::Integer(1), JsonValue::String("two".into()),])
         );
         assert_eq!(
             row["vec"],
             JsonValue::Array(vec![JsonValue::Number(0.5), JsonValue::Number(-1.25)])
         );
-        assert_eq!(row["secret"], JsonValue::String("***".to_string()));
+        assert_eq!(row["secret"], JsonValue::String("***".into()));
     }
 
     #[test]

@@ -414,14 +414,14 @@ mod tests {
     #[test]
     fn test_metadata_entry() {
         let mut entry = MetadataEntry::new();
-        entry.insert("name", MetadataValue::String("test".to_string()));
+        entry.insert("name", MetadataValue::String("test".into()));
         entry.insert("count", MetadataValue::Integer(42));
         entry.insert("score", MetadataValue::Float(2.5));
         entry.insert("active", MetadataValue::Bool(true));
 
         assert_eq!(
             entry.get("name"),
-            Some(MetadataValue::String("test".to_string()))
+            Some(MetadataValue::String("test".into()))
         );
         assert_eq!(entry.get("count"), Some(MetadataValue::Integer(42)));
         assert!(entry.get("score").is_some());
@@ -434,10 +434,10 @@ mod tests {
         let mut store = MetadataStore::new();
 
         let mut entry1 = MetadataEntry::new();
-        entry1.insert("type", MetadataValue::String("host".to_string()));
+        entry1.insert("type", MetadataValue::String("host".into()));
 
         let mut entry2 = MetadataEntry::new();
-        entry2.insert("type", MetadataValue::String("service".to_string()));
+        entry2.insert("type", MetadataValue::String("service".into()));
 
         store.insert(1, entry1);
         store.insert(2, entry2);
@@ -474,15 +474,15 @@ mod tests {
         let mut store = MetadataStore::new();
 
         let mut entry1 = MetadataEntry::new();
-        entry1.insert("type", MetadataValue::String("host".to_string()));
+        entry1.insert("type", MetadataValue::String("host".into()));
         entry1.insert("active", MetadataValue::Bool(true));
 
         let mut entry2 = MetadataEntry::new();
-        entry2.insert("type", MetadataValue::String("host".to_string()));
+        entry2.insert("type", MetadataValue::String("host".into()));
         entry2.insert("active", MetadataValue::Bool(false));
 
         let mut entry3 = MetadataEntry::new();
-        entry3.insert("type", MetadataValue::String("service".to_string()));
+        entry3.insert("type", MetadataValue::String("service".into()));
         entry3.insert("active", MetadataValue::Bool(true));
 
         store.insert(1, entry1);
@@ -504,13 +504,13 @@ mod tests {
         let mut store = MetadataStore::new();
 
         let mut entry1 = MetadataEntry::new();
-        entry1.insert("type", MetadataValue::String("host".to_string()));
+        entry1.insert("type", MetadataValue::String("host".into()));
 
         let mut entry2 = MetadataEntry::new();
-        entry2.insert("type", MetadataValue::String("service".to_string()));
+        entry2.insert("type", MetadataValue::String("service".into()));
 
         let mut entry3 = MetadataEntry::new();
-        entry3.insert("type", MetadataValue::String("network".to_string()));
+        entry3.insert("type", MetadataValue::String("network".into()));
 
         store.insert(1, entry1);
         store.insert(2, entry2);
@@ -534,14 +534,11 @@ mod tests {
         let mut entry1 = MetadataEntry::new();
         entry1.insert(
             "description",
-            MetadataValue::String("SSH vulnerability".to_string()),
+            MetadataValue::String("SSH vulnerability".into()),
         );
 
         let mut entry2 = MetadataEntry::new();
-        entry2.insert(
-            "description",
-            MetadataValue::String("HTTP server".to_string()),
-        );
+        entry2.insert("description", MetadataValue::String("HTTP server".into()));
 
         store.insert(1, entry1);
         store.insert(2, entry2);
@@ -580,7 +577,7 @@ mod tests {
         let mut store = MetadataStore::new();
 
         let mut entry = MetadataEntry::new();
-        entry.insert("type", MetadataValue::String("host".to_string()));
+        entry.insert("type", MetadataValue::String("host".into()));
         store.insert(1, entry);
 
         assert_eq!(store.filter(&MetadataFilter::eq("type", "host")).len(), 1);
@@ -618,7 +615,7 @@ mod tests {
 
         let results = store.filter(&MetadataFilter::gte(
             "tier",
-            MetadataValue::String("bravo".to_string()),
+            MetadataValue::String("bravo".into()),
         ));
         assert_eq!(results, HashSet::from([2, 3]));
     }

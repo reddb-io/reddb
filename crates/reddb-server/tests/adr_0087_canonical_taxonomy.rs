@@ -345,7 +345,7 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
         .collection_contract("legacy_mixed")
         .expect("contract exists");
     let mut contract_json = collection_contract_to_json(&base_contract);
-    contract_json["declared_model"] = reddb_types::json::Value::String("mixed".to_string());
+    contract_json["declared_model"] = reddb_types::json::Value::String("mixed".into());
     let json_err = collection_contract_from_json(&contract_json)
         .expect_err("contract JSON with declared_model='mixed' must fail closed");
     assert!(

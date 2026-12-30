@@ -101,20 +101,12 @@ fn resolve_caller(
 }
 
 fn ops_policy_deny(status: u16, action: &str, resource_name: &str, reason: &str) -> HttpResponse {
-    let mut obj = Map::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(false));
+    let mut obj =
+        crate::json_map!({ "ok": false, "error": "forbidden", "action": action.to_string() });
     obj.insert(
-        "error".to_string(),
-        JsonValue::String("forbidden".to_string()),
+        "resource".to_string(),
+        crate::json!({ "kind": "ops", "name": resource_name.to_string() }),
     );
-    obj.insert("action".to_string(), JsonValue::String(action.to_string()));
-    let mut res = Map::new();
-    res.insert("kind".to_string(), JsonValue::String("ops".to_string()));
-    res.insert(
-        "name".to_string(),
-        JsonValue::String(resource_name.to_string()),
-    );
-    obj.insert("resource".to_string(), JsonValue::Object(res));
     obj.insert(
         "reason".to_string(),
         crate::json_field::SerializedJsonField::tainted(reason),

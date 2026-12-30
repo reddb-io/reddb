@@ -1327,7 +1327,7 @@ impl RedDBRuntime {
         | ProbabilisticCommand::CreateFilter { name, .. } = cmd
         {
             if super::impl_ddl::is_system_schema_name(name) {
-                return Err(RedDBError::Query("system schema is read-only".to_string()));
+                return Err(RedDBError::Query("system schema is read-only".into()));
             }
         }
         if let Some(result) = self.execute_versioned_probabilistic(raw_query, cmd)? {
@@ -1502,7 +1502,7 @@ impl RedDBRuntime {
             ProbabilisticCommand::HllMerge { dest, sources } => {
                 let mut hlls = probabilistic_write(&state.hlls, "probabilistic HLL store");
                 let first_src = sources.first().ok_or_else(|| {
-                    RedDBError::Query("HLL MERGE requires at least one source HLL".to_string())
+                    RedDBError::Query("HLL MERGE requires at least one source HLL".into())
                 })?;
                 let first = hlls.get(first_src).ok_or_else(|| {
                     RedDBError::NotFound(format!("HLL '{}' not found", first_src))

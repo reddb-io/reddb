@@ -1184,7 +1184,7 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
     let error = vcs(&rt)
         .conflict_resolve(
             &node_conflict.id,
-            reddb::json::Value::String("invalid choice".to_string()),
+            reddb::json::Value::String("invalid choice".into()),
         )
         .expect_err("resolution must not discard a conflict without applying its data");
     assert!(error.to_string().contains("conflict retained"), "{error}");

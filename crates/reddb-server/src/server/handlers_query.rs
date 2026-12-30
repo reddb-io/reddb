@@ -446,14 +446,14 @@ impl RedDBServer {
                     validation,
                 } = &err
                 {
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(message),
+                    return json_response(
+                        422,
+                        crate::json!({
+                            "ok": false,
+                            "error": crate::json_field::SerializedJsonField::tainted(message),
+                            "validation": validation.clone(),
+                        }),
                     );
-                    object.insert("validation".to_string(), validation.clone());
-                    return json_response(422, crate::json::Value::Object(object));
                 }
                 use crate::cluster::live_coordinator::{
                     CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE,
@@ -483,18 +483,15 @@ impl RedDBServer {
                     let encoded_str = String::from_utf8(encoded_bytes).unwrap_or_default();
                     let moved_val =
                         crate::json::from_str(&encoded_str).unwrap_or(crate::json::Value::Null);
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "code".to_string(),
-                        crate::json::Value::String(reddb_wire::MOVED_CODE.to_string()),
+                    let mut response = json_response(
+                        421,
+                        crate::json!({
+                            "ok": false,
+                            "code": reddb_wire::MOVED_CODE.to_string(),
+                            "error": crate::json_field::SerializedJsonField::tainted(&err.to_string()),
+                            "moved": moved_val,
+                        }),
                     );
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
-                    );
-                    object.insert("moved".to_string(), moved_val);
-                    let mut response = json_response(421, crate::json::Value::Object(object));
                     if let Ok(header_val) =
                         crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
                             &encoded_str,
@@ -510,11 +507,8 @@ impl RedDBServer {
                     current,
                 } = &err
                 {
-                    let mut error_obj = crate::json::Map::new();
-                    error_obj.insert(
-                        "code".to_string(),
-                        crate::json::Value::String(
-                            if *executor
+                    let error_obj = crate::json_map!({
+                        "code": if *executor
                                 == crate::runtime::owned_query_result::SHARED_RESULT_EXECUTOR
                             {
                                 "memory_limit_exceeded"
@@ -522,28 +516,18 @@ impl RedDBServer {
                                 "materialization_limit_exceeded"
                             }
                             .to_string(),
-                        ),
+                        "executor": (*executor).to_string(),
+                        "limit": *limit as f64,
+                        "current": *current as f64,
+                        "message": crate::json_field::SerializedJsonField::tainted(&err.to_string()),
+                    });
+                    return json_response(
+                        507,
+                        crate::json!({
+                            "ok": false,
+                            "error": crate::json::Value::Object(error_obj),
+                        }),
                     );
-                    error_obj.insert(
-                        "executor".to_string(),
-                        crate::json::Value::String((*executor).to_string()),
-                    );
-                    error_obj.insert(
-                        "limit".to_string(),
-                        crate::json::Value::Number(*limit as f64),
-                    );
-                    error_obj.insert(
-                        "current".to_string(),
-                        crate::json::Value::Number(*current as f64),
-                    );
-                    error_obj.insert(
-                        "message".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
-                    );
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert("error".to_string(), crate::json::Value::Object(error_obj));
-                    return json_response(507, crate::json::Value::Object(object));
                 }
                 let (status, msg) = map_runtime_error(&err);
                 json_error(status, msg)
@@ -931,17 +915,14 @@ impl RedDBServer {
             };
             {
                 let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "lease_id".to_string(),
-                    crate::json::Value::Number(lease.id as f64),
+                envelope.insert(
+                    "open_ack".to_string(),
+                    crate::json!({
+                        "lease_id": lease.id as f64,
+                        "snapshot_lsn": lease.snapshot_lsn as f64,
+                        "resumable": resumable,
+                    }),
                 );
-                payload.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(lease.snapshot_lsn as f64),
-                );
-                payload.insert("resumable".to_string(), crate::json::Value::Bool(resumable));
-                envelope.insert("open_ack".to_string(), crate::json::Value::Object(payload));
                 let mut line = crate::json::Value::Object(envelope).to_string_compact();
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
@@ -999,9 +980,7 @@ impl RedDBServer {
                                     crate::presentation::query_result_json::unified_record_json(
                                         record, columns,
                                     );
-                                let mut wrapper = crate::json::Map::new();
-                                wrapper.insert("row".to_string(), values);
-                                let line = crate::json::Value::Object(wrapper).to_string_compact();
+                                let line = crate::json!({ "row": values }).to_string_compact();
                                 if !crossed && rid <= rp.resume_after_rid {
                                     prefix_hash_check.update(line.as_bytes());
                                     continue;
@@ -1061,9 +1040,7 @@ impl RedDBServer {
                                     crate::presentation::query_result_json::unified_record_json(
                                         record, columns,
                                     );
-                                let mut wrapper = crate::json::Map::new();
-                                wrapper.insert("row".to_string(), values);
-                                let line = crate::json::Value::Object(wrapper).to_string_compact();
+                                let line = crate::json!({ "row": values }).to_string_compact();
                                 prefix_hash_emit.update(line.as_bytes());
                                 let mut line_nl = line;
                                 line_nl.push('\n');
@@ -1083,36 +1060,27 @@ impl RedDBServer {
 
             if let Some((code, message)) = stream_error.as_ref() {
                 let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert("code".to_string(), crate::json::Value::String(code.clone()));
-                payload.insert(
-                    "message".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(message),
+                envelope.insert(
+                    "error".to_string(),
+                    crate::json!({
+                        "code": code.clone(),
+                        "message": crate::json_field::SerializedJsonField::tainted(message),
+                    }),
                 );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
                 let mut line = crate::json::Value::Object(envelope).to_string_compact();
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
             let mut envelope = crate::json::Map::new();
-            let mut payload = crate::json::Map::new();
-            payload.insert(
-                "row_count".to_string(),
-                crate::json::Value::Number(row_count as f64),
+            envelope.insert(
+                "end".to_string(),
+                crate::json!({
+                    "row_count": row_count as f64,
+                    "lease_handle": lease.lease_handle.clone(),
+                    "snapshot_lsn": lease.snapshot_lsn as f64,
+                    "prefix_hash": prefix_hash_emit.finalize_hex(),
+                }),
             );
-            payload.insert(
-                "lease_handle".to_string(),
-                crate::json::Value::String(lease.lease_handle.clone()),
-            );
-            payload.insert(
-                "snapshot_lsn".to_string(),
-                crate::json::Value::Number(lease.snapshot_lsn as f64),
-            );
-            payload.insert(
-                "prefix_hash".to_string(),
-                crate::json::Value::String(prefix_hash_emit.finalize_hex()),
-            );
-            envelope.insert("end".to_string(), crate::json::Value::Object(payload));
             let mut line = crate::json::Value::Object(envelope).to_string_compact();
             line.push('\n');
             producer.push_line(line.as_bytes(), &mut flush)?;
@@ -1376,39 +1344,25 @@ impl RedDBServer {
 
             if let Some((code, message)) = stream_error.as_ref() {
                 let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert("code".to_string(), crate::json::Value::String(code.clone()));
-                payload.insert(
-                    "message".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(message),
+                envelope.insert(
+                    "error".to_string(),
+                    crate::json!({
+                        "code": code.clone(),
+                        "message": crate::json_field::SerializedJsonField::tainted(message),
+                        "chunk_seq": chunk_seq as f64,
+                        "recoverable_rid": committed_rid as f64,
+                    }),
                 );
-                payload.insert(
-                    "chunk_seq".to_string(),
-                    crate::json::Value::Number(chunk_seq as f64),
-                );
-                payload.insert(
-                    "recoverable_rid".to_string(),
-                    crate::json::Value::Number(committed_rid as f64),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
                 let mut line = crate::json::Value::Object(envelope).to_string_compact();
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             } else if let Some((expected, actual)) = integrity_failure.as_ref() {
                 let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "code".to_string(),
-                    crate::json::Value::String("integrity_failed".to_string()),
-                );
-                payload.insert(
-                    "expected".to_string(),
-                    crate::json::Value::String(expected.clone()),
-                );
-                payload.insert(
-                    "actual".to_string(),
-                    crate::json::Value::String(actual.clone()),
-                );
+                let mut payload = crate::json_map!({
+                    "code": "integrity_failed",
+                    "expected": expected.clone(),
+                    "actual": actual.clone(),
+                });
                 let ranges: Vec<_> = committed_ranges
                     .iter()
                     .map(|range| {
@@ -1434,31 +1388,17 @@ impl RedDBServer {
                 producer.push_line(line.as_bytes(), &mut flush)?;
             } else {
                 let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "row_count".to_string(),
-                    crate::json::Value::Number(row_count as f64),
-                );
-                payload.insert(
-                    "committed_rid".to_string(),
-                    crate::json::Value::Number(committed_rid as f64),
-                );
-                payload.insert(
-                    "chunk_count".to_string(),
-                    crate::json::Value::Number(chunk_seq as f64),
-                );
-                payload.insert(
-                    "lease_handle".to_string(),
-                    crate::json::Value::String(lease.lease_handle.clone()),
-                );
-                payload.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(lease.snapshot_lsn as f64),
-                );
+                let mut payload = crate::json_map!({
+                    "row_count": row_count as f64,
+                    "committed_rid": committed_rid as f64,
+                    "chunk_count": chunk_seq as f64,
+                    "lease_handle": lease.lease_handle.clone(),
+                    "snapshot_lsn": lease.snapshot_lsn as f64,
+                });
                 if integrity_ok {
                     payload.insert(
                         "integrity".to_string(),
-                        crate::json::Value::String("ok".to_string()),
+                        crate::json::Value::String("ok".into()),
                     );
                 }
                 envelope.insert("end".to_string(), crate::json::Value::Object(payload));
@@ -1694,14 +1634,14 @@ impl RedDBServer {
                     validation,
                 } = &err
                 {
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(message),
+                    let response = json_response(
+                        422,
+                        crate::json!({
+                            "ok": false,
+                            "error": crate::json_field::SerializedJsonField::tainted(message),
+                            "validation": validation.clone(),
+                        }),
                     );
-                    object.insert("validation".to_string(), validation.clone());
-                    let response = json_response(422, crate::json::Value::Object(object));
                     response.write_to(writer)?;
                     return writer.flush();
                 }
@@ -1736,34 +1676,20 @@ impl RedDBServer {
                         &result.result,
                         &records,
                     );
-                let mut envelope = crate::json::Map::new();
-                envelope.insert("descriptor".to_string(), descriptor);
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
+                let mut line = crate::json!({ "descriptor": descriptor }).to_string_compact();
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
             {
-                let mut cursor = crate::json::Map::new();
-                cursor.insert(
-                    "token".to_string(),
-                    crate::json::Value::String(cursor_token.clone()),
-                );
-                cursor.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(snapshot_lsn as f64),
-                );
-                cursor.insert(
-                    "ttl_ms".to_string(),
-                    crate::json::Value::Number(config.snapshot_ttl_ms as f64),
-                );
-                cursor.insert(
-                    "expires_at_ms".to_string(),
-                    crate::json::Value::Number(expires_at_ms as f64),
-                );
-                cursor.insert("resumable".to_string(), crate::json::Value::Bool(true));
-                let mut envelope = crate::json::Map::new();
-                envelope.insert("cursor".to_string(), crate::json::Value::Object(cursor));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
+                let cursor = crate::json_map!({
+                    "token": cursor_token.clone(),
+                    "snapshot_lsn": snapshot_lsn as f64,
+                    "ttl_ms": config.snapshot_ttl_ms as f64,
+                    "expires_at_ms": expires_at_ms as f64,
+                    "resumable": true,
+                });
+                let mut line = crate::json!({ "cursor": crate::json::Value::Object(cursor) })
+                    .to_string_compact();
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
@@ -1774,9 +1700,7 @@ impl RedDBServer {
                 }
                 let values =
                     crate::presentation::query_result_json::unified_record_json(record, columns);
-                let mut wrapper = crate::json::Map::new();
-                wrapper.insert("row".to_string(), values);
-                let mut line = crate::json::Value::Object(wrapper).to_string_compact();
+                let mut line = crate::json!({ "row": values }).to_string_compact();
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
                 row_count += 1;
@@ -1843,15 +1767,7 @@ impl RedDBServer {
             );
         };
         match self.cursor_registry.cancel(&token, tenant, principal) {
-            Ok(_token) => {
-                let mut object = crate::json::Map::new();
-                object.insert("ok".to_string(), crate::json::Value::Bool(true));
-                object.insert(
-                    "status".to_string(),
-                    crate::json::Value::String("cancelled".to_string()),
-                );
-                json_response(200, crate::json::Value::Object(object))
-            }
+            Ok(_token) => json_response(200, crate::json!({ "ok": true, "status": "cancelled" })),
             Err(reject) => cursor_reject_response(&reject),
         }
     }
@@ -2579,7 +2495,7 @@ mod tests {
         store
             .try_set_config_tree(
                 crate::runtime::integrity_tombstone::TOMBSTONE_KEY,
-                &crate::serde_json::Value::String("[]".to_string()),
+                &crate::serde_json::Value::String("[]".into()),
             )
             .expect("tombstones");
         store

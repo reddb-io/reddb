@@ -1147,7 +1147,7 @@ mod b50_cold_vector_metadata_tests {
                     .expect("store.get_metadata must read cold backing");
                 assert_eq!(
                     md.get("category"),
-                    Some(&MetadataValue::String("tech".to_string()))
+                    Some(&MetadataValue::String("tech".into()))
                 );
                 let (entity, md2) = rt
                     .db()
@@ -1158,7 +1158,7 @@ mod b50_cold_vector_metadata_tests {
                 assert_eq!(entity.id, *id);
                 assert_eq!(
                     md2.as_ref().and_then(|m| m.get("category")),
-                    Some(&MetadataValue::String("tech".to_string()))
+                    Some(&MetadataValue::String("tech".into()))
                 );
             }
             let ivf = rt

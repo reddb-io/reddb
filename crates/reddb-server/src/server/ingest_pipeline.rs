@@ -278,19 +278,15 @@ impl IngestSession {
 }
 
 pub fn ack_payload(accepted: usize, rejected: usize, failures: &[(usize, String)]) -> JsonValue {
-    let mut obj = Map::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(rejected == 0));
-    obj.insert("accepted".to_string(), JsonValue::Number(accepted as f64));
-    obj.insert("rejected".to_string(), JsonValue::Number(rejected as f64));
+    let mut obj = crate::json_map!({
+        "ok": rejected == 0,
+        "accepted": accepted as f64,
+        "rejected": rejected as f64,
+    });
     if !failures.is_empty() {
         let details: Vec<JsonValue> = failures
             .iter()
-            .map(|(line, reason)| {
-                let mut o = Map::new();
-                o.insert("line".to_string(), JsonValue::Number(*line as f64));
-                o.insert("error".to_string(), JsonValue::String(reason.clone()));
-                JsonValue::Object(o)
-            })
+            .map(|(line, reason)| crate::json!({ "line": *line as f64, "error": reason.clone() }))
             .collect();
         obj.insert("failures".to_string(), JsonValue::Array(details));
     }

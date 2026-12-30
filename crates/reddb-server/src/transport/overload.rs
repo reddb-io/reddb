@@ -107,7 +107,7 @@ pub(crate) fn problem_json(
     );
     root.insert(
         "title".to_string(),
-        JsonValue::String("RedDB request refused".to_string()),
+        JsonValue::String("RedDB request refused".into()),
     );
     root.insert("status".to_string(), JsonValue::Number(503.0));
     root.insert(
@@ -116,7 +116,7 @@ pub(crate) fn problem_json(
     );
     root.insert(
         "error".to_string(),
-        JsonValue::String("server at capacity".to_string()),
+        JsonValue::String("server at capacity".into()),
     );
     root.insert(
         "error_code".to_string(),
@@ -214,11 +214,11 @@ mod tests {
         let parsed: JsonValue = crate::json::from_str(&body).expect("valid problem JSON");
         assert_eq!(
             parsed["error"],
-            JsonValue::String("server at capacity".to_string())
+            JsonValue::String("server at capacity".into())
         );
         assert_eq!(
             parsed["error_code"],
-            JsonValue::String("execution_queue_full".to_string())
+            JsonValue::String("execution_queue_full".into())
         );
         assert_eq!(parsed["retry_after_secs"].as_i64(), Some(5));
         assert_eq!(parsed["execution"]["active"].as_i64(), Some(2));
@@ -263,7 +263,7 @@ mod tests {
         let parsed: JsonValue = crate::json::from_str(&txn_body).expect("txn JSON");
         assert_eq!(
             parsed["error_code"],
-            JsonValue::String("transaction_queue_full".to_string())
+            JsonValue::String("transaction_queue_full".into())
         );
         assert_eq!(parsed["retryable"], JsonValue::Bool(true));
 
@@ -281,7 +281,7 @@ mod tests {
         let parsed_pre: JsonValue = crate::json::from_str(&pre_body).expect("pre-auth JSON");
         assert_eq!(
             parsed_pre["error_code"],
-            JsonValue::String("pre_auth_storm_shed".to_string())
+            JsonValue::String("pre_auth_storm_shed".into())
         );
         assert_eq!(parsed_pre["retryable"], JsonValue::Bool(true));
     }

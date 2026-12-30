@@ -1,11 +1,12 @@
 use crate::server::route_catalog::{
-    ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
-    RouteMethod, RouteMiddleware, RouteRegistry, RouteRequest, RouteStability,
+    RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMethod,
+    RouteMiddleware, RouteRegistry, RouteStability,
 };
-use crate::server::routes::common::{PUBLIC_MIDDLEWARE, STANDARD_MIDDLEWARE};
+use crate::server::routes::common::{
+    route_entry, PUBLIC_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
+};
 use crate::server::*;
 
-const QUERY_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
 const STREAM_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::CorsPreflight,
     RouteMiddleware::ListenerSurfaceGate,
@@ -18,7 +19,7 @@ const QUERY_PUBLIC: RouteGroupDefaults = RouteGroupDefaults {
     family: "query",
     audience: RouteAudience::Client,
     auth: RouteAuth::Public,
-    surfaces: QUERY_SURFACES,
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Stable,
     middlewares: PUBLIC_MIDDLEWARE,
 };
@@ -27,7 +28,7 @@ const QUERY_USER: RouteGroupDefaults = RouteGroupDefaults {
     family: "query",
     audience: RouteAudience::Client,
     auth: RouteAuth::UserRequired,
-    surfaces: QUERY_SURFACES,
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Stable,
     middlewares: STANDARD_MIDDLEWARE,
 };
@@ -36,125 +37,27 @@ const STREAM_USER: RouteGroupDefaults = RouteGroupDefaults {
     family: "streams",
     audience: RouteAudience::Client,
     auth: RouteAuth::UserRequired,
-    surfaces: QUERY_SURFACES,
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Stable,
     middlewares: STREAM_MIDDLEWARE,
 };
 
-const QUERY_CONTRACT_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/query",
-    "canonical v1 query discovery path",
-)];
-const QUERY_POST_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query",
-    "canonical v1 query execution path",
-)];
-const QUERY_EXPLAIN_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/explain",
-    "canonical v1 query path",
-)];
-const QUERY_STREAM_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/stream",
-    "canonical v1 query stream path",
-)];
-const QUERY_STREAM_CANCEL_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/stream/cancel",
-    "canonical v1 query stream path",
-)];
-const INPUT_STREAM_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/streams/input",
-    "canonical v1 input stream path",
-)];
-const SEARCH_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/search",
-    "canonical v1 query search path",
-)];
-const CONTEXT_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/context",
-    "canonical v1 query context path",
-)];
-const TEXT_SEARCH_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/text/search",
-    "canonical v1 text search path",
-)];
-const MULTIMODAL_SEARCH_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/multimodal/search",
-    "canonical v1 multimodal search path",
-)];
-const HYBRID_SEARCH_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/query/hybrid/search",
-    "canonical v1 hybrid search path",
-)];
-
-const QUERY_PUBLIC_ROUTES: &[RouteEntry] = &[RouteEntry::with_aliases(
-    "query.contract",
-    RouteMethod::Get,
-    "/query",
-    QUERY_CONTRACT_ALIASES,
-    query_contract,
+const QUERY_PUBLIC_ROUTES: &[RouteEntry] = &[route_entry!(
+    "query.contract", Get, "/query", "/v1/query" : "canonical v1 query discovery path",
+    |s, _| Some(s.handle_query_contract())
 )];
 
 const QUERY_USER_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "query.execute",
-        RouteMethod::Post,
-        "/query",
-        QUERY_POST_ALIASES,
-        query_execute,
-    ),
-    RouteEntry::with_aliases(
-        "query.explain",
-        RouteMethod::Post,
-        "/query/explain",
-        QUERY_EXPLAIN_ALIASES,
-        query_explain,
-    ),
-    RouteEntry::with_aliases(
-        "query.search",
-        RouteMethod::Post,
-        "/search",
-        SEARCH_ALIASES,
-        query_search,
-    ),
-    RouteEntry::with_aliases(
-        "query.context",
-        RouteMethod::Post,
-        "/context",
-        CONTEXT_ALIASES,
-        query_context,
-    ),
-    RouteEntry::with_aliases(
-        "query.text_search",
-        RouteMethod::Post,
-        "/text/search",
-        TEXT_SEARCH_ALIASES,
-        query_text_search,
-    ),
-    RouteEntry::with_aliases(
-        "query.multimodal_search",
-        RouteMethod::Post,
-        "/multimodal/search",
-        MULTIMODAL_SEARCH_ALIASES,
-        query_multimodal_search,
-    ),
-    RouteEntry::with_aliases(
-        "query.hybrid_search",
-        RouteMethod::Post,
-        "/hybrid/search",
-        HYBRID_SEARCH_ALIASES,
-        query_hybrid_search,
-    ),
+    route_entry!("query.execute", Post, "/query", "/v1/query" : "canonical v1 query execution path", |s, r| {
+        let format = crate::presentation::query_result_toon::QueryResponseFormat::from_http_request(r.headers, r.query);
+        Some(s.handle_query_with_http_context(r.body.to_vec(), format, r.headers, r.query))
+    }),
+    route_entry!("query.explain", Post, "/query/explain", "/v1/query/explain" : "canonical v1 query path", |s, r| Some(s.handle_query_explain(r.body.to_vec()))),
+    route_entry!("query.search", Post, "/search", "/v1/query/search" : "canonical v1 query search path", |s, r| Some(s.handle_universal_search(r.body.to_vec()))),
+    route_entry!("query.context", Post, "/context", "/v1/query/context" : "canonical v1 query context path", |s, r| Some(s.handle_context_search(r.body.to_vec()))),
+    route_entry!("query.text_search", Post, "/text/search", "/v1/query/text/search" : "canonical v1 text search path", |s, r| Some(s.handle_text_search(r.body.to_vec()))),
+    route_entry!("query.multimodal_search", Post, "/multimodal/search", "/v1/query/multimodal/search" : "canonical v1 multimodal search path", |s, r| Some(s.handle_multimodal_search(r.body.to_vec()))),
+    route_entry!("query.hybrid_search", Post, "/hybrid/search", "/v1/query/hybrid/search" : "canonical v1 hybrid search path", |s, r| Some(s.handle_hybrid_search(r.body.to_vec()))),
 ];
 
 const STREAM_ROUTES: &[RouteEntry] = &[
@@ -162,67 +65,31 @@ const STREAM_ROUTES: &[RouteEntry] = &[
         "streams.input",
         RouteMethod::Post,
         "/streams/input",
-        INPUT_STREAM_ALIASES,
+        &[RouteAlias::canonical(
+            RouteMethod::Post,
+            "/v1/streams/input",
+            "canonical v1 input stream path",
+        )],
     ),
     RouteEntry::streaming(
         "streams.query.output",
         RouteMethod::Post,
         "/query/stream",
-        QUERY_STREAM_ALIASES,
+        &[RouteAlias::canonical(
+            RouteMethod::Post,
+            "/v1/query/stream",
+            "canonical v1 query stream path",
+        )],
     ),
-    RouteEntry::with_aliases(
-        "streams.query.cancel",
-        RouteMethod::Post,
-        "/query/stream/cancel",
-        QUERY_STREAM_CANCEL_ALIASES,
-        streams_query_cancel,
-    ),
+    route_entry!("streams.query.cancel", Post, "/query/stream/cancel", "/v1/query/stream/cancel" : "canonical v1 query stream path", |s, r| {
+        let principal = principal_for(r.headers);
+        let tenant = s.stream_tenant_for(r.headers);
+        Some(s.handle_query_stream_cancel(r.body, &principal, &tenant))
+    }),
 ];
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(QUERY_PUBLIC, QUERY_PUBLIC_ROUTES);
     registry.routes(QUERY_USER, QUERY_USER_ROUTES);
     registry.routes(STREAM_USER, STREAM_ROUTES);
-}
-
-fn query_contract(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_query_contract())
-}
-
-fn query_execute(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let format = crate::presentation::query_result_toon::QueryResponseFormat::from_http_request(
-        req.headers,
-        req.query,
-    );
-    Some(server.handle_query_with_http_context(req.body.to_vec(), format, req.headers, req.query))
-}
-
-fn query_explain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_query_explain(req.body.to_vec()))
-}
-
-fn query_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_universal_search(req.body.to_vec()))
-}
-
-fn query_context(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_context_search(req.body.to_vec()))
-}
-
-fn query_text_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_text_search(req.body.to_vec()))
-}
-
-fn query_multimodal_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_multimodal_search(req.body.to_vec()))
-}
-
-fn query_hybrid_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_hybrid_search(req.body.to_vec()))
-}
-
-fn streams_query_cancel(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let principal = principal_for(req.headers);
-    let tenant = server.stream_tenant_for(req.headers);
-    Some(server.handle_query_stream_cancel(req.body, &principal, &tenant))
 }

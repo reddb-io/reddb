@@ -456,10 +456,7 @@ mod tests {
         let json = r#"{"name": "Alice", "age": 30}"#;
         let parsed = parse_json_object(json).unwrap();
 
-        assert_eq!(
-            parsed.get("name"),
-            Some(&JsonValue::String("Alice".to_string()))
-        );
+        assert_eq!(parsed.get("name"), Some(&JsonValue::String("Alice".into())));
         assert!(
             matches!(parsed.get("age"), Some(JsonValue::Number(n)) if (*n - 30.0).abs() < 0.01)
         );
@@ -483,7 +480,7 @@ mod tests {
         let parsed = parse_json_object(json).unwrap();
 
         if let Some(JsonValue::Object(obj)) = parsed.get("user") {
-            assert_eq!(obj.get("name"), Some(&JsonValue::String("Bob".to_string())));
+            assert_eq!(obj.get("name"), Some(&JsonValue::String("Bob".into())));
         } else {
             panic!("Expected nested object");
         }
@@ -496,7 +493,7 @@ mod tests {
 
         assert_eq!(
             parsed.get("text"),
-            Some(&JsonValue::String("Hello\nWorld".to_string()))
+            Some(&JsonValue::String("Hello\nWorld".into()))
         );
     }
 
@@ -507,7 +504,7 @@ mod tests {
         assert_eq!(json_to_value(&JsonValue::Number(42.0)), Value::Integer(42));
         assert_eq!(json_to_value(&JsonValue::Number(2.5)), Value::Float(2.5));
         assert_eq!(
-            json_to_value(&JsonValue::String("test".to_string())),
+            json_to_value(&JsonValue::String("test".into())),
             Value::text("test".to_string())
         );
     }

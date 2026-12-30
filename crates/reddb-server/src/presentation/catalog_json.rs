@@ -14,23 +14,20 @@ pub(crate) fn count_json(count: usize) -> JsonValue {
 }
 
 pub(crate) fn readiness_json(kind: &str, ready: bool) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("kind".to_string(), JsonValue::String(kind.to_string()));
-    object.insert("ready".to_string(), JsonValue::Bool(ready));
-    JsonValue::Object(object)
+    crate::json!({ "kind": kind.to_string(), "ready": ready })
 }
 
 pub(crate) fn catalog_model_snapshot_json(snapshot: &CatalogModelSnapshot) -> JsonValue {
     let mut summary_stats = Map::new();
     for (name, stats) in &snapshot.summary.stats_by_collection {
-        let mut object = Map::new();
-        object.insert("entities".to_string(), count_json(stats.entities));
-        object.insert("cross_refs".to_string(), count_json(stats.cross_refs));
-        object.insert(
-            "segments".to_string(),
-            JsonValue::Number(stats.segments as f64),
+        summary_stats.insert(
+            name.clone(),
+            crate::json!({
+                "entities": count_json(stats.entities),
+                "cross_refs": count_json(stats.cross_refs),
+                "segments": stats.segments as f64,
+            }),
         );
-        summary_stats.insert(name.clone(), JsonValue::Object(object));
     }
 
     let collections = snapshot
@@ -85,68 +82,41 @@ pub(crate) fn catalog_model_snapshot_json(snapshot: &CatalogModelSnapshot) -> Js
         JsonValue::Number(snapshot.analytics_jobs_requiring_rerun_count as f64),
     );
 
-    let mut object = Map::new();
-    object.insert("summary".to_string(), JsonValue::Object(summary));
-    object.insert("collections".to_string(), JsonValue::Array(collections));
-    object.insert(
-        "declared_indexes".to_string(),
-        crate::presentation::admin_json::indexes_json(&snapshot.declared_indexes),
-    );
-    object.insert(
-        "declared_graph_projections".to_string(),
-        crate::presentation::admin_json::graph_projections_json(
+    crate::json!({
+        "summary": JsonValue::Object(summary),
+        "collections": JsonValue::Array(collections),
+        "declared_indexes": crate::presentation::admin_json::indexes_json(&snapshot.declared_indexes),
+        "declared_graph_projections": crate::presentation::admin_json::graph_projections_json(
             &snapshot.declared_graph_projections,
         ),
-    );
-    object.insert(
-        "declared_analytics_jobs".to_string(),
-        crate::presentation::admin_json::analytics_jobs_json(&snapshot.declared_analytics_jobs),
-    );
-    object.insert(
-        "operational_indexes".to_string(),
-        crate::presentation::admin_json::indexes_json(&snapshot.operational_indexes),
-    );
-    object.insert(
-        "operational_graph_projections".to_string(),
-        crate::presentation::admin_json::graph_projections_json(
+        "declared_analytics_jobs": crate::presentation::admin_json::analytics_jobs_json(&snapshot.declared_analytics_jobs),
+        "operational_indexes": crate::presentation::admin_json::indexes_json(&snapshot.operational_indexes),
+        "operational_graph_projections": crate::presentation::admin_json::graph_projections_json(
             &snapshot.operational_graph_projections,
         ),
-    );
-    object.insert(
-        "operational_analytics_jobs".to_string(),
-        crate::presentation::admin_json::analytics_jobs_json(&snapshot.operational_analytics_jobs),
-    );
-    object.insert(
-        "index_statuses".to_string(),
-        JsonValue::Array(
+        "operational_analytics_jobs": crate::presentation::admin_json::analytics_jobs_json(&snapshot.operational_analytics_jobs),
+        "index_statuses": JsonValue::Array(
             snapshot
                 .index_statuses
                 .iter()
                 .map(index_status_json)
                 .collect(),
         ),
-    );
-    object.insert(
-        "graph_projection_statuses".to_string(),
-        JsonValue::Array(
+        "graph_projection_statuses": JsonValue::Array(
             snapshot
                 .graph_projection_statuses
                 .iter()
                 .map(graph_projection_status_json)
                 .collect(),
         ),
-    );
-    object.insert(
-        "analytics_job_statuses".to_string(),
-        JsonValue::Array(
+        "analytics_job_statuses": JsonValue::Array(
             snapshot
                 .analytics_job_statuses
                 .iter()
                 .map(analytics_job_status_json)
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn catalog_model_snapshot_with_readiness_json(
@@ -162,100 +132,56 @@ pub(crate) fn catalog_model_snapshot_with_readiness_json(
 }
 
 pub(crate) fn catalog_attention_summary_json(summary: &CatalogAttentionSummary) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "collections_requiring_attention".to_string(),
-        JsonValue::Number(summary.collections_requiring_attention as f64),
-    );
-    object.insert(
-        "indexes_requiring_attention".to_string(),
-        JsonValue::Number(summary.indexes_requiring_attention as f64),
-    );
-    object.insert(
-        "graph_projections_requiring_attention".to_string(),
-        JsonValue::Number(summary.graph_projections_requiring_attention as f64),
-    );
-    object.insert(
-        "analytics_jobs_requiring_attention".to_string(),
-        JsonValue::Number(summary.analytics_jobs_requiring_attention as f64),
-    );
-    object.insert(
-        "top_collection".to_string(),
-        summary
+    crate::json!({
+        "collections_requiring_attention": summary.collections_requiring_attention as f64,
+        "indexes_requiring_attention": summary.indexes_requiring_attention as f64,
+        "graph_projections_requiring_attention": summary.graph_projections_requiring_attention as f64,
+        "analytics_jobs_requiring_attention": summary.analytics_jobs_requiring_attention as f64,
+        "top_collection": summary
             .top_collection
             .as_ref()
             .map(collection_readiness_json)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "top_index".to_string(),
-        summary
+        "top_index": summary
             .top_index
             .as_ref()
             .map(index_status_json)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "top_graph_projection".to_string(),
-        summary
+        "top_graph_projection": summary
             .top_graph_projection
             .as_ref()
             .map(graph_projection_status_json)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "top_analytics_job".to_string(),
-        summary
+        "top_analytics_job": summary
             .top_analytics_job
             .as_ref()
             .map(analytics_job_status_json)
             .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn index_status_json(status: &CatalogIndexStatus) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("name".to_string(), JsonValue::String(status.name.clone()));
-    object.insert(
-        "collection".to_string(),
-        status
+    crate::json!({
+        "name": status.name.clone(),
+        "collection": status
             .collection
             .clone()
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert("kind".to_string(), JsonValue::String(status.kind.clone()));
-    object.insert("declared".to_string(), JsonValue::Bool(status.declared));
-    object.insert(
-        "operational".to_string(),
-        JsonValue::Bool(status.operational),
-    );
-    object.insert("enabled".to_string(), JsonValue::Bool(status.enabled));
-    object.insert(
-        "build_state".to_string(),
-        status
+        "kind": status.kind.clone(),
+        "declared": status.declared,
+        "operational": status.operational,
+        "enabled": status.enabled,
+        "build_state": status
             .build_state
             .clone()
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "artifact_state".to_string(),
-        JsonValue::String(status.artifact_state.as_str().to_string()),
-    );
-    object.insert("queryable".to_string(), JsonValue::Bool(status.queryable));
-    object.insert(
-        "requires_rebuild".to_string(),
-        JsonValue::Bool(status.requires_rebuild),
-    );
-    object.insert(
-        "attention_score".to_string(),
-        JsonValue::Number(status.attention_score as f64),
-    );
-    object.insert(
-        "attention_reasons".to_string(),
-        JsonValue::Array(
+        "artifact_state": status.artifact_state.as_str().to_string(),
+        "queryable": status.queryable,
+        "requires_rebuild": status.requires_rebuild,
+        "attention_score": status.attention_score as f64,
+        "attention_reasons": JsonValue::Array(
             status
                 .attention_reasons
                 .iter()
@@ -263,9 +189,8 @@ pub(crate) fn index_status_json(status: &CatalogIndexStatus) -> JsonValue {
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert("in_sync".to_string(), JsonValue::Bool(status.in_sync));
-    JsonValue::Object(object)
+        "in_sync": status.in_sync,
+    })
 }
 
 pub(crate) fn catalog_index_statuses_json(statuses: &[CatalogIndexStatus]) -> JsonValue {
@@ -283,65 +208,30 @@ pub(crate) fn catalog_index_attention_json(statuses: &[CatalogIndexStatus]) -> J
 }
 
 pub(crate) fn graph_projection_status_json(status: &CatalogGraphProjectionStatus) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("name".to_string(), JsonValue::String(status.name.clone()));
-    object.insert(
-        "source".to_string(),
-        status
+    crate::json!({
+        "name": status.name.clone(),
+        "source": status
             .source
             .clone()
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "lifecycle_state".to_string(),
-        JsonValue::String(status.lifecycle_state.clone()),
-    );
-    object.insert("declared".to_string(), JsonValue::Bool(status.declared));
-    object.insert(
-        "operational".to_string(),
-        JsonValue::Bool(status.operational),
-    );
-    object.insert("in_sync".to_string(), JsonValue::Bool(status.in_sync));
-    object.insert("queryable".to_string(), JsonValue::Bool(status.queryable));
-    object.insert(
-        "requires_rematerialization".to_string(),
-        JsonValue::Bool(status.requires_rematerialization),
-    );
-    object.insert(
-        "last_materialized_sequence".to_string(),
-        status
+        "lifecycle_state": status.lifecycle_state.clone(),
+        "declared": status.declared,
+        "operational": status.operational,
+        "in_sync": status.in_sync,
+        "queryable": status.queryable,
+        "requires_rematerialization": status.requires_rematerialization,
+        "last_materialized_sequence": status
             .last_materialized_sequence
             .map(|value| JsonValue::Number(value as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "dependent_job_count".to_string(),
-        JsonValue::Number(status.dependent_job_count as f64),
-    );
-    object.insert(
-        "active_dependent_job_count".to_string(),
-        JsonValue::Number(status.active_dependent_job_count as f64),
-    );
-    object.insert(
-        "stale_dependent_job_count".to_string(),
-        JsonValue::Number(status.stale_dependent_job_count as f64),
-    );
-    object.insert(
-        "dependent_jobs_in_sync".to_string(),
-        JsonValue::Bool(status.dependent_jobs_in_sync),
-    );
-    object.insert(
-        "rerun_required".to_string(),
-        JsonValue::Bool(status.rerun_required),
-    );
-    object.insert(
-        "attention_score".to_string(),
-        JsonValue::Number(status.attention_score as f64),
-    );
-    object.insert(
-        "attention_reasons".to_string(),
-        JsonValue::Array(
+        "dependent_job_count": status.dependent_job_count as f64,
+        "active_dependent_job_count": status.active_dependent_job_count as f64,
+        "stale_dependent_job_count": status.stale_dependent_job_count as f64,
+        "dependent_jobs_in_sync": status.dependent_jobs_in_sync,
+        "rerun_required": status.rerun_required,
+        "attention_score": status.attention_score as f64,
+        "attention_reasons": JsonValue::Array(
             status
                 .attention_reasons
                 .iter()
@@ -349,8 +239,7 @@ pub(crate) fn graph_projection_status_json(status: &CatalogGraphProjectionStatus
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn catalog_graph_projection_statuses_json(
@@ -372,76 +261,44 @@ pub(crate) fn catalog_graph_projection_attention_json(
 }
 
 pub(crate) fn analytics_job_status_json(status: &CatalogAnalyticsJobStatus) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(status.id.clone()));
-    object.insert("kind".to_string(), JsonValue::String(status.kind.clone()));
-    object.insert(
-        "projection".to_string(),
-        status
+    crate::json!({
+        "id": status.id.clone(),
+        "kind": status.kind.clone(),
+        "projection": status
             .projection
             .clone()
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert("state".to_string(), JsonValue::String(status.state.clone()));
-    object.insert(
-        "lifecycle_state".to_string(),
-        JsonValue::String(status.lifecycle_state.clone()),
-    );
-    object.insert("declared".to_string(), JsonValue::Bool(status.declared));
-    object.insert(
-        "operational".to_string(),
-        JsonValue::Bool(status.operational),
-    );
-    object.insert("in_sync".to_string(), JsonValue::Bool(status.in_sync));
-    object.insert(
-        "last_run_sequence".to_string(),
-        status
+        "state": status.state.clone(),
+        "lifecycle_state": status.lifecycle_state.clone(),
+        "declared": status.declared,
+        "operational": status.operational,
+        "in_sync": status.in_sync,
+        "last_run_sequence": status
             .last_run_sequence
             .map(|value| JsonValue::Number(value as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "projection_declared".to_string(),
-        status
+        "projection_declared": status
             .projection_declared
             .map(JsonValue::Bool)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "projection_operational".to_string(),
-        status
+        "projection_operational": status
             .projection_operational
             .map(JsonValue::Bool)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "projection_lifecycle_state".to_string(),
-        status
+        "projection_lifecycle_state": status
             .projection_lifecycle_state
             .clone()
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "dependency_in_sync".to_string(),
-        status
+        "dependency_in_sync": status
             .dependency_in_sync
             .map(JsonValue::Bool)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert("executable".to_string(), JsonValue::Bool(status.executable));
-    object.insert(
-        "requires_rerun".to_string(),
-        JsonValue::Bool(status.requires_rerun),
-    );
-    object.insert(
-        "attention_score".to_string(),
-        JsonValue::Number(status.attention_score as f64),
-    );
-    object.insert(
-        "attention_reasons".to_string(),
-        JsonValue::Array(
+        "executable": status.executable,
+        "requires_rerun": status.requires_rerun,
+        "attention_score": status.attention_score as f64,
+        "attention_reasons": JsonValue::Array(
             status
                 .attention_reasons
                 .iter()
@@ -449,8 +306,7 @@ pub(crate) fn analytics_job_status_json(status: &CatalogAnalyticsJobStatus) -> J
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn catalog_analytics_job_statuses_json(
@@ -472,31 +328,14 @@ pub(crate) fn catalog_analytics_job_attention_json(
 }
 
 pub(crate) fn catalog_consistency_json(report: &CatalogConsistencyReport) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "declared_index_count".to_string(),
-        JsonValue::Number(report.declared_index_count as f64),
-    );
-    object.insert(
-        "operational_index_count".to_string(),
-        JsonValue::Number(report.operational_index_count as f64),
-    );
-    object.insert(
-        "declared_graph_projection_count".to_string(),
-        JsonValue::Number(report.declared_graph_projection_count as f64),
-    );
-    object.insert(
-        "operational_graph_projection_count".to_string(),
-        JsonValue::Number(report.operational_graph_projection_count as f64),
-    );
-    object.insert(
-        "declared_analytics_job_count".to_string(),
-        JsonValue::Number(report.declared_analytics_job_count as f64),
-    );
-    object.insert(
-        "operational_analytics_job_count".to_string(),
-        JsonValue::Number(report.operational_analytics_job_count as f64),
-    );
+    let mut object = crate::json_map!({
+        "declared_index_count": report.declared_index_count as f64,
+        "operational_index_count": report.operational_index_count as f64,
+        "declared_graph_projection_count": report.declared_graph_projection_count as f64,
+        "operational_graph_projection_count": report.operational_graph_projection_count as f64,
+        "declared_analytics_job_count": report.declared_analytics_job_count as f64,
+        "operational_analytics_job_count": report.operational_analytics_job_count as f64,
+    });
     let string_array = |values: &[String]| {
         JsonValue::Array(values.iter().cloned().map(JsonValue::String).collect())
     };
@@ -528,84 +367,40 @@ pub(crate) fn catalog_consistency_json(report: &CatalogConsistencyReport) -> Jso
 }
 
 pub(crate) fn collection_readiness_json(descriptor: &CollectionDescriptor) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "name".to_string(),
-        JsonValue::String(descriptor.name.clone()),
-    );
-    object.insert(
-        "model".to_string(),
-        JsonValue::String(collection_model_str(descriptor.model).to_string()),
-    );
-    object.insert(
-        "profile".to_string(),
-        JsonValue::String(descriptor.profile.clone()),
-    );
-    object.insert(
-        "traits".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "name": descriptor.name.clone(),
+        "model": collection_model_str(descriptor.model).to_string(),
+        "profile": descriptor.profile.clone(),
+        "traits": JsonValue::Array(
             descriptor
                 .traits
                 .iter()
                 .map(|t| JsonValue::String(t.clone()))
                 .collect(),
         ),
-    );
-    object.insert(
-        "contract_present".to_string(),
-        JsonValue::Bool(descriptor.contract_present),
-    );
-    object.insert(
-        "contract_origin".to_string(),
-        descriptor
+        "contract_present": descriptor.contract_present,
+        "contract_origin": descriptor
             .contract_origin
             .map(|origin| JsonValue::String(contract_origin_str(origin).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "declared_model".to_string(),
-        descriptor
+        "declared_model": descriptor
             .declared_model
             .map(|model| JsonValue::String(collection_model_str(model).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "observed_model".to_string(),
-        JsonValue::String(collection_model_str(descriptor.observed_model).to_string()),
-    );
-    object.insert(
-        "queue_mode".to_string(),
-        descriptor
+        "observed_model": collection_model_str(descriptor.observed_model).to_string(),
+        "queue_mode": descriptor
             .queue_mode
             .map(|mode| JsonValue::String(mode.as_str().to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "declared_schema_mode".to_string(),
-        descriptor
+        "declared_schema_mode": descriptor
             .declared_schema_mode
             .map(|mode| JsonValue::String(schema_mode_str(mode).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "observed_schema_mode".to_string(),
-        JsonValue::String(schema_mode_str(descriptor.observed_schema_mode).to_string()),
-    );
-    object.insert(
-        "resources_in_sync".to_string(),
-        JsonValue::Bool(descriptor.resources_in_sync),
-    );
-    object.insert(
-        "attention_required".to_string(),
-        JsonValue::Bool(descriptor.attention_required),
-    );
-    object.insert(
-        "attention_score".to_string(),
-        JsonValue::Number(descriptor.attention_score as f64),
-    );
-    object.insert(
-        "attention_reasons".to_string(),
-        JsonValue::Array(
+        "observed_schema_mode": schema_mode_str(descriptor.observed_schema_mode).to_string(),
+        "resources_in_sync": descriptor.resources_in_sync,
+        "attention_required": descriptor.attention_required,
+        "attention_score": descriptor.attention_score as f64,
+        "attention_reasons": JsonValue::Array(
             descriptor
                 .attention_reasons
                 .iter()
@@ -613,36 +408,14 @@ pub(crate) fn collection_readiness_json(descriptor: &CollectionDescriptor) -> Js
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "queryable_index_count".to_string(),
-        JsonValue::Number(descriptor.queryable_index_count as f64),
-    );
-    object.insert(
-        "indexes_requiring_rebuild_count".to_string(),
-        JsonValue::Number(descriptor.indexes_requiring_rebuild_count as f64),
-    );
-    object.insert(
-        "queryable_graph_projection_count".to_string(),
-        JsonValue::Number(descriptor.queryable_graph_projection_count as f64),
-    );
-    object.insert(
-        "graph_projections_requiring_rematerialization_count".to_string(),
-        JsonValue::Number(descriptor.graph_projections_requiring_rematerialization_count as f64),
-    );
-    object.insert(
-        "executable_analytics_job_count".to_string(),
-        JsonValue::Number(descriptor.executable_analytics_job_count as f64),
-    );
-    object.insert(
-        "analytics_jobs_requiring_rerun_count".to_string(),
-        JsonValue::Number(descriptor.analytics_jobs_requiring_rerun_count as f64),
-    );
-    object.insert(
-        "indexes_in_sync".to_string(),
-        JsonValue::Bool(descriptor.indexes_in_sync),
-    );
-    JsonValue::Object(object)
+        "queryable_index_count": descriptor.queryable_index_count as f64,
+        "indexes_requiring_rebuild_count": descriptor.indexes_requiring_rebuild_count as f64,
+        "queryable_graph_projection_count": descriptor.queryable_graph_projection_count as f64,
+        "graph_projections_requiring_rematerialization_count": descriptor.graph_projections_requiring_rematerialization_count as f64,
+        "executable_analytics_job_count": descriptor.executable_analytics_job_count as f64,
+        "analytics_jobs_requiring_rerun_count": descriptor.analytics_jobs_requiring_rerun_count as f64,
+        "indexes_in_sync": descriptor.indexes_in_sync,
+    })
 }
 
 pub(crate) fn catalog_collection_readiness_json(collections: &[CollectionDescriptor]) -> JsonValue {
@@ -660,89 +433,45 @@ pub(crate) fn catalog_collection_attention_json(collections: &[CollectionDescrip
 }
 
 pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "name".to_string(),
-        JsonValue::String(descriptor.name.clone()),
-    );
-    object.insert(
-        "model".to_string(),
-        JsonValue::String(collection_model_str(descriptor.model).to_string()),
-    );
-    object.insert(
-        "profile".to_string(),
-        JsonValue::String(descriptor.profile.clone()),
-    );
-    object.insert(
-        "traits".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "name": descriptor.name.clone(),
+        "model": collection_model_str(descriptor.model).to_string(),
+        "profile": descriptor.profile.clone(),
+        "traits": JsonValue::Array(
             descriptor
                 .traits
                 .iter()
                 .map(|t| JsonValue::String(t.clone()))
                 .collect(),
         ),
-    );
-    object.insert(
-        "schema_mode".to_string(),
-        JsonValue::String(schema_mode_str(descriptor.schema_mode).to_string()),
-    );
-    object.insert(
-        "contract_present".to_string(),
-        JsonValue::Bool(descriptor.contract_present),
-    );
-    object.insert(
-        "contract_origin".to_string(),
-        descriptor
+        "schema_mode": schema_mode_str(descriptor.schema_mode).to_string(),
+        "contract_present": descriptor.contract_present,
+        "contract_origin": descriptor
             .contract_origin
             .map(|origin| JsonValue::String(contract_origin_str(origin).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "declared_model".to_string(),
-        descriptor
+        "declared_model": descriptor
             .declared_model
             .map(|model| JsonValue::String(collection_model_str(model).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "observed_model".to_string(),
-        JsonValue::String(collection_model_str(descriptor.observed_model).to_string()),
-    );
-    object.insert(
-        "vector_dimension".to_string(),
-        descriptor
+        "observed_model": collection_model_str(descriptor.observed_model).to_string(),
+        "vector_dimension": descriptor
             .vector_dimension
             .map(|dimension| JsonValue::Number(dimension as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "vector_metric".to_string(),
-        descriptor
+        "vector_metric": descriptor
             .vector_metric
             .map(|metric| JsonValue::String(distance_metric_str(metric).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "declared_schema_mode".to_string(),
-        descriptor
+        "declared_schema_mode": descriptor
             .declared_schema_mode
             .map(|mode| JsonValue::String(schema_mode_str(mode).to_string()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "observed_schema_mode".to_string(),
-        JsonValue::String(schema_mode_str(descriptor.observed_schema_mode).to_string()),
-    );
-    object.insert("entities".to_string(), count_json(descriptor.entities));
-    object.insert("cross_refs".to_string(), count_json(descriptor.cross_refs));
-    object.insert(
-        "segments".to_string(),
-        JsonValue::Number(descriptor.segments as f64),
-    );
-    object.insert(
-        "indices".to_string(),
-        JsonValue::Array(
+        "observed_schema_mode": schema_mode_str(descriptor.observed_schema_mode).to_string(),
+        "entities": count_json(descriptor.entities),
+        "cross_refs": count_json(descriptor.cross_refs),
+        "segments": descriptor.segments as f64,
+        "indices": JsonValue::Array(
             descriptor
                 .indices
                 .iter()
@@ -750,10 +479,7 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "declared_indices".to_string(),
-        JsonValue::Array(
+        "declared_indices": JsonValue::Array(
             descriptor
                 .declared_indices
                 .iter()
@@ -761,10 +487,7 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "operational_indices".to_string(),
-        JsonValue::Array(
+        "operational_indices": JsonValue::Array(
             descriptor
                 .operational_indices
                 .iter()
@@ -772,14 +495,8 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "indexes_in_sync".to_string(),
-        JsonValue::Bool(descriptor.indexes_in_sync),
-    );
-    object.insert(
-        "missing_operational_indices".to_string(),
-        JsonValue::Array(
+        "indexes_in_sync": descriptor.indexes_in_sync,
+        "missing_operational_indices": JsonValue::Array(
             descriptor
                 .missing_operational_indices
                 .iter()
@@ -787,10 +504,7 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "undeclared_operational_indices".to_string(),
-        JsonValue::Array(
+        "undeclared_operational_indices": JsonValue::Array(
             descriptor
                 .undeclared_operational_indices
                 .iter()
@@ -798,40 +512,15 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "queryable_index_count".to_string(),
-        JsonValue::Number(descriptor.queryable_index_count as f64),
-    );
-    object.insert(
-        "indexes_requiring_rebuild_count".to_string(),
-        JsonValue::Number(descriptor.indexes_requiring_rebuild_count as f64),
-    );
-    object.insert(
-        "queryable_graph_projection_count".to_string(),
-        JsonValue::Number(descriptor.queryable_graph_projection_count as f64),
-    );
-    object.insert(
-        "graph_projections_requiring_rematerialization_count".to_string(),
-        JsonValue::Number(descriptor.graph_projections_requiring_rematerialization_count as f64),
-    );
-    object.insert(
-        "executable_analytics_job_count".to_string(),
-        JsonValue::Number(descriptor.executable_analytics_job_count as f64),
-    );
-    object.insert(
-        "analytics_jobs_requiring_rerun_count".to_string(),
-        JsonValue::Number(descriptor.analytics_jobs_requiring_rerun_count as f64),
-    );
-    object.insert(
-        "resources_in_sync".to_string(),
-        JsonValue::Bool(descriptor.resources_in_sync),
-    );
-    object.insert(
-        "attention_required".to_string(),
-        JsonValue::Bool(descriptor.attention_required),
-    );
-    JsonValue::Object(object)
+        "queryable_index_count": descriptor.queryable_index_count as f64,
+        "indexes_requiring_rebuild_count": descriptor.indexes_requiring_rebuild_count as f64,
+        "queryable_graph_projection_count": descriptor.queryable_graph_projection_count as f64,
+        "graph_projections_requiring_rematerialization_count": descriptor.graph_projections_requiring_rematerialization_count as f64,
+        "executable_analytics_job_count": descriptor.executable_analytics_job_count as f64,
+        "analytics_jobs_requiring_rerun_count": descriptor.analytics_jobs_requiring_rerun_count as f64,
+        "resources_in_sync": descriptor.resources_in_sync,
+        "attention_required": descriptor.attention_required,
+    })
 }
 
 fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
@@ -909,10 +598,7 @@ fn ui_action_decision(allowed: Option<bool>, reason: Option<&str>) -> JsonValue 
     let mut object = Map::new();
     match allowed {
         Some(value) => object.insert("allowed".to_string(), JsonValue::Bool(value)),
-        None => object.insert(
-            "allowed".to_string(),
-            JsonValue::String("unknown".to_string()),
-        ),
+        None => object.insert("allowed".to_string(), JsonValue::String("unknown".into())),
     };
     object.insert(
         "reason".to_string(),
@@ -954,109 +640,79 @@ pub(crate) fn collection_ui_metadata_json(
                 .collect(),
         ),
     );
-    let mut schema = Map::new();
-    schema.insert(
-        "mode".to_string(),
-        JsonValue::String(schema_mode_str(descriptor.schema_mode).to_string()),
+    object.insert(
+        "schema".to_string(),
+        crate::json!({
+            "mode": schema_mode_str(descriptor.schema_mode).to_string(),
+            "declared_mode": descriptor
+                .declared_schema_mode
+                .map(|m| JsonValue::String(schema_mode_str(m).to_string()))
+                .unwrap_or(JsonValue::Null),
+            "observed_mode": schema_mode_str(descriptor.observed_schema_mode).to_string(),
+            "columns": contract
+                .map(|c| JsonValue::Array(contract_columns_json(c)))
+                .unwrap_or(JsonValue::Null),
+            "system_columns": JsonValue::Array(
+                ["__id", "__created_at", "__updated_at"]
+                    .into_iter()
+                    .map(|s| JsonValue::String(s.to_string()))
+                    .collect(),
+            ),
+            "timestamps_enabled": contract.map(|c| c.timestamps_enabled).unwrap_or(false),
+            "append_only": contract.map(|c| c.append_only).unwrap_or(false),
+        }),
     );
-    schema.insert(
-        "declared_mode".to_string(),
-        descriptor
-            .declared_schema_mode
-            .map(|m| JsonValue::String(schema_mode_str(m).to_string()))
-            .unwrap_or(JsonValue::Null),
-    );
-    schema.insert(
-        "observed_mode".to_string(),
-        JsonValue::String(schema_mode_str(descriptor.observed_schema_mode).to_string()),
-    );
-    schema.insert(
-        "columns".to_string(),
-        contract
-            .map(|c| JsonValue::Array(contract_columns_json(c)))
-            .unwrap_or(JsonValue::Null),
-    );
-    schema.insert(
-        "system_columns".to_string(),
-        JsonValue::Array(
-            ["__id", "__created_at", "__updated_at"]
-                .into_iter()
-                .map(|s| JsonValue::String(s.to_string()))
-                .collect(),
-        ),
-    );
-    schema.insert(
-        "timestamps_enabled".to_string(),
-        JsonValue::Bool(contract.map(|c| c.timestamps_enabled).unwrap_or(false)),
-    );
-    schema.insert(
-        "append_only".to_string(),
-        JsonValue::Bool(contract.map(|c| c.append_only).unwrap_or(false)),
-    );
-    object.insert("schema".to_string(), JsonValue::Object(schema));
 
-    let mut indexes = Map::new();
-    indexes.insert(
-        "declared".to_string(),
-        JsonValue::Array(
-            descriptor
-                .declared_indices
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
+    object.insert(
+        "indexes".to_string(),
+        crate::json!({
+            "declared": JsonValue::Array(
+                descriptor
+                    .declared_indices
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+            "operational": JsonValue::Array(
+                descriptor
+                    .operational_indices
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+            "effective": JsonValue::Array(
+                descriptor
+                    .indices
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+            "in_sync": descriptor.indexes_in_sync,
+        }),
     );
-    indexes.insert(
-        "operational".to_string(),
-        JsonValue::Array(
-            descriptor
-                .operational_indices
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    indexes.insert(
-        "effective".to_string(),
-        JsonValue::Array(
-            descriptor
-                .indices
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    indexes.insert(
-        "in_sync".to_string(),
-        JsonValue::Bool(descriptor.indexes_in_sync),
-    );
-    object.insert("indexes".to_string(), JsonValue::Object(indexes));
 
-    let mut retention = Map::new();
-    retention.insert(
-        "default_ttl_ms".to_string(),
-        default_ttl_ms
-            .map(|ms| JsonValue::Number(ms as f64))
-            .unwrap_or(JsonValue::Null),
+    object.insert(
+        "retention".to_string(),
+        crate::json!({
+            "default_ttl_ms": default_ttl_ms
+                .map(|ms| JsonValue::Number(ms as f64))
+                .unwrap_or(JsonValue::Null),
+            "retention_duration_ms": descriptor
+                .retention_duration_ms
+                .map(|ms| JsonValue::Number(ms as f64))
+                .unwrap_or(JsonValue::Null),
+        }),
     );
-    retention.insert(
-        "retention_duration_ms".to_string(),
-        descriptor
-            .retention_duration_ms
-            .map(|ms| JsonValue::Number(ms as f64))
-            .unwrap_or(JsonValue::Null),
+    object.insert(
+        "tenant_scope".to_string(),
+        crate::json!({
+            "kind": "unknown",
+            "reason": "tenant-aware collection ownership deferred to #740/#741",
+        }),
     );
-    object.insert("retention".to_string(), JsonValue::Object(retention));
-    let mut tenant_scope = Map::new();
-    tenant_scope.insert("kind".to_string(), JsonValue::String("unknown".to_string()));
-    tenant_scope.insert(
-        "reason".to_string(),
-        JsonValue::String("tenant-aware collection ownership deferred to #740/#741".to_string()),
-    );
-    object.insert("tenant_scope".to_string(), JsonValue::Object(tenant_scope));
 
     object.insert("entity_count".to_string(), count_json(descriptor.entities));
     let mut model_specific = Map::new();
@@ -1154,34 +810,17 @@ pub(crate) fn collection_ui_metadata_json(
         None
     };
 
-    let mut actions = Map::new();
-    actions.insert(
-        "read".to_string(),
-        ui_action_decision(Some(can_read), deny_read_reason),
-    );
-    actions.insert(
-        "write".to_string(),
-        ui_action_decision(Some(can_write), deny_write_reason),
-    );
-    actions.insert(
-        "delete".to_string(),
-        ui_action_decision(Some(can_write), deny_write_reason),
-    );
-    actions.insert(
-        "create_index".to_string(),
-        ui_action_decision(Some(can_write), deny_write_reason),
-    );
-    actions.insert(
-        "drop_collection".to_string(),
-        ui_action_decision(Some(can_admin), deny_admin_reason),
-    );
-    actions.insert(
-        "alter_collection".to_string(),
-        ui_action_decision(
+    let mut actions = crate::json_map!({
+        "read": ui_action_decision(Some(can_read), deny_read_reason),
+        "write": ui_action_decision(Some(can_write), deny_write_reason),
+        "delete": ui_action_decision(Some(can_write), deny_write_reason),
+        "create_index": ui_action_decision(Some(can_write), deny_write_reason),
+        "drop_collection": ui_action_decision(Some(can_admin), deny_admin_reason),
+        "alter_collection": ui_action_decision(
             None,
             Some("tenant- and resource-scoped policy deferred to #740/#741"),
         ),
-    );
+    });
     match model {
         CollectionModel::Queue => {
             for action in ["push", "peek", "ack", "nack", "purge", "dlq_move"] {
@@ -1246,42 +885,19 @@ pub(crate) fn collection_ui_metadata_json(
 pub(crate) fn collection_contract_json(
     contract: &crate::physical::CollectionContract,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("name".to_string(), JsonValue::String(contract.name.clone()));
-    object.insert(
-        "origin".to_string(),
-        JsonValue::String(contract_origin_str(contract.origin).to_string()),
-    );
-    object.insert(
-        "declared_model".to_string(),
-        JsonValue::String(collection_model_str(contract.declared_model).to_string()),
-    );
-    object.insert(
-        "schema_mode".to_string(),
-        JsonValue::String(schema_mode_str(contract.schema_mode).to_string()),
-    );
-    object.insert(
-        "version".to_string(),
-        JsonValue::Number(contract.version as f64),
-    );
-    object.insert(
-        "created_at_unix_ms".to_string(),
-        JsonValue::Number(contract.created_at_unix_ms as f64),
-    );
-    object.insert(
-        "updated_at_unix_ms".to_string(),
-        JsonValue::Number(contract.updated_at_unix_ms as f64),
-    );
-    object.insert(
-        "default_ttl_ms".to_string(),
-        contract
+    crate::json!({
+        "name": contract.name.clone(),
+        "origin": contract_origin_str(contract.origin).to_string(),
+        "declared_model": collection_model_str(contract.declared_model).to_string(),
+        "schema_mode": schema_mode_str(contract.schema_mode).to_string(),
+        "version": contract.version as f64,
+        "created_at_unix_ms": contract.created_at_unix_ms as f64,
+        "updated_at_unix_ms": contract.updated_at_unix_ms as f64,
+        "default_ttl_ms": contract
             .default_ttl_ms
             .map(|ttl_ms| JsonValue::Number(ttl_ms as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "context_index_fields".to_string(),
-        JsonValue::Array(
+        "context_index_fields": JsonValue::Array(
             contract
                 .context_index_fields
                 .iter()
@@ -1289,43 +905,27 @@ pub(crate) fn collection_contract_json(
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "metrics_raw_retention_ms".to_string(),
-        contract
+        "metrics_raw_retention_ms": contract
             .metrics_raw_retention_ms
             .map(|ttl_ms| JsonValue::Number(ttl_ms as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "metrics_tenant_identity".to_string(),
-        contract
+        "metrics_tenant_identity": contract
             .metrics_tenant_identity
             .as_ref()
             .map(|identity| JsonValue::String(identity.clone()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "metrics_namespace".to_string(),
-        contract
+        "metrics_namespace": contract
             .metrics_namespace
             .as_ref()
             .map(|namespace| JsonValue::String(namespace.clone()))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "columns".to_string(),
-        JsonValue::Array(contract_columns_json(contract)),
-    );
-    object.insert(
-        "table_def".to_string(),
-        contract
+        "columns": JsonValue::Array(contract_columns_json(contract)),
+        "table_def": contract
             .table_def
             .as_ref()
             .map(table_def_json)
             .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 fn contract_columns_json(contract: &crate::physical::CollectionContract) -> Vec<JsonValue> {
@@ -1334,55 +934,35 @@ fn contract_columns_json(contract: &crate::physical::CollectionContract) -> Vec<
             .columns
             .iter()
             .map(|column| {
-                let mut object = Map::new();
-                object.insert("name".to_string(), JsonValue::String(column.name.clone()));
-                object.insert(
-                    "data_type".to_string(),
-                    JsonValue::String(
-                        column
+                crate::json!({
+                    "name": column.name.clone(),
+                    "data_type": column
                             .metadata
                             .get("ddl_data_type")
                             .cloned()
                             .unwrap_or_else(|| schema_data_type_str(column.data_type).to_string()),
-                    ),
-                );
-                object.insert("not_null".to_string(), JsonValue::Bool(!column.nullable));
-                object.insert(
-                    "default".to_string(),
-                    column
+                    "not_null": !column.nullable,
+                    "default": column
                         .default
                         .as_ref()
                         .map(|default| {
                             JsonValue::String(String::from_utf8_lossy(default).to_string())
                         })
                         .unwrap_or(JsonValue::Null),
-                );
-                object.insert("compress".to_string(), JsonValue::Bool(column.compress));
-                object.insert(
-                    "unique".to_string(),
-                    JsonValue::Bool(
-                        column
+                    "compress": column.compress,
+                    "unique": column
                             .metadata
                             .get("unique")
                             .map(|value| value == "true")
                             .unwrap_or(false),
-                    ),
-                );
-                object.insert(
-                    "primary_key".to_string(),
-                    JsonValue::Bool(
-                        column
+                    "primary_key": column
                             .metadata
                             .get("primary_key")
                             .map(|value| value == "true")
                             .unwrap_or_else(|| {
                                 table_def.primary_key.iter().any(|key| key == &column.name)
                             }),
-                    ),
-                );
-                object.insert(
-                    "enum_variants".to_string(),
-                    JsonValue::Array(
+                    "enum_variants": JsonValue::Array(
                         column
                             .enum_variants
                             .iter()
@@ -1390,21 +970,14 @@ fn contract_columns_json(contract: &crate::physical::CollectionContract) -> Vec<
                             .map(JsonValue::String)
                             .collect(),
                     ),
-                );
-                object.insert(
-                    "decimal_precision".to_string(),
-                    JsonValue::Number(column.decimal_precision as f64),
-                );
-                object.insert(
-                    "array_element".to_string(),
-                    column
+                    "decimal_precision": column.decimal_precision as f64,
+                    "array_element": column
                         .element_type
                         .map(|data_type| {
                             JsonValue::String(schema_data_type_str(data_type).to_string())
                         })
                         .unwrap_or(JsonValue::Null),
-                );
-                JsonValue::Object(object)
+                })
             })
             .collect();
     }
@@ -1413,36 +986,22 @@ fn contract_columns_json(contract: &crate::physical::CollectionContract) -> Vec<
         .declared_columns
         .iter()
         .map(|column| {
-            let mut object = Map::new();
-            object.insert("name".to_string(), JsonValue::String(column.name.clone()));
-            object.insert(
-                "data_type".to_string(),
-                JsonValue::String(column.data_type.clone()),
-            );
-            object.insert("not_null".to_string(), JsonValue::Bool(column.not_null));
-            object.insert(
-                "default".to_string(),
-                column
+            crate::json!({
+                "name": column.name.clone(),
+                "data_type": column.data_type.clone(),
+                "not_null": column.not_null,
+                "default": column
                     .default
                     .clone()
                     .map(JsonValue::String)
                     .unwrap_or(JsonValue::Null),
-            );
-            object.insert(
-                "compress".to_string(),
-                column
+                "compress": column
                     .compress
                     .map(|value| JsonValue::Number(value as f64))
                     .unwrap_or(JsonValue::Null),
-            );
-            object.insert("unique".to_string(), JsonValue::Bool(column.unique));
-            object.insert(
-                "primary_key".to_string(),
-                JsonValue::Bool(column.primary_key),
-            );
-            object.insert(
-                "enum_variants".to_string(),
-                JsonValue::Array(
+                "unique": column.unique,
+                "primary_key": column.primary_key,
+                "enum_variants": JsonValue::Array(
                     column
                         .enum_variants
                         .iter()
@@ -1450,36 +1009,24 @@ fn contract_columns_json(contract: &crate::physical::CollectionContract) -> Vec<
                         .map(JsonValue::String)
                         .collect(),
                 ),
-            );
-            object.insert(
-                "decimal_precision".to_string(),
-                column
+                "decimal_precision": column
                     .decimal_precision
                     .map(|value| JsonValue::Number(value as f64))
                     .unwrap_or(JsonValue::Null),
-            );
-            object.insert(
-                "array_element".to_string(),
-                column
+                "array_element": column
                     .array_element
                     .clone()
                     .map(JsonValue::String)
                     .unwrap_or(JsonValue::Null),
-            );
-            JsonValue::Object(object)
+            })
         })
         .collect()
 }
 
 fn table_def_json(table_def: &reddb_types::TableDef) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "name".to_string(),
-        JsonValue::String(table_def.name.clone()),
-    );
-    object.insert(
-        "primary_key".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "name": table_def.name.clone(),
+        "primary_key": JsonValue::Array(
             table_def
                 .primary_key
                 .iter()
@@ -1487,20 +1034,10 @@ fn table_def_json(table_def: &reddb_types::TableDef) -> JsonValue {
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    object.insert(
-        "column_count".to_string(),
-        JsonValue::Number(table_def.columns.len() as f64),
-    );
-    object.insert(
-        "index_count".to_string(),
-        JsonValue::Number(table_def.indexes.len() as f64),
-    );
-    object.insert(
-        "constraint_count".to_string(),
-        JsonValue::Number(table_def.constraints.len() as f64),
-    );
-    JsonValue::Object(object)
+        "column_count": table_def.columns.len() as f64,
+        "index_count": table_def.indexes.len() as f64,
+        "constraint_count": table_def.constraints.len() as f64,
+    })
 }
 
 fn collection_model_str(model: CollectionModel) -> &'static str {

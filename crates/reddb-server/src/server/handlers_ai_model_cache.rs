@@ -125,19 +125,16 @@ impl RedDBServer {
             return json_error(500, err);
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("name".to_string(), JsonValue::String(name));
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(STATUS_INSTALLED.into()),
-        );
-        object.insert(
-            "cache_dir".to_string(),
-            JsonValue::String(model_dir.display().to_string()),
-        );
-        object.insert("manifest".to_string(), manifest_to_json(&manifest));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "name": name,
+                "status": JsonValue::String(STATUS_INSTALLED.into()),
+                "cache_dir": model_dir.display().to_string(),
+                "manifest": manifest_to_json(&manifest),
+            }),
+        )
     }
 
     pub(crate) fn handle_ai_model_cache_status(&self, name: &str) -> HandlerResp {
@@ -156,17 +153,12 @@ impl RedDBServer {
         let model_dir = cache_root.join(&name);
 
         let report = inspect_cache(&model_dir);
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("name".to_string(), JsonValue::String(name));
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(report.status.to_string()),
-        );
-        object.insert(
-            "cache_dir".to_string(),
-            JsonValue::String(model_dir.display().to_string()),
-        );
+        let mut object = crate::json_map!({
+            "ok": true,
+            "name": name,
+            "status": report.status.to_string(),
+            "cache_dir": model_dir.display().to_string(),
+        });
         if let Some(manifest) = report.manifest {
             object.insert("manifest".to_string(), manifest_to_json(&manifest));
         }
@@ -207,15 +199,15 @@ impl RedDBServer {
             return json_error(500, err);
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("name".to_string(), JsonValue::String(name));
-        object.insert("removed".to_string(), JsonValue::Bool(removed));
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(STATUS_REGISTERED.into()),
-        );
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "name": name,
+                "removed": removed,
+                "status": JsonValue::String(STATUS_REGISTERED.into()),
+            }),
+        )
     }
 
     fn resolve_pull_credential(

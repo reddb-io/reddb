@@ -179,11 +179,14 @@ impl RedDBServer {
             }
         };
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("count".to_string(), JsonValue::Number(results.len() as f64));
-        object.insert("items".to_string(), JsonValue::Array(results));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "count": results.len() as f64,
+                "items": JsonValue::Array(results),
+            }),
+        )
     }
 
     pub(crate) fn handle_bulk_create_rows_fast(
@@ -239,9 +242,7 @@ impl RedDBServer {
             Err(err) => return json_error(400, err.to_string()),
         };
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("count".to_string(), JsonValue::Number(count as f64));
+        let mut object = crate::json_map!({ "ok": true, "count": count as f64 });
         if wants_ids {
             let ids: Vec<_> = created
                 .iter()
@@ -365,15 +366,15 @@ impl RedDBServer {
             }
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("created_count".to_string(), JsonValue::Number(count as f64));
-        object.insert(
-            "embedded_count".to_string(),
-            JsonValue::Number(embedded_count as f64),
-        );
-        object.insert("provider_requests".to_string(), JsonValue::Number(1.0));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "created_count": count as f64,
+                "embedded_count": embedded_count as f64,
+                "provider_requests": 1.0,
+            }),
+        )
     }
 
     pub(crate) fn handle_batch_insert(
@@ -577,18 +578,16 @@ impl RedDBServer {
             }
             Ok(Some(Err(refused))) => refused,
             Ok(Some(Ok(_))) if parsed.dry_run => patch_dry_run_response(parsed.operations.len()),
-            Ok(Some(Ok(id))) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(collection.to_string()),
-                );
-                object.insert("key".to_string(), JsonValue::String(key.to_string()));
-                object.insert("id".to_string(), JsonValue::Number(id.raw() as f64));
-                object.insert("value".to_string(), json_value);
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(Some(Ok(id))) => json_response(
+                200,
+                crate::json!({
+                    "ok": true,
+                    "collection": collection.to_string(),
+                    "key": key.to_string(),
+                    "id": id.raw() as f64,
+                    "value": json_value,
+                }),
+            ),
             Err(err) => patch_apply_error_response(400, &parsed.operations, err.to_string()),
         }
     }
@@ -599,21 +598,16 @@ impl RedDBServer {
 
     fn get_kv_response(&self, collection: &str, key: &str) -> HttpResponse {
         match self.entity_use_cases().get_kv(collection, key) {
-            Ok(Some((value, id))) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(collection.to_string()),
-                );
-                object.insert("key".to_string(), JsonValue::String(key.to_string()));
-                object.insert(
-                    "value".to_string(),
-                    crate::presentation::entity_json::storage_value_to_json(&value),
-                );
-                object.insert("id".to_string(), JsonValue::Number(id.raw() as f64));
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(Some((value, id))) => json_response(
+                200,
+                crate::json!({
+                    "ok": true,
+                    "collection": collection.to_string(),
+                    "key": key.to_string(),
+                    "value": crate::presentation::entity_json::storage_value_to_json(&value),
+                    "id": id.raw() as f64,
+                }),
+            ),
             Ok(None) => json_error(404, format!("key not found: {key}")),
             Err(err) => json_error(400, err.to_string()),
         }
@@ -645,14 +639,12 @@ impl RedDBServer {
             .and_then(|()| ops.set_with_tags(collection, key, value, ttl_ms, &tags, false))
         {
             Ok((created, id)) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("id".to_string(), JsonValue::Number(id.raw() as f64));
-                object.insert("created".to_string(), JsonValue::Bool(created));
-                object.insert(
-                    "tags".to_string(),
-                    JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
-                );
+                let object = crate::json_map!({
+                    "ok": true,
+                    "id": id.raw() as f64,
+                    "created": created,
+                    "tags": JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
+                });
                 json_response(if created { 201 } else { 200 }, JsonValue::Object(object))
             }
             Err(err) => json_error(400, err.to_string()),
@@ -679,29 +671,24 @@ impl RedDBServer {
             .check_direct_write()
             .and_then(|()| ops.invalidate_tags(collection, &tags))
         {
-            Ok(count) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("invalidated".to_string(), JsonValue::Number(count as f64));
-                object.insert(
-                    "tags".to_string(),
-                    JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
-                );
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(count) => json_response(
+                200,
+                crate::json!({
+                    "ok": true,
+                    "invalidated": count as f64,
+                    "tags": JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
+                }),
+            ),
             Err(err) => json_error(400, err.to_string()),
         }
     }
 
     pub(crate) fn handle_delete_kv(&self, collection: &str, key: &str) -> HttpResponse {
         match self.entity_use_cases().delete_kv(collection, key) {
-            Ok(true) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("deleted".to_string(), JsonValue::Bool(true));
-                object.insert("key".to_string(), JsonValue::String(key.to_string()));
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(true) => json_response(
+                200,
+                crate::json!({ "ok": true, "deleted": true, "key": key.to_string() }),
+            ),
             Ok(false) => json_error(404, format!("key not found: {key}")),
             Err(err) => json_error(400, err.to_string()),
         }
@@ -839,13 +826,10 @@ impl RedDBServer {
             collection: collection.to_string(),
             id: EntityId::new(id),
         }) {
-            Ok(output) if output.deleted => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("deleted".to_string(), JsonValue::Bool(true));
-                object.insert("id".to_string(), JsonValue::Number(id as f64));
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(output) if output.deleted => json_response(
+                200,
+                crate::json!({ "ok": true, "deleted": true, "id": id as f64 }),
+            ),
             Ok(_) => json_error(404, format!("entity not found: {id}")),
             Err(err) => json_error(400, err.to_string()),
         }
@@ -1080,22 +1064,16 @@ pub(crate) struct BatchOutcome {
 
 impl BatchOutcome {
     fn ok(count: usize) -> Self {
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("count".to_string(), JsonValue::Number(count as f64));
         Self {
             status: 200,
-            body: JsonValue::Object(object).to_string_compact().into_bytes(),
+            body: crate::json!({ "ok": true, "count": count as f64 })
+                .to_string_compact()
+                .into_bytes(),
         }
     }
 
     pub(crate) fn from_error(err: &crate::runtime::batch_insert::BatchInsertError) -> Self {
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(false));
-        object.insert(
-            "code".to_string(),
-            JsonValue::String(err.code().to_string()),
-        );
+        let mut object = crate::json_map!({ "ok": false, "code": err.code().to_string() });
         let message = err.message();
         object.insert(
             "error".to_string(),

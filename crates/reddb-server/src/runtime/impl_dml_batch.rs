@@ -820,7 +820,7 @@ impl RedDBRuntime {
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
         #[cfg(test)]
         if FAIL_INDEX_ENTRY.take() {
-            return Err(RedDBError::Internal("injected index failure".to_string()));
+            return Err(RedDBError::Internal("injected index failure".into()));
         }
         if applied.pre_mutation_fields.is_empty() {
             return Ok(());

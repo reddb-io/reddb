@@ -226,7 +226,7 @@ fn live_comment_clustering_calls_real_models() {
     let query = &rt;
 
     let mut embedding_entries = vec![
-        ("provider", JsonValue::String("openai".to_string())),
+        ("provider", JsonValue::String("openai".into())),
         ("model", JsonValue::String(embedding_model.clone())),
         (
             "source_query",
@@ -234,20 +234,14 @@ fn live_comment_clustering_calls_real_models() {
                 "SELECT rid, comment FROM comments ORDER BY rid ASC LIMIT 200".to_string(),
             ),
         ),
-        ("source_mode", JsonValue::String("row".to_string())),
-        ("source_field", JsonValue::String("comment".to_string())),
-        (
-            "source_collection",
-            JsonValue::String("comments".to_string()),
-        ),
+        ("source_mode", JsonValue::String("row".into())),
+        ("source_field", JsonValue::String("comment".into())),
+        ("source_collection", JsonValue::String("comments".into())),
         ("max_inputs", JsonValue::Number(200.0)),
         (
             "save",
             json_object(vec![
-                (
-                    "collection",
-                    JsonValue::String("comment_embeddings".to_string()),
-                ),
+                ("collection", JsonValue::String("comment_embeddings".into())),
                 ("include_content", JsonValue::Bool(true)),
             ]),
         ),
@@ -286,11 +280,8 @@ fn live_comment_clustering_calls_real_models() {
     let clusters = http_post_json(
         &format!("{http_base}/vectors/cluster"),
         &json_object(vec![
-            (
-                "collection",
-                JsonValue::String("comment_embeddings".to_string()),
-            ),
-            ("algorithm", JsonValue::String("kmeans".to_string())),
+            ("collection", JsonValue::String("comment_embeddings".into())),
+            ("algorithm", JsonValue::String("kmeans".into())),
             ("k", JsonValue::Number(10.0)),
             ("max_iterations", JsonValue::Number(50.0)),
         ]),
@@ -309,7 +300,7 @@ fn live_comment_clustering_calls_real_models() {
     assert_eq!(cluster_ids.len(), TOPIC_COUNT);
 
     let mut prompt_entries = vec![
-        ("provider", JsonValue::String("openai".to_string())),
+        ("provider", JsonValue::String("openai".into())),
         ("model", JsonValue::String(prompt_model.clone())),
         (
             "prompts",

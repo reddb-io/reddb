@@ -216,38 +216,28 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
             clustering::kmeans(&vecs, k, max_iter, 0.001)
         }
     };
-    let mut out = Map::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("algorithm".to_string(), JsonValue::String(algorithm));
-    out.insert("k".to_string(), JsonValue::Number(result.k as f64));
-    out.insert(
-        "iterations".to_string(),
-        JsonValue::Number(result.iterations as f64),
-    );
-    out.insert("converged".to_string(), JsonValue::Bool(result.converged));
-    out.insert(
-        "cluster_sizes".to_string(),
-        JsonValue::Array(
+    let mut out = crate::json_map!({
+        "ok": true,
+        "algorithm": algorithm,
+        "k": result.k as f64,
+        "iterations": result.iterations as f64,
+        "converged": result.converged,
+        "cluster_sizes": JsonValue::Array(
             result
                 .cluster_sizes
                 .iter()
                 .map(|&s| JsonValue::Number(s as f64))
                 .collect(),
         ),
-    );
+    });
     let assignments: Vec<JsonValue> = vectors
         .iter()
         .zip(result.assignments.iter())
         .map(|(item, &cluster_id)| {
-            let mut assignment = Map::new();
-            assignment.insert(
-                "entity_id".to_string(),
-                JsonValue::Number(item.entity_id as f64),
-            );
-            assignment.insert(
-                "cluster_id".to_string(),
-                JsonValue::Number(cluster_id as f64),
-            );
+            let mut assignment = crate::json_map!({
+                "entity_id": item.entity_id as f64,
+                "cluster_id": cluster_id as f64,
+            });
             if let Some(linked_row_id) = item.linked_row_id {
                 assignment.insert(
                     "linked_row_id".to_string(),

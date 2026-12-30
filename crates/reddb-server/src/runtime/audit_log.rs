@@ -179,16 +179,11 @@ impl AuditEvent {
     }
 
     pub fn to_json_line(&self, prev_hash: Option<&str>) -> String {
-        let mut object = Map::new();
-        object.insert("ts".to_string(), JsonValue::Number(self.ts as f64));
-        object.insert(
-            "ts_iso".to_string(),
-            JsonValue::String(format_iso8601(self.ts as u64)),
-        );
-        object.insert(
-            "event_id".to_string(),
-            JsonValue::String(self.event_id.clone()),
-        );
+        let mut object = crate::json_map!({
+            "ts": self.ts as f64,
+            "ts_iso": format_iso8601(self.ts as u64),
+            "event_id": self.event_id.clone(),
+        });
         if let Some(p) = &self.principal {
             object.insert("principal".to_string(), JsonValue::String(p.clone()));
         }

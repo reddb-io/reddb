@@ -116,12 +116,7 @@ fn citations_jsonb(cites: &[Citation]) -> Vec<u8> {
     sorted.sort_by_key(|c| c.marker);
     let arr: Vec<Value> = sorted
         .iter()
-        .map(|c| {
-            let mut o = Map::new();
-            o.insert("marker".into(), Value::Number(c.marker as f64));
-            o.insert("urn".into(), Value::String(c.urn.clone()));
-            Value::Object(o)
-        })
+        .map(|c| crate::json!({ "marker": c.marker as f64, "urn": c.urn.clone() }))
         .collect();
     Value::Array(arr).to_string_compact().into_bytes()
 }
@@ -129,42 +124,27 @@ fn citations_jsonb(cites: &[Citation]) -> Vec<u8> {
 fn sources_jsonb(rows: &[SourceRow]) -> Vec<u8> {
     let arr: Vec<Value> = rows
         .iter()
-        .map(|r| {
-            let mut o = Map::new();
-            o.insert("payload".into(), Value::String(r.payload.clone()));
-            o.insert("urn".into(), Value::String(r.urn.clone()));
-            Value::Object(o)
-        })
+        .map(|r| crate::json!({ "payload": r.payload.clone(), "urn": r.urn.clone() }))
         .collect();
     Value::Array(arr).to_string_compact().into_bytes()
 }
 
 fn validation_jsonb(v: &Validation) -> Vec<u8> {
-    let mut o = Map::new();
-    o.insert(
-        "errors".into(),
-        Value::Array(v.errors.iter().map(error_value).collect()),
-    );
-    o.insert("ok".into(), Value::Bool(v.ok));
-    o.insert(
-        "warnings".into(),
-        Value::Array(v.warnings.iter().map(warning_value).collect()),
-    );
-    Value::Object(o).to_string_compact().into_bytes()
+    crate::json!({
+        "errors": Value::Array(v.errors.iter().map(error_value).collect()),
+        "ok": v.ok,
+        "warnings": Value::Array(v.warnings.iter().map(warning_value).collect()),
+    })
+    .to_string_compact()
+    .into_bytes()
 }
 
 fn warning_value(w: &ValidationWarning) -> Value {
-    let mut o = Map::new();
-    o.insert("detail".into(), Value::String(w.detail.clone()));
-    o.insert("kind".into(), Value::String(w.kind.clone()));
-    Value::Object(o)
+    crate::json!({ "detail": w.detail.clone(), "kind": w.kind.clone() })
 }
 
 fn error_value(e: &ValidationError) -> Value {
-    let mut o = Map::new();
-    o.insert("detail".into(), Value::String(e.detail.clone()));
-    o.insert("kind".into(), Value::String(e.kind.clone()));
-    Value::Object(o)
+    crate::json!({ "detail": e.detail.clone(), "kind": e.kind.clone() })
 }
 
 #[cfg(test)]

@@ -484,32 +484,23 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
         object.insert(
             "sparse".to_string(),
             vector.sparse.as_ref().map_or(JsonValue::Null, |sparse| {
-                let mut object = Map::new();
-                object.insert(
-                    "indices".to_string(),
-                    JsonValue::Array(
+                crate::json!({
+                    "indices": JsonValue::Array(
                         sparse
                             .indices
                             .iter()
                             .map(|value| JsonValue::Number(*value as f64))
                             .collect(),
                     ),
-                );
-                object.insert(
-                    "values".to_string(),
-                    JsonValue::Array(
+                    "values": JsonValue::Array(
                         sparse
                             .values
                             .iter()
                             .map(|value| JsonValue::Number(*value as f64))
                             .collect(),
                     ),
-                );
-                object.insert(
-                    "dimension".to_string(),
-                    crate::json::to_value(&sparse.dimension),
-                );
-                JsonValue::Object(object)
+                    "dimension": crate::json::to_value(&sparse.dimension),
+                })
             }),
         );
         object.insert(
@@ -556,9 +547,7 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
             Some(value) => Some(
                 value
                     .as_str()
-                    .ok_or_else(|| {
-                        RedDBError::Query("field 'content' must be a string".to_string())
-                    })?
+                    .ok_or_else(|| RedDBError::Query("field 'content' must be a string".into()))?
                     .to_string(),
             ),
         };
@@ -605,21 +594,15 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
         MetadataValue::Float(value) => JsonValue::Number(*value),
         MetadataValue::String(value) => JsonValue::String(value.clone()),
         MetadataValue::Bytes(value) => {
-            let mut object = Map::new();
-            object.insert(
-                "__redb_type".to_string(),
-                JsonValue::String("bytes".to_string()),
-            );
-            object.insert(
-                "value".to_string(),
-                JsonValue::Array(
+            crate::json!({
+                "__redb_type": "bytes",
+                "value": JsonValue::Array(
                     value
                         .iter()
                         .map(|value| JsonValue::Number(*value as f64))
                         .collect(),
                 ),
-            );
-            JsonValue::Object(object)
+            })
         }
         MetadataValue::Array(values) => {
             JsonValue::Array(values.iter().map(metadata_value_to_json).collect())
@@ -632,20 +615,13 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
         ),
         MetadataValue::Timestamp(value) => crate::json::to_value(value),
         MetadataValue::Geo { lat, lon } => {
-            let mut object = Map::new();
-            object.insert(
-                "__redb_type".to_string(),
-                JsonValue::String("geo".to_string()),
-            );
-            object.insert("lat".to_string(), JsonValue::Number(*lat));
-            object.insert("lon".to_string(), JsonValue::Number(*lon));
-            JsonValue::Object(object)
+            crate::json!({ "__redb_type": "geo", "lat": *lat, "lon": *lon })
         }
         MetadataValue::Reference(value) => {
             let mut object = Map::new();
             object.insert(
                 "__redb_type".to_string(),
-                JsonValue::String("reference".to_string()),
+                JsonValue::String("reference".into()),
             );
             let (kind, collection, id) = match value {
                 RefTarget::TableRow { table, row_id } => ("table_row", table.as_str(), *row_id),
@@ -675,21 +651,15 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
             JsonValue::Object(object)
         }
         MetadataValue::References(values) => {
-            let mut object = Map::new();
-            object.insert(
-                "__redb_type".to_string(),
-                JsonValue::String("references".to_string()),
-            );
-            object.insert(
-                "values".to_string(),
-                JsonValue::Array(
+            crate::json!({
+                "__redb_type": "references",
+                "values": JsonValue::Array(
                     values
                         .iter()
                         .map(|r| metadata_value_to_json(&MetadataValue::Reference(r.clone())))
                         .collect(),
                 ),
-            );
-            JsonValue::Object(object)
+            })
         }
     }
 }
@@ -799,14 +769,14 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
     let kind = object
         .get("kind")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| RedDBError::Query("metadata reference requires 'kind'".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("metadata reference requires 'kind'".into()))?;
     let collection = object
         .get("collection")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| RedDBError::Query("metadata reference requires 'collection'".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("metadata reference requires 'collection'".into()))?;
     let id = object
         .get("id")
-        .ok_or_else(|| RedDBError::Query("metadata reference requires 'id'".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("metadata reference requires 'id'".into()))?;
     let id = parse_patch_u64_value(id, "id")?;
 
     let target = match kind {
@@ -890,14 +860,14 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
         JsonValue::Object(object) => {
             let indices = parse_sparse_index_array(
                 object.get("indices").ok_or_else(|| {
-                    RedDBError::Query("sparse metadata requires 'indices'".to_string())
+                    RedDBError::Query("sparse metadata requires 'indices'".into())
                 })?,
                 "sparse.indices",
             )?;
             let values = parse_sparse_value_array(
-                object.get("values").ok_or_else(|| {
-                    RedDBError::Query("sparse metadata requires 'values'".to_string())
-                })?,
+                object
+                    .get("values")
+                    .ok_or_else(|| RedDBError::Query("sparse metadata requires 'values'".into()))?,
                 "sparse.values",
             )?;
             if indices.len() != values.len() {
@@ -907,7 +877,7 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
             }
             let dimension = match object.get("dimension") {
                 Some(value) => crate::json::from_value::<usize>(value.clone()).map_err(|_| {
-                    RedDBError::Query("sparse dimension must be a non-negative integer".to_string())
+                    RedDBError::Query("sparse dimension must be a non-negative integer".into())
                 })?,
                 None => indices
                     .iter()

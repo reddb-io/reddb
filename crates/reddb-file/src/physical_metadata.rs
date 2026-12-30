@@ -1500,14 +1500,14 @@ fn type_modifier_json_value(modifier: &PhysicalTypeModifier) -> serde_json::Valu
         PhysicalTypeModifier::Number(value) => {
             object.insert(
                 "kind".to_string(),
-                serde_json::Value::String("number".to_string()),
+                serde_json::Value::String("number".into()),
             );
             object.insert("value".to_string(), serde_json::Value::from(*value));
         }
         PhysicalTypeModifier::Ident(value) => {
             object.insert(
                 "kind".to_string(),
-                serde_json::Value::String("ident".to_string()),
+                serde_json::Value::String("ident".into()),
             );
             object.insert(
                 "value".to_string(),
@@ -1517,7 +1517,7 @@ fn type_modifier_json_value(modifier: &PhysicalTypeModifier) -> serde_json::Valu
         PhysicalTypeModifier::StringLiteral(value) => {
             object.insert(
                 "kind".to_string(),
-                serde_json::Value::String("string".to_string()),
+                serde_json::Value::String("string".into()),
             );
             object.insert(
                 "value".to_string(),
@@ -1525,10 +1525,7 @@ fn type_modifier_json_value(modifier: &PhysicalTypeModifier) -> serde_json::Valu
             );
         }
         PhysicalTypeModifier::Type(value) => {
-            object.insert(
-                "kind".to_string(),
-                serde_json::Value::String("type".to_string()),
-            );
+            object.insert("kind".to_string(), serde_json::Value::String("type".into()));
             object.insert("value".to_string(), sql_type_name_json_value(value));
         }
     }

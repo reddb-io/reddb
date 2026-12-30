@@ -1527,7 +1527,7 @@ fn test_parse_vector_query_with_filter() {
         match vq.filter.unwrap() {
             MetadataFilter::Eq(field, value) => {
                 assert_eq!(field, "source");
-                assert_eq!(value, MetadataValue::String("nmap".to_string()));
+                assert_eq!(value, MetadataValue::String("nmap".into()));
             }
             _ => panic!("Expected Eq filter"),
         }

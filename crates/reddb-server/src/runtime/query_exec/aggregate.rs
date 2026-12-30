@@ -502,7 +502,7 @@ pub(super) fn aggregate_collection(
     group_limit: Option<(&'static str, usize)>,
 ) -> RedDBResult<UnifiedResult> {
     aggregate_rows(db, query, None, exists, group_limit)?.ok_or_else(|| {
-        RedDBError::Internal("an aggregate over the collection has no result".to_string())
+        RedDBError::Internal("an aggregate over the collection has no result".into())
     })
 }
 

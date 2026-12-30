@@ -292,7 +292,7 @@ impl LeaseLifecycle {
             }
             Err(err) => {
                 self.on_refresh_lost(err);
-                Err(RedDBError::Internal("writer lease lost".to_string()))
+                Err(RedDBError::Internal("writer lease lost".into()))
             }
         }
     }

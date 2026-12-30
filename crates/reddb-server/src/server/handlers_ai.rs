@@ -98,10 +98,10 @@ impl RedDBServer {
             return json_error(500, format!("failed to read red.config: {error}"));
         }
 
-        let mut wrapper = Map::new();
-        wrapper.insert("ok".to_string(), JsonValue::Bool(true));
-        wrapper.insert("config".to_string(), JsonValue::Object(root));
-        json_response(200, JsonValue::Object(wrapper))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "config": JsonValue::Object(root) }),
+        )
     }
 
     pub(crate) fn handle_config_get_key(&self, key_path: &str) -> HttpResponse {
@@ -186,18 +186,15 @@ impl RedDBServer {
 
         if subtree.is_empty() {
             if let Some(val) = exact_match {
-                let mut obj = Map::new();
-                obj.insert("ok".to_string(), JsonValue::Bool(true));
-                obj.insert("key".to_string(), JsonValue::String(prefix.to_string()));
-                obj.insert("value".to_string(), val);
-                return json_response(200, JsonValue::Object(obj));
+                return json_response(
+                    200,
+                    crate::json!({ "ok": true, "key": prefix.to_string(), "value": val }),
+                );
             }
             return json_error(404, format!("config key not found: {prefix}"));
         }
 
-        let mut obj = Map::new();
-        obj.insert("ok".to_string(), JsonValue::Bool(true));
-        obj.insert("key".to_string(), JsonValue::String(prefix.to_string()));
+        let mut obj = crate::json_map!({ "ok": true, "key": prefix.to_string() });
         if subtree.len() == 1 && subtree.contains_key("_value") {
             if let Some(value) = subtree.remove("_value") {
                 obj.insert("value".to_string(), value);
@@ -635,24 +632,18 @@ impl RedDBServer {
             Err(err) => return json_error(502, err.to_string()),
         };
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("answer".to_string(), JsonValue::String(answer));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.token().to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(model));
-        object.insert(
-            "prompt_tokens".to_string(),
-            JsonValue::Number(prompt_tokens as f64),
-        );
-        object.insert(
-            "completion_tokens".to_string(),
-            JsonValue::Number(completion_tokens as f64),
-        );
-        object.insert("sources".to_string(), context_json);
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "answer": answer,
+                "provider": provider.token().to_string(),
+                "model": model,
+                "prompt_tokens": prompt_tokens as f64,
+                "completion_tokens": completion_tokens as f64,
+                "sources": context_json,
+            }),
+        )
     }
 
     pub(crate) fn handle_ai_embeddings(&self, body: Vec<u8>) -> HttpResponse {
@@ -826,9 +817,8 @@ impl RedDBServer {
                         );
                     }
                 };
-                let mut item = Map::new();
-                item.insert("index".to_string(), JsonValue::Number(index as f64));
-                item.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
+                let mut item =
+                    crate::json_map!({ "index": index as f64, "id": output.id.raw() as f64 });
                 if let Some(source_row) = &inputs[index].source_row {
                     item.insert(
                         "source_row_id".to_string(),
@@ -843,20 +833,12 @@ impl RedDBServer {
             }
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(response.provider.to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(response.model));
-        object.insert(
-            "count".to_string(),
-            JsonValue::Number(response.embeddings.len() as f64),
-        );
-        object.insert(
-            "embeddings".to_string(),
-            JsonValue::Array(
+        let mut object = crate::json_map!({
+            "ok": true,
+            "provider": response.provider.to_string(),
+            "model": response.model,
+            "count": response.embeddings.len() as f64,
+            "embeddings": JsonValue::Array(
                 response
                     .embeddings
                     .iter()
@@ -870,8 +852,8 @@ impl RedDBServer {
                     })
                     .collect(),
             ),
-        );
-        object.insert("saved".to_string(), JsonValue::Array(saved));
+            "saved": JsonValue::Array(saved),
+        });
         if let Some(prompt_tokens) = response.prompt_tokens {
             object.insert(
                 "prompt_tokens".to_string(),
@@ -992,9 +974,8 @@ impl RedDBServer {
                         );
                     }
                 };
-                let mut item = Map::new();
-                item.insert("index".to_string(), JsonValue::Number(index as f64));
-                item.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
+                let mut item =
+                    crate::json_map!({ "index": index as f64, "id": output.id.raw() as f64 });
                 if let Some(source_row) = &inputs[index].source_row {
                     item.insert(
                         "source_row_id".to_string(),
@@ -1009,52 +990,34 @@ impl RedDBServer {
             }
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(response.provider.to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(response.name));
-        object.insert(
-            "model_source".to_string(),
-            JsonValue::String(response.source),
-        );
-        object.insert(
-            "model_revision".to_string(),
-            JsonValue::String(response.revision),
-        );
-        object.insert(
-            "model_engine".to_string(),
-            JsonValue::String(response.engine),
-        );
-        object.insert(
-            "dimensions".to_string(),
-            JsonValue::Number(response.dimensions as f64),
-        );
-        object.insert(
-            "count".to_string(),
-            JsonValue::Number(response.embeddings.len() as f64),
-        );
-        object.insert(
-            "embeddings".to_string(),
-            JsonValue::Array(
-                response
-                    .embeddings
-                    .iter()
-                    .map(|embedding| {
-                        JsonValue::Array(
-                            embedding
-                                .iter()
-                                .map(|value| JsonValue::Number(*value as f64))
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-        );
-        object.insert("saved".to_string(), JsonValue::Array(saved));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "provider": response.provider.to_string(),
+                "model": response.name,
+                "model_source": response.source,
+                "model_revision": response.revision,
+                "model_engine": response.engine,
+                "dimensions": response.dimensions as f64,
+                "count": response.embeddings.len() as f64,
+                "embeddings": JsonValue::Array(
+                    response
+                        .embeddings
+                        .iter()
+                        .map(|embedding| {
+                            JsonValue::Array(
+                                embedding
+                                    .iter()
+                                    .map(|value| JsonValue::Number(*value as f64))
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+                "saved": JsonValue::Array(saved),
+            }),
+        )
     }
 
     pub(crate) fn handle_ai_prompt(&self, body: Vec<u8>) -> HttpResponse {
@@ -1199,16 +1162,11 @@ impl RedDBServer {
                 total_tokens_total = total_tokens_total.saturating_add(tokens);
             }
 
-            let mut output_item = Map::new();
-            output_item.insert("index".to_string(), JsonValue::Number(index as f64));
-            output_item.insert(
-                "text".to_string(),
-                JsonValue::String(response.output_text.clone()),
-            );
-            output_item.insert(
-                "model".to_string(),
-                JsonValue::String(response.model.clone()),
-            );
+            let mut output_item = crate::json_map!({
+                "index": index as f64,
+                "text": response.output_text.clone(),
+                "model": response.model.clone(),
+            });
             if let Some(ref stop_reason) = response.stop_reason {
                 output_item.insert(
                     "stop_reason".to_string(),
@@ -1262,23 +1220,18 @@ impl RedDBServer {
                     }
                 };
 
-                let mut saved_item = Map::new();
-                saved_item.insert("index".to_string(), JsonValue::Number(index as f64));
-                saved_item.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
-                saved.push(JsonValue::Object(saved_item));
+                saved.push(crate::json!({ "index": index as f64, "id": output.id.raw() as f64 }));
             }
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.token().to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(model));
-        object.insert("count".to_string(), JsonValue::Number(outputs.len() as f64));
-        object.insert("outputs".to_string(), JsonValue::Array(outputs));
-        object.insert("saved".to_string(), JsonValue::Array(saved));
+        let mut object = crate::json_map!({
+            "ok": true,
+            "provider": provider.token().to_string(),
+            "model": model,
+            "count": outputs.len() as f64,
+            "outputs": JsonValue::Array(outputs),
+            "saved": JsonValue::Array(saved),
+        });
         if has_prompt_tokens {
             object.insert(
                 "prompt_tokens".to_string(),
@@ -1371,13 +1324,11 @@ impl RedDBServer {
             }
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.token().to_string()),
-        );
-        object.insert("alias".to_string(), JsonValue::String(alias.to_string()));
+        let mut object = crate::json_map!({
+            "ok": true,
+            "provider": provider.token().to_string(),
+            "alias": alias.to_string(),
+        });
         if api_key.is_some() {
             object.insert(
                 "secret_ref".to_string(),
@@ -1392,11 +1343,7 @@ impl RedDBServer {
             JsonValue::Array(
                 saved_keys
                     .iter()
-                    .map(|k| {
-                        let mut o = Map::new();
-                        o.insert("key".to_string(), JsonValue::String(k.clone()));
-                        JsonValue::Object(o)
-                    })
+                    .map(|k| crate::json!({ "key": k.clone() }))
                     .collect(),
             ),
         );
@@ -1760,10 +1707,7 @@ impl RedDBServer {
             return config_write_error(err);
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("model".to_string(), stored);
-        json_response(201, JsonValue::Object(object))
+        json_response(201, crate::json!({ "ok": true, "model": stored }))
     }
 
     pub(crate) fn handle_ai_model_update(&self, name: &str, body: Vec<u8>) -> HttpResponse {
@@ -1816,10 +1760,7 @@ impl RedDBServer {
             return config_write_error(err);
         }
 
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("model".to_string(), stored);
-        json_response(200, JsonValue::Object(object))
+        json_response(200, crate::json!({ "ok": true, "model": stored }))
     }
 
     pub(crate) fn handle_ai_model_list(&self) -> HttpResponse {
@@ -1830,11 +1771,14 @@ impl RedDBServer {
             let rhs = b.get("name").and_then(JsonValue::as_str).unwrap_or("");
             lhs.cmp(rhs)
         });
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("count".to_string(), JsonValue::Number(models.len() as f64));
-        object.insert("models".to_string(), JsonValue::Array(models));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "count": models.len() as f64,
+                "models": JsonValue::Array(models),
+            }),
+        )
     }
 
     pub(crate) fn handle_ai_model_get(&self, name: &str) -> HttpResponse {
@@ -1846,10 +1790,7 @@ impl RedDBServer {
             Ok(Some((Value::Text(text), _))) => match crate::json::parse_json(&text) {
                 Ok(model) => {
                     let model: JsonValue = model.into();
-                    let mut object = Map::new();
-                    object.insert("ok".to_string(), JsonValue::Bool(true));
-                    object.insert("model".to_string(), model);
-                    json_response(200, JsonValue::Object(object))
+                    json_response(200, crate::json!({ "ok": true, "model": model }))
                 }
                 Err(err) => {
                     json_error(500, format!("model entry for '{name}' is corrupted: {err}"))
@@ -2132,31 +2073,17 @@ impl LocalAiModelSpec {
     }
 
     fn to_stored_json(&self, status: &str, created_at: u64, updated_at: u64) -> JsonValue {
-        let mut obj = Map::new();
-        obj.insert("name".to_string(), JsonValue::String(self.name.clone()));
-        obj.insert(
-            "provider".to_string(),
-            JsonValue::String(self.provider.clone()),
-        );
-        obj.insert("source".to_string(), JsonValue::String(self.source.clone()));
-        obj.insert("task".to_string(), JsonValue::String(self.task.clone()));
-        obj.insert(
-            "revision".to_string(),
-            JsonValue::String(self.revision.clone()),
-        );
-        obj.insert("engine".to_string(), JsonValue::String(self.engine.clone()));
-        obj.insert(
-            "dimensions".to_string(),
-            JsonValue::Number(self.dimensions as f64),
-        );
-        obj.insert(
-            "pull_policy".to_string(),
-            JsonValue::String(self.pull_policy.clone()),
-        );
-        obj.insert(
-            "trust_policy".to_string(),
-            JsonValue::String(self.trust_policy.clone()),
-        );
+        let mut obj = crate::json_map!({
+            "name": self.name.clone(),
+            "provider": self.provider.clone(),
+            "source": self.source.clone(),
+            "task": self.task.clone(),
+            "revision": self.revision.clone(),
+            "engine": self.engine.clone(),
+            "dimensions": self.dimensions as f64,
+            "pull_policy": self.pull_policy.clone(),
+            "trust_policy": self.trust_policy.clone(),
+        });
         if let Some(alias) = &self.credential_alias {
             obj.insert(
                 "credential_alias".to_string(),
@@ -2519,27 +2446,13 @@ mod tests {
 
     #[test]
     fn parse_ai_provider_accepts_openai_and_anthropic() {
-        let openai = JsonValue::Object({
-            let mut map = Map::new();
-            map.insert(
-                "provider".to_string(),
-                JsonValue::String("openai".to_string()),
-            );
-            map
-        });
+        let openai = crate::json!({ "provider": "openai" });
         assert_eq!(
             parse_ai_provider(&openai).expect("provider"),
             AiProvider::OpenAi
         );
 
-        let anthropic = JsonValue::Object({
-            let mut map = Map::new();
-            map.insert(
-                "provider".to_string(),
-                JsonValue::String("anthropic".to_string()),
-            );
-            map
-        });
+        let anthropic = crate::json!({ "provider": "anthropic" });
         assert_eq!(
             parse_ai_provider(&anthropic).expect("provider"),
             AiProvider::Anthropic
@@ -2906,10 +2819,7 @@ mod tests {
         };
         let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("parse").into();
         if let JsonValue::Object(ref mut object) = parsed {
-            object.insert(
-                "status".to_string(),
-                JsonValue::String("installed".to_string()),
-            );
+            object.insert("status".to_string(), JsonValue::String("installed".into()));
         }
         let encoded = crate::json::to_string(&parsed).expect("re-encode");
         server

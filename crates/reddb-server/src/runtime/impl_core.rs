@@ -1577,9 +1577,12 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::SetKv { ref key, ref value } => {
-                let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
-                    RedDBError::Query("SET KV requires an auth store".to_string())
-                })?;
+                let auth_store = self
+                    .inner
+                    .auth_store
+                    .read()
+                    .clone()
+                    .ok_or_else(|| RedDBError::Query("SET KV requires an auth store".into()))?;
                 self.check_kv_write_privilege(&auth_store, key)?;
                 if matches!(value, Value::Null) {
                     auth_store.plain_kv_delete(key);
@@ -1602,9 +1605,10 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DeleteKv { ref key } => {
-                let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
-                    RedDBError::Query("DELETE KV requires an auth store".to_string())
-                })?;
+                let auth_store =
+                    self.inner.auth_store.read().clone().ok_or_else(|| {
+                        RedDBError::Query("DELETE KV requires an auth store".into())
+                    })?;
                 self.check_kv_write_privilege(&auth_store, key)?;
                 let deleted = auth_store.plain_kv_delete(key);
                 if deleted {
@@ -1678,7 +1682,7 @@ impl RedDBRuntime {
                 }
                 let manager = store
                     .get_collection("red.config")
-                    .ok_or_else(|| RedDBError::NotFound("red.config".to_string()))?;
+                    .ok_or_else(|| RedDBError::NotFound("red.config".into()))?;
                 let mut latest = std::collections::BTreeMap::<String, (u64, Value, Value)>::new();
                 let reveal = self.may_read_sensitive_config();
                 let engine_keys = self.may_read_engine_config();
@@ -2869,7 +2873,7 @@ impl RedDBRuntime {
             _ => None,
         };
         if system_schema_target.is_some_and(crate::runtime::impl_ddl::is_system_schema_name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
 
         let expected = match expr {
@@ -4182,7 +4186,7 @@ impl RedDBRuntime {
         let execution = self.execute_query_expr(expr)?;
         let stats = execution.result.stats;
         let vector = stats.vector.as_ref().ok_or_else(|| {
-            RedDBError::Internal("vector executor did not provide measurements".to_string())
+            RedDBError::Internal("vector executor did not provide measurements".into())
         })?;
         let fields = vec![
             ("op", Value::text(vector.access_path.clone())),

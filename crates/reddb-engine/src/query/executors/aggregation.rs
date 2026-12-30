@@ -776,10 +776,10 @@ mod tests {
     #[test]
     fn test_count_distinct() {
         let mut distinct = CountDistinctAggregator::new();
-        distinct.accumulate(Some(&Value::String("a".to_string())));
-        distinct.accumulate(Some(&Value::String("b".to_string())));
-        distinct.accumulate(Some(&Value::String("a".to_string())));
-        distinct.accumulate(Some(&Value::String("c".to_string())));
+        distinct.accumulate(Some(&Value::String("a".into())));
+        distinct.accumulate(Some(&Value::String("b".into())));
+        distinct.accumulate(Some(&Value::String("a".into())));
+        distinct.accumulate(Some(&Value::String("c".into())));
 
         assert_eq!(distinct.finalize(), Value::Integer(3));
     }
@@ -788,19 +788,19 @@ mod tests {
     fn test_group_by() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("Sales".to_string())),
+                ("dept", Value::String("Sales".into())),
                 ("salary", Value::Integer(50000)),
             ]),
             make_binding(&[
-                ("dept", Value::String("Sales".to_string())),
+                ("dept", Value::String("Sales".into())),
                 ("salary", Value::Integer(60000)),
             ]),
             make_binding(&[
-                ("dept", Value::String("Engineering".to_string())),
+                ("dept", Value::String("Engineering".into())),
                 ("salary", Value::Integer(80000)),
             ]),
             make_binding(&[
-                ("dept", Value::String("Engineering".to_string())),
+                ("dept", Value::String("Engineering".into())),
                 ("salary", Value::Integer(90000)),
             ]),
         ];
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         let sales = results
             .iter()
-            .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".to_string())))
+            .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".into())))
             .expect("Sales group not found");
 
         assert_eq!(sales.get(&Var::new("total")), Some(&Value::Integer(110000)));

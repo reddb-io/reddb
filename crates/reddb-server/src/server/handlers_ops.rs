@@ -20,7 +20,7 @@ impl RedDBRuntime {
         }))?;
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if crate::runtime::is_system_schema_name(name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         self.refuse_name_of_a_view(name)?;
         self.db()
@@ -183,27 +183,22 @@ impl RedDBServer {
                 repair_ready,
             );
         if !missing.is_empty() {
-            let mut object = Map::new();
-            object.insert("ready".to_string(), JsonValue::Bool(false));
-            object.insert("query_ready".to_string(), JsonValue::Bool(query_ready));
-            object.insert("write_ready".to_string(), JsonValue::Bool(write_ready));
-            object.insert("repair_ready".to_string(), JsonValue::Bool(repair_ready));
-            object.insert(
-                "required".to_string(),
-                JsonValue::Array(if dry_run {
-                    vec![JsonValue::String("query".to_string())]
+            let mut object = crate::json_map!({
+                "ready": false,
+                "query_ready": query_ready,
+                "write_ready": write_ready,
+                "repair_ready": repair_ready,
+                "required": JsonValue::Array(if dry_run {
+                    vec![JsonValue::String("query".into())]
                 } else {
                     vec![
-                        JsonValue::String("query".to_string()),
-                        JsonValue::String("write".to_string()),
-                        JsonValue::String("repair".to_string()),
+                        JsonValue::String("query".into()),
+                        JsonValue::String("write".into()),
+                        JsonValue::String("repair".into()),
                     ]
                 }),
-            );
-            object.insert(
-                "missing".to_string(),
-                JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
-            );
+                "missing": JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
+            });
             let error_msg = format!("warmup precondition not met: {}", missing.join(", "));
             object.insert(
                 "error".to_string(),
@@ -254,10 +249,11 @@ impl RedDBServer {
                         ready_indexes.push(crate::presentation::admin_json::index_json(&index))
                     }
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert("kind".to_string(), JsonValue::String("index".to_string()));
-                        failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                        let failure = crate::json_map!({
+                            "kind": "index",
+                            "name": name.clone(),
+                            "error": err.to_string(),
+                        });
                         failed_indexes.push(JsonValue::Object(failure.clone()));
                         failed_reasons.push(failure);
                     }
@@ -269,13 +265,11 @@ impl RedDBServer {
                     .admin_use_cases()
                     .mark_graph_projection_materializing(name)
                 {
-                    let mut failure = Map::new();
-                    failure.insert(
-                        "kind".to_string(),
-                        JsonValue::String("graph_projection".to_string()),
-                    );
-                    failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                    failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                    let failure = crate::json_map!({
+                        "kind": "graph_projection",
+                        "name": name.clone(),
+                        "error": err.to_string(),
+                    });
                     failed_graph.push(JsonValue::Object(failure.clone()));
                     failed_reasons.push(failure);
                     continue;
@@ -287,13 +281,11 @@ impl RedDBServer {
                     ),
                     Err(err) => {
                         let _ = self.admin_use_cases().fail_graph_projection(name);
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("graph_projection".to_string()),
-                        );
-                        failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                        let failure = crate::json_map!({
+                            "kind": "graph_projection",
+                            "name": name.clone(),
+                            "error": err.to_string(),
+                        });
                         failed_graph.push(JsonValue::Object(failure.clone()));
                         failed_reasons.push(failure);
                     }
@@ -314,20 +306,18 @@ impl RedDBServer {
                         crate::presentation::admin_json::analytics_job_json(&queued_job),
                     ),
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("analytics_job".to_string()),
-                        );
-                        failure.insert("id".to_string(), {
+                        let failure = crate::json_map!({
+                            "kind": "analytics_job",
+                            "id": {
                             let mut id = job.kind.clone();
                             if let Some(projection) = &job.projection {
                                 id.push(':');
                                 id.push_str(projection);
                             }
                             JsonValue::String(id)
+                        },
+                            "error": err.to_string(),
                         });
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
                         failed_jobs.push(JsonValue::Object(failure.clone()));
                         failed_reasons.push(failure);
                     }
@@ -337,28 +327,18 @@ impl RedDBServer {
             if plan.includes_native_artifacts {
                 match self.native_use_cases().warmup_vector_artifacts() {
                     Ok(batch) => {
-                        native_artifacts = Some(JsonValue::Object({
-                            let mut object = Map::new();
-                            object.insert(
-                                "status".to_string(),
-                                JsonValue::String("executed".to_string()),
-                            );
-                            object.insert(
-                            "batch".to_string(),
-                            crate::presentation::native_state_json::native_vector_artifact_batch_json(
-                                &batch,
-                            ),
-                        );
-                            object
+                        native_artifacts = Some(crate::json!({
+                            "status": "executed",
+                            "batch": crate::presentation::native_state_json::native_vector_artifact_batch_json(
+                            &batch,
+                        ),
                         }));
                     }
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("native_artifacts".to_string()),
-                        );
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                        let failure = crate::json_map!({
+                            "kind": "native_artifacts",
+                            "error": err.to_string(),
+                        });
                         failed_reasons.push(failure);
                     }
                 }
@@ -367,18 +347,13 @@ impl RedDBServer {
 
         if native_artifacts.is_none() && plan.includes_native_artifacts {
             let status = if dry_run { "not_executed" } else { "failed" };
-            native_artifacts = Some(JsonValue::Object({
-                let mut object = Map::new();
-                object.insert("status".to_string(), JsonValue::String(status.to_string()));
-                object.insert(
-                    "error".to_string(),
-                    JsonValue::String(if dry_run {
-                        "dry_run".to_string()
-                    } else {
-                        "warmup failed".to_string()
-                    }),
-                );
-                object
+            native_artifacts = Some(crate::json!({
+                "status": status.to_string(),
+                "error": if dry_run {
+                    "dry_run".to_string()
+                } else {
+                    "warmup failed".to_string()
+                },
             }));
         }
 
@@ -391,34 +366,14 @@ impl RedDBServer {
         );
         object.insert(
             "results".to_string(),
-            JsonValue::Object({
-                let mut object = Map::new();
-                object.insert("indexes_ready".to_string(), JsonValue::Array(ready_indexes));
-                object.insert(
-                    "indexes_failed".to_string(),
-                    JsonValue::Array(failed_indexes),
-                );
-                object.insert(
-                    "graph_projections_ready".to_string(),
-                    JsonValue::Array(ready_graph),
-                );
-                object.insert(
-                    "graph_projections_failed".to_string(),
-                    JsonValue::Array(failed_graph),
-                );
-                object.insert(
-                    "analytics_jobs_queued".to_string(),
-                    JsonValue::Array(ready_jobs),
-                );
-                object.insert(
-                    "analytics_jobs_failed".to_string(),
-                    JsonValue::Array(failed_jobs),
-                );
-                object.insert(
-                    "native_artifacts".to_string(),
-                    native_artifacts.unwrap_or(JsonValue::Null),
-                );
-                object
+            crate::json!({
+                "indexes_ready": JsonValue::Array(ready_indexes),
+                "indexes_failed": JsonValue::Array(failed_indexes),
+                "graph_projections_ready": JsonValue::Array(ready_graph),
+                "graph_projections_failed": JsonValue::Array(failed_graph),
+                "analytics_jobs_queued": JsonValue::Array(ready_jobs),
+                "analytics_jobs_failed": JsonValue::Array(failed_jobs),
+                "native_artifacts": native_artifacts.unwrap_or(JsonValue::Null),
             }),
         );
         object.insert(
@@ -463,34 +418,25 @@ impl RedDBServer {
             readiness.repair_serverless,
         );
         if !dry_run && !operations.is_empty() && !repair_ready {
-            let mut object = Map::new();
-            object.insert("ready".to_string(), JsonValue::Bool(false));
-            object.insert("query_ready".to_string(), JsonValue::Bool(query_ready));
-            object.insert("write_ready".to_string(), JsonValue::Bool(write_ready));
-            object.insert("repair_ready".to_string(), JsonValue::Bool(repair_ready));
-            object.insert(
-                "required".to_string(),
-                JsonValue::Array(vec![JsonValue::String("repair".to_string())]),
+            return json_response(
+                503,
+                crate::json!({
+                    "ready": false,
+                    "query_ready": query_ready,
+                    "write_ready": write_ready,
+                    "repair_ready": repair_ready,
+                    "required": JsonValue::Array(vec![JsonValue::String("repair".into())]),
+                    "missing": JsonValue::Array(vec![JsonValue::String("repair".into())]),
+                    "error": "reclaim precondition not met: repair",
+                    "readiness": serverless_readiness_summary_to_json(
+                        query_ready,
+                        write_ready,
+                        repair_ready,
+                        &health,
+                        &authority,
+                    ),
+                }),
             );
-            object.insert(
-                "missing".to_string(),
-                JsonValue::Array(vec![JsonValue::String("repair".to_string())]),
-            );
-            object.insert(
-                "error".to_string(),
-                JsonValue::String("reclaim precondition not met: repair".to_string()),
-            );
-            object.insert(
-                "readiness".to_string(),
-                serverless_readiness_summary_to_json(
-                    query_ready,
-                    write_ready,
-                    repair_ready,
-                    &health,
-                    &authority,
-                ),
-            );
-            return json_response(503, JsonValue::Object(object));
         }
 
         let mut operations_executed = Vec::new();
@@ -584,7 +530,7 @@ impl RedDBServer {
                 if dry_run {
                     object.insert(
                         "status".to_string(),
-                        JsonValue::String("not_executed".to_string()),
+                        JsonValue::String("not_executed".into()),
                     );
                 } else {
                     object.insert(
@@ -672,12 +618,7 @@ impl RedDBServer {
 
         match self.runtime.create_untyped_collection(name, default_ttl_ms) {
             Ok(()) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(name.to_string()),
-                );
+                let mut object = crate::json_map!({ "ok": true, "collection": name.to_string() });
                 if let Some(default_ttl_ms) = default_ttl_ms {
                     object.insert(
                         "default_ttl_ms".to_string(),
@@ -703,12 +644,10 @@ impl RedDBServer {
         }
 
         match self.runtime.drop_named_collection(name) {
-            Ok(()) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("dropped".to_string(), JsonValue::String(name.to_string()));
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(()) => json_response(
+                200,
+                crate::json!({ "ok": true, "dropped": name.to_string() }),
+            ),
             Err(err) => {
                 let (status, message) = map_runtime_error(&err);
                 json_error(status, message)
@@ -729,17 +668,14 @@ impl RedDBServer {
         let descriptor = match snapshot.collections.iter().find(|c| c.name == name) {
             Some(d) => d,
             None => {
-                let mut object = crate::json::Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(false));
-                object.insert(
-                    "error".to_string(),
-                    JsonValue::String("not_found_or_not_visible".to_string()),
+                return json_response(
+                    404,
+                    crate::json!({
+                        "ok": false,
+                        "error": "not_found_or_not_visible",
+                        "collection": name.to_string(),
+                    }),
                 );
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(name.to_string()),
-                );
-                return json_response(404, JsonValue::Object(object));
             }
         };
         let contract = self.runtime.db().collection_contract(name);
@@ -752,10 +688,7 @@ impl RedDBServer {
             role,
             auth_enabled,
         );
-        let mut wrapper = crate::json::Map::new();
-        wrapper.insert("ok".to_string(), JsonValue::Bool(true));
-        wrapper.insert("collection".to_string(), body);
-        json_response(200, JsonValue::Object(wrapper))
+        json_response(200, crate::json!({ "ok": true, "collection": body }))
     }
 
     fn resolve_ui_principal(
@@ -792,16 +725,11 @@ impl RedDBServer {
                     } else {
                         manager.count()
                     };
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(name.to_string()),
-                );
-                object.insert(
-                    "entity_count".to_string(),
-                    crate::presentation::catalog_json::count_json(count),
-                );
+                let mut object = crate::json_map!({
+                    "ok": true,
+                    "collection": name.to_string(),
+                    "entity_count": crate::presentation::catalog_json::count_json(count),
+                });
                 if let Some(default_ttl_ms) = self.runtime.db().collection_default_ttl_ms(name) {
                     object.insert(
                         "default_ttl_ms".to_string(),

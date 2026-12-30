@@ -87,7 +87,7 @@ where
                 crate::RedDBError::Query(format!("failed to spawn AI runtime thread: {err}"))
             })?
             .join()
-            .map_err(|_| crate::RedDBError::Query("AI runtime thread panicked".to_string()))?;
+            .map_err(|_| crate::RedDBError::Query("AI runtime thread panicked".into()))?;
     }
 
     #[cfg(target_family = "wasm")]

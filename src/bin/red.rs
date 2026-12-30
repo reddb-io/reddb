@@ -582,7 +582,7 @@ impl RemoteMcpServer {
                 let mut result = reddb::json::Map::new();
                 result.insert(
                     "status".to_string(),
-                    reddb::json::Value::String("ok".to_string()),
+                    reddb::json::Value::String("ok".into()),
                 );
                 Some(reddb::mcp::protocol::build_result_message(
                     id,
@@ -614,7 +614,7 @@ impl RemoteMcpServer {
         let mut server_info = reddb::json::Map::new();
         server_info.insert(
             "name".to_string(),
-            reddb::json::Value::String("reddb-mcp".to_string()),
+            reddb::json::Value::String("reddb-mcp".into()),
         );
         server_info.insert(
             "version".to_string(),
@@ -624,7 +624,7 @@ impl RemoteMcpServer {
         let mut result = reddb::json::Map::new();
         result.insert(
             "protocolVersion".to_string(),
-            reddb::json::Value::String("2024-11-05".to_string()),
+            reddb::json::Value::String("2024-11-05".into()),
         );
         result.insert(
             "capabilities".to_string(),
@@ -1080,7 +1080,7 @@ fn mcp_tool_text_result(id: Option<&reddb::json::Value>, result: Result<String, 
     let mut content = reddb::json::Map::new();
     content.insert(
         "type".to_string(),
-        reddb::json::Value::String("text".to_string()),
+        reddb::json::Value::String("text".into()),
     );
     content.insert("text".to_string(), reddb::json::Value::String(text));
 
@@ -6715,7 +6715,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         ];
         let params = collect_query_params(&args).unwrap();
         assert_eq!(params[0], reddb_client::Value::Int(42));
-        assert_eq!(params[1], reddb_client::Value::Text("alice".to_string()));
+        assert_eq!(params[1], reddb_client::Value::Text("alice".into()));
     }
 
     #[test]
@@ -7069,7 +7069,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let server = authenticated_remote_mcp(base_url);
         let arguments = json_object([(
             "question",
-            reddb::json::Value::String("who owns passport O'Reilly?".to_string()),
+            reddb::json::Value::String("who owns passport O'Reilly?".into()),
         )]);
 
         let response = remote_mcp_tool_call(
@@ -7195,7 +7195,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let server = authenticated_remote_mcp("http://127.0.0.1:1".to_string());
         let arguments = json_object([(
             "sql",
-            reddb::json::Value::String("DROP TABLE customers".to_string()),
+            reddb::json::Value::String("DROP TABLE customers".into()),
         )]);
 
         let response = remote_mcp_tool_call(&server, "reddb_query", arguments);

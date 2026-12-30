@@ -49,49 +49,29 @@ impl ClassifierMetrics {
     }
 
     pub fn to_json(&self) -> String {
-        let mut obj = Map::new();
-        obj.insert(
-            "accuracy".to_string(),
-            JsonValue::Number(self.accuracy as f64),
-        );
-        obj.insert(
-            "macro_f1".to_string(),
-            JsonValue::Number(self.macro_f1() as f64),
-        );
-        obj.insert(
-            "samples".to_string(),
-            JsonValue::Number(self.samples_evaluated as f64),
-        );
-        obj.insert(
-            "precision".to_string(),
-            JsonValue::Array(
+        crate::json!({
+            "accuracy": self.accuracy as f64,
+            "macro_f1": self.macro_f1() as f64,
+            "samples": self.samples_evaluated as f64,
+            "precision": JsonValue::Array(
                 self.per_class_precision
                     .iter()
                     .map(|f| JsonValue::Number(*f as f64))
                     .collect(),
             ),
-        );
-        obj.insert(
-            "recall".to_string(),
-            JsonValue::Array(
+            "recall": JsonValue::Array(
                 self.per_class_recall
                     .iter()
                     .map(|f| JsonValue::Number(*f as f64))
                     .collect(),
             ),
-        );
-        obj.insert(
-            "f1".to_string(),
-            JsonValue::Array(
+            "f1": JsonValue::Array(
                 self.per_class_f1
                     .iter()
                     .map(|f| JsonValue::Number(*f as f64))
                     .collect(),
             ),
-        );
-        obj.insert(
-            "confusion_matrix".to_string(),
-            JsonValue::Array(
+            "confusion_matrix": JsonValue::Array(
                 self.confusion_matrix
                     .iter()
                     .map(|row| {
@@ -99,8 +79,8 @@ impl ClassifierMetrics {
                     })
                     .collect(),
             ),
-        );
-        JsonValue::Object(obj).to_string_compact()
+        })
+        .to_string_compact()
     }
 }
 

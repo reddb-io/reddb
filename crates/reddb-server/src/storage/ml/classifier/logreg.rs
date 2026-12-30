@@ -84,38 +84,15 @@ impl LogisticRegression {
     }
 
     pub fn to_json(&self) -> String {
-        let mut obj = Map::new();
-        obj.insert(
-            "lr".to_string(),
-            JsonValue::Number(self.config.learning_rate as f64),
-        );
-        obj.insert(
-            "l2".to_string(),
-            JsonValue::Number(self.config.l2_penalty as f64),
-        );
-        obj.insert(
-            "epochs".to_string(),
-            JsonValue::Number(self.config.epochs as f64),
-        );
-        obj.insert(
-            "shuffle_seed".to_string(),
-            JsonValue::Number(self.config.shuffle_seed as f64),
-        );
-        obj.insert(
-            "num_features".to_string(),
-            JsonValue::Number(self.num_features as f64),
-        );
-        obj.insert(
-            "num_classes".to_string(),
-            JsonValue::Number(self.num_classes as f64),
-        );
-        obj.insert(
-            "samples_seen".to_string(),
-            JsonValue::Number(self.samples_seen as f64),
-        );
-        obj.insert(
-            "weights".to_string(),
-            JsonValue::Array(
+        crate::json!({
+            "lr": self.config.learning_rate as f64,
+            "l2": self.config.l2_penalty as f64,
+            "epochs": self.config.epochs as f64,
+            "shuffle_seed": self.config.shuffle_seed as f64,
+            "num_features": self.num_features as f64,
+            "num_classes": self.num_classes as f64,
+            "samples_seen": self.samples_seen as f64,
+            "weights": JsonValue::Array(
                 self.weights
                     .iter()
                     .map(|row| {
@@ -123,17 +100,14 @@ impl LogisticRegression {
                     })
                     .collect(),
             ),
-        );
-        obj.insert(
-            "biases".to_string(),
-            JsonValue::Array(
+            "biases": JsonValue::Array(
                 self.biases
                     .iter()
                     .map(|f| JsonValue::Number(*f as f64))
                     .collect(),
             ),
-        );
-        JsonValue::Object(obj).to_string_compact()
+        })
+        .to_string_compact()
     }
 
     pub fn from_json(raw: &str) -> Option<Self> {

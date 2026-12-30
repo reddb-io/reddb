@@ -16,13 +16,13 @@ where
     F: Fn(&HealthReport) -> JsonValue,
     G: Fn(&PhysicalAuthorityStatus) -> JsonValue,
 {
-    let mut object = Map::new();
-    object.insert("query_ready".to_string(), JsonValue::Bool(query_ready));
-    object.insert("write_ready".to_string(), JsonValue::Bool(write_ready));
-    object.insert("repair_ready".to_string(), JsonValue::Bool(repair_ready));
-    object.insert("health".to_string(), health_to_json(health));
-    object.insert("authority".to_string(), authority_to_json(authority));
-    JsonValue::Object(object)
+    crate::json!({
+        "query_ready": query_ready,
+        "write_ready": write_ready,
+        "repair_ready": repair_ready,
+        "health": health_to_json(health),
+        "authority": authority_to_json(authority),
+    })
 }
 
 pub(crate) fn serverless_warmup_plan_json(plan: &ServerlessWarmupPlan) -> JsonValue {
@@ -53,16 +53,13 @@ pub(crate) fn serverless_warmup_plan_json(plan: &ServerlessWarmupPlan) -> JsonVa
             plan.analytics_jobs
                 .iter()
                 .map(|job| {
-                    let mut object = Map::new();
-                    object.insert("kind".to_string(), JsonValue::String(job.kind.clone()));
-                    object.insert(
-                        "projection".to_string(),
-                        job.projection
+                    crate::json!({
+                        "kind": job.kind.clone(),
+                        "projection": job.projection
                             .as_ref()
                             .map(|projection| JsonValue::String(projection.clone()))
                             .unwrap_or(JsonValue::Null),
-                    );
-                    JsonValue::Object(object)
+                    })
                 })
                 .collect(),
         ),
@@ -82,20 +79,15 @@ pub(crate) fn serverless_attach_json(
     repair_ready: bool,
     readiness: JsonValue,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("ready".to_string(), JsonValue::Bool(missing.is_empty()));
-    object.insert("query_ready".to_string(), JsonValue::Bool(query_ready));
-    object.insert("write_ready".to_string(), JsonValue::Bool(write_ready));
-    object.insert("repair_ready".to_string(), JsonValue::Bool(repair_ready));
-    object.insert(
-        "required".to_string(),
-        JsonValue::Array(required.iter().cloned().map(JsonValue::String).collect()),
-    );
-    object.insert(
-        "missing".to_string(),
-        JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
-    );
-    object.insert("readiness".to_string(), readiness);
+    let mut object = crate::json_map!({
+        "ready": missing.is_empty(),
+        "query_ready": query_ready,
+        "write_ready": write_ready,
+        "repair_ready": repair_ready,
+        "required": JsonValue::Array(required.iter().cloned().map(JsonValue::String).collect()),
+        "missing": JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
+        "readiness": readiness,
+    });
     if !missing.is_empty() {
         object.insert(
             "error".to_string(),

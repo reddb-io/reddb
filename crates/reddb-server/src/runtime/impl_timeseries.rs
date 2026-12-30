@@ -108,7 +108,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         for spec in &query.downsample_policies {
             crate::storage::timeseries::retention::DownsamplePolicy::parse(spec).ok_or_else(
@@ -237,7 +237,7 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         self.vcs_reject_destructive_ddl(&query.name)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {
@@ -880,7 +880,7 @@ impl TimeseriesBatchInterner {
             let manager = store
                 .get_collection(TIMESERIES_SERIES_COLLECTION)
                 .ok_or_else(|| {
-                    RedDBError::Internal("timeseries series dictionary missing".to_string())
+                    RedDBError::Internal("timeseries series dictionary missing".into())
                 })?;
             let mut by_metric: HashMap<String, HashMap<String, u64>> = HashMap::new();
             let mut next_id = 0u64;
@@ -995,7 +995,7 @@ impl TimeseriesBatchInterner {
         let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
         let manager = store
             .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-            .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
+            .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".into()))?;
 
         if self.tag_index.is_none() {
             let mut loaded = HashMap::new();
@@ -1265,7 +1265,7 @@ pub(super) fn intern_timeseries_insert(
     let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
     let manager = store
         .get_collection(TIMESERIES_SERIES_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".to_string()))?;
+        .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".into()))?;
     let _publication = store.vault_publication_lock.lock();
     let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
     let (next_id, current_count) = {
@@ -1431,7 +1431,7 @@ fn maintain_timeseries_tag_index(
     let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
     let manager = store
         .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
+        .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".into()))?;
 
     for (tag_key, tag_value) in tags {
         let existing = series_catalog_rows(&manager, |entity| {

@@ -968,18 +968,18 @@ mod tests {
 
     #[test]
     fn test_string_functions() {
-        let binding = Binding::one(Var::new("s"), Value::String("Hello World".to_string()));
+        let binding = Binding::one(Var::new("s"), Value::String("Hello World".into()));
 
         let lower = ExprTerm::LCase(Box::new(ExprTerm::Var(Var::new("s"))));
         assert_eq!(
             lower.evaluate(&binding),
-            Some(Value::String("hello world".to_string()))
+            Some(Value::String("hello world".into()))
         );
 
         let upper = ExprTerm::UCase(Box::new(ExprTerm::Var(Var::new("s"))));
         assert_eq!(
             upper.evaluate(&binding),
-            Some(Value::String("HELLO WORLD".to_string()))
+            Some(Value::String("HELLO WORLD".into()))
         );
 
         let len = ExprTerm::StrLen(Box::new(ExprTerm::Var(Var::new("s"))));

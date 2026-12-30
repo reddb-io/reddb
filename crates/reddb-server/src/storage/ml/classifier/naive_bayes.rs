@@ -68,35 +68,18 @@ impl MultinomialNaiveBayes {
     }
 
     pub fn to_json(&self) -> String {
-        let mut obj = Map::new();
-        obj.insert(
-            "alpha".to_string(),
-            JsonValue::Number(self.config.alpha as f64),
-        );
-        obj.insert(
-            "num_features".to_string(),
-            JsonValue::Number(self.num_features as f64),
-        );
-        obj.insert(
-            "num_classes".to_string(),
-            JsonValue::Number(self.num_classes as f64),
-        );
-        obj.insert(
-            "samples_seen".to_string(),
-            JsonValue::Number(self.samples_seen as f64),
-        );
-        obj.insert(
-            "class_counts".to_string(),
-            JsonValue::Array(
+        crate::json!({
+            "alpha": self.config.alpha as f64,
+            "num_features": self.num_features as f64,
+            "num_classes": self.num_classes as f64,
+            "samples_seen": self.samples_seen as f64,
+            "class_counts": JsonValue::Array(
                 self.class_counts
                     .iter()
                     .map(|v| JsonValue::Number(*v as f64))
                     .collect(),
             ),
-        );
-        obj.insert(
-            "feature_counts".to_string(),
-            JsonValue::Array(
+            "feature_counts": JsonValue::Array(
                 self.feature_counts
                     .iter()
                     .map(|row| {
@@ -104,17 +87,14 @@ impl MultinomialNaiveBayes {
                     })
                     .collect(),
             ),
-        );
-        obj.insert(
-            "feature_totals".to_string(),
-            JsonValue::Array(
+            "feature_totals": JsonValue::Array(
                 self.feature_totals
                     .iter()
                     .map(|v| JsonValue::Number(*v))
                     .collect(),
             ),
-        );
-        JsonValue::Object(obj).to_string_compact()
+        })
+        .to_string_compact()
     }
 
     pub fn from_json(raw: &str) -> Option<Self> {

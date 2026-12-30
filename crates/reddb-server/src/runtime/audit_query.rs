@@ -140,10 +140,7 @@ pub fn events_to_json_array(events: &[AuditEvent]) -> crate::json::Value {
             arr.push(v);
         }
     }
-    let mut obj = Map::new();
-    obj.insert("count".to_string(), Value::Number(events.len() as f64));
-    obj.insert("events".to_string(), Value::Array(arr));
-    Value::Object(obj)
+    crate::json!({ "count": events.len() as f64, "events": Value::Array(arr) })
 }
 
 pub fn parse_time_arg(raw: &str) -> Option<u128> {

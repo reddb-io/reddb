@@ -27,23 +27,12 @@ impl RedDBServer {
             .as_ref()
             .map(|b| b.name().to_string());
 
-        let mut object = Map::new();
-        object.insert(
-            "version".to_string(),
-            JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
-        );
-        object.insert(
-            "phase".to_string(),
-            JsonValue::String(phase.as_str().to_string()),
-        );
-        object.insert(
-            "uptime_secs".to_string(),
-            JsonValue::Number((uptime_secs * 1000.0).round() / 1000.0),
-        );
-        object.insert(
-            "started_at_unix_ms".to_string(),
-            JsonValue::Number(lifecycle.started_at_ms() as f64),
-        );
+        let mut object = crate::json_map!({
+            "version": env!("CARGO_PKG_VERSION").to_string(),
+            "phase": phase.as_str().to_string(),
+            "uptime_secs": (uptime_secs * 1000.0).round() / 1000.0,
+            "started_at_unix_ms": lifecycle.started_at_ms() as f64,
+        });
         if let Some(ready_at) = lifecycle.ready_at_ms() {
             object.insert(
                 "ready_at_unix_ms".to_string(),
@@ -113,20 +102,14 @@ impl RedDBServer {
         );
         object.insert("backup".to_string(), JsonValue::Object(backup_obj));
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
-        let mut wal_obj = Map::new();
-        wal_obj.insert(
-            "current_lsn".to_string(),
-            JsonValue::Number(current_lsn as f64),
+        object.insert(
+            "wal".to_string(),
+            crate::json!({
+                "current_lsn": current_lsn as f64,
+                "last_archived_lsn": last_archived_lsn as f64,
+                "archive_lag_records": current_lsn.saturating_sub(last_archived_lsn) as f64,
+            }),
         );
-        wal_obj.insert(
-            "last_archived_lsn".to_string(),
-            JsonValue::Number(last_archived_lsn as f64),
-        );
-        wal_obj.insert(
-            "archive_lag_records".to_string(),
-            JsonValue::Number(current_lsn.saturating_sub(last_archived_lsn) as f64),
-        );
-        object.insert("wal".to_string(), JsonValue::Object(wal_obj));
         let mut replica_obj = Map::new();
         if let Some(health) = self.runtime.replica_apply_health() {
             replica_obj.insert("apply_health".to_string(), JsonValue::String(health));
@@ -145,28 +128,14 @@ impl RedDBServer {
             let arr: Vec<JsonValue> = snaps
                 .iter()
                 .map(|r| {
-                    let mut o = Map::new();
-                    o.insert("id".to_string(), JsonValue::String(r.id.clone()));
-                    o.insert(
-                        "last_acked_lsn".to_string(),
-                        JsonValue::Number(r.last_acked_lsn as f64),
-                    );
-                    o.insert(
-                        "last_sent_lsn".to_string(),
-                        JsonValue::Number(r.last_sent_lsn as f64),
-                    );
-                    o.insert(
-                        "last_durable_lsn".to_string(),
-                        JsonValue::Number(r.last_durable_lsn as f64),
-                    );
-                    o.insert(
-                        "last_seen_at_unix_ms".to_string(),
-                        JsonValue::Number(r.last_seen_at_unix_ms as f64),
-                    );
-                    o.insert(
-                        "lag_records".to_string(),
-                        JsonValue::Number(current_lsn.saturating_sub(r.last_acked_lsn) as f64),
-                    );
+                    let mut o = crate::json_map!({
+                        "id": r.id.clone(),
+                        "last_acked_lsn": r.last_acked_lsn as f64,
+                        "last_sent_lsn": r.last_sent_lsn as f64,
+                        "last_durable_lsn": r.last_durable_lsn as f64,
+                        "last_seen_at_unix_ms": r.last_seen_at_unix_ms as f64,
+                        "lag_records": current_lsn.saturating_sub(r.last_acked_lsn) as f64,
+                    });
                     if let Some(region) = &r.region {
                         o.insert("region".to_string(), JsonValue::String(region.clone()));
                     }
@@ -183,12 +152,7 @@ impl RedDBServer {
         if !durable.is_empty() {
             let arr: Vec<JsonValue> = durable
                 .into_iter()
-                .map(|(id, lsn)| {
-                    let mut o = Map::new();
-                    o.insert("replica_id".to_string(), JsonValue::String(id));
-                    o.insert("durable_lsn".to_string(), JsonValue::Number(lsn as f64));
-                    JsonValue::Object(o)
-                })
+                .map(|(id, lsn)| crate::json!({ "replica_id": id, "durable_lsn": lsn as f64 }))
                 .collect();
             replica_obj.insert("durable_view".to_string(), JsonValue::Array(arr));
         }
@@ -231,20 +195,14 @@ impl RedDBServer {
         object.insert("limits".to_string(), JsonValue::Object(limits_obj));
 
         if let Some(report) = lifecycle.shutdown_report() {
-            let mut shutdown_obj = Map::new();
-            shutdown_obj.insert(
-                "duration_ms".to_string(),
-                JsonValue::Number(report.duration_ms as f64),
+            object.insert(
+                "shutdown".to_string(),
+                crate::json!({
+                    "duration_ms": report.duration_ms as f64,
+                    "flushed_wal": report.flushed_wal,
+                    "backup_uploaded": report.backup_uploaded,
+                }),
             );
-            shutdown_obj.insert(
-                "flushed_wal".to_string(),
-                JsonValue::Bool(report.flushed_wal),
-            );
-            shutdown_obj.insert(
-                "backup_uploaded".to_string(),
-                JsonValue::Bool(report.backup_uploaded),
-            );
-            object.insert("shutdown".to_string(), JsonValue::Object(shutdown_obj));
         }
         json_response(200, JsonValue::Object(object))
     }

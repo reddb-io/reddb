@@ -7659,7 +7659,7 @@ impl LiveClusterCoordinator {
                 .range(&coll_id, RangeId::new(range_id))
                 .cloned()
                 .ok_or_else(|| {
-                    RedDBError::Internal("recovered range missing from catalog".to_string())
+                    RedDBError::Internal("recovered range missing from catalog".into())
                 })?;
             new_ownership_epoch = updated_range.epoch().value();
             ownership_promoted_to = Some(primary_target_id.clone());
@@ -24403,17 +24403,17 @@ mod tests {
     #[test]
     fn transient_epoch_transition_error_classifier_distinguishes_rebalance_from_lease_loss() {
         assert!(is_transient_epoch_transition_error(&RedDBError::Query(
-            "read-only violation: range telemetry/6 fenced by hot-mirror replica: stale ownership epoch 1 < catalog epoch 2".to_string()
+            "read-only violation: range telemetry/6 fenced by hot-mirror replica: stale ownership epoch 1 < catalog epoch 2".into()
         )));
         assert!(is_transient_epoch_transition_error(&RedDBError::ReadOnly(
-            "range telemetry/6 fenced by hot-mirror replica: stale ownership epoch".to_string()
+            "range telemetry/6 fenced by hot-mirror replica: stale ownership epoch".into()
         )));
         assert!(!is_transient_epoch_transition_error(&RedDBError::ReadOnly(
             "cluster owner lease expired for telemetry/6 — self-fenced until quorum is restored"
-                .to_string()
+                .into()
         )));
         assert!(!is_transient_epoch_transition_error(&RedDBError::Query(
-            "syntax error near FROM".to_string()
+            "syntax error near FROM".into()
         )));
     }
 

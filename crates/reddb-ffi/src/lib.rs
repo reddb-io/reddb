@@ -813,7 +813,7 @@ pub unsafe extern "C" fn reddb_invoke(
         })?;
 
         let mut request = JsonMap::new();
-        request.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
+        request.insert("jsonrpc".to_string(), JsonValue::String("2.0".into()));
         request.insert("id".to_string(), JsonValue::Integer(1));
         request.insert("method".to_string(), JsonValue::String(method.to_string()));
         request.insert("params".to_string(), params);

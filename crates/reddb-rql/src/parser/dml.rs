@@ -1427,7 +1427,7 @@ fn secret_ref_value(store: &str, collection: &str, key: &str) -> Value {
     let mut map = reddb_types::json::Map::new();
     map.insert(
         "type".to_string(),
-        reddb_types::json::Value::String("secret_ref".to_string()),
+        reddb_types::json::Value::String("secret_ref".into()),
     );
     map.insert(
         "store".to_string(),

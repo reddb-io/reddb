@@ -323,39 +323,22 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn encode_entry(entry: &SemanticCacheEntry) -> String {
-    let mut obj = Map::new();
-    obj.insert("scope".to_string(), JsonValue::String(entry.scope.clone()));
-    obj.insert(
-        "prompt".to_string(),
-        JsonValue::String(entry.prompt.clone()),
-    );
-    obj.insert(
-        "response".to_string(),
-        JsonValue::String(entry.response.clone()),
-    );
-    obj.insert(
-        "embedding".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "scope": entry.scope.clone(),
+        "prompt": entry.prompt.clone(),
+        "response": entry.response.clone(),
+        "embedding": JsonValue::Array(
             entry
                 .embedding
                 .iter()
                 .map(|f| JsonValue::Number(*f as f64))
                 .collect(),
         ),
-    );
-    obj.insert(
-        "expires_at".to_string(),
-        JsonValue::Number(entry.expires_at_ms as f64),
-    );
-    obj.insert(
-        "last_hit".to_string(),
-        JsonValue::Number(entry.last_hit_ms as f64),
-    );
-    obj.insert(
-        "inserted_at".to_string(),
-        JsonValue::Number(entry.inserted_at_ms as f64),
-    );
-    JsonValue::Object(obj).to_string_compact()
+        "expires_at": entry.expires_at_ms as f64,
+        "last_hit": entry.last_hit_ms as f64,
+        "inserted_at": entry.inserted_at_ms as f64,
+    })
+    .to_string_compact()
 }
 
 fn decode_entry(raw: &str) -> Option<SemanticCacheEntry> {

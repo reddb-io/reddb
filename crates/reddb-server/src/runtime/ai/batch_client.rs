@@ -361,50 +361,23 @@ impl<S: SubBatchSender> AiBatchClient<S> {
         let Some(audit_log) = &self.audit_log else {
             return;
         };
-        let mut details = Map::new();
-        details.insert(
-            "provider".to_string(),
-            JsonValue::String(audit.provider.to_string()),
-        );
-        details.insert(
-            "model".to_string(),
-            JsonValue::String(audit.model.to_string()),
-        );
-        details.insert(
-            "batch_size".to_string(),
-            JsonValue::Number(audit.batch_size as f64),
-        );
-        details.insert(
-            "total_tokens".to_string(),
-            JsonValue::Number(audit.total_tokens as f64),
-        );
-        details.insert(
-            "duration_ms".to_string(),
-            JsonValue::Number(audit.duration_ms as f64),
-        );
-        details.insert(
-            "retries".to_string(),
-            JsonValue::Number(audit.retries as f64),
-        );
-        details.insert(
-            "dedup_hits".to_string(),
-            JsonValue::Number(audit.dedup_hits as f64),
-        );
-        details.insert("chunked".to_string(), JsonValue::Bool(audit.chunked));
-        details.insert(
-            "total_wait_ms".to_string(),
-            JsonValue::Number(audit.total_wait_ms as f64),
-        );
-        details.insert(
-            "prompt_tokens".to_string(),
-            JsonValue::Number(audit.prompt_tokens as f64),
-        );
         audit_log.record(
             "ai/embedding_batch",
             "system",
             audit.provider,
             "ok",
-            JsonValue::Object(details),
+            crate::json!({
+                "provider": audit.provider.to_string(),
+                "model": audit.model.to_string(),
+                "batch_size": audit.batch_size as f64,
+                "total_tokens": audit.total_tokens as f64,
+                "duration_ms": audit.duration_ms as f64,
+                "retries": audit.retries as f64,
+                "dedup_hits": audit.dedup_hits as f64,
+                "chunked": audit.chunked,
+                "total_wait_ms": audit.total_wait_ms as f64,
+                "prompt_tokens": audit.prompt_tokens as f64,
+            }),
         );
     }
 
@@ -421,31 +394,19 @@ impl<S: SubBatchSender> AiBatchClient<S> {
         let Some(audit_log) = &self.audit_log else {
             return;
         };
-        let mut details = Map::new();
-        details.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.to_string()),
-        );
-        details.insert(
-            "status_code".to_string(),
-            err.status_code
-                .map(|status| JsonValue::Number(status as f64))
-                .unwrap_or(JsonValue::Null),
-        );
-        details.insert(
-            "attempt_count".to_string(),
-            JsonValue::Number(err.attempt_count as f64),
-        );
-        details.insert(
-            "total_wait_ms".to_string(),
-            JsonValue::Number(err.total_wait_ms as f64),
-        );
         audit_log.record(
             "ai/embedding_error",
             "system",
             provider,
             "error",
-            JsonValue::Object(details),
+            crate::json!({
+                "provider": provider.to_string(),
+                "status_code": err.status_code
+                    .map(|status| JsonValue::Number(status as f64))
+                    .unwrap_or(JsonValue::Null),
+                "attempt_count": err.attempt_count as f64,
+                "total_wait_ms": err.total_wait_ms as f64,
+            }),
         );
     }
 }

@@ -135,10 +135,7 @@ pub(crate) struct ReplicaView {
 }
 
 pub(crate) fn unavailable_json(reason: &str) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("available".to_string(), JsonValue::Bool(false));
-    object.insert("reason".to_string(), JsonValue::String(reason.to_string()));
-    JsonValue::Object(object)
+    crate::json!({ "available": false, "reason": reason.to_string() })
 }
 
 fn latency_json(sample: Option<&LatencySample>) -> JsonValue {
@@ -146,68 +143,35 @@ fn latency_json(sample: Option<&LatencySample>) -> JsonValue {
         return unavailable_json("latency_not_sampled");
     };
     let round_us = |secs: f64| (secs * 1_000_000.0).round() / 1_000_000.0;
-    let mut object = Map::new();
-    object.insert("available".to_string(), JsonValue::Bool(true));
-    object.insert(
-        "p50_seconds".to_string(),
-        JsonValue::Number(round_us(sample.p50_seconds)),
-    );
-    object.insert(
-        "p95_seconds".to_string(),
-        JsonValue::Number(round_us(sample.p95_seconds)),
-    );
-    object.insert(
-        "p99_seconds".to_string(),
-        JsonValue::Number(round_us(sample.p99_seconds)),
-    );
-    object.insert(
-        "sample_count".to_string(),
-        JsonValue::Number(sample.sample_count as f64),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "available": true,
+        "p50_seconds": round_us(sample.p50_seconds),
+        "p95_seconds": round_us(sample.p95_seconds),
+        "p99_seconds": round_us(sample.p99_seconds),
+        "sample_count": sample.sample_count as f64,
+    })
 }
 
 fn load_json(snap: Option<&NodeLoadSnapshot>) -> JsonValue {
     let Some(snap) = snap else {
         return unavailable_json("load_not_sampled");
     };
-    let mut object = Map::new();
-    object.insert("available".to_string(), JsonValue::Bool(true));
-    object.insert(
-        "active_queries".to_string(),
-        JsonValue::Number(snap.active_queries.max(0) as f64),
-    );
-    object.insert(
-        "connects_total".to_string(),
-        JsonValue::Number(snap.connects_total as f64),
-    );
-    object.insert(
-        "disconnects_total".to_string(),
-        JsonValue::Number(snap.disconnects_total as f64),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "available": true,
+        "active_queries": snap.active_queries.max(0) as f64,
+        "connects_total": snap.connects_total as f64,
+        "disconnects_total": snap.disconnects_total as f64,
+    })
 }
 
 pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
-    let mut object = Map::new();
-
-    object.insert(
-        "snapshot_at_unix_ms".to_string(),
-        JsonValue::Number(inputs.snapshot_at_unix_ms as f64),
-    );
-    object.insert(
-        "version".to_string(),
-        JsonValue::String(inputs.version.clone()),
-    );
-    object.insert("phase".to_string(), JsonValue::String(inputs.phase.clone()));
-    object.insert(
-        "uptime_secs".to_string(),
-        JsonValue::Number((inputs.uptime_secs * 1000.0).round() / 1000.0),
-    );
-    object.insert(
-        "started_at_unix_ms".to_string(),
-        JsonValue::Number(inputs.started_at_unix_ms as f64),
-    );
+    let mut object = crate::json_map!({
+        "snapshot_at_unix_ms": inputs.snapshot_at_unix_ms as f64,
+        "version": inputs.version.clone(),
+        "phase": inputs.phase.clone(),
+        "uptime_secs": (inputs.uptime_secs * 1000.0).round() / 1000.0,
+        "started_at_unix_ms": inputs.started_at_unix_ms as f64,
+    });
     if let Some(ready) = inputs.ready_at_unix_ms {
         object.insert(
             "ready_at_unix_ms".to_string(),
@@ -245,44 +209,30 @@ pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
 }
 
 fn deployment_json(inputs: &ClusterStatusInputs) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "shape".to_string(),
-        match inputs.deployment_shape {
-            DeploymentShapeView::Embedded => JsonValue::String("embedded".to_string()),
-            DeploymentShapeView::File => JsonValue::String("file".to_string()),
-            DeploymentShapeView::Server => JsonValue::String("server".to_string()),
-            DeploymentShapeView::Serverless => JsonValue::String("serverless".to_string()),
+    crate::json!({
+        "shape": match inputs.deployment_shape {
+            DeploymentShapeView::Embedded => JsonValue::String("embedded".into()),
+            DeploymentShapeView::File => JsonValue::String("file".into()),
+            DeploymentShapeView::Server => JsonValue::String("server".into()),
+            DeploymentShapeView::Serverless => JsonValue::String("serverless".into()),
             DeploymentShapeView::Unknown => unavailable_json("deployment_shape_unknown"),
         },
-    );
-    object.insert(
-        "process_role".to_string(),
-        match inputs.process_role {
-            ProcessRoleView::Standalone => JsonValue::String("standalone".to_string()),
-            ProcessRoleView::Primary => JsonValue::String("primary".to_string()),
-            ProcessRoleView::Replica => JsonValue::String("replica".to_string()),
+        "process_role": match inputs.process_role {
+            ProcessRoleView::Standalone => JsonValue::String("standalone".into()),
+            ProcessRoleView::Primary => JsonValue::String("primary".into()),
+            ProcessRoleView::Replica => JsonValue::String("replica".into()),
             ProcessRoleView::Unknown => unavailable_json("process_role_unknown"),
         },
-    );
-    object.insert(
-        "container".to_string(),
-        unavailable_json("container_metadata_not_probed"),
-    );
-    JsonValue::Object(object)
+        "container": unavailable_json("container_metadata_not_probed"),
+    })
 }
 
 fn transport_listener_json(listener: &TransportListenerView) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "transport".to_string(),
-        JsonValue::String(listener.transport.clone()),
-    );
-    object.insert(
-        "bind_addr".to_string(),
-        JsonValue::String(listener.bind_addr.clone()),
-    );
-    object.insert("explicit".to_string(), JsonValue::Bool(listener.explicit));
+    let mut object = crate::json_map!({
+        "transport": listener.transport.clone(),
+        "bind_addr": listener.bind_addr.clone(),
+        "explicit": listener.explicit,
+    });
     if let Some(reason) = &listener.reason {
         object.insert("reason".to_string(), JsonValue::String(reason.clone()));
     }
@@ -290,71 +240,51 @@ fn transport_listener_json(listener: &TransportListenerView) -> JsonValue {
 }
 
 fn transport_json(transport: &TransportSnapshot) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "active".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "active": JsonValue::Array(
             transport
                 .active
                 .iter()
                 .map(transport_listener_json)
                 .collect(),
         ),
-    );
-    object.insert(
-        "failed".to_string(),
-        JsonValue::Array(
+        "failed": JsonValue::Array(
             transport
                 .failed
                 .iter()
                 .map(transport_listener_json)
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 fn connections_json(conn: &ConnectionSnapshot) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("active".to_string(), JsonValue::Number(conn.active as f64));
-    object.insert("idle".to_string(), JsonValue::Number(conn.idle as f64));
-    object.insert(
-        "total_checkouts".to_string(),
-        JsonValue::Number(conn.total_checkouts as f64),
-    );
-    object.insert(
-        "max".to_string(),
-        match conn.max {
+    crate::json!({
+        "active": conn.active as f64,
+        "idle": conn.idle as f64,
+        "total_checkouts": conn.total_checkouts as f64,
+        "max": match conn.max {
             Some(n) => JsonValue::Number(n as f64),
             None => unavailable_json("max_connections_unconfigured"),
         },
-    );
-    JsonValue::Object(object)
+    })
 }
 
 fn storage_json(storage: &StorageSnapshot) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "db_size_bytes".to_string(),
-        match storage.db_size_bytes {
+    let mut object = crate::json_map!({
+        "db_size_bytes": match storage.db_size_bytes {
             Some(n) => JsonValue::Number(n as f64),
             None => unavailable_json("db_size_not_file_backed"),
         },
-    );
-    object.insert(
-        "volume_total_bytes".to_string(),
-        match storage.volume_bytes {
+        "volume_total_bytes": match storage.volume_bytes {
             Some((total, _)) => JsonValue::Number(total as f64),
             None => unavailable_json("local_volume_not_measured"),
         },
-    );
-    object.insert(
-        "volume_available_bytes".to_string(),
-        match storage.volume_bytes {
+        "volume_available_bytes": match storage.volume_bytes {
             Some((_, available)) => JsonValue::Number(available as f64),
             None => unavailable_json("local_volume_not_measured"),
         },
-    );
+    });
     let disk_used = &storage.disk_used_bytes;
     object.insert(
         "disk_used_bytes".to_string(),
@@ -393,70 +323,40 @@ fn storage_json(storage: &StorageSnapshot) -> JsonValue {
 }
 
 fn wal_json(wal: &WalSnapshot) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "current_lsn".to_string(),
-        JsonValue::Number(wal.current_lsn as f64),
-    );
-    object.insert(
-        "last_archived_lsn".to_string(),
-        JsonValue::Number(wal.last_archived_lsn as f64),
-    );
-    object.insert(
-        "archive_lag_records".to_string(),
-        JsonValue::Number(wal.current_lsn.saturating_sub(wal.last_archived_lsn) as f64),
-    );
-    object.insert(
-        "bytes".to_string(),
-        unavailable_json("wal_bytes_not_tracked"),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "current_lsn": wal.current_lsn as f64,
+        "last_archived_lsn": wal.last_archived_lsn as f64,
+        "archive_lag_records": wal.current_lsn.saturating_sub(wal.last_archived_lsn) as f64,
+        "bytes": unavailable_json("wal_bytes_not_tracked"),
+    })
 }
 
 fn system_json(system: &SystemSnapshot) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("pid".to_string(), JsonValue::Number(system.pid as f64));
-    object.insert(
-        "cpu_cores".to_string(),
-        JsonValue::Number(system.cpu_cores as f64),
-    );
-    object.insert("os".to_string(), JsonValue::String(system.os.clone()));
-    object.insert("arch".to_string(), JsonValue::String(system.arch.clone()));
-    object.insert(
-        "hostname".to_string(),
-        JsonValue::String(system.hostname.clone()),
-    );
-    object.insert(
-        "total_memory_bytes".to_string(),
-        match system.total_memory_bytes {
+    crate::json!({
+        "pid": system.pid as f64,
+        "cpu_cores": system.cpu_cores as f64,
+        "os": system.os.clone(),
+        "arch": system.arch.clone(),
+        "hostname": system.hostname.clone(),
+        "total_memory_bytes": match system.total_memory_bytes {
             Some(n) => JsonValue::Number(n as f64),
             None => unavailable_json("memory_probe_not_supported"),
         },
-    );
-    object.insert(
-        "available_memory_bytes".to_string(),
-        match system.available_memory_bytes {
+        "available_memory_bytes": match system.available_memory_bytes {
             Some(n) => JsonValue::Number(n as f64),
             None => unavailable_json("memory_probe_not_supported"),
         },
-    );
-    object.insert(
-        "cpu_usage".to_string(),
-        occupancy_json(
+        "cpu_usage": occupancy_json(
             system.cpu_usage,
             "cpu_usage_not_sampled",
             "cpu_usage_not_supported",
         ),
-    );
-    object.insert(
-        "ram_usage".to_string(),
-        occupancy_json(
+        "ram_usage": occupancy_json(
             system.ram_usage,
             "ram_usage_not_sampled",
             "ram_usage_not_supported",
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 fn occupancy_json(
@@ -468,14 +368,11 @@ fn occupancy_json(
         OccupancyView::Measured(ratio) => {
             let ratio = ratio.clamp(0.0, 1.0);
             let ratio = (ratio * 10_000.0).round() / 10_000.0;
-            let mut object = Map::new();
-            object.insert("available".to_string(), JsonValue::Bool(true));
-            object.insert("usage_ratio".to_string(), JsonValue::Number(ratio));
-            object.insert(
-                "usage_percent".to_string(),
-                JsonValue::Number((ratio * 1_000.0).round() / 10.0),
-            );
-            JsonValue::Object(object)
+            crate::json!({
+                "available": true,
+                "usage_ratio": ratio,
+                "usage_percent": (ratio * 1_000.0).round() / 10.0,
+            })
         }
         OccupancyView::NotSampled => unavailable_json(not_sampled_reason),
         OccupancyView::Unsupported => unavailable_json(unsupported_reason),
@@ -483,58 +380,32 @@ fn occupancy_json(
 }
 
 fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "role".to_string(),
-        match repl.role {
-            ProcessRoleView::Standalone => JsonValue::String("standalone".to_string()),
-            ProcessRoleView::Primary => JsonValue::String("primary".to_string()),
-            ProcessRoleView::Replica => JsonValue::String("replica".to_string()),
+    let mut object = crate::json_map!({
+        "role": match repl.role {
+            ProcessRoleView::Standalone => JsonValue::String("standalone".into()),
+            ProcessRoleView::Primary => JsonValue::String("primary".into()),
+            ProcessRoleView::Replica => JsonValue::String("replica".into()),
             ProcessRoleView::Unknown => unavailable_json("process_role_unknown"),
         },
-    );
-    object.insert(
-        "commit_policy".to_string(),
-        JsonValue::String(repl.commit_policy.clone()),
-    );
-    object.insert(
-        "replica_count".to_string(),
-        JsonValue::Number(repl.replicas.len() as f64),
-    );
+        "commit_policy": repl.commit_policy.clone(),
+        "replica_count": repl.replicas.len() as f64,
+    });
     let replicas = repl
         .replicas
         .iter()
         .map(|r| {
-            let mut o = Map::new();
-            o.insert("id".to_string(), JsonValue::String(r.id.clone()));
-            o.insert(
-                "last_acked_lsn".to_string(),
-                JsonValue::Number(r.last_acked_lsn as f64),
-            );
-            o.insert(
-                "last_sent_lsn".to_string(),
-                JsonValue::Number(r.last_sent_lsn as f64),
-            );
-            o.insert(
-                "last_durable_lsn".to_string(),
-                JsonValue::Number(r.last_durable_lsn as f64),
-            );
-            o.insert(
-                "last_seen_at_unix_ms".to_string(),
-                JsonValue::Number(r.last_seen_at_unix_ms as f64),
-            );
-            o.insert(
-                "lag_records".to_string(),
-                JsonValue::Number(current_lsn.saturating_sub(r.last_acked_lsn) as f64),
-            );
-            o.insert(
-                "region".to_string(),
-                match &r.region {
+            crate::json!({
+                "id": r.id.clone(),
+                "last_acked_lsn": r.last_acked_lsn as f64,
+                "last_sent_lsn": r.last_sent_lsn as f64,
+                "last_durable_lsn": r.last_durable_lsn as f64,
+                "last_seen_at_unix_ms": r.last_seen_at_unix_ms as f64,
+                "lag_records": current_lsn.saturating_sub(r.last_acked_lsn) as f64,
+                "region": match &r.region {
                     Some(reg) => JsonValue::String(reg.clone()),
                     None => JsonValue::Null,
                 },
-            );
-            JsonValue::Object(o)
+            })
         })
         .collect();
     object.insert("replicas".to_string(), JsonValue::Array(replicas));
@@ -553,7 +424,7 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
             ),
         },
         ProcessRoleView::Standalone | ProcessRoleView::Primary => (
-            JsonValue::String("not_applicable".to_string()),
+            JsonValue::String("not_applicable".into()),
             JsonValue::Bool(false),
         ),
         ProcessRoleView::Unknown => (
@@ -572,7 +443,7 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
     let reconnects_json = match repl.role {
         ProcessRoleView::Replica => JsonValue::Number(repl.reconnects_total as f64),
         ProcessRoleView::Standalone | ProcessRoleView::Primary => {
-            JsonValue::String("not_applicable".to_string())
+            JsonValue::String("not_applicable".into())
         }
         ProcessRoleView::Unknown => unavailable_json("process_role_unknown"),
     };

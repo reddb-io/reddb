@@ -135,20 +135,12 @@ pub enum ToolExecutionProfile {
 }
 
 fn string_schema(description: &str) -> JsonValue {
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("string".to_string()));
-    schema.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(schema)
+    crate::json!({ "type": "string", "description": description.to_string() })
 }
 
 fn params_schema() -> JsonValue {
-    let mut item = Map::new();
-    item.insert(
-        "anyOf".to_string(),
-        JsonValue::Array(
+    let item = crate::json_map!({
+        "anyOf": JsonValue::Array(
             ["null", "boolean", "number", "string", "array", "object"]
                 .into_iter()
                 .map(|kind| {
@@ -158,24 +150,13 @@ fn params_schema() -> JsonValue {
                 })
                 .collect(),
         ),
-    );
-    item.insert(
-        "description".to_string(),
-        JsonValue::String(
-            "Bind value for the matching $N placeholder. Accepts null, boolean, number, string, array, or object."
-                .to_string(),
-        ),
-    );
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("array".to_string()));
-    schema.insert("items".to_string(), JsonValue::Object(item));
-    schema.insert(
-        "description".to_string(),
-        JsonValue::String(
-            "Positional bind values for `$1`, `$2`, ... in `sql`. Index 0 binds `$1`.".to_string(),
-        ),
-    );
-    JsonValue::Object(schema)
+        "description": "Bind value for the matching $N placeholder. Accepts null, boolean, number, string, array, or object.",
+    });
+    crate::json!({
+        "type": "array",
+        "items": JsonValue::Object(item),
+        "description": "Positional bind values for `$1`, `$2`, ... in `sql`. Index 0 binds `$1`.",
+    })
 }
 
 fn object_schema(properties: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
@@ -183,41 +164,29 @@ fn object_schema(properties: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonV
     for (name, schema) in properties {
         property_map.insert(name.to_string(), schema);
     }
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("object".to_string()));
-    schema.insert("properties".to_string(), JsonValue::Object(property_map));
-    schema.insert(
-        "required".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "type": "object",
+        "properties": JsonValue::Object(property_map),
+        "required": JsonValue::Array(
             required
                 .iter()
                 .map(|name| JsonValue::String((*name).to_string()))
                 .collect(),
         ),
-    );
-    schema.insert("additionalProperties".to_string(), JsonValue::Bool(false));
-    JsonValue::Object(schema)
+        "additionalProperties": false,
+    })
 }
 
 fn format_schema() -> JsonValue {
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("string".to_string()));
-    schema.insert(
-        "enum".to_string(),
-        JsonValue::Array(vec![
-            JsonValue::String("json".to_string()),
-            JsonValue::String("toon".to_string()),
-            JsonValue::String("toonl".to_string()),
+    crate::json!({
+        "type": "string",
+        "enum": JsonValue::Array(vec![
+            JsonValue::String("json".into()),
+            JsonValue::String("toon".into()),
+            JsonValue::String("toonl".into()),
         ]),
-    );
-    schema.insert(
-        "description".to_string(),
-        JsonValue::String(
-            "Output format (`json` default, `toon` compact tabular TOON, or `toonl` line-oriented streaming TOON)."
-                .to_string(),
-        ),
-    );
-    JsonValue::Object(schema)
+        "description": "Output format (`json` default, `toon` compact tabular TOON, or `toonl` line-oriented streaming TOON).",
+    })
 }
 
 fn query_schema(require_agent_fields: bool) -> JsonValue {
@@ -439,7 +408,7 @@ fn parse_params(arguments: &Map<String, JsonValue>, bounded: bool) -> RedDBResul
     };
     let params = value
         .as_array()
-        .ok_or_else(|| RedDBError::Query("tool `params` must be an array".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("tool `params` must be an array".into()))?;
     if bounded && params.len() > ASK_QUERY_PARAMETER_COUNT_MAX {
         return Err(RedDBError::Query(format!(
             "tool `params` exceeds {ASK_QUERY_PARAMETER_COUNT_MAX} values"
@@ -590,10 +559,10 @@ mod tests {
         let call = parse_call(
             QUERY_TOOL,
             &object(vec![
-                ("sql", JsonValue::String("SELECT 1".to_string())),
+                ("sql", JsonValue::String("SELECT 1".into())),
                 ("params", JsonValue::Array(Vec::new())),
-                ("purpose", JsonValue::String("inspect".to_string())),
-                ("phase", JsonValue::String("final".to_string())),
+                ("purpose", JsonValue::String("inspect".into())),
+                ("phase", JsonValue::String("final".into())),
             ]),
             ToolParseMode::AskNative,
         )
@@ -612,10 +581,10 @@ mod tests {
         let call = parse_call(
             FINAL_QUERY_TOOL,
             &object(vec![
-                ("sql", JsonValue::String("SELECT 1".to_string())),
+                ("sql", JsonValue::String("SELECT 1".into())),
                 ("params", JsonValue::Array(Vec::new())),
-                ("purpose", JsonValue::String("answer".to_string())),
-                ("phase", JsonValue::String("explore".to_string())),
+                ("purpose", JsonValue::String("answer".into())),
+                ("phase", JsonValue::String("explore".into())),
             ]),
             ToolParseMode::AskLegacy,
         )

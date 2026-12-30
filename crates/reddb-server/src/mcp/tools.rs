@@ -89,12 +89,12 @@ pub fn tool_annotations(
         },
     };
 
-    let mut ann = Map::new();
-    ann.insert("readOnlyHint".to_string(), JsonValue::Bool(read_only));
-    ann.insert("destructiveHint".to_string(), JsonValue::Bool(destructive));
-    ann.insert("idempotentHint".to_string(), JsonValue::Bool(idempotent));
-    ann.insert("openWorldHint".to_string(), JsonValue::Bool(open_world));
-    JsonValue::Object(ann)
+    crate::json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
 }
 
 fn descriptor_description(tool_name: &str, description: &str, command_id: &str) -> String {
@@ -247,44 +247,29 @@ fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -
         props.insert(name.to_string(), descriptor);
     }
 
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), JsonValue::String("object".to_string()));
-    obj.insert("properties".to_string(), JsonValue::Object(props));
-    obj.insert(
-        "required".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "type": "object",
+        "properties": JsonValue::Object(props),
+        "required": JsonValue::Array(
             required
                 .into_iter()
                 .map(|s| JsonValue::String(s.to_string()))
                 .collect(),
         ),
-    );
-    obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
-    JsonValue::Object(obj)
+        "additionalProperties": false,
+    })
 }
 
 fn typed_field(field_type: &str, description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert(
-        "type".to_string(),
-        JsonValue::String(field_type.to_string()),
-    );
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    crate::json!({ "type": field_type.to_string(), "description": description.to_string() })
 }
 
 fn array_field(item_type: &str, description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("array".to_string()));
-    f.insert("items".to_string(), type_field(item_type));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    crate::json!({
+        "type": "array",
+        "items": type_field(item_type),
+        "description": description.to_string(),
+    })
 }
 
 fn string_field(description: &str) -> JsonValue {
@@ -304,12 +289,7 @@ fn boolean_field(description: &str) -> JsonValue {
 }
 
 fn type_field(field_type: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert(
-        "type".to_string(),
-        JsonValue::String(field_type.to_string()),
-    );
-    JsonValue::Object(f)
+    crate::json!({ "type": field_type.to_string() })
 }
 
 fn object_field(description: &str) -> JsonValue {
@@ -396,9 +376,9 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("collection", string_field("Collection name")),
                     ("key", string_field("Key to set")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Value to store (string, number, boolean, or null)".to_string()));
-                        JsonValue::Object(f)
+                        crate::json!({
+                            "description": "Value to store (string, number, boolean, or null)",
+                        })
                     }),
                     ("tags", string_array_field("Optional KV invalidation tags")),
                     ("metadata", object_field("Optional metadata key/value pairs")),
@@ -424,9 +404,9 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("collection", string_field("Config collection name")),
                     ("key", string_field("Config key to set")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Value to store, or an object when paired with secret_ref".to_string()));
-                        JsonValue::Object(f)
+                        crate::json!({
+                            "description": "Value to store, or an object when paired with secret_ref",
+                        })
                     }),
                     ("secret_ref", object_field("Optional { collection, key } Vault SecretRef")),
                     ("tags", string_array_field("Optional Config tags")),
@@ -452,9 +432,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("collection", string_field("Vault collection name")),
                     ("key", string_field("Vault key to set")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Secret value to seal".to_string()));
-                        JsonValue::Object(f)
+                        crate::json!({ "description": "Secret value to seal" })
                     }),
                     ("tags", string_array_field("Optional Vault tags")),
                 ],
@@ -492,12 +470,12 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("query", string_field("Search query string")),
                     ("collections", {
                         let mut items = Map::new();
-                        items.insert("type".to_string(), JsonValue::String("string".to_string()));
-                        let mut f = Map::new();
-                        f.insert("type".to_string(), JsonValue::String("array".to_string()));
-                        f.insert("items".to_string(), JsonValue::Object(items));
-                        f.insert("description".to_string(), JsonValue::String("Optional list of collections to search".to_string()));
-                        JsonValue::Object(f)
+                        items.insert("type".to_string(), JsonValue::String("string".into()));
+                        crate::json!({
+                            "type": "array",
+                            "items": JsonValue::Object(items),
+                            "description": "Optional list of collections to search",
+                        })
                     }),
                     ("limit", integer_field("Maximum number of results (default 10)")),
                     ("fuzzy", boolean_field("Enable fuzzy matching (default false)")),
@@ -653,11 +631,9 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec![
                     ("type", string_field("Type name to look up: a canonical RedDB type (e.g. \"INTEGER\", \"TEXT\") or a common SQL alias (e.g. \"int\", \"string\"), case-insensitive.")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("A literal JSON value (null, boolean, number, string, array, or object) whose canonical type to look up. Used only when `type` is omitted.".to_string()));
-                        f.insert(
-                            "anyOf".to_string(),
-                            JsonValue::Array(vec![
+                        crate::json!({
+                            "description": "A literal JSON value (null, boolean, number, string, array, or object) whose canonical type to look up. Used only when `type` is omitted.",
+                            "anyOf": JsonValue::Array(vec![
                                 type_field("null"),
                                 type_field("boolean"),
                                 type_field("number"),
@@ -665,8 +641,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                                 type_field("array"),
                                 type_field("object"),
                             ]),
-                        );
-                        JsonValue::Object(f)
+                        })
                     }),
                 ],
                 vec![],

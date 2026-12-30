@@ -171,6 +171,7 @@ impl CapabilitySet {
     }
 }
 
+#[derive(Clone)]
 pub struct RedDBOptions {
     pub mode: StorageMode,
     pub data_path: Option<PathBuf>,
@@ -260,53 +261,6 @@ impl fmt::Debug for RedDBOptions {
             .field("wal_lanes", &self.wal_lanes)
             .field("wal_prealloc_bytes", &self.wal_prealloc_bytes)
             .finish()
-    }
-}
-
-impl Clone for RedDBOptions {
-    fn clone(&self) -> Self {
-        Self {
-            mode: self.mode,
-            data_path: self.data_path.clone(),
-            read_only: self.read_only,
-            create_if_missing: self.create_if_missing,
-            verify_checksums: self.verify_checksums,
-            durability_mode: self.durability_mode,
-            group_commit: self.group_commit,
-            auto_checkpoint_pages: self.auto_checkpoint_pages,
-            checkpoint_columnar_emission_budget_chunks: self
-                .checkpoint_columnar_emission_budget_chunks,
-            columnar_projection_size_floor_rows: self.columnar_projection_size_floor_rows,
-            cache_pages: self.cache_pages,
-            cache_pages_explicit: self.cache_pages_explicit,
-            snapshot_retention: self.snapshot_retention,
-            export_retention: self.export_retention,
-            feature_gates: self.feature_gates.clone(),
-            force_create: self.force_create,
-            metadata: self.metadata.clone(),
-            remote_backend: self.remote_backend.clone(),
-            remote_backend_atomic: self.remote_backend_atomic.clone(),
-            remote_key: self.remote_key.clone(),
-            remote_bootstrap_key: self.remote_bootstrap_key.clone(),
-            replication: self.replication.clone(),
-            replica_loop_enabled: self.replica_loop_enabled,
-            background_work: self.background_work,
-            auth: self.auth.clone(),
-            control_events: self.control_events,
-            query_audit: self.query_audit.clone(),
-            auto_index_id: self.auto_index_id,
-            layout: self.layout,
-            layout_overrides: self.layout_overrides.clone(),
-            storage_profile: self.storage_profile,
-            layout_explicit: self.layout_explicit,
-            memory_budget_bytes: self.memory_budget_bytes,
-            bounded_disk_residency: self.bounded_disk_residency,
-            automatic_disk_residency: self.automatic_disk_residency,
-            scratch_dir: self.scratch_dir.clone(),
-            cdc_buffer_capacity: self.cdc_buffer_capacity,
-            wal_lanes: self.wal_lanes,
-            wal_prealloc_bytes: self.wal_prealloc_bytes,
-        }
     }
 }
 
@@ -1051,7 +1005,7 @@ mod client_facing_message_tests {
             "/var/lib/reddb/data.rdb: No such file",
         ));
         assert_eq!(client_facing_message(&io), "io error: NotFound");
-        let internal = RedDBError::Internal("pager invariant broke at /srv/db.wal".to_string());
+        let internal = RedDBError::Internal("pager invariant broke at /srv/db.wal".into());
         assert!(!client_facing_message(&internal).contains("/srv"));
         let stored = RedDBError::CommitUncertain {
             lsn: 7,
@@ -1061,7 +1015,7 @@ mod client_facing_message_tests {
             client_facing_message(&stored),
             "commit_uncertain: the write at lsn 7 is stored on this server, but not confirmed for replicas: observed=0 required=1; do not simply repeat it"
         );
-        let query = RedDBError::Query("unknown column `x`".to_string());
+        let query = RedDBError::Query("unknown column `x`".into());
         assert_eq!(client_facing_message(&query), query.to_string());
     }
 

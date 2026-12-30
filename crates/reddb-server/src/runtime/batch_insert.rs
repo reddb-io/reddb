@@ -234,7 +234,7 @@ pub(crate) fn insert_receipt_by_digest(
     expires_at_ms: u64,
 ) -> RedDBResult<EntityId> {
     let body = std::str::from_utf8(body)
-        .map_err(|_| RedDBError::Internal("batch response is not UTF-8".to_string()))?;
+        .map_err(|_| RedDBError::Internal("batch response is not UTF-8".into()))?;
     let store = runtime.db().store();
     let fields = [
         ("key".to_string(), Value::text(key)),

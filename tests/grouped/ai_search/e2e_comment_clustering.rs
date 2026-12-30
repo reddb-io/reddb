@@ -230,10 +230,7 @@ fn embedding_response(body: &[u8]) -> JsonValue {
             embedding[topic_index] = 1.0;
 
             let mut item = Map::new();
-            item.insert(
-                "object".to_string(),
-                JsonValue::String("embedding".to_string()),
-            );
+            item.insert("object".to_string(), JsonValue::String("embedding".into()));
             item.insert("index".to_string(), JsonValue::Number(index as f64));
             item.insert(
                 "embedding".to_string(),
@@ -250,9 +247,9 @@ fn embedding_response(body: &[u8]) -> JsonValue {
 
     let token_count = inputs.len() as f64;
     json_object(vec![
-        ("object", JsonValue::String("list".to_string())),
+        ("object", JsonValue::String("list".into())),
         ("data", JsonValue::Array(data)),
-        ("model", JsonValue::String("mock-embed".to_string())),
+        ("model", JsonValue::String("mock-embed".into())),
         (
             "usage",
             json_object(vec![
@@ -275,18 +272,18 @@ fn prompt_response(body: &[u8]) -> JsonValue {
     let topic = topic_for_text(prompt);
 
     json_object(vec![
-        ("id", JsonValue::String("chatcmpl_mock".to_string())),
-        ("object", JsonValue::String("chat.completion".to_string())),
-        ("model", JsonValue::String("gpt-4.1-mini".to_string())),
+        ("id", JsonValue::String("chatcmpl_mock".into())),
+        ("object", JsonValue::String("chat.completion".into())),
+        ("model", JsonValue::String("gpt-4.1-mini".into())),
         (
             "choices",
             JsonValue::Array(vec![json_object(vec![
                 ("index", JsonValue::Number(0.0)),
-                ("finish_reason", JsonValue::String("stop".to_string())),
+                ("finish_reason", JsonValue::String("stop".into())),
                 (
                     "message",
                     json_object(vec![
-                        ("role", JsonValue::String("assistant".to_string())),
+                        ("role", JsonValue::String("assistant".into())),
                         ("content", JsonValue::String(topic.slug.to_string())),
                     ]),
                 ),
@@ -483,8 +480,8 @@ fn check_comment_pipeline() {
     assert_eq!(cluster_ids.len(), TOPIC_COUNT);
 
     let prompt_payload = json_object(vec![
-        ("provider", JsonValue::String("openai".to_string())),
-        ("model", JsonValue::String("gpt-4.1-mini".to_string())),
+        ("provider", JsonValue::String("openai".into())),
+        ("model", JsonValue::String("gpt-4.1-mini".into())),
         (
             "prompts",
             JsonValue::Array(prompts.into_iter().map(JsonValue::String).collect()),

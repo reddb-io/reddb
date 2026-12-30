@@ -176,7 +176,7 @@ impl RedDBRuntime {
                 })
                 .and_then(|result| result)?;
                 input.vector = response.embeddings.into_iter().next().ok_or_else(|| {
-                    crate::RedDBError::Query("embedding API returned no vectors".to_string())
+                    crate::RedDBError::Query("embedding API returned no vectors".into())
                 })?;
             }
         }

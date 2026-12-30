@@ -629,7 +629,7 @@ impl StatementExecutionFrame {
     ) -> RedDBResult<PreparedStatement> {
         let mode = detect_mode(query);
         if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".to_string()));
+            return Err(RedDBError::Query("unable to detect query mode".into()));
         }
         let first_word = split_command_word(query).0;
         let is_keyed_dsl =

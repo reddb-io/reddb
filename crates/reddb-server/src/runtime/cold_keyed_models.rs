@@ -2983,7 +2983,7 @@ fn cold_integrity_read_failure_is_not_cached_as_an_empty_list() {
     store
         .try_set_config_tree(
             super::integrity_tombstone::TOMBSTONE_KEY,
-            &crate::serde_json::Value::String("[]".to_string()),
+            &crate::serde_json::Value::String("[]".into()),
         )
         .expect("tombstones");
     store.persist().expect("publish tombstones");
@@ -3065,7 +3065,7 @@ fn cold_integrity_persist_failure_is_reported_and_keeps_local_quarantine() {
     store
         .try_set_config_tree(
             super::integrity_tombstone::TOMBSTONE_KEY,
-            &crate::serde_json::Value::String("[]".to_string()),
+            &crate::serde_json::Value::String("[]".into()),
         )
         .expect("seed config");
     store.persist().expect("publish config");

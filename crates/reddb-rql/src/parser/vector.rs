@@ -617,8 +617,8 @@ mod tests {
                     MetadataFilter::In(field, values)
                         if field == "source"
                             && values == &vec![
-                                MetadataValue::String("nmap".to_string()),
-                                MetadataValue::String("nessus".to_string())
+                                MetadataValue::String("nmap".into()),
+                                MetadataValue::String("nessus".into())
                             ]
                 ));
                 assert!(matches!(

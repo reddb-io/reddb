@@ -1,8 +1,9 @@
 use crate::server::route_catalog::{
-    RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMethod, RouteRegistry,
-    RouteRequest, RouteStability,
+    RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteRegistry, RouteStability,
 };
-use crate::server::routes::common::{PUBLIC_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE};
+use crate::server::routes::common::{
+    routes, PUBLIC_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
+};
 use crate::server::*;
 
 const EDGE_PUBLIC: RouteGroupDefaults = RouteGroupDefaults {
@@ -23,80 +24,20 @@ const EDGE_STREAM_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const EDGE_PUBLIC_ROUTES: &[RouteEntry] = &[RouteEntry::new(
-    "streams.edge.custody_key",
-    RouteMethod::Get,
-    "/v1/edge/custody-key",
-    edge_custody_key,
-)];
+const EDGE_PUBLIC_ROUTES: &[RouteEntry] = routes! {
+    Get "/v1/edge/custody-key" | "streams.edge.custody_key" => |s, _| Some(s.handle_edge_custody_key()),
+};
 
-const EDGE_STREAM_ROUTES: &[RouteEntry] = &[
-    RouteEntry::new(
-        "streams.edge.status",
-        RouteMethod::Get,
-        "/v1/edge/streams/:device/:stream/status",
-        edge_stream_status,
-    ),
-    RouteEntry::new(
-        "streams.edge.samples",
-        RouteMethod::Get,
-        "/v1/edge/streams/:device/:stream/samples",
-        edge_stream_samples,
-    ),
-    RouteEntry::new(
-        "streams.edge.batches",
-        RouteMethod::Post,
-        "/v1/edge/streams/:device/:stream/batches",
-        edge_ingest_batch,
-    ),
-    RouteEntry::new(
-        "streams.edge.relay",
-        RouteMethod::Post,
-        "/v1/edge/streams/:device/:stream/relay",
-        edge_ingest_relay,
-    ),
-    RouteEntry::new(
-        "streams.edge.samples.put",
-        RouteMethod::Put,
-        "/v1/edge/streams/:device/:stream/samples",
-        edge_reject_cloud_mutation,
-    ),
-    RouteEntry::new(
-        "streams.edge.samples.delete",
-        RouteMethod::Delete,
-        "/v1/edge/streams/:device/:stream/samples",
-        edge_reject_cloud_mutation,
-    ),
-];
+const EDGE_STREAM_ROUTES: &[RouteEntry] = routes! {
+    Get "/v1/edge/streams/:device/:stream/status" | "streams.edge.status" => |s, r| Some(s.handle_edge_stream_status(r)),
+    Get "/v1/edge/streams/:device/:stream/samples" | "streams.edge.samples" => |s, r| Some(s.handle_edge_stream_samples(r)),
+    Post "/v1/edge/streams/:device/:stream/batches" | "streams.edge.batches" => |s, r| Some(s.handle_edge_ingest_batch(r)),
+    Post "/v1/edge/streams/:device/:stream/relay" | "streams.edge.relay" => |s, r| Some(s.handle_edge_ingest_relay(r)),
+    Put "/v1/edge/streams/:device/:stream/samples" | "streams.edge.samples.put" => |s, _| Some(s.handle_edge_reject_cloud_mutation()),
+    Delete "/v1/edge/streams/:device/:stream/samples" | "streams.edge.samples.delete" => |s, _| Some(s.handle_edge_reject_cloud_mutation()),
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(EDGE_PUBLIC, EDGE_PUBLIC_ROUTES);
     registry.routes(EDGE_STREAM_USER, EDGE_STREAM_ROUTES);
-}
-
-fn edge_custody_key(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_edge_custody_key())
-}
-
-fn edge_stream_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_edge_stream_status(req))
-}
-
-fn edge_stream_samples(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_edge_stream_samples(req))
-}
-
-fn edge_ingest_batch(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_edge_ingest_batch(req))
-}
-
-fn edge_ingest_relay(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_edge_ingest_relay(req))
-}
-
-fn edge_reject_cloud_mutation(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(server.handle_edge_reject_cloud_mutation())
 }

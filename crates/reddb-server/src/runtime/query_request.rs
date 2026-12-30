@@ -502,7 +502,7 @@ impl PreparedRegistry {
 }
 
 fn not_found() -> RedDBError {
-    RedDBError::Query("prepared statement not found or expired".to_string())
+    RedDBError::Query("prepared statement not found or expired".into())
 }
 
 fn prepared_disabled_from_env() -> bool {
@@ -665,7 +665,7 @@ impl<'a> QueryRequestExecutor<'a> {
                     }
                     ParamBinding::AutoParameterizedLiterals => {
                         bind_parameterized_query(&prepared.shape, &params, prepared.parameter_count)
-                            .ok_or_else(|| RedDBError::Query("prepared bind failed".to_string()))?
+                            .ok_or_else(|| RedDBError::Query("prepared bind failed".into()))?
                     }
                 };
                 let kind = commit_statement_kind(&prepared.sql, Some(&expr), params.len())?;

@@ -652,7 +652,7 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
             vec![text.to_string()],
         )?;
         return response.embeddings.into_iter().next().ok_or_else(|| {
-            RedDBError::Query("local embedding backend returned no vectors".to_string())
+            RedDBError::Query("local embedding backend returned no vectors".into())
         });
     }
 
@@ -677,7 +677,7 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
         .embeddings
         .into_iter()
         .next()
-        .ok_or_else(|| RedDBError::Query("embedding API returned no vectors".to_string()))
+        .ok_or_else(|| RedDBError::Query("embedding API returned no vectors".into()))
 }
 
 fn resolve_runtime_vector_subquery(
@@ -687,7 +687,7 @@ fn resolve_runtime_vector_subquery(
     let records = execute_runtime_vector_subquery_records(runtime, expr)?;
     let record = records
         .first()
-        .ok_or_else(|| RedDBError::Query("vector source subquery returned no rows".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("vector source subquery returned no rows".into()))?;
 
     extract_runtime_vector_from_record(runtime, record)?.ok_or_else(|| {
         RedDBError::Query(

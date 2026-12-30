@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn parse_public_ttl_duration_string_to_internal_metadata() {
-        let payload = object(vec![("ttl", JsonValue::String("1.5s".to_string()))]);
+        let payload = object(vec![("ttl", JsonValue::String("1.5s".into()))]);
         let metadata = parse_top_level_ttl_metadata_entries(&payload)
             .expect("ttl string should parse into metadata");
 
@@ -462,8 +462,8 @@ mod tests {
     #[test]
     fn parse_collection_ttl_prefers_single_field() {
         let payload = object(vec![
-            ("name", JsonValue::String("sessions".to_string())),
-            ("ttl", JsonValue::String("60s".to_string())),
+            ("name", JsonValue::String("sessions".into())),
+            ("ttl", JsonValue::String("60s".into())),
             ("ttl_ms", JsonValue::Number(60000.0)),
         ]);
 
@@ -481,7 +481,7 @@ mod tests {
         let normalized = normalize_ttl_patch_operations(vec![PatchEntityOperation {
             op: PatchEntityOperationType::Set,
             path: vec!["ttl".to_string()],
-            value: Some(JsonValue::String("250ms".to_string())),
+            value: Some(JsonValue::String("250ms".into())),
         }])
         .expect("ttl patch operation should normalize");
 

@@ -132,10 +132,7 @@ pub fn build_queue_event_push_frame_from_json_bytes(
 
 pub fn build_queue_wait_timeout_payload(queue: &str, wait_ms: u64) -> Vec<u8> {
     let mut obj = serde_json::Map::new();
-    obj.insert(
-        "outcome".to_string(),
-        JsonValue::String("timeout".to_string()),
-    );
+    obj.insert("outcome".to_string(), JsonValue::String("timeout".into()));
     obj.insert("queue".to_string(), JsonValue::String(queue.to_string()));
     obj.insert("wait_ms".to_string(), JsonValue::Number(wait_ms.into()));
     serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()

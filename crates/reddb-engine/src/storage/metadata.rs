@@ -511,18 +511,14 @@ mod tests {
         let mut storage = MetadataStorage::new();
         let entity_id = EntityId::new(1);
 
-        storage.set(
-            entity_id,
-            "name",
-            MetadataValue::String("Alice".to_string()),
-        );
+        storage.set(entity_id, "name", MetadataValue::String("Alice".into()));
         storage.set(entity_id, "age", MetadataValue::Int(25));
         storage.set(entity_id, "active", MetadataValue::Bool(true));
         storage.set(entity_id, "score", MetadataValue::Float(95.5));
 
         assert_eq!(
             storage.get(entity_id, "name"),
-            Some(MetadataValue::String("Alice".to_string()))
+            Some(MetadataValue::String("Alice".into()))
         );
         assert_eq!(storage.get(entity_id, "age"), Some(MetadataValue::Int(25)));
         assert_eq!(
@@ -589,17 +585,17 @@ mod tests {
         storage.set(
             EntityId::new(1),
             "name",
-            MetadataValue::String("Alice".to_string()),
+            MetadataValue::String("Alice".into()),
         );
         storage.set(
             EntityId::new(2),
             "name",
-            MetadataValue::String("Bob".to_string()),
+            MetadataValue::String("Bob".into()),
         );
         storage.set(
             EntityId::new(3),
             "name",
-            MetadataValue::String("Alicia".to_string()),
+            MetadataValue::String("Alicia".into()),
         );
 
         let results = storage.filter_string_prefix("name", "Ali");
@@ -609,13 +605,13 @@ mod tests {
     #[test]
     fn test_metadata_matches() {
         let mut meta = Metadata::new();
-        meta.set("status", MetadataValue::String("active".to_string()));
+        meta.set("status", MetadataValue::String("active".into()));
         meta.set("count", MetadataValue::Int(5));
 
         let filters = vec![
             (
                 "status".to_string(),
-                MetadataFilter::Eq(MetadataValue::String("active".to_string())),
+                MetadataFilter::Eq(MetadataValue::String("active".into())),
             ),
             (
                 "count".to_string(),
@@ -632,7 +628,7 @@ mod tests {
         let entity_id = EntityId::new(1);
 
         storage.set(entity_id, "a", MetadataValue::Int(1));
-        storage.set(entity_id, "b", MetadataValue::String("hello".to_string()));
+        storage.set(entity_id, "b", MetadataValue::String("hello".into()));
         storage.set(entity_id, "c", MetadataValue::Bool(true));
 
         let metadata = storage.get_all(entity_id);

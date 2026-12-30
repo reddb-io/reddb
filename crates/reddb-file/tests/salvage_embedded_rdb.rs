@@ -54,7 +54,7 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
     assert_eq!(machine["mode"], "manifest");
     assert_eq!(
         machine["collections"][0]["collection"],
-        serde_json::Value::String("embedded_snapshot".to_string())
+        serde_json::Value::String("embedded_snapshot".into())
     );
 
     let summary = report.human_summary();

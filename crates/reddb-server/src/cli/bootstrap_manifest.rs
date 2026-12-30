@@ -1023,11 +1023,8 @@ fn secret_ref_storage_value(value: &JsonValue, idx: usize) -> Result<Value, Stri
     let collection = required_string(obj, "collection", "config.secret_ref", idx)?;
     let key = required_string(obj, "key", "config.secret_ref", idx)?;
     let mut out = JsonMap::new();
-    out.insert(
-        "type".to_string(),
-        JsonValue::String("secret_ref".to_string()),
-    );
-    out.insert("store".to_string(), JsonValue::String("vault".to_string()));
+    out.insert("type".to_string(), JsonValue::String("secret_ref".into()));
+    out.insert("store".to_string(), JsonValue::String("vault".into()));
     out.insert("collection".to_string(), JsonValue::String(collection));
     out.insert("key".to_string(), JsonValue::String(key));
     Ok(Value::Json(

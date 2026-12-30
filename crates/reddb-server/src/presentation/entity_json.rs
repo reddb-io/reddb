@@ -5,40 +5,28 @@ use crate::storage::{CrossRef, EntityData, EntityKind, UnifiedEntity};
 use reddb_types::Value;
 
 pub(crate) fn created_entity_output_json(output: &CreateEntityOutput) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(true));
-    object.insert("rid".to_string(), exact_u64_to_json(output.id.raw()));
-    object.insert("id".to_string(), exact_u64_to_json(output.id.raw()));
-    object.insert(
-        "entity".to_string(),
-        output
+    crate::json!({
+        "ok": true,
+        "rid": exact_u64_to_json(output.id.raw()),
+        "id": exact_u64_to_json(output.id.raw()),
+        "entity": output
             .entity
             .as_ref()
             .map(entity_json)
             .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn scan_page_json(page: &ScanPage) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(page.collection.clone()),
-    );
-    object.insert("total".to_string(), JsonValue::Number(page.total as f64));
-    object.insert(
-        "next_offset".to_string(),
-        match page.next {
+    crate::json!({
+        "collection": page.collection.clone(),
+        "total": page.total as f64,
+        "next_offset": match page.next {
             Some(cursor) => JsonValue::Number(cursor.offset as f64),
             None => JsonValue::Null,
         },
-    );
-    object.insert(
-        "items".to_string(),
-        JsonValue::Array(page.items.iter().map(entity_json).collect()),
-    );
-    JsonValue::Object(object)
+        "items": JsonValue::Array(page.items.iter().map(entity_json).collect()),
+    })
 }
 
 pub(crate) use crate::entity_render::{
@@ -160,28 +148,22 @@ fn entity_data_json(data: &EntityData) -> JsonValue {
                 "sparse".to_string(),
                 match &vector.sparse {
                     Some(sparse) => {
-                        let mut sparse_object = Map::new();
-                        sparse_object.insert(
-                            "indices".to_string(),
-                            JsonValue::Array(
+                        crate::json!({
+                            "indices": JsonValue::Array(
                                 sparse
                                     .indices
                                     .iter()
                                     .map(|value| JsonValue::Number(*value as f64))
                                     .collect(),
                             ),
-                        );
-                        sparse_object.insert(
-                            "values".to_string(),
-                            JsonValue::Array(
+                            "values": JsonValue::Array(
                                 sparse
                                     .values
                                     .iter()
                                     .map(|value| JsonValue::Number(*value as f64))
                                     .collect(),
                             ),
-                        );
-                        JsonValue::Object(sparse_object)
+                        })
                     }
                     None => JsonValue::Null,
                 },
@@ -279,18 +261,15 @@ mod tests {
     fn storage_value_to_json_preserves_exact_numbers() {
         assert_eq!(
             storage_value_to_json(&Value::Integer(9_007_199_254_740_993)),
-            single_key_object("$int", JsonValue::String("9007199254740993".to_string()))
+            single_key_object("$int", JsonValue::String("9007199254740993".into()))
         );
         assert_eq!(
             storage_value_to_json(&Value::UnsignedInteger(i64::MAX as u64 + 1)),
-            single_key_object(
-                "$uint",
-                JsonValue::String("9223372036854775808".to_string())
-            )
+            single_key_object("$uint", JsonValue::String("9223372036854775808".into()))
         );
         assert_eq!(
             storage_value_to_json(&Value::Decimal(1_234_567)),
-            single_key_object("$decimal", JsonValue::String("123.4567".to_string()))
+            single_key_object("$decimal", JsonValue::String("123.4567".into()))
         );
         assert_eq!(
             storage_value_to_json(&Value::DecimalText(
@@ -298,7 +277,7 @@ mod tests {
             )),
             single_key_object(
                 "$decimal",
-                JsonValue::String("3.141592653589793238462643383279".to_string())
+                JsonValue::String("3.141592653589793238462643383279".into())
             )
         );
     }

@@ -162,11 +162,11 @@ fn grpc_embeddings_rejects_anthropic_with_clear_message() {
     let mut payload = Map::new();
     payload.insert(
         "provider".to_string(),
-        JsonValue::String("anthropic".to_string()),
+        JsonValue::String("anthropic".into()),
     );
     payload.insert(
         "inputs".to_string(),
-        JsonValue::Array(vec![JsonValue::String("hi".to_string())]),
+        JsonValue::Array(vec![JsonValue::String("hi".into())]),
     );
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload))
         .expect_err("anthropic embeddings should be rejected");
@@ -192,11 +192,11 @@ fn grpc_embeddings_huggingface_dispatches_to_hf_client() {
     let mut payload = Map::new();
     payload.insert(
         "provider".to_string(),
-        JsonValue::String("huggingface".to_string()),
+        JsonValue::String("huggingface".into()),
     );
     payload.insert(
         "inputs".to_string(),
-        JsonValue::Array(vec![JsonValue::String("hi".to_string())]),
+        JsonValue::Array(vec![JsonValue::String("hi".into())]),
     );
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload))
         .expect_err("hf embeddings should fail without an api key / server");
@@ -256,13 +256,10 @@ fn grpc_embeddings_rejects_local_when_local_models_feature_is_disabled() {
 
     let rt = rt();
     let mut payload = Map::new();
-    payload.insert(
-        "provider".to_string(),
-        JsonValue::String("local".to_string()),
-    );
+    payload.insert("provider".to_string(), JsonValue::String("local".into()));
     payload.insert(
         "inputs".to_string(),
-        JsonValue::Array(vec![JsonValue::String("hi".to_string())]),
+        JsonValue::Array(vec![JsonValue::String("hi".into())]),
     );
 
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload))
@@ -275,10 +272,7 @@ fn grpc_embeddings_rejects_local_when_local_models_feature_is_disabled() {
 fn grpc_embeddings_rejects_empty_inputs() {
     let rt = rt();
     let mut payload = Map::new();
-    payload.insert(
-        "provider".to_string(),
-        JsonValue::String("openai".to_string()),
-    );
+    payload.insert("provider".to_string(), JsonValue::String("openai".into()));
     payload.insert("inputs".to_string(), JsonValue::Array(vec![]));
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload)).unwrap_err();
     assert!(err.to_string().contains("inputs"));
@@ -288,10 +282,7 @@ fn grpc_embeddings_rejects_empty_inputs() {
 fn grpc_embeddings_rejects_when_no_input_shape_is_provided() {
     let rt = rt();
     let mut payload = Map::new();
-    payload.insert(
-        "provider".to_string(),
-        JsonValue::String("openai".to_string()),
-    );
+    payload.insert("provider".to_string(), JsonValue::String("openai".into()));
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload)).unwrap_err();
     let msg = err.to_string();
     assert!(
@@ -304,17 +295,14 @@ fn grpc_embeddings_rejects_when_no_input_shape_is_provided() {
 fn grpc_embeddings_rejects_source_query_with_unknown_mode() {
     let rt = rt();
     let mut payload = Map::new();
-    payload.insert(
-        "provider".to_string(),
-        JsonValue::String("openai".to_string()),
-    );
+    payload.insert("provider".to_string(), JsonValue::String("openai".into()));
     payload.insert(
         "source_query".to_string(),
-        JsonValue::String("SELECT 1".to_string()),
+        JsonValue::String("SELECT 1".into()),
     );
     payload.insert(
         "source_mode".to_string(),
-        JsonValue::String("garbage".to_string()),
+        JsonValue::String("garbage".into()),
     );
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload)).unwrap_err();
     assert!(

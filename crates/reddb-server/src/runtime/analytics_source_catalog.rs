@@ -101,13 +101,11 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
         name,
         collection,
         time_field: time_field
-            .ok_or_else(|| RedDBError::Query("analytics source requires TIME FIELD".to_string()))?,
-        event_field: event_field.ok_or_else(|| {
-            RedDBError::Query("analytics source requires EVENT FIELD".to_string())
-        })?,
-        actor_field: actor_field.ok_or_else(|| {
-            RedDBError::Query("analytics source requires ACTOR FIELD".to_string())
-        })?,
+            .ok_or_else(|| RedDBError::Query("analytics source requires TIME FIELD".into()))?,
+        event_field: event_field
+            .ok_or_else(|| RedDBError::Query("analytics source requires EVENT FIELD".into()))?,
+        actor_field: actor_field
+            .ok_or_else(|| RedDBError::Query("analytics source requires ACTOR FIELD".into()))?,
         session_field,
         properties_field,
     }))

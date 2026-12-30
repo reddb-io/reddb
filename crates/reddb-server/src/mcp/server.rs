@@ -165,14 +165,10 @@ impl McpServer {
             "tools/call" => Some(self.handle_tools_call(id, msg.get("params"))),
             "resources/list" => Some(self.handle_resources_list(id)),
             "resources/read" => Some(self.handle_resources_read(id, msg.get("params"))),
-            "ping" => {
-                let mut result = Map::new();
-                result.insert("status".to_string(), JsonValue::String("ok".to_string()));
-                Some(protocol::build_result_message(
-                    id,
-                    JsonValue::Object(result),
-                ))
-            }
+            "ping" => Some(protocol::build_result_message(
+                id,
+                crate::json!({ "status": "ok" }),
+            )),
             _ => Some(protocol::build_error_message(
                 id,
                 -32601,
@@ -221,53 +217,41 @@ impl McpServer {
 
         let mut capabilities = Map::new();
         {
-            let mut tools_cap = Map::new();
-            tools_cap.insert("listChanged".to_string(), JsonValue::Bool(false));
-            capabilities.insert("tools".to_string(), JsonValue::Object(tools_cap));
+            capabilities.insert("tools".to_string(), crate::json!({ "listChanged": false }));
         }
         {
-            let mut resources_cap = Map::new();
-            resources_cap.insert("subscribe".to_string(), JsonValue::Bool(false));
-            resources_cap.insert("listChanged".to_string(), JsonValue::Bool(false));
-            capabilities.insert("resources".to_string(), JsonValue::Object(resources_cap));
+            capabilities.insert(
+                "resources".to_string(),
+                crate::json!({ "subscribe": false, "listChanged": false }),
+            );
         }
         {
-            let mut toon_cap = Map::new();
-            toon_cap.insert(
-                "formats".to_string(),
-                JsonValue::Array(vec![
-                    JsonValue::String("toon".to_string()),
-                    JsonValue::String("toonl".to_string()),
+            let toon_cap = crate::json_map!({
+                "formats": JsonValue::Array(vec![
+                    JsonValue::String("toon".into()),
+                    JsonValue::String("toonl".into()),
                 ]),
+                "default": self.default_format.as_str().to_string(),
+            });
+            capabilities.insert(
+                "experimental".to_string(),
+                crate::json!({ "toon": JsonValue::Object(toon_cap) }),
             );
-            toon_cap.insert(
-                "default".to_string(),
-                JsonValue::String(self.default_format.as_str().to_string()),
-            );
-            let mut experimental = Map::new();
-            experimental.insert("toon".to_string(), JsonValue::Object(toon_cap));
-            capabilities.insert("experimental".to_string(), JsonValue::Object(experimental));
         }
 
-        let mut server_info = Map::new();
-        server_info.insert(
-            "name".to_string(),
-            JsonValue::String("reddb-mcp".to_string()),
-        );
-        server_info.insert(
-            "version".to_string(),
-            JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
-        );
+        let server_info = crate::json_map!({
+            "name": "reddb-mcp",
+            "version": env!("CARGO_PKG_VERSION").to_string(),
+        });
 
-        let mut result = Map::new();
-        result.insert(
-            "protocolVersion".to_string(),
-            JsonValue::String(negotiated_version.to_string()),
-        );
-        result.insert("capabilities".to_string(), JsonValue::Object(capabilities));
-        result.insert("serverInfo".to_string(), JsonValue::Object(server_info));
-
-        protocol::build_result_message(id, JsonValue::Object(result))
+        protocol::build_result_message(
+            id,
+            crate::json!({
+                "protocolVersion": negotiated_version.to_string(),
+                "capabilities": JsonValue::Object(capabilities),
+                "serverInfo": JsonValue::Object(server_info),
+            }),
+        )
     }
 
     fn handle_tools_list(&self, id: Option<&JsonValue>) -> String {
@@ -279,18 +263,12 @@ impl McpServer {
                     .permits(super::capability::tool_capability(def.name))
             })
             .map(|def| {
-                let mut obj = Map::new();
-                obj.insert("name".to_string(), JsonValue::String(def.name.to_string()));
-                obj.insert(
-                    "description".to_string(),
-                    JsonValue::String(def.descriptor_description()),
-                );
-                obj.insert("inputSchema".to_string(), def.input_schema);
-                obj.insert(
-                    "annotations".to_string(),
-                    tools::tool_annotations(def.name, self.capability),
-                );
-                JsonValue::Object(obj)
+                crate::json!({
+                    "name": def.name.to_string(),
+                    "description": def.descriptor_description(),
+                    "inputSchema": def.input_schema,
+                    "annotations": tools::tool_annotations(def.name, self.capability),
+                })
             })
             .collect();
         if self.capability.permits(super::capability::tool_capability(
@@ -299,33 +277,26 @@ impl McpServer {
             tools_json.push(tools::ask_descriptor());
         }
 
-        let mut result = Map::new();
-        result.insert("tools".to_string(), JsonValue::Array(tools_json));
-        protocol::build_result_message(id, JsonValue::Object(result))
+        protocol::build_result_message(id, crate::json!({ "tools": JsonValue::Array(tools_json) }))
     }
 
     fn handle_resources_list(&self, id: Option<&JsonValue>) -> String {
         let resources: Vec<JsonValue> = tools::knowledge_resources()
             .iter()
             .map(|res| {
-                let mut obj = Map::new();
-                obj.insert("uri".to_string(), JsonValue::String(res.uri.to_string()));
-                obj.insert("name".to_string(), JsonValue::String(res.title.to_string()));
-                obj.insert(
-                    "description".to_string(),
-                    JsonValue::String(res.description.to_string()),
-                );
-                obj.insert(
-                    "mimeType".to_string(),
-                    JsonValue::String(res.mime_type.to_string()),
-                );
-                JsonValue::Object(obj)
+                crate::json!({
+                    "uri": res.uri.to_string(),
+                    "name": res.title.to_string(),
+                    "description": res.description.to_string(),
+                    "mimeType": res.mime_type.to_string(),
+                })
             })
             .collect();
 
-        let mut result = Map::new();
-        result.insert("resources".to_string(), JsonValue::Array(resources));
-        protocol::build_result_message(id, JsonValue::Object(result))
+        protocol::build_result_message(
+            id,
+            crate::json!({ "resources": JsonValue::Array(resources) }),
+        )
     }
 
     fn handle_resources_read(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
@@ -347,23 +318,16 @@ impl McpServer {
             }
         };
 
-        let mut contents = Map::new();
-        contents.insert(
-            "uri".to_string(),
-            JsonValue::String(resource.uri.to_string()),
-        );
-        contents.insert(
-            "mimeType".to_string(),
-            JsonValue::String(resource.mime_type.to_string()),
-        );
-        contents.insert("text".to_string(), JsonValue::String((resource.body)()));
+        let contents = crate::json_map!({
+            "uri": resource.uri.to_string(),
+            "mimeType": resource.mime_type.to_string(),
+            "text": (resource.body)(),
+        });
 
-        let mut result = Map::new();
-        result.insert(
-            "contents".to_string(),
-            JsonValue::Array(vec![JsonValue::Object(contents)]),
-        );
-        protocol::build_result_message(id, JsonValue::Object(result))
+        protocol::build_result_message(
+            id,
+            crate::json!({ "contents": JsonValue::Array(vec![JsonValue::Object(contents)]) }),
+        )
     }
 
     fn handle_tools_call(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
@@ -436,29 +400,25 @@ impl McpServer {
 
         match result {
             Ok(text) => {
-                let mut content = Map::new();
-                content.insert("type".to_string(), JsonValue::String("text".to_string()));
-                content.insert("text".to_string(), JsonValue::String(text));
+                let content = crate::json_map!({ "type": "text", "text": text });
 
-                let mut result_obj = Map::new();
-                result_obj.insert(
-                    "content".to_string(),
-                    JsonValue::Array(vec![JsonValue::Object(content)]),
-                );
-                protocol::build_result_message(id, JsonValue::Object(result_obj))
+                protocol::build_result_message(
+                    id,
+                    crate::json!({
+                        "content": JsonValue::Array(vec![JsonValue::Object(content)]),
+                    }),
+                )
             }
             Err(err) => {
-                let mut content = Map::new();
-                content.insert("type".to_string(), JsonValue::String("text".to_string()));
-                content.insert("text".to_string(), JsonValue::String(err.clone()));
+                let content = crate::json_map!({ "type": "text", "text": err.clone() });
 
-                let mut result_obj = Map::new();
-                result_obj.insert(
-                    "content".to_string(),
-                    JsonValue::Array(vec![JsonValue::Object(content)]),
-                );
-                result_obj.insert("isError".to_string(), JsonValue::Bool(true));
-                protocol::build_result_message(id, JsonValue::Object(result_obj))
+                protocol::build_result_message(
+                    id,
+                    crate::json!({
+                        "content": JsonValue::Array(vec![JsonValue::Object(content)]),
+                        "isError": true,
+                    }),
+                )
             }
         }
     }
@@ -770,23 +730,16 @@ impl McpServer {
 
         let uc = EntityUseCases::new(&self.runtime);
         match uc.get_kv(collection, key).map_err(|e| format!("{}", e))? {
-            Some((value, entity_id)) => {
-                let mut obj = Map::new();
-                obj.insert("found".to_string(), JsonValue::Bool(true));
-                obj.insert("key".to_string(), JsonValue::String(key.to_string()));
-                obj.insert("value".to_string(), storage_value_to_json(&value));
-                obj.insert("rid".to_string(), JsonValue::Number(entity_id.raw() as f64));
-                obj.insert("kind".to_string(), JsonValue::String("kv".to_string()));
-                json_to_string(&JsonValue::Object(obj))
-                    .map_err(|e| format!("serialization error: {}", e))
-            }
-            None => {
-                let mut obj = Map::new();
-                obj.insert("found".to_string(), JsonValue::Bool(false));
-                obj.insert("key".to_string(), JsonValue::String(key.to_string()));
-                json_to_string(&JsonValue::Object(obj))
-                    .map_err(|e| format!("serialization error: {}", e))
-            }
+            Some((value, entity_id)) => json_to_string(&crate::json!({
+                "found": true,
+                "key": key.to_string(),
+                "value": storage_value_to_json(&value),
+                "rid": entity_id.raw() as f64,
+                "kind": "kv",
+            }))
+            .map_err(|e| format!("serialization error: {}", e)),
+            None => json_to_string(&crate::json!({ "found": false, "key": key.to_string() }))
+                .map_err(|e| format!("serialization error: {}", e)),
         }
     }
 
@@ -816,15 +769,13 @@ impl McpServer {
             })
             .map_err(|e| format!("{}", e))?;
 
-        let mut obj = Map::new();
-        obj.insert("ok".to_string(), JsonValue::Bool(true));
-        obj.insert("rid".to_string(), JsonValue::Number(id.raw() as f64));
-        obj.insert("kind".to_string(), JsonValue::String("kv".to_string()));
-        obj.insert(
-            "tags".to_string(),
-            JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
-        );
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({
+            "ok": true,
+            "rid": id.raw() as f64,
+            "kind": "kv",
+            "tags": JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
+        }))
+        .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_kv_invalidate_tags(&self, args: &JsonValue) -> Result<String, String> {
@@ -843,14 +794,12 @@ impl McpServer {
             .and_then(|()| ops.invalidate_tags(collection, &tags))
             .map_err(|e| format!("{}", e))?;
 
-        let mut obj = Map::new();
-        obj.insert("ok".to_string(), JsonValue::Bool(true));
-        obj.insert("invalidated".to_string(), JsonValue::Number(count as f64));
-        obj.insert(
-            "tags".to_string(),
-            JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
-        );
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({
+            "ok": true,
+            "invalidated": count as f64,
+            "tags": JsonValue::Array(tags.into_iter().map(JsonValue::String).collect()),
+        }))
+        .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_config_get(&self, args: &JsonValue) -> Result<String, String> {
@@ -943,10 +892,8 @@ impl McpServer {
             })
             .map_err(|e| format!("{}", e))?;
 
-        let mut obj = Map::new();
-        obj.insert("deleted".to_string(), JsonValue::Bool(output.deleted));
-        obj.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({ "deleted": output.deleted, "id": output.id.raw() as f64 }))
+            .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_search_vector(&self, args: &JsonValue) -> Result<String, String> {
@@ -992,22 +939,19 @@ impl McpServer {
         let items: Vec<JsonValue> = results
             .iter()
             .map(|r| {
-                let mut obj = Map::new();
-                obj.insert(
-                    "rid".to_string(),
-                    JsonValue::Number(r.entity_id.raw() as f64),
-                );
-                obj.insert("kind".to_string(), JsonValue::String("vector".to_string()));
-                obj.insert("score".to_string(), JsonValue::Number(r.score as f64));
-                obj.insert("distance".to_string(), JsonValue::Number(r.distance as f64));
-                JsonValue::Object(obj)
+                crate::json!({
+                    "rid": r.entity_id.raw() as f64,
+                    "kind": "vector",
+                    "score": r.score as f64,
+                    "distance": r.distance as f64,
+                })
             })
             .collect();
 
-        let mut obj = Map::new();
-        obj.insert("count".to_string(), JsonValue::Number(items.len() as f64));
-        obj.insert("results".to_string(), JsonValue::Array(items));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(
+            &crate::json!({ "count": items.len() as f64, "results": JsonValue::Array(items) }),
+        )
+        .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_search_text(&self, args: &JsonValue) -> Result<String, String> {
@@ -1047,24 +991,18 @@ impl McpServer {
             .matches
             .iter()
             .map(|m| {
-                let mut obj = Map::new();
-                obj.insert(
-                    "rid".to_string(),
-                    JsonValue::Number(m.entity.id.raw() as f64),
-                );
-                obj.insert(
-                    "kind".to_string(),
-                    JsonValue::String(m.entity.kind.storage_type().to_string()),
-                );
-                obj.insert("score".to_string(), JsonValue::Number(m.score as f64));
-                JsonValue::Object(obj)
+                crate::json!({
+                    "rid": m.entity.id.raw() as f64,
+                    "kind": m.entity.kind.storage_type().to_string(),
+                    "score": m.score as f64,
+                })
             })
             .collect();
 
-        let mut obj = Map::new();
-        obj.insert("count".to_string(), JsonValue::Number(items.len() as f64));
-        obj.insert("results".to_string(), JsonValue::Array(items));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(
+            &crate::json!({ "count": items.len() as f64, "results": JsonValue::Array(items) }),
+        )
+        .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_health(&self) -> Result<String, String> {
@@ -1106,15 +1044,12 @@ impl McpServer {
             .visits
             .iter()
             .map(|v| {
-                let mut obj = Map::new();
-                obj.insert("depth".to_string(), JsonValue::Number(v.depth as f64));
-                obj.insert("node_id".to_string(), JsonValue::String(v.node.id.clone()));
-                obj.insert("label".to_string(), JsonValue::String(v.node.label.clone()));
-                obj.insert(
-                    "node_type".to_string(),
-                    JsonValue::String(v.node.node_type.clone()),
-                );
-                JsonValue::Object(obj)
+                crate::json!({
+                    "depth": v.depth as f64,
+                    "node_id": v.node.id.clone(),
+                    "label": v.node.label.clone(),
+                    "node_type": v.node.node_type.clone(),
+                })
             })
             .collect();
 
@@ -1122,30 +1057,22 @@ impl McpServer {
             .edges
             .iter()
             .map(|e| {
-                let mut obj = Map::new();
-                obj.insert("source".to_string(), JsonValue::String(e.source.clone()));
-                obj.insert("target".to_string(), JsonValue::String(e.target.clone()));
-                obj.insert(
-                    "edge_type".to_string(),
-                    JsonValue::String(e.edge_type.clone()),
-                );
-                obj.insert("weight".to_string(), JsonValue::Number(e.weight as f64));
-                JsonValue::Object(obj)
+                crate::json!({
+                    "source": e.source.clone(),
+                    "target": e.target.clone(),
+                    "edge_type": e.edge_type.clone(),
+                    "weight": e.weight as f64,
+                })
             })
             .collect();
 
-        let mut obj = Map::new();
-        obj.insert(
-            "source".to_string(),
-            JsonValue::String(result.source.clone()),
-        );
-        obj.insert(
-            "visit_count".to_string(),
-            JsonValue::Number(visits.len() as f64),
-        );
-        obj.insert("visits".to_string(), JsonValue::Array(visits));
-        obj.insert("edges".to_string(), JsonValue::Array(edges));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({
+            "source": result.source.clone(),
+            "visit_count": visits.len() as f64,
+            "visits": JsonValue::Array(visits),
+            "edges": JsonValue::Array(edges),
+        }))
+        .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_graph_shortest_path(&self, args: &JsonValue) -> Result<String, String> {
@@ -1181,19 +1108,11 @@ impl McpServer {
             )
             .map_err(|e| format!("{}", e))?;
 
-        let mut obj = Map::new();
-        obj.insert(
-            "source".to_string(),
-            JsonValue::String(result.source.clone()),
-        );
-        obj.insert(
-            "target".to_string(),
-            JsonValue::String(result.target.clone()),
-        );
-        obj.insert(
-            "nodes_visited".to_string(),
-            JsonValue::Number(result.nodes_visited as f64),
-        );
+        let mut obj = crate::json_map!({
+            "source": result.source.clone(),
+            "target": result.target.clone(),
+            "nodes_visited": result.nodes_visited as f64,
+        });
 
         match &result.path {
             Some(path) => {
@@ -1209,12 +1128,7 @@ impl McpServer {
                 let nodes_json: Vec<JsonValue> = path
                     .nodes
                     .iter()
-                    .map(|n| {
-                        let mut nobj = Map::new();
-                        nobj.insert("id".to_string(), JsonValue::String(n.id.clone()));
-                        nobj.insert("label".to_string(), JsonValue::String(n.label.clone()));
-                        JsonValue::Object(nobj)
-                    })
+                    .map(|n| crate::json!({ "id": n.id.clone(), "label": n.label.clone() }))
                     .collect();
                 obj.insert("nodes".to_string(), JsonValue::Array(nodes_json));
             }
@@ -1280,13 +1194,8 @@ impl McpServer {
             .execute_client_query(&sql)
             .map_err(|e| format!("{}", e))?;
 
-        let mut resp = Map::new();
-        resp.insert("ok".into(), JsonValue::Bool(true));
-        resp.insert(
-            "affected_rows".into(),
-            JsonValue::Number(result.affected_rows as f64),
-        );
-        json_to_string(&JsonValue::Object(resp)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({ "ok": true, "affected_rows": result.affected_rows as f64 }))
+            .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_scan(&self, args: &JsonValue) -> Result<String, String> {
@@ -1436,10 +1345,8 @@ impl McpServer {
         self.runtime
             .create_untyped_collection(name, None)
             .map_err(|error| error.to_string())?;
-        let mut resp = Map::new();
-        resp.insert("ok".into(), JsonValue::Bool(true));
-        resp.insert("collection".into(), JsonValue::String(name.to_string()));
-        json_to_string(&JsonValue::Object(resp)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({ "ok": true, "collection": name.to_string() }))
+            .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_drop_collection(&self, args: &JsonValue) -> Result<String, String> {
@@ -1447,10 +1354,8 @@ impl McpServer {
         self.runtime
             .drop_named_collection(name)
             .map_err(|error| error.to_string())?;
-        let mut resp = Map::new();
-        resp.insert("ok".into(), JsonValue::Bool(true));
-        resp.insert("dropped".into(), JsonValue::String(name.to_string()));
-        json_to_string(&JsonValue::Object(resp)).map_err(|e| format!("serialization error: {}", e))
+        json_to_string(&crate::json!({ "ok": true, "dropped": name.to_string() }))
+            .map_err(|e| format!("serialization error: {}", e))
     }
 
     fn tool_rql_validate(&self, args: &JsonValue) -> Result<String, String> {
@@ -1540,25 +1445,20 @@ fn format_mcp_ask_parse_error(err: crate::runtime::ai::mcp_ask_tool::ParseError)
 
 fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget) -> JsonValue {
     let scheme = connection_uri_scheme(uri);
-    let mut obj = Map::new();
-    obj.insert("uri".to_string(), JsonValue::String(uri.to_string()));
-    obj.insert("scheme".to_string(), JsonValue::String(scheme.clone()));
+    let mut obj = crate::json_map!({ "uri": uri.to_string(), "scheme": scheme.clone() });
 
     let mut target_obj = Map::new();
     match target {
         reddb_wire::ConnectionTarget::Memory | reddb_wire::ConnectionTarget::Temporary => {
             let temporary = matches!(target, reddb_wire::ConnectionTarget::Temporary);
-            obj.insert(
-                "mode".to_string(),
-                JsonValue::String("embedded".to_string()),
-            );
+            obj.insert("mode".to_string(), JsonValue::String("embedded".into()));
             obj.insert(
                 "transport".to_string(),
                 JsonValue::String(if temporary { "filesystem" } else { "memory" }.to_string()),
             );
             obj.insert(
                 "topology".to_string(),
-                JsonValue::String("ephemeral".to_string()),
+                JsonValue::String("ephemeral".into()),
             );
             target_obj.insert(
                 "kind".to_string(),
@@ -1566,26 +1466,23 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
             );
         }
         reddb_wire::ConnectionTarget::File { path } => {
-            obj.insert(
-                "mode".to_string(),
-                JsonValue::String("embedded".to_string()),
-            );
+            obj.insert("mode".to_string(), JsonValue::String("embedded".into()));
             obj.insert(
                 "transport".to_string(),
-                JsonValue::String("filesystem".to_string()),
+                JsonValue::String("filesystem".into()),
             );
             obj.insert(
                 "topology".to_string(),
-                JsonValue::String("persisted".to_string()),
+                JsonValue::String("persisted".into()),
             );
-            target_obj.insert("kind".to_string(), JsonValue::String("file".to_string()));
+            target_obj.insert("kind".to_string(), JsonValue::String("file".into()));
             target_obj.insert(
                 "path".to_string(),
                 JsonValue::String(path.display().to_string()),
             );
         }
         reddb_wire::ConnectionTarget::Grpc { endpoint } => {
-            obj.insert("mode".to_string(), JsonValue::String("remote".to_string()));
+            obj.insert("mode".to_string(), JsonValue::String("remote".into()));
             obj.insert(
                 "transport".to_string(),
                 JsonValue::String(
@@ -1597,11 +1494,8 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
                     .to_string(),
                 ),
             );
-            obj.insert(
-                "topology".to_string(),
-                JsonValue::String("single".to_string()),
-            );
-            target_obj.insert("kind".to_string(), JsonValue::String("grpc".to_string()));
+            obj.insert("topology".to_string(), JsonValue::String("single".into()));
+            target_obj.insert("kind".to_string(), JsonValue::String("grpc".into()));
             target_obj.insert("endpoint".to_string(), JsonValue::String(endpoint.clone()));
         }
         reddb_wire::ConnectionTarget::GrpcCluster {
@@ -1609,18 +1503,18 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
             replicas,
             force_primary,
         } => {
-            obj.insert("mode".to_string(), JsonValue::String("remote".to_string()));
+            obj.insert("mode".to_string(), JsonValue::String("remote".into()));
             obj.insert(
                 "transport".to_string(),
                 JsonValue::String(cluster_transport_label(&scheme).to_string()),
             );
             obj.insert(
                 "topology".to_string(),
-                JsonValue::String("primary_replica".to_string()),
+                JsonValue::String("primary_replica".into()),
             );
             target_obj.insert(
                 "kind".to_string(),
-                JsonValue::String("primary_replica".to_string()),
+                JsonValue::String("primary_replica".into()),
             );
             target_obj.insert("primary".to_string(), JsonValue::String(primary.clone()));
             target_obj.insert(
@@ -1630,46 +1524,37 @@ fn connection_explanation_json(uri: &str, target: &reddb_wire::ConnectionTarget)
             target_obj.insert("force_primary".to_string(), JsonValue::Bool(*force_primary));
         }
         reddb_wire::ConnectionTarget::Http { base_url } => {
-            obj.insert("mode".to_string(), JsonValue::String("remote".to_string()));
+            obj.insert("mode".to_string(), JsonValue::String("remote".into()));
             obj.insert(
                 "transport".to_string(),
                 JsonValue::String(if scheme == "https" { "https" } else { "http" }.to_string()),
             );
-            obj.insert(
-                "topology".to_string(),
-                JsonValue::String("single".to_string()),
-            );
-            target_obj.insert("kind".to_string(), JsonValue::String("http".to_string()));
+            obj.insert("topology".to_string(), JsonValue::String("single".into()));
+            target_obj.insert("kind".to_string(), JsonValue::String("http".into()));
             target_obj.insert("base_url".to_string(), JsonValue::String(base_url.clone()));
         }
         reddb_wire::ConnectionTarget::RedWire { host, port, tls } => {
-            obj.insert("mode".to_string(), JsonValue::String("remote".to_string()));
+            obj.insert("mode".to_string(), JsonValue::String("remote".into()));
             obj.insert(
                 "transport".to_string(),
                 JsonValue::String(if *tls { "redwire_tls" } else { "redwire" }.to_string()),
             );
-            obj.insert(
-                "topology".to_string(),
-                JsonValue::String("single".to_string()),
-            );
-            target_obj.insert("kind".to_string(), JsonValue::String("redwire".to_string()));
+            obj.insert("topology".to_string(), JsonValue::String("single".into()));
+            target_obj.insert("kind".to_string(), JsonValue::String("redwire".into()));
             target_obj.insert("host".to_string(), JsonValue::String(host.clone()));
             target_obj.insert("port".to_string(), JsonValue::Number(*port as f64));
             target_obj.insert("tls".to_string(), JsonValue::Bool(*tls));
         }
         reddb_wire::ConnectionTarget::WsNative { host, port, tls } => {
-            obj.insert("mode".to_string(), JsonValue::String("remote".to_string()));
+            obj.insert("mode".to_string(), JsonValue::String("remote".into()));
             obj.insert(
                 "transport".to_string(),
                 JsonValue::String(if *tls { "redwire_wss" } else { "redwire_ws" }.to_string()),
             );
-            obj.insert(
-                "topology".to_string(),
-                JsonValue::String("single".to_string()),
-            );
+            obj.insert("topology".to_string(), JsonValue::String("single".into()));
             target_obj.insert(
                 "kind".to_string(),
-                JsonValue::String("redwire_websocket".to_string()),
+                JsonValue::String("redwire_websocket".into()),
             );
             target_obj.insert("host".to_string(), JsonValue::String(host.clone()));
             target_obj.insert("port".to_string(), JsonValue::Number(*port as f64));
@@ -1715,26 +1600,20 @@ fn rql_validation_json(verdict: &reddb_rql::knowledge::RqlValidation) -> JsonVal
 }
 
 fn rql_diagnostic_json(diag: &reddb_rql::knowledge::RqlDiagnostic) -> JsonValue {
-    let mut obj = Map::new();
-    obj.insert(
-        "message".to_string(),
-        JsonValue::String(diag.message.clone()),
-    );
-    obj.insert("line".to_string(), JsonValue::Number(diag.line as f64));
-    obj.insert("column".to_string(), JsonValue::Number(diag.column as f64));
-    obj.insert("offset".to_string(), JsonValue::Number(diag.offset as f64));
-    obj.insert("kind".to_string(), JsonValue::String(diag.kind.clone()));
-    obj.insert(
-        "expected".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "message": diag.message.clone(),
+        "line": diag.line as f64,
+        "column": diag.column as f64,
+        "offset": diag.offset as f64,
+        "kind": diag.kind.clone(),
+        "expected": JsonValue::Array(
             diag.expected
                 .iter()
                 .cloned()
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
-    JsonValue::Object(obj)
+    })
 }
 
 fn parse_direction(s: Option<&str>) -> RuntimeGraphDirection {
@@ -1853,15 +1732,13 @@ impl McpServer {
             .bootstrap(username, password)
             .map_err(|e| e.to_string())?;
 
-        let mut result = Map::new();
-        result.insert("ok".into(), JsonValue::Bool(true));
-        result.insert("username".into(), JsonValue::String(br.user.username));
-        result.insert(
-            "role".into(),
-            JsonValue::String(br.user.role.as_str().into()),
-        );
-        result.insert("api_key".into(), JsonValue::String(br.api_key.key));
-        result.insert("api_key_name".into(), JsonValue::String(br.api_key.name));
+        let mut result = crate::json_map!({
+            "ok": true,
+            "username": br.user.username,
+            "role": JsonValue::String(br.user.role.as_str().into()),
+            "api_key": br.api_key.key,
+            "api_key_name": br.api_key.name,
+        });
         if let Some(cert) = br.certificate {
             result.insert("certificate".into(), JsonValue::String(cert));
             result.insert(
@@ -1898,9 +1775,7 @@ impl McpServer {
         )
         .map_err(|(_, message)| message)?;
 
-        let mut result = Map::new();
-        result.insert("ok".into(), JsonValue::Bool(true));
-        result.insert("username".into(), JsonValue::String(user.username));
+        let mut result = crate::json_map!({ "ok": true, "username": user.username });
         if let Some(tenant) = user.tenant_id {
             result.insert("tenant_id".into(), JsonValue::String(tenant));
         }
@@ -1922,19 +1797,13 @@ impl McpServer {
             })
             .map_err(|e| e.to_string())?;
 
-        let mut result = Map::new();
-        result.insert("ok".into(), JsonValue::Bool(true));
-        result.insert("token".into(), JsonValue::String(session.token));
-        result.insert("username".into(), JsonValue::String(session.username));
-        result.insert(
-            "role".into(),
-            JsonValue::String(session.role.as_str().into()),
-        );
-        result.insert(
-            "expires_at".into(),
-            JsonValue::Number(session.expires_at as f64),
-        );
-        json_to_string(&JsonValue::Object(result))
+        json_to_string(&crate::json!({
+            "ok": true,
+            "token": session.token,
+            "username": session.username,
+            "role": JsonValue::String(session.role.as_str().into()),
+            "expires_at": session.expires_at as f64,
+        }))
     }
 
     fn tool_auth_create_api_key(&self, args: &JsonValue) -> Result<String, String> {
@@ -1954,12 +1823,12 @@ impl McpServer {
         )
         .map_err(|(_, message)| message)?;
 
-        let mut result = Map::new();
-        result.insert("ok".into(), JsonValue::Bool(true));
-        result.insert("key".into(), JsonValue::String(key.key));
-        result.insert("name".into(), JsonValue::String(key.name));
-        result.insert("role".into(), JsonValue::String(key.role.as_str().into()));
-        json_to_string(&JsonValue::Object(result))
+        json_to_string(&crate::json!({
+            "ok": true,
+            "key": key.key,
+            "name": key.name,
+            "role": JsonValue::String(key.role.as_str().into()),
+        }))
     }
 
     fn tool_auth_list_users(&self) -> Result<String, String> {
@@ -1993,37 +1862,20 @@ impl McpServer {
                 connection_id: conn_id,
             })
             .map_err(|e| e.to_string())?;
-        let mut obj = Map::new();
-        obj.insert(
-            "head_ref".into(),
-            status.head_ref.map_or(JsonValue::Null, JsonValue::String),
-        );
-        obj.insert(
-            "head_commit".into(),
-            status
+        json_to_string(&crate::json!({
+            "head_ref": status.head_ref.map_or(JsonValue::Null, JsonValue::String),
+            "head_commit": status
                 .head_commit
                 .map_or(JsonValue::Null, JsonValue::String),
-        );
-        obj.insert("detached".into(), JsonValue::Bool(status.detached));
-        obj.insert(
-            "staged_changes".into(),
-            JsonValue::Number(status.staged_changes as f64),
-        );
-        obj.insert(
-            "working_changes".into(),
-            JsonValue::Number(status.working_changes as f64),
-        );
-        obj.insert(
-            "unresolved_conflicts".into(),
-            JsonValue::Number(status.unresolved_conflicts as f64),
-        );
-        obj.insert(
-            "merge_state_id".into(),
-            status
+            "detached": status.detached,
+            "staged_changes": status.staged_changes as f64,
+            "working_changes": status.working_changes as f64,
+            "unresolved_conflicts": status.unresolved_conflicts as f64,
+            "merge_state_id": status
                 .merge_state_id
                 .map_or(JsonValue::Null, JsonValue::String),
-        );
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+        }))
+        .map_err(|e| format!("serialization error: {e}"))
     }
 
     fn tool_vcs_branches(&self) -> Result<String, String> {
@@ -2033,13 +1885,7 @@ impl McpServer {
             .map_err(|e| e.to_string())?;
         let arr: Vec<JsonValue> = refs
             .into_iter()
-            .map(|r| {
-                let mut obj = Map::new();
-                obj.insert("name".into(), JsonValue::String(r.name));
-                obj.insert("target".into(), JsonValue::String(r.target));
-                obj.insert("protected".into(), JsonValue::Bool(r.protected));
-                JsonValue::Object(obj)
-            })
+            .map(|r| crate::json!({ "name": r.name, "target": r.target, "protected": r.protected }))
             .collect();
         json_to_string(&JsonValue::Array(arr)).map_err(|e| format!("serialization error: {e}"))
     }
@@ -2062,11 +1908,10 @@ impl McpServer {
                 connection_id: conn_id,
             })
             .map_err(|e| e.to_string())?;
-        let mut obj = Map::new();
-        obj.insert("ok".into(), JsonValue::Bool(true));
-        obj.insert("name".into(), JsonValue::String(created.name));
-        obj.insert("target".into(), JsonValue::String(created.target));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+        json_to_string(
+            &crate::json!({ "ok": true, "name": created.name, "target": created.target }),
+        )
+        .map_err(|e| format!("serialization error: {e}"))
     }
 
     fn tool_vcs_checkout(&self, args: &JsonValue) -> Result<String, String> {
@@ -2095,11 +1940,12 @@ impl McpServer {
                 force,
             })
             .map_err(|e| e.to_string())?;
-        let mut obj = Map::new();
-        obj.insert("ok".into(), JsonValue::Bool(true));
-        obj.insert("head_ref".into(), JsonValue::String(checked_out.name));
-        obj.insert("target".into(), JsonValue::String(checked_out.target));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+        json_to_string(&crate::json!({
+            "ok": true,
+            "head_ref": checked_out.name,
+            "target": checked_out.target,
+        }))
+        .map_err(|e| format!("serialization error: {e}"))
     }
 
     fn tool_vcs_checkpoint(&self, args: &JsonValue) -> Result<String, String> {
@@ -2130,12 +1976,13 @@ impl McpServer {
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
-        let mut obj = Map::new();
-        obj.insert("ok".into(), JsonValue::Bool(true));
-        obj.insert("hash".into(), JsonValue::String(commit.hash));
-        obj.insert("height".into(), JsonValue::Number(commit.height as f64));
-        obj.insert("message".into(), JsonValue::String(commit.message));
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+        json_to_string(&crate::json!({
+            "ok": true,
+            "hash": commit.hash,
+            "height": commit.height as f64,
+            "message": commit.message,
+        }))
+        .map_err(|e| format!("serialization error: {e}"))
     }
 
     fn tool_vcs_merge(&self, args: &JsonValue) -> Result<String, String> {
@@ -2169,24 +2016,16 @@ impl McpServer {
                 },
             })
             .map_err(|e| e.to_string())?;
-        let mut obj = Map::new();
-        obj.insert("ok".into(), JsonValue::Bool(outcome.is_clean()));
-        obj.insert("fast_forward".into(), JsonValue::Bool(outcome.fast_forward));
-        obj.insert(
-            "merge_commit".into(),
-            outcome
+        json_to_string(&crate::json!({
+            "ok": outcome.is_clean(),
+            "fast_forward": outcome.fast_forward,
+            "merge_commit": outcome
                 .merge_commit
                 .map_or(JsonValue::Null, |c| JsonValue::String(c.hash)),
-        );
-        obj.insert(
-            "conflicts".into(),
-            JsonValue::Number(outcome.conflicts.len() as f64),
-        );
-        obj.insert(
-            "waiting".into(),
-            JsonValue::Bool(outcome.merge_state_id.is_some()),
-        );
-        json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
+            "conflicts": outcome.conflicts.len() as f64,
+            "waiting": outcome.merge_state_id.is_some(),
+        }))
+        .map_err(|e| format!("serialization error: {e}"))
     }
 }
 
@@ -2661,12 +2500,12 @@ mod tests {
         tool_names.push(crate::runtime::ai::mcp_ask_tool::TOOL_NAME);
 
         for tool_name in tool_names {
-            let mut params = Map::new();
-            params.insert("name".to_string(), JsonValue::String(tool_name.to_string()));
-            params.insert("arguments".to_string(), JsonValue::Object(Map::new()));
             let response = server.handle_tools_call(
                 Some(&JsonValue::Number(1.0)),
-                Some(&JsonValue::Object(params)),
+                Some(&crate::json!({
+                    "name": tool_name.to_string(),
+                    "arguments": JsonValue::Object(Map::new()),
+                })),
             );
             let parsed = parse_json(&response);
             let result = parsed.get("result").expect("tool result");
@@ -3003,9 +2842,10 @@ mod tests {
             &json_to_string(&{
                 let mut p = Map::new();
                 p.insert("name".to_string(), JsonValue::String(name.to_string()));
-                let mut args = Map::new();
-                args.insert("rql".to_string(), JsonValue::String(rql.to_string()));
-                p.insert("arguments".to_string(), JsonValue::Object(args));
+                p.insert(
+                    "arguments".to_string(),
+                    crate::json!({ "rql": rql.to_string() }),
+                );
                 JsonValue::Object(p)
             })
             .expect("serialize params"),
@@ -3128,24 +2968,19 @@ mod tests {
     fn call_explain_connection(srv: &mut McpServer, uri: &str) -> JsonValue {
         let request = parse_json(
             &json_to_string(&{
-                let mut request = Map::new();
-                request.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
-                request.insert("id".to_string(), JsonValue::Number(31.0));
-                request.insert(
-                    "method".to_string(),
-                    JsonValue::String("tools/call".to_string()),
-                );
+                let mut request =
+                    crate::json_map!({ "jsonrpc": "2.0", "id": 31.0, "method": "tools/call" });
 
                 let mut args = Map::new();
                 args.insert("uri".to_string(), JsonValue::String(uri.to_string()));
 
-                let mut params = Map::new();
-                params.insert(
-                    "name".to_string(),
-                    JsonValue::String("reddb_explain_connection".to_string()),
+                request.insert(
+                    "params".to_string(),
+                    crate::json!({
+                        "name": "reddb_explain_connection",
+                        "arguments": JsonValue::Object(args),
+                    }),
                 );
-                params.insert("arguments".to_string(), JsonValue::Object(args));
-                request.insert("params".to_string(), JsonValue::Object(params));
                 JsonValue::Object(request)
             })
             .expect("serialize request"),

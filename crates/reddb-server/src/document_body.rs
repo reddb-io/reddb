@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn non_object_body_falls_back_to_json_even_with_binary_on() {
-        let scalar = JsonValue::String("just-a-string".to_string());
+        let scalar = JsonValue::String("just-a-string".into());
         let bytes = serialize_document_body(&scalar, true).expect("serialize");
         assert!(!is_binary_container(&bytes));
         assert_eq!(

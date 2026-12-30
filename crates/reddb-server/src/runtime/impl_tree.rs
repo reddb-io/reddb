@@ -377,7 +377,7 @@ impl RedDBRuntime {
                 let validation = self.ensure_tree_operable(&definition, &state)?;
 
                 if node_id.raw() == definition.root_id {
-                    return Err(RedDBError::Query("cannot move the tree root".to_string()));
+                    return Err(RedDBError::Query("cannot move the tree root".into()));
                 }
                 self.require_tree_subtree(&definition, &state, PolicyAction::Update, node_id)?;
                 if node_id == new_parent_id {

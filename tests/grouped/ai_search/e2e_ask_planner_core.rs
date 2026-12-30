@@ -95,7 +95,7 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     );
     assert_eq!(
         json(record, "final_query_params"),
-        reddb::json::Value::Array(vec![reddb::json::Value::String("FDD-1".to_string())])
+        reddb::json::Value::Array(vec![reddb::json::Value::String("FDD-1".into())])
     );
     let sources_count = match record.get("sources_count") {
         Some(Value::Integer(n)) => *n,
@@ -201,7 +201,7 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
     );
     assert_eq!(
         json(record, "final_query_params"),
-        reddb::json::Value::Array(vec![reddb::json::Value::String("PT-9".to_string())])
+        reddb::json::Value::Array(vec![reddb::json::Value::String("PT-9".into())])
     );
     let reasoning = json(record, "reasoning");
     assert_eq!(

@@ -20,10 +20,9 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-        let (gname, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("GRANT requires an authenticated principal".to_string())
-        })?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
+        let (gname, grole) = current_auth_identity()
+            .ok_or_else(|| RedDBError::Query("GRANT requires an authenticated principal".into()))?;
         let tenant = current_tenant();
         let granter = caller_account(&gname);
         let granter_role = grole;
@@ -132,9 +131,9 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("REVOKE requires an authenticated principal".to_string())
+            RedDBError::Query("REVOKE requires an authenticated principal".into())
         })?;
         let granter = caller_account(&gname);
         let granter_role = grole;
@@ -228,10 +227,10 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
 
         let (_, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("CREATE USER requires an authenticated principal".to_string())
+            RedDBError::Query("CREATE USER requires an authenticated principal".into())
         })?;
         if grole != crate::auth::Role::Admin {
             return Err(RedDBError::Query(
@@ -242,7 +241,7 @@ impl RedDBRuntime {
         let role = crate::auth::Role::from_str(&stmt.role)
             .ok_or_else(|| RedDBError::Query(format!("invalid role `{}`", stmt.role)))?;
         let actor = current_auth_principal().ok_or_else(|| {
-            RedDBError::Query("CREATE USER requires a credential principal".to_string())
+            RedDBError::Query("CREATE USER requires a credential principal".into())
         })?;
         let target = crate::auth::UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
         auth_store
@@ -284,10 +283,10 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
 
         let (_, grole) = current_auth_identity().ok_or_else(|| {
-            RedDBError::Query("ALTER USER requires an authenticated principal".to_string())
+            RedDBError::Query("ALTER USER requires an authenticated principal".into())
         })?;
         if grole != crate::auth::Role::Admin {
             return Err(RedDBError::Query(
@@ -297,7 +296,7 @@ impl RedDBRuntime {
 
         let target = UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
         let actor = current_auth_principal().ok_or_else(|| {
-            RedDBError::Query("ALTER USER requires a credential principal".to_string())
+            RedDBError::Query("ALTER USER requires a credential principal".into())
         })?;
         let mut attrs = auth_store.user_attributes(&target);
         for attr in &stmt.attributes {
@@ -419,7 +418,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let mut policy = Policy::from_json_str(json)
             .map_err(|e| RedDBError::Query(format!("policy parse: {e}")))?;
         if policy.id != id {
@@ -490,7 +489,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let tenant = current_tenant();
         if let Some(tenant) = &tenant {
             if auth_store
@@ -559,7 +558,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let p = match principal {
             PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
                 u.tenant.as_deref().or(current_tenant().as_deref()),
@@ -645,7 +644,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let p = match principal {
             PolicyPrincipalRef::User(u) => PrincipalRef::User(UserId::from_parts(
                 u.tenant.as_deref().or(current_tenant().as_deref()),
@@ -732,7 +731,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
 
         let pols: Arc<[Arc<crate::auth::policies::Policy>]> = match filter {
             None => auth_store.list_policies().into(),
@@ -811,7 +810,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let id = UserId::from_parts(
             user.tenant.as_deref().or(current_tenant().as_deref()),
             &user.username,
@@ -880,10 +879,12 @@ impl RedDBRuntime {
         let policy_text = match source {
             LintPolicySource::Json(text) => text.clone(),
             LintPolicySource::Id(id) => {
-                let auth_store =
-                    self.inner.auth_store.read().clone().ok_or_else(|| {
-                        RedDBError::Query("auth store not configured".to_string())
-                    })?;
+                let auth_store = self
+                    .inner
+                    .auth_store
+                    .read()
+                    .clone()
+                    .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
                 let policy = auth_store
                     .get_policy(id)
                     .ok_or_else(|| RedDBError::Query(format!("policy `{id}` not found")))?;
@@ -987,7 +988,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
         let resources: Vec<ResourceRef> = snapshot
             .collections
@@ -1122,7 +1123,7 @@ impl RedDBRuntime {
             .auth_store
             .read()
             .clone()
-            .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("auth store not configured".into()))?;
         let id = UserId::from_parts(
             user.tenant.as_deref().or(current_tenant().as_deref()),
             &user.username,

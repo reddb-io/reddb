@@ -665,7 +665,7 @@ fn embed_one(rt: &RedDBRuntime, policy: &EmbedPolicy, text: &str) -> RedDBResult
                 vec![text.to_string()],
             )?;
             response.embeddings.into_iter().next().ok_or_else(|| {
-                RedDBError::Query("local embedding backend returned no vector".to_string())
+                RedDBError::Query("local embedding backend returned no vector".into())
             })
         }
         other => Err(RedDBError::Query(format!(

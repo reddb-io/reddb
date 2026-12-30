@@ -547,7 +547,7 @@ fn dispatch_method(
                     ("tx_id".to_string(), Value::Number(tx_id as f64)),
                     (
                         "isolation".to_string(),
-                        Value::String("read_committed_deferred".to_string()),
+                        Value::String("read_committed_deferred".into()),
                     ),
                 ]
                 .into_iter()
@@ -870,10 +870,7 @@ fn dispatch_method(
             let output = runtime
                 .create_row(flat_payload_to_row_input(collection, payload_obj))
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
-            let mut out = json::Map::new();
-            out.insert("affected".to_string(), Value::Number(1.0));
-            out.insert("id".to_string(), Value::String(output.id.raw().to_string()));
-            Ok(Value::Object(out))
+            Ok(crate::json!({ "affected": 1.0, "id": output.id.raw().to_string() }))
         }
 
         "bulk_insert" => {
@@ -937,10 +934,7 @@ fn dispatch_method(
                 .into_iter()
                 .map(|output| Value::String(output.id.raw().to_string()))
                 .collect();
-            let mut out = json::Map::new();
-            out.insert("affected".to_string(), Value::Number(ids.len() as f64));
-            out.insert("ids".to_string(), Value::Array(ids));
-            Ok(Value::Object(out))
+            Ok(crate::json!({ "affected": ids.len() as f64, "ids": Value::Array(ids) }))
         }
 
         "get" => {
@@ -1039,10 +1033,8 @@ fn dispatch_method(
 }
 
 fn success_response(id: &Value, result: &Value, is_close: bool) -> String {
-    let mut envelope = json::Map::new();
-    envelope.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
-    envelope.insert("id".to_string(), id.clone());
-    envelope.insert("result".to_string(), result.clone());
+    let mut envelope =
+        crate::json_map!({ "jsonrpc": "2.0", "id": id.clone(), "result": result.clone() });
     if is_close {
         envelope.insert("__close__".to_string(), Value::Bool(true));
     }
@@ -1050,16 +1042,14 @@ fn success_response(id: &Value, result: &Value, is_close: bool) -> String {
 }
 
 fn error_response(id: &Value, code: &str, message: &str) -> String {
-    let mut err = json::Map::new();
-    err.insert("code".to_string(), Value::String(code.to_string()));
-    err.insert("message".to_string(), Value::String(message.to_string()));
-    err.insert("data".to_string(), Value::Null);
+    let err = crate::json_map!({
+        "code": code.to_string(),
+        "message": message.to_string(),
+        "data": Value::Null,
+    });
 
-    let mut envelope = json::Map::new();
-    envelope.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
-    envelope.insert("id".to_string(), id.clone());
-    envelope.insert("error".to_string(), Value::Object(err));
-    Value::Object(envelope).to_string_compact()
+    crate::json!({ "jsonrpc": "2.0", "id": id.clone(), "error": Value::Object(err) })
+        .to_string_compact()
 }
 
 fn pending_tx_response(tx_id: u64) -> Value {
@@ -1180,10 +1170,7 @@ pub(crate) fn bulk_insert_graph(
     let ids: Vec<Value> = runtime
         .store_whole_entity_list(payloads.len(), || payloads.iter().map(create).collect())??;
 
-    let mut out = json::Map::new();
-    out.insert("affected".to_string(), Value::Number(ids.len() as f64));
-    out.insert("ids".to_string(), Value::Array(ids));
-    Ok(Value::Object(out))
+    Ok(crate::json!({ "affected": ids.len() as f64, "ids": Value::Array(ids) }))
 }
 
 fn normalize_flat_graph_payload(payload: &json::Map<String, Value>) -> Value {
@@ -1396,10 +1383,7 @@ fn dispatch_method_remote(
                     guard.create_row_entity(collection, &payload_json).await
                 })
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
-            let mut out = json::Map::new();
-            out.insert("affected".to_string(), Value::Number(1.0));
-            out.insert("id".to_string(), Value::String(reply.id.to_string()));
-            Ok(Value::Object(out))
+            Ok(crate::json!({ "affected": 1.0, "id": reply.id.to_string() }))
         }
 
         "bulk_insert" => {
@@ -1613,25 +1597,26 @@ mod tests {
         let mut params = json::Map::new();
         params.insert("sql".to_string(), Value::String(sql.to_string()));
 
-        let mut request = json::Map::new();
-        request.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
-        request.insert("id".to_string(), Value::Number(id as f64));
-        request.insert("method".to_string(), Value::String("query".to_string()));
-        request.insert("params".to_string(), Value::Object(params));
-        Value::Object(request).to_string_compact()
+        crate::json!({
+            "jsonrpc": "2.0",
+            "id": id as f64,
+            "method": "query",
+            "params": Value::Object(params),
+        })
+        .to_string_compact()
     }
 
     fn query_request_with_params(id: u64, sql: &str, binds: Vec<Value>) -> String {
-        let mut params = json::Map::new();
-        params.insert("sql".to_string(), Value::String(sql.to_string()));
-        params.insert("params".to_string(), Value::Array(binds));
+        let mut params =
+            crate::json_map!({ "sql": sql.to_string(), "params": Value::Array(binds) });
 
-        let mut request = json::Map::new();
-        request.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
-        request.insert("id".to_string(), Value::Number(id as f64));
-        request.insert("method".to_string(), Value::String("query".to_string()));
-        request.insert("params".to_string(), Value::Object(params));
-        Value::Object(request).to_string_compact()
+        crate::json!({
+            "jsonrpc": "2.0",
+            "id": id as f64,
+            "method": "query",
+            "params": Value::Object(params),
+        })
+        .to_string_compact()
     }
 
     fn with_session<F>(rt: &RedDBRuntime, f: F)
@@ -2183,21 +2168,21 @@ mod tests {
             row.get("big"),
             Some(&single_key_object(
                 "$int",
-                Value::String("9007199254740993".to_string())
+                Value::String("9007199254740993".into())
             ))
         );
         assert_eq!(
             row.get("unsigned"),
             Some(&single_key_object(
                 "$uint",
-                Value::String("9223372036854775808".to_string())
+                Value::String("9223372036854775808".into())
             ))
         );
         assert_eq!(
             row.get("decimal"),
             Some(&single_key_object(
                 "$decimal",
-                Value::String("3.14159265358979323846".to_string())
+                Value::String("3.14159265358979323846".into())
             ))
         );
     }

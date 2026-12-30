@@ -53,21 +53,11 @@ pub(crate) fn handle_ec_mutate(
     };
 
     match result {
-        Ok(tx_id) => {
-            let mut obj = Map::new();
-            obj.insert("ok".to_string(), JsonValue::Bool(true));
-            obj.insert(
-                "transaction_id".to_string(),
-                JsonValue::Number(tx_id as f64),
-            );
-            json_response(200, JsonValue::Object(obj))
-        }
-        Err(e) => {
-            let mut obj = Map::new();
-            obj.insert("ok".to_string(), JsonValue::Bool(false));
-            obj.insert("error".to_string(), JsonValue::String(e.to_string()));
-            json_response(400, JsonValue::Object(obj))
-        }
+        Ok(tx_id) => json_response(
+            200,
+            crate::json!({ "ok": true, "transaction_id": tx_id as f64 }),
+        ),
+        Err(e) => json_response(400, crate::json!({ "ok": false, "error": e.to_string() })),
     }
 }
 
@@ -118,32 +108,20 @@ pub(crate) fn handle_ec_status(
         .unwrap_or(0);
 
     let status = runtime.ec_status(collection, field, id);
-    let mut obj = Map::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(true));
-    obj.insert(
-        "consolidated".to_string(),
-        JsonValue::Number(status.consolidated),
-    );
-    obj.insert(
-        "pending_value".to_string(),
-        JsonValue::Number(status.pending_value),
-    );
-    obj.insert(
-        "pending_transactions".to_string(),
-        JsonValue::Number(status.pending_transactions as f64),
-    );
-    obj.insert(
-        "has_pending_set".to_string(),
-        JsonValue::Bool(status.has_pending_set),
-    );
-    obj.insert("field".to_string(), JsonValue::String(status.field));
-    obj.insert(
-        "collection".to_string(),
-        JsonValue::String(status.collection),
-    );
-    obj.insert("reducer".to_string(), JsonValue::String(status.reducer));
-    obj.insert("mode".to_string(), JsonValue::String(status.mode));
-    json_response(200, JsonValue::Object(obj))
+    json_response(
+        200,
+        crate::json!({
+            "ok": true,
+            "consolidated": status.consolidated,
+            "pending_value": status.pending_value,
+            "pending_transactions": status.pending_transactions as f64,
+            "has_pending_set": status.has_pending_set,
+            "field": status.field,
+            "collection": status.collection,
+            "reducer": status.reducer,
+            "mode": status.mode,
+        }),
+    )
 }
 
 pub(crate) fn handle_ec_global_status(runtime: &RedDBRuntime) -> HttpResponse {
@@ -151,27 +129,24 @@ pub(crate) fn handle_ec_global_status(runtime: &RedDBRuntime) -> HttpResponse {
     let fields: Vec<JsonValue> = statuses
         .into_iter()
         .map(|s| {
-            let mut obj = Map::new();
-            obj.insert("collection".to_string(), JsonValue::String(s.collection));
-            obj.insert("field".to_string(), JsonValue::String(s.field));
-            obj.insert("reducer".to_string(), JsonValue::String(s.reducer));
-            obj.insert("mode".to_string(), JsonValue::String(s.mode));
-            obj.insert(
-                "pending_transactions".to_string(),
-                JsonValue::Number(s.pending_transactions as f64),
-            );
-            JsonValue::Object(obj)
+            crate::json!({
+                "collection": s.collection,
+                "field": s.field,
+                "reducer": s.reducer,
+                "mode": s.mode,
+                "pending_transactions": s.pending_transactions as f64,
+            })
         })
         .collect();
 
-    let mut obj = Map::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(true));
-    obj.insert(
-        "total_fields".to_string(),
-        JsonValue::Number(fields.len() as f64),
-    );
-    obj.insert("fields".to_string(), JsonValue::Array(fields));
-    json_response(200, JsonValue::Object(obj))
+    json_response(
+        200,
+        crate::json!({
+            "ok": true,
+            "total_fields": fields.len() as f64,
+            "fields": JsonValue::Array(fields),
+        }),
+    )
 }
 
 #[cfg(test)]

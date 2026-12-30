@@ -683,15 +683,15 @@ mod tests {
     fn test_row_number() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(100)),
             ]),
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(200)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("salary", Value::Integer(150)),
             ]),
         ];
@@ -843,19 +843,19 @@ mod tests {
     fn test_partitioned_sum() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(100)),
             ]),
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(200)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("salary", Value::Integer(150)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("salary", Value::Integer(250)),
             ]),
         ];
@@ -876,19 +876,19 @@ mod tests {
     fn test_window_preserves_input_order() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("seq", Value::Integer(1)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("seq", Value::Integer(1)),
             ]),
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("seq", Value::Integer(2)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("seq", Value::Integer(2)),
             ]),
         ];

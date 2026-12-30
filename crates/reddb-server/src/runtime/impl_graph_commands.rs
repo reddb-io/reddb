@@ -530,7 +530,7 @@ impl RedDBRuntime {
                     })
                     .and_then(|result| result)?;
                     response.embeddings.into_iter().next().ok_or_else(|| {
-                        RedDBError::Query("embedding API returned no vectors".to_string())
+                        RedDBError::Query("embedding API returned no vectors".into())
                     })?
                 } else {
                     vector.clone()

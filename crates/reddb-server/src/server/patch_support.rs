@@ -208,17 +208,12 @@ fn parse_patch_path(path: &str) -> Result<Vec<String>, PatchValidationError> {
 }
 
 pub(crate) fn patch_error_response(status: u16, err: &PatchValidationError) -> HttpResponse {
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(false));
-    object.insert("code".to_string(), JsonValue::String(err.code.to_string()));
-    object.insert(
-        "error".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&err.message),
-    );
-    object.insert(
-        "message".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&err.message),
-    );
+    let mut object = crate::json_map!({
+        "ok": false,
+        "code": err.code.to_string(),
+        "error": crate::json_field::SerializedJsonField::tainted(&err.message),
+        "message": crate::json_field::SerializedJsonField::tainted(&err.message),
+    });
     if let Some(index) = err.op_index {
         object.insert("op_index".to_string(), JsonValue::Number(index as f64));
     }
@@ -229,14 +224,10 @@ pub(crate) fn patch_error_response(status: u16, err: &PatchValidationError) -> H
 }
 
 pub(crate) fn patch_dry_run_response(operations: usize) -> HttpResponse {
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(true));
-    object.insert("dry_run".to_string(), JsonValue::Bool(true));
-    object.insert(
-        "operations".to_string(),
-        JsonValue::Number(operations as f64),
-    );
-    json_response(200, JsonValue::Object(object))
+    json_response(
+        200,
+        crate::json!({ "ok": true, "dry_run": true, "operations": operations as f64 }),
+    )
 }
 
 pub(crate) fn kv_value_to_json_value(

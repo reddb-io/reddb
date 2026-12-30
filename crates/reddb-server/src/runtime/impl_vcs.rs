@@ -287,7 +287,7 @@ fn capture_commit_snapshot(manager: &SnapshotManager) -> CommitSnapshot<'_> {
 
 fn commit_snapshot_from_row(row: &RowData) -> RedDBResult<Snapshot> {
     let xid = row_u64(row, "root_xid")
-        .ok_or_else(|| RedDBError::Internal("vcs: commit has no root snapshot".to_string()))?;
+        .ok_or_else(|| RedDBError::Internal("vcs: commit has no root snapshot".into()))?;
     let mut in_progress = HashSet::new();
     if let Some(value) = row.get_field("snapshot_in_progress") {
         let Value::Array(values) = value else {
@@ -1708,9 +1708,10 @@ impl RedDBRuntime {
             AsOfSpec::Commit(h) => {
                 let entity = load_commit_entity(store, &h)?
                     .ok_or_else(|| RedDBError::NotFound(format!("commit `{h}` not found")))?;
-                let row = entity.data.as_row().ok_or_else(|| {
-                    RedDBError::Internal("vcs: invalid commit record".to_string())
-                })?;
+                let row = entity
+                    .data
+                    .as_row()
+                    .ok_or_else(|| RedDBError::Internal("vcs: invalid commit record".into()))?;
                 commit_snapshot_from_row(row)
             }
             AsOfSpec::Branch(name) => {
@@ -1721,9 +1722,10 @@ impl RedDBRuntime {
                 let entity = load_commit_entity(store, &r.target)?.ok_or_else(|| {
                     RedDBError::NotFound(format!("branch `{full}` points to missing commit"))
                 })?;
-                let row = entity.data.as_row().ok_or_else(|| {
-                    RedDBError::Internal("vcs: invalid commit record".to_string())
-                })?;
+                let row = entity
+                    .data
+                    .as_row()
+                    .ok_or_else(|| RedDBError::Internal("vcs: invalid commit record".into()))?;
                 commit_snapshot_from_row(row)
             }
             AsOfSpec::Tag(name) => {
@@ -1733,15 +1735,16 @@ impl RedDBRuntime {
                 let entity = load_commit_entity(store, &r.target)?.ok_or_else(|| {
                     RedDBError::NotFound(format!("tag `{full}` points to missing commit"))
                 })?;
-                let row = entity.data.as_row().ok_or_else(|| {
-                    RedDBError::Internal("vcs: invalid commit record".to_string())
-                })?;
+                let row = entity
+                    .data
+                    .as_row()
+                    .ok_or_else(|| RedDBError::Internal("vcs: invalid commit record".into()))?;
                 commit_snapshot_from_row(row)
             }
             AsOfSpec::TimestampMs(ts) => {
                 let manager = store
                     .get_collection(vc::COMMITS)
-                    .ok_or_else(|| RedDBError::NotFound("no commits exist yet".to_string()))?;
+                    .ok_or_else(|| RedDBError::NotFound("no commits exist yet".into()))?;
                 let mut best: Option<(i64, UnifiedEntity)> = None;
                 let mut entities = Vec::new();
                 manager.try_for_each_entity(usize::MAX, |entity| {
@@ -1762,9 +1765,10 @@ impl RedDBRuntime {
                 let (_, entity) = best.ok_or_else(|| {
                     RedDBError::NotFound(format!("no commit at or before ts={ts}"))
                 })?;
-                let row = entity.data.as_row().ok_or_else(|| {
-                    RedDBError::Internal("vcs: invalid commit record".to_string())
-                })?;
+                let row = entity
+                    .data
+                    .as_row()
+                    .ok_or_else(|| RedDBError::Internal("vcs: invalid commit record".into()))?;
                 commit_snapshot_from_row(row)
             }
         }
@@ -1907,7 +1911,7 @@ impl RedDBRuntime {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         if spec.is_empty() {
-            return Err(RedDBError::InvalidConfig("empty commitish".to_string()));
+            return Err(RedDBError::InvalidConfig("empty commitish".into()));
         }
         if spec.len() == 64
             && spec.chars().all(|c| c.is_ascii_hexdigit())

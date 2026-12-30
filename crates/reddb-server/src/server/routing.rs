@@ -1206,21 +1206,15 @@ pub(crate) fn handle_chain_tip(
     for b in tip.hash.iter() {
         hex.push_str(&format!("{b:02x}"));
     }
-    let mut obj = crate::json::Map::new();
-    obj.insert(
-        "block_height".to_string(),
-        crate::json::Value::Number(tip.height as f64),
-    );
-    obj.insert("hash".to_string(), crate::json::Value::String(hex));
-    obj.insert(
-        "timestamp".to_string(),
-        crate::json::Value::Number(tip.timestamp_ms as f64),
-    );
-    obj.insert(
-        "server_time".to_string(),
-        crate::json::Value::Number(server_time as f64),
-    );
-    json_response(200, crate::json::Value::Object(obj))
+    json_response(
+        200,
+        crate::json!({
+            "block_height": tip.height as f64,
+            "hash": hex,
+            "timestamp": tip.timestamp_ms as f64,
+            "server_time": server_time as f64,
+        }),
+    )
 }
 
 pub(crate) fn admin_token_ok(headers: &BTreeMap<String, String>) -> bool {
@@ -1258,20 +1252,17 @@ pub(crate) fn handle_verify_chain(
             ),
         );
     };
-    let mut obj = crate::json::Map::new();
-    obj.insert(
-        "checked".to_string(),
-        crate::json::Value::Number(outcome.checked as f64),
-    );
-    obj.insert("ok".to_string(), crate::json::Value::Bool(outcome.ok));
-    obj.insert(
-        "first_bad_height".to_string(),
-        match outcome.first_bad_height {
-            Some(h) => crate::json::Value::Number(h as f64),
-            None => crate::json::Value::Null,
-        },
-    );
-    json_response(200, crate::json::Value::Object(obj))
+    json_response(
+        200,
+        crate::json!({
+            "checked": outcome.checked as f64,
+            "ok": outcome.ok,
+            "first_bad_height": match outcome.first_bad_height {
+                Some(h) => crate::json::Value::Number(h as f64),
+                None => crate::json::Value::Null,
+            },
+        }),
+    )
 }
 
 pub(crate) fn handle_clear_integrity_flag(
@@ -1293,13 +1284,10 @@ pub(crate) fn handle_clear_integrity_flag(
             ),
         );
     }
-    let mut obj = crate::json::Map::new();
-    obj.insert("ok".to_string(), crate::json::Value::Bool(true));
-    obj.insert(
-        "collection".to_string(),
-        crate::json::Value::String(collection.to_string()),
-    );
-    json_response(200, crate::json::Value::Object(obj))
+    json_response(
+        200,
+        crate::json!({ "ok": true, "collection": collection.to_string() }),
+    )
 }
 
 fn emit_capacity_refused_audit(
@@ -4052,7 +4040,7 @@ mod tests {
         assert_eq!(error["current"].as_i64(), Some(64));
         assert_eq!(
             error["principal"],
-            crate::json::Value::String("replica:ev\"il".to_string())
+            crate::json::Value::String("replica:ev\"il".into())
         );
     }
 
@@ -8016,15 +8004,10 @@ pub(crate) fn stream_capacity_refusal_response(
     use crate::json::{Map, Value as JsonValue};
     use crate::server::output_stream::AcquireError;
 
-    let mut error_obj = Map::new();
-    error_obj.insert(
-        "code".to_string(),
-        JsonValue::String(err.code().to_string()),
-    );
-    error_obj.insert(
-        "message".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&err.message()),
-    );
+    let mut error_obj = crate::json_map!({
+        "code": err.code().to_string(),
+        "message": crate::json_field::SerializedJsonField::tainted(&err.message()),
+    });
     match err {
         AcquireError::GlobalExhausted { limit, current } => {
             error_obj.insert("limit".to_string(), JsonValue::Number(*limit as f64));
@@ -8043,11 +8026,10 @@ pub(crate) fn stream_capacity_refusal_response(
             error_obj.insert("current".to_string(), JsonValue::Number(*current as f64));
         }
     }
-    let mut root = Map::new();
-    root.insert("ok".to_string(), JsonValue::Bool(false));
-    root.insert("error".to_string(), JsonValue::Object(error_obj));
-
-    let mut response = json_response(429, JsonValue::Object(root));
+    let mut response = json_response(
+        429,
+        crate::json!({ "ok": false, "error": JsonValue::Object(error_obj) }),
+    );
     if let Ok(retry_after) =
         crate::server::header_escape_guard::HeaderEscapeGuard::header_value("1")
     {
@@ -8062,33 +8044,22 @@ pub(crate) fn principal_inflight_refusal_response(
 ) -> HttpResponse {
     use crate::json::{Map, Value as JsonValue};
 
-    let mut error_obj = Map::new();
-    error_obj.insert(
-        "code".to_string(),
-        JsonValue::String(
-            crate::server::http_principal_limiter::PRINCIPAL_INFLIGHT_CODE.to_string(),
-        ),
-    );
-    error_obj.insert(
-        "message".to_string(),
-        JsonValue::String("per-principal in-flight request cap exceeded".to_string()),
-    );
-    error_obj.insert(
-        "principal".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&err.principal),
-    );
-    error_obj.insert("limit".to_string(), JsonValue::Number(err.limit as f64));
-    error_obj.insert("current".to_string(), JsonValue::Number(err.current as f64));
+    let error_obj = crate::json_map!({
+        "code": crate::server::http_principal_limiter::PRINCIPAL_INFLIGHT_CODE.to_string(),
+        "message": "per-principal in-flight request cap exceeded",
+        "principal": crate::json_field::SerializedJsonField::tainted(&err.principal),
+        "limit": err.limit as f64,
+        "current": err.current as f64,
+    });
 
-    let mut root = Map::new();
-    root.insert("ok".to_string(), JsonValue::Bool(false));
-    root.insert("error".to_string(), JsonValue::Object(error_obj));
-    root.insert(
-        "retry_after_secs".to_string(),
-        JsonValue::Number(retry_after_secs as f64),
+    let mut response = json_response(
+        429,
+        crate::json!({
+            "ok": false,
+            "error": JsonValue::Object(error_obj),
+            "retry_after_secs": retry_after_secs as f64,
+        }),
     );
-
-    let mut response = json_response(429, JsonValue::Object(root));
     if let Ok(retry_after) = crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
         &retry_after_secs.to_string(),
     ) {

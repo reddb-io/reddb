@@ -1919,7 +1919,7 @@ impl LogicalChangeApplier {
                     incoming.take()
                 }
                 .ok_or_else(|| {
-                    RedDBError::Internal("replication record missing entity payload".to_string())
+                    RedDBError::Internal("replication record missing entity payload".into())
                 })?;
                 if let Some(xid) = transaction_xid {
                     let existing = previous.iter().find(|old| {

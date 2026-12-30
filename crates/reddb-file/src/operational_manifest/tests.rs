@@ -314,19 +314,19 @@ fn manifest_parser_rejects_malformed_shapes() {
     assert!(manifest_from_object(&object).is_err());
 
     let mut collections = Map::new();
-    collections.insert("users".to_string(), Value::String("bad".to_string()));
+    collections.insert("users".to_string(), Value::String("bad".into()));
     object.insert("collections".to_string(), Value::Object(collections));
     assert!(manifest_from_object(&object).is_err());
 
     let mut entry = Map::new();
-    entry.insert("path".to_string(), Value::String("users.rcol".to_string()));
+    entry.insert("path".to_string(), Value::String("users.rcol".into()));
     let mut collections = Map::new();
     collections.insert("users".to_string(), Value::Object(entry));
     object.insert("collections".to_string(), Value::Object(collections));
     assert!(manifest_from_object(&object).is_err());
 
     let mut entry = Map::new();
-    entry.insert("state".to_string(), Value::String("active".to_string()));
+    entry.insert("state".to_string(), Value::String("active".into()));
     let mut collections = Map::new();
     collections.insert("users".to_string(), Value::Object(entry));
     object.insert("collections".to_string(), Value::Object(collections));

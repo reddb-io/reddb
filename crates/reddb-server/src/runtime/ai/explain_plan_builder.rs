@@ -118,7 +118,7 @@ fn cost_value(c: EstimatedCost) -> Value {
 
 fn fusion_value(limit: u32, k: u32) -> Value {
     obj(vec![
-        ("algorithm", Value::String("rrf".to_string())),
+        ("algorithm", Value::String("rrf".into())),
         ("k_constant", Value::Number(k as f64)),
         ("limit", Value::Number(limit as f64)),
     ])

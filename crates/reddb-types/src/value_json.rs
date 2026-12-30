@@ -153,7 +153,7 @@ impl Value {
             ),
             Value::TableRef(name) => JsonValue::String(name.clone()),
             Value::PageRef(page_id) => exact_u64_to_json(u64::from(*page_id)),
-            Value::Secret(_) | Value::Password(_) => JsonValue::String("***".to_string()),
+            Value::Secret(_) | Value::Password(_) => JsonValue::String("***".into()),
         }
     }
 }
@@ -234,10 +234,7 @@ pub fn json_bytes_to_json(bytes: &[u8]) -> JsonValue {
     json_from_slice::<JsonValue>(bytes).unwrap_or_else(|_| {
         JsonValue::Object(
             [
-                (
-                    "code".to_string(),
-                    JsonValue::String("INVALID_JSON".to_string()),
-                ),
+                ("code".to_string(), JsonValue::String("INVALID_JSON".into())),
                 ("hex".to_string(), JsonValue::String(hex_encode(bytes))),
             ]
             .into_iter()

@@ -147,7 +147,7 @@ pub(crate) fn statement_type_may_mutate(statement_type: &str) -> bool {
 
 pub(crate) fn ok_rpc_response(id: &JsonValue, result: JsonValue) -> String {
     let mut envelope = JsonMap::new();
-    envelope.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
+    envelope.insert("jsonrpc".to_string(), JsonValue::String("2.0".into()));
     envelope.insert("id".to_string(), id.clone());
     envelope.insert("result".to_string(), result);
     JsonValue::Object(envelope).to_string_compact()
@@ -161,7 +161,7 @@ pub(crate) fn error_rpc_response(id: &JsonValue, code: &str, message: &str) -> S
         JsonValue::String(message.to_string()),
     );
     let mut envelope = JsonMap::new();
-    envelope.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
+    envelope.insert("jsonrpc".to_string(), JsonValue::String("2.0".into()));
     envelope.insert("id".to_string(), id.clone());
     envelope.insert("error".to_string(), JsonValue::Object(err));
     JsonValue::Object(envelope).to_string_compact()
@@ -228,7 +228,7 @@ fn tagged_value(value: &Value) -> JsonValue {
         ),
         Value::DecimalText(n) => single_key_object("$decimal", JsonValue::String(n.clone())),
         Value::Timestamp(n) => single_key_object("$ts", JsonValue::String(n.to_string())),
-        Value::Password(_) | Value::Secret(_) => JsonValue::String("***".to_string()),
+        Value::Password(_) | Value::Secret(_) => JsonValue::String("***".into()),
         Value::Text(s) => JsonValue::String(s.to_string()),
         Value::Blob(bytes) => single_key_object("$bytes", JsonValue::String(base64_encode(bytes))),
         Value::Json(bytes) => json::from_slice::<JsonValue>(bytes)

@@ -20,7 +20,7 @@ impl TableRef {
         MetadataValue::Object(HashMap::from([
             (
                 "_type".to_string(),
-                MetadataValue::String("table_ref".to_string()),
+                MetadataValue::String("table_ref".into()),
             ),
             (
                 "table".to_string(),
@@ -49,7 +49,7 @@ impl NodeRef {
         MetadataValue::Object(HashMap::from([
             (
                 "_type".to_string(),
-                MetadataValue::String("node_ref".to_string()),
+                MetadataValue::String("node_ref".into()),
             ),
             (
                 "collection".to_string(),
@@ -81,7 +81,7 @@ impl VectorRef {
         MetadataValue::Object(HashMap::from([
             (
                 "_type".to_string(),
-                MetadataValue::String("vector_ref".to_string()),
+                MetadataValue::String("vector_ref".into()),
             ),
             (
                 "collection".to_string(),
@@ -112,7 +112,7 @@ impl AnyRef {
             Self::Edge(id) => MetadataValue::Object(HashMap::from([
                 (
                     "_type".to_string(),
-                    MetadataValue::String("edge_ref".to_string()),
+                    MetadataValue::String("edge_ref".into()),
                 ),
                 ("edge_id".to_string(), MetadataValue::Int(id.0 as i64)),
             ])),

@@ -560,18 +560,15 @@ mod tests {
         let mut executor = InMemoryVectorExecutor::new();
 
         let mut meta1 = HashMap::new();
-        meta1.insert("type".to_string(), MetadataValue::String("cve".to_string()));
+        meta1.insert("type".to_string(), MetadataValue::String("cve".into()));
         meta1.insert("severity".to_string(), MetadataValue::Integer(9));
 
         let mut meta2 = HashMap::new();
-        meta2.insert("type".to_string(), MetadataValue::String("cve".to_string()));
+        meta2.insert("type".to_string(), MetadataValue::String("cve".into()));
         meta2.insert("severity".to_string(), MetadataValue::Integer(5));
 
         let mut meta3 = HashMap::new();
-        meta3.insert(
-            "type".to_string(),
-            MetadataValue::String("advisory".to_string()),
-        );
+        meta3.insert("type".to_string(), MetadataValue::String("advisory".into()));
         meta3.insert("severity".to_string(), MetadataValue::Integer(8));
 
         executor.add_vector("vulns", 1, vec![1.0, 0.0], Some(meta1));
@@ -582,7 +579,7 @@ mod tests {
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 10,
             filter: Some(MetadataFilter::And(vec![
-                MetadataFilter::Eq("type".to_string(), MetadataValue::String("cve".to_string())),
+                MetadataFilter::Eq("type".to_string(), MetadataValue::String("cve".into())),
                 MetadataFilter::Gte("severity".to_string(), MetadataValue::Integer(7)),
             ])),
             metric: Some(DistanceMetric::L2),

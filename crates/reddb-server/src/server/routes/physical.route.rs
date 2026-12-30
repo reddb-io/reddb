@@ -1,566 +1,149 @@
-use crate::server::route_catalog::{
-    ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
-    RouteMethod, RouteRegistry, RouteRequest, RouteStability,
+use crate::presentation::{
+    admin_json, native_json, native_state_json, ops_json, query_result_json,
 };
-use crate::server::routes::common::STANDARD_MIDDLEWARE;
+use crate::server::route_catalog::{
+    RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteRegistry, RouteRequest,
+    RouteStability,
+};
+use crate::server::routes::common::{
+    collection_access_deny, routes, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
+};
 use crate::server::*;
-
-const PHYSICAL_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
+use reddb_rql::ast::PolicyAction;
 
 const PHYSICAL_USER: RouteGroupDefaults = RouteGroupDefaults {
     family: "physical",
     audience: RouteAudience::Operator,
     auth: RouteAuth::UserRequired,
-    surfaces: PHYSICAL_SURFACES,
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Stable,
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const PHYSICAL_METADATA_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/ops/physical/metadata",
-    "canonical v1 physical ops path",
-)];
-
-macro_rules! physical_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 physical ops path",
-        )]
-    };
+fn layout_json<T>(
+    server: &RedDBServer,
+    fetch: impl FnOnce() -> RedDBResult<T>,
+    encode: impl FnOnce(T) -> JsonValue,
+) -> Option<HttpResponse> {
+    if !server.runtime.caller_may_see_layout() {
+        return Some(json_error(
+            403,
+            "platform admin required, with the right to read every collection",
+        ));
+    }
+    Some(match fetch() {
+        Ok(val) => json_response(200, encode(val)),
+        Err(err) => json_error(404, err.to_string()),
+    })
 }
 
-const PHYSICAL_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "physical.metadata",
-        RouteMethod::Get,
-        "/physical/metadata",
-        PHYSICAL_METADATA_ALIASES,
-        physical_metadata,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_header",
-        RouteMethod::Get,
-        "/physical/native-header",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-header"),
-        physical_native_header,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_collection_roots",
-        RouteMethod::Get,
-        "/physical/native-collection-roots",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-collection-roots"),
-        physical_native_collection_roots,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_manifest",
-        RouteMethod::Get,
-        "/physical/native-manifest",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-manifest"),
-        physical_native_manifest,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_registry",
-        RouteMethod::Get,
-        "/physical/native-registry",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-registry"),
-        physical_native_registry,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_recovery",
-        RouteMethod::Get,
-        "/physical/native-recovery",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-recovery"),
-        physical_native_recovery,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_catalog",
-        RouteMethod::Get,
-        "/physical/native-catalog",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-catalog"),
-        physical_native_catalog,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_metadata_state",
-        RouteMethod::Get,
-        "/physical/native-metadata-state",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-metadata-state"),
-        physical_native_metadata_state,
-    ),
-    RouteEntry::with_aliases(
-        "physical.authority",
-        RouteMethod::Get,
-        "/physical/authority",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/authority"),
-        physical_authority,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_state",
-        RouteMethod::Get,
-        "/physical/native-state",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-state"),
-        physical_native_state,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_vector_artifacts",
-        RouteMethod::Get,
-        "/physical/native-vector-artifacts",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/native-vector-artifacts"),
-        physical_native_vector_artifacts,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_vector_artifacts.inspect",
-        RouteMethod::Get,
-        "/physical/native-vector-artifacts/inspect",
-        physical_aliases!(
-            RouteMethod::Get,
-            "/v1/ops/physical/native-vector-artifacts/inspect"
-        ),
-        physical_native_vector_artifacts_inspect,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_header.repair_policy",
-        RouteMethod::Get,
-        "/physical/native-header/repair-policy",
-        physical_aliases!(
-            RouteMethod::Get,
-            "/v1/ops/physical/native-header/repair-policy"
-        ),
-        physical_native_header_repair_policy,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_header.repair",
-        RouteMethod::Post,
-        "/physical/native-header/repair",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/native-header/repair"),
-        physical_native_header_repair,
-    ),
-    RouteEntry::with_aliases(
-        "physical.metadata.rebuild",
-        RouteMethod::Post,
-        "/physical/metadata/rebuild",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/metadata/rebuild"),
-        physical_metadata_rebuild,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_state.repair",
-        RouteMethod::Post,
-        "/physical/native-state/repair",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/native-state/repair"),
-        physical_native_state_repair,
-    ),
-    RouteEntry::with_aliases(
-        "physical.native_vector_artifacts.warmup",
-        RouteMethod::Post,
-        "/physical/native-vector-artifacts/warmup",
-        physical_aliases!(
-            RouteMethod::Post,
-            "/v1/ops/physical/native-vector-artifacts/warmup"
-        ),
-        physical_native_vector_artifacts_warmup,
-    ),
-    RouteEntry::with_aliases(
-        "physical.collections.vector_artifacts.inspect",
-        RouteMethod::Get,
-        "/collections/:collection/native-vector-artifacts/inspect",
-        physical_aliases!(
-            RouteMethod::Get,
-            "/v1/ops/physical/collections/:collection/native-vector-artifacts/inspect"
-        ),
-        physical_collections_vector_artifacts_inspect,
-    ),
-    RouteEntry::with_aliases(
-        "physical.collections.vector_artifacts.warmup",
-        RouteMethod::Post,
-        "/collections/:collection/native-vector-artifacts/warmup",
-        physical_aliases!(
-            RouteMethod::Post,
-            "/v1/ops/physical/collections/:collection/native-vector-artifacts/warmup"
-        ),
-        physical_collections_vector_artifacts_warmup,
-    ),
-    RouteEntry::with_aliases(
-        "physical.manifest",
-        RouteMethod::Get,
-        "/manifest",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/manifest"),
-        physical_manifest,
-    ),
-    RouteEntry::with_aliases(
-        "physical.roots",
-        RouteMethod::Get,
-        "/roots",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/roots"),
-        physical_roots,
-    ),
-    RouteEntry::with_aliases(
-        "physical.snapshots",
-        RouteMethod::Get,
-        "/snapshots",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/snapshots"),
-        physical_snapshots,
-    ),
-    RouteEntry::with_aliases(
-        "physical.exports",
-        RouteMethod::Get,
-        "/exports",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/exports"),
-        physical_exports,
-    ),
-    RouteEntry::with_aliases(
-        "physical.indexes",
-        RouteMethod::Get,
-        "/indexes",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/indexes"),
-        physical_indexes,
-    ),
-    RouteEntry::with_aliases(
-        "physical.stats",
-        RouteMethod::Get,
-        "/stats",
-        physical_aliases!(RouteMethod::Get, "/v1/ops/physical/stats"),
-        physical_stats,
-    ),
-    RouteEntry::with_aliases(
-        "physical.checkpoint",
-        RouteMethod::Post,
-        "/checkpoint",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/checkpoint"),
-        physical_checkpoint,
-    ),
-    RouteEntry::with_aliases(
-        "physical.snapshot.create",
-        RouteMethod::Post,
-        "/snapshot",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/snapshots"),
-        physical_snapshot_create,
-    ),
-    RouteEntry::with_aliases(
-        "physical.export.create",
-        RouteMethod::Post,
-        "/export",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/exports"),
-        physical_export_create,
-    ),
-    RouteEntry::with_aliases(
-        "physical.indexes.rebuild",
-        RouteMethod::Post,
-        "/indexes/rebuild",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/indexes/rebuild"),
-        physical_indexes_rebuild,
-    ),
-    RouteEntry::with_aliases(
-        "physical.retention.apply",
-        RouteMethod::Post,
-        "/retention/apply",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/retention/apply"),
-        physical_retention_apply,
-    ),
-    RouteEntry::with_aliases(
-        "physical.maintenance",
-        RouteMethod::Post,
-        "/maintenance",
-        physical_aliases!(RouteMethod::Post, "/v1/ops/physical/maintenance"),
-        physical_maintenance,
-    ),
-    RouteEntry::with_aliases(
-        "physical.collections.indexes",
-        RouteMethod::Get,
-        "/collections/:collection/indexes",
-        physical_aliases!(
-            RouteMethod::Get,
-            "/v1/ops/physical/collections/:collection/indexes"
-        ),
-        physical_collections_indexes,
-    ),
-    RouteEntry::with_aliases(
-        "physical.collections.indexes.rebuild",
-        RouteMethod::Post,
-        "/collections/:collection/indexes/rebuild",
-        physical_aliases!(
-            RouteMethod::Post,
-            "/v1/ops/physical/collections/:collection/indexes/rebuild"
-        ),
-        physical_collections_indexes_rebuild,
-    ),
-];
+fn native_or_err<T>(
+    err_status: u16,
+    res: RedDBResult<T>,
+    encode: impl FnOnce(T) -> JsonValue,
+) -> Option<HttpResponse> {
+    Some(match res {
+        Ok(val) => json_response(200, encode(val)),
+        Err(err) => json_error(err_status, err.to_string()),
+    })
+}
+
+fn native_op_ok(res: RedDBResult<()>, msg: &str) -> Option<HttpResponse> {
+    Some(match res {
+        Ok(()) => json_ok(msg),
+        Err(err) => json_error(500, err.to_string()),
+    })
+}
+
+fn native_op_bool(
+    res: RedDBResult<bool>,
+    ok_msg: &str,
+    conflict_msg: &str,
+) -> Option<HttpResponse> {
+    Some(match res {
+        Ok(true) => json_ok(ok_msg),
+        Ok(false) => json_error(409, conflict_msg),
+        Err(err) => json_error(500, err.to_string()),
+    })
+}
+
+const PHYSICAL_ROUTES: &[RouteEntry] = routes! {
+    "canonical v1 physical ops path";
+    Get "/physical/metadata" => "/v1/ops/physical/metadata" | "physical.metadata" => |s, _| layout_json(s, || s.native_use_cases().physical_metadata(), |m| m.to_json_value()),
+    Get "/physical/native-header" => "/v1/ops/physical/native-header" | "physical.native_header" => |s, _| layout_json(s, || s.native_use_cases().native_header(), native_json::native_header_json),
+    Get "/physical/native-collection-roots" => "/v1/ops/physical/native-collection-roots" | "physical.native_collection_roots" => |s, _| layout_json(s, || s.native_use_cases().native_collection_roots(), |r| native_json::collection_roots_json(&r)),
+    Get "/physical/native-manifest" => "/v1/ops/physical/native-manifest" | "physical.native_manifest" => |s, _| layout_json(s, || s.native_use_cases().native_manifest_summary(), |m| native_json::native_manifest_summary_json(&m)),
+    Get "/physical/native-registry" => "/v1/ops/physical/native-registry" | "physical.native_registry" => |s, _| layout_json(s, || s.native_use_cases().native_registry_summary(), |r| ops_json::native_registry_summary_json(&r)),
+    Get "/physical/native-recovery" => "/v1/ops/physical/native-recovery" | "physical.native_recovery" => |s, _| layout_json(s, || s.native_use_cases().native_recovery_summary(), |r| native_state_json::native_recovery_summary_json(&r)),
+    Get "/physical/native-catalog" => "/v1/ops/physical/native-catalog" | "physical.native_catalog" => |s, _| layout_json(s, || s.native_use_cases().native_catalog_summary(), |c| native_state_json::native_catalog_summary_json(&c)),
+    Get "/physical/native-metadata-state" => "/v1/ops/physical/native-metadata-state" | "physical.native_metadata_state" => |s, _| layout_json(s, || s.native_use_cases().native_metadata_state_summary(), |m| native_state_json::native_metadata_state_summary_json(&m)),
+    Get "/physical/authority" => "/v1/ops/physical/authority" | "physical.authority" => |s, _| layout_json(s, || Ok(s.native_use_cases().physical_authority_status()), |a| ops_json::physical_authority_status_json(&a)),
+    Get "/physical/native-state" => "/v1/ops/physical/native-state" | "physical.native_state" => |s, _| layout_json(s, || s.native_use_cases().native_physical_state(), |st| native_state_json::native_physical_state_json(&st, native_json::native_header_json, native_json::collection_roots_json, native_json::native_manifest_summary_json, ops_json::native_registry_summary_json)),
+    Get "/physical/native-vector-artifacts" => "/v1/ops/physical/native-vector-artifacts" | "physical.native_vector_artifacts" => |s, _| layout_json(s, || s.native_use_cases().native_vector_artifact_pages(), |p| native_state_json::native_vector_artifact_pages_json(&p)),
+    Get "/physical/native-vector-artifacts/inspect" => "/v1/ops/physical/native-vector-artifacts/inspect" | "physical.native_vector_artifacts.inspect" => |s, _| layout_json(s, || s.native_use_cases().inspect_vector_artifacts(), |b| native_state_json::native_vector_artifact_batch_json(&b)),
+    Get "/physical/native-header/repair-policy" => "/v1/ops/physical/native-header/repair-policy" | "physical.native_header.repair_policy" => |s, _| layout_json(s, || s.native_use_cases().native_header_repair_policy(), |p| native_json::repair_policy_json(&p)),
+    Post "/physical/native-header/repair" => "/v1/ops/physical/native-header/repair" | "physical.native_header.repair" => |s, _| native_or_err(500, s.native_use_cases().repair_native_header_from_metadata(), |p| native_json::repair_policy_json(&p)),
+    Post "/physical/metadata/rebuild" => "/v1/ops/physical/metadata/rebuild" | "physical.metadata.rebuild" => |s, _| native_op_bool(s.native_use_cases().rebuild_physical_metadata_from_native_state(), "physical metadata rebuilt from native state", "native state is not available for metadata rebuild"),
+    Post "/physical/native-state/repair" => "/v1/ops/physical/native-state/repair" | "physical.native_state.repair" => |s, _| native_op_bool(s.native_use_cases().repair_native_physical_state_from_metadata(), "native physical state republished from physical metadata", "native physical state repair is not available in this mode"),
+    Post "/physical/native-vector-artifacts/warmup" => "/v1/ops/physical/native-vector-artifacts/warmup" | "physical.native_vector_artifacts.warmup" => |s, _| native_or_err(500, s.native_use_cases().warmup_vector_artifacts(), |b| native_state_json::native_vector_artifact_batch_json(&b)),
+    Get "/collections/:collection/native-vector-artifacts/inspect" => "/v1/ops/physical/collections/:collection/native-vector-artifacts/inspect" | "physical.collections.vector_artifacts.inspect" => |s, r| physical_col_vector_artifact(s, r, PolicyAction::Select, false),
+    Post "/collections/:collection/native-vector-artifacts/warmup" => "/v1/ops/physical/collections/:collection/native-vector-artifacts/warmup" | "physical.collections.vector_artifacts.warmup" => |s, r| physical_col_vector_artifact(s, r, PolicyAction::Update, true),
+    Get "/manifest" => "/v1/ops/physical/manifest" | "physical.manifest" => physical_manifest,
+    Get "/roots" => "/v1/ops/physical/roots" | "physical.roots" => physical_roots,
+    Get "/snapshots" => "/v1/ops/physical/snapshots" | "physical.snapshots" => |s, _| native_or_err(404, s.native_use_cases().snapshots(), |v| native_json::snapshots_json(&v)),
+    Get "/exports" => "/v1/ops/physical/exports" | "physical.exports" => |s, _| native_or_err(404, s.native_use_cases().exports(), |v| native_json::exports_json(&v)),
+    Get "/indexes" => "/v1/ops/physical/indexes" | "physical.indexes" => physical_indexes,
+    Get "/stats" => "/v1/ops/physical/stats" | "physical.stats" => |s, _| Some(json_response(200, query_result_json::runtime_stats_json(&s.runtime.stats_for_caller()))),
+    Post "/checkpoint" => "/v1/ops/physical/checkpoint" | "physical.checkpoint" => physical_checkpoint,
+    Post "/snapshot" => "/v1/ops/physical/snapshots" | "physical.snapshot.create" => |s, _| native_or_err(500, s.native_use_cases().create_snapshot(), |v| native_json::snapshot_descriptor_json(&v)),
+    Post "/export" => "/v1/ops/physical/exports" | "physical.export.create" => |s, r| Some(s.handle_export(r.body.to_vec())),
+    Post "/indexes/rebuild" => "/v1/ops/physical/indexes/rebuild" | "physical.indexes.rebuild" => |s, r| Some(s.handle_rebuild_indexes(r.body.to_vec(), None)),
+    Post "/retention/apply" => "/v1/ops/physical/retention/apply" | "physical.retention.apply" => |s, _| native_op_ok(s.native_use_cases().apply_retention_policy(), "retention policy applied"),
+    Post "/maintenance" => "/v1/ops/physical/maintenance" | "physical.maintenance" => |s, _| native_op_ok(s.native_use_cases().run_maintenance(), "maintenance completed"),
+    Get "/collections/:collection/indexes" => "/v1/ops/physical/collections/:collection/indexes" | "physical.collections.indexes" => physical_collections_indexes,
+    Post "/collections/:collection/indexes/rebuild" => "/v1/ops/physical/collections/:collection/indexes/rebuild" | "physical.collections.indexes.rebuild" => |s, r| Some(s.handle_rebuild_indexes(r.body.to_vec(), Some(r.matched.params.get("collection")?))),
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(PHYSICAL_USER, PHYSICAL_ROUTES);
 }
 
-fn physical_layout_deny(server: &RedDBServer) -> Option<HttpResponse> {
-    (!server.runtime.caller_may_see_layout()).then(|| {
-        json_error(
-            403,
-            "platform admin required, with the right to read every collection",
-        )
-    })
-}
-
-fn physical_metadata(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().physical_metadata() {
-        Ok(metadata) => json_response(200, metadata.to_json_value()),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_header(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_header() {
-        Ok(header) => json_response(
-            200,
-            crate::presentation::native_json::native_header_json(header),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_collection_roots(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_collection_roots() {
-        Ok(roots) => json_response(
-            200,
-            crate::presentation::native_json::collection_roots_json(&roots),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_manifest(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_manifest_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::native_json::native_manifest_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_registry(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_registry_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::ops_json::native_registry_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_recovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_recovery_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::native_state_json::native_recovery_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_catalog(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_catalog_summary() {
-        Ok(summary) => json_response(
-            200,
-            crate::presentation::native_state_json::native_catalog_summary_json(&summary),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_metadata_state(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(
-        match server.native_use_cases().native_metadata_state_summary() {
-            Ok(summary) => json_response(
-                200,
-                crate::presentation::native_state_json::native_metadata_state_summary_json(
-                    &summary,
-                ),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
-}
-
-fn physical_authority(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(json_response(
-        200,
-        crate::presentation::ops_json::physical_authority_status_json(
-            &server.native_use_cases().physical_authority_status(),
-        ),
-    ))
-}
-
-fn physical_native_state(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().native_physical_state() {
-        Ok(state) => json_response(
-            200,
-            crate::presentation::native_state_json::native_physical_state_json(
-                &state,
-                crate::presentation::native_json::native_header_json,
-                crate::presentation::native_json::collection_roots_json,
-                crate::presentation::native_json::native_manifest_summary_json,
-                crate::presentation::ops_json::native_registry_summary_json,
-            ),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_vector_artifacts(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(
-        match server.native_use_cases().native_vector_artifact_pages() {
-            Ok(summaries) => json_response(
-                200,
-                crate::presentation::native_state_json::native_vector_artifact_pages_json(
-                    &summaries,
-                ),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
-}
-
-fn physical_native_vector_artifacts_inspect(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(match server.native_use_cases().inspect_vector_artifacts() {
-        Ok(batch) => json_response(
-            200,
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_native_header_repair_policy(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    if let Some(deny) = physical_layout_deny(server) {
-        return Some(deny);
-    }
-    Some(
-        match server.native_use_cases().native_header_repair_policy() {
-            Ok(policy) => json_response(
-                200,
-                crate::presentation::native_json::repair_policy_json(&policy),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
-}
-
 fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    if let Some(deny) = req.query.get("collection").and_then(|collection| {
-        crate::server::routes::common::collection_access_deny(
-            server,
-            req,
-            reddb_rql::ast::PolicyAction::Select,
-            collection,
-        )
-    }) {
+    if let Some(deny) = req
+        .query
+        .get("collection")
+        .and_then(|c| collection_access_deny(server, req, PolicyAction::Select, c))
+    {
         return Some(deny);
     }
-    Some(
-        match server.native_use_cases().manifest_events_filtered(
+    native_or_err(
+        404,
+        server.native_use_cases().manifest_events_filtered(
             req.query.get("collection").map(String::as_str),
             req.query.get("kind").map(String::as_str),
             req.query
                 .get("since_snapshot")
                 .and_then(|value| value.parse::<u64>().ok()),
-        ) {
-            Ok(mut events) => {
-                server
-                    .runtime
-                    .retain_listable(&mut events, |event| Some(event.collection.as_str()));
-                json_response(
-                    200,
-                    crate::presentation::native_json::manifest_events_json(&events),
-                )
-            }
-            Err(err) => json_error(404, err.to_string()),
+        ),
+        |mut events| {
+            server
+                .runtime
+                .retain_listable(&mut events, |event| Some(event.collection.as_str()));
+            native_json::manifest_events_json(&events)
         },
     )
 }
 
 fn physical_roots(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().collection_roots() {
-        Ok(mut roots) => {
+    native_or_err(
+        404,
+        server.native_use_cases().collection_roots(),
+        |mut roots| {
             let hidden = server.runtime.hidden_collections_for_caller();
             roots.retain(|name, _| !hidden.contains(name));
-            json_response(
-                200,
-                crate::presentation::native_json::collection_roots_json(&roots),
-            )
-        }
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_snapshots(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().snapshots() {
-        Ok(snapshots) => json_response(
-            200,
-            crate::presentation::native_json::snapshots_json(&snapshots),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
-}
-
-fn physical_exports(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().exports() {
-        Ok(exports) => json_response(
-            200,
-            crate::presentation::native_json::exports_json(&exports),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
+            native_json::collection_roots_json(&roots)
+        },
+    )
 }
 
 fn physical_indexes(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -569,19 +152,7 @@ fn physical_indexes(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Htt
         .runtime
         .retain_listable(&mut indexes, |index| index.collection.as_deref());
     server.runtime.leave_out_index_counts(&mut indexes);
-    Some(json_response(
-        200,
-        crate::presentation::admin_json::indexes_json(&indexes),
-    ))
-}
-
-fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(json_response(
-        200,
-        crate::presentation::query_result_json::runtime_stats_json(
-            &server.runtime.stats_for_caller(),
-        ),
-    ))
+    Some(json_response(200, admin_json::indexes_json(&indexes)))
 }
 
 fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -602,199 +173,53 @@ fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
         },
     };
     if !defer {
-        return Some(match server.native_use_cases().checkpoint() {
-            Ok(()) => json_ok("checkpoint completed"),
-            Err(err) => json_error(500, err.to_string()),
-        });
+        return native_op_ok(
+            server.native_use_cases().checkpoint(),
+            "checkpoint completed",
+        );
     }
-    Some(
-        match server.runtime.checkpoint_deferring_read_collections() {
-            Ok(deferred) => {
-                let mut object = crate::json::Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "message".to_string(),
-                    JsonValue::String("checkpoint completed".to_string()),
-                );
-                object.insert(
-                    "deferral_available".to_string(),
-                    JsonValue::Bool(deferred.is_some()),
-                );
-                object.insert(
-                    "deferred_collections".to_string(),
-                    JsonValue::Array(
-                        deferred
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(JsonValue::String)
-                            .collect(),
-                    ),
-                );
-                json_response(200, JsonValue::Object(object))
-            }
-            Err(err) => json_error(500, err.to_string()),
+    native_or_err(
+        500,
+        server.runtime.checkpoint_deferring_read_collections(),
+        |deferred| {
+            crate::json!({
+                "ok": true,
+                "message": "checkpoint completed",
+                "deferral_available": deferred.is_some(),
+                "deferred_collections": JsonValue::Array(
+                    deferred
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            })
         },
     )
 }
 
-fn physical_snapshot_create(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().create_snapshot() {
-        Ok(snapshot) => json_response(
-            200,
-            crate::presentation::native_json::snapshot_descriptor_json(&snapshot),
-        ),
-        Err(err) => json_error(500, err.to_string()),
-    })
-}
-
-fn physical_export_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_export(req.body.to_vec()))
-}
-
-fn physical_indexes_rebuild(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_rebuild_indexes(req.body.to_vec(), None))
-}
-
-fn physical_retention_apply(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().apply_retention_policy() {
-        Ok(()) => json_ok("retention policy applied"),
-        Err(err) => json_error(500, err.to_string()),
-    })
-}
-
-fn physical_maintenance(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().run_maintenance() {
-        Ok(()) => json_ok("maintenance completed"),
-        Err(err) => json_error(500, err.to_string()),
-    })
-}
-
-fn physical_native_header_repair(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(
-        match server
-            .native_use_cases()
-            .repair_native_header_from_metadata()
-        {
-            Ok(policy) => json_response(
-                200,
-                crate::presentation::native_json::repair_policy_json(&policy),
-            ),
-            Err(err) => json_error(500, err.to_string()),
-        },
-    )
-}
-
-fn physical_metadata_rebuild(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(
-        match server
-            .native_use_cases()
-            .rebuild_physical_metadata_from_native_state()
-        {
-            Ok(true) => json_ok("physical metadata rebuilt from native state"),
-            Ok(false) => json_error(409, "native state is not available for metadata rebuild"),
-            Err(err) => json_error(500, err.to_string()),
-        },
-    )
-}
-
-fn physical_native_state_repair(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(
-        match server
-            .native_use_cases()
-            .repair_native_physical_state_from_metadata()
-        {
-            Ok(true) => json_ok("native physical state republished from physical metadata"),
-            Ok(false) => json_error(
-                409,
-                "native physical state repair is not available in this mode",
-            ),
-            Err(err) => json_error(500, err.to_string()),
-        },
-    )
-}
-
-fn physical_native_vector_artifacts_warmup(
-    server: &RedDBServer,
-    _req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().warmup_vector_artifacts() {
-        Ok(batch) => json_response(
-            200,
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        ),
-        Err(err) => json_error(500, err.to_string()),
-    })
-}
-
-fn physical_collections_vector_artifacts_inspect(
+fn physical_col_vector_artifact(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
+    action: PolicyAction,
+    warmup: bool,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
-    if let Some(deny) = crate::server::routes::common::collection_access_deny(
-        server,
-        req,
-        reddb_rql::ast::PolicyAction::Select,
-        collection,
-    ) {
+    if let Some(deny) = collection_access_deny(server, req, action, collection) {
         return Some(deny);
     }
-    Some(
-        match server
-            .native_use_cases()
-            .inspect_vector_artifact(InspectNativeArtifactInput {
-                collection: collection.to_string(),
-                artifact_kind: req.query.get("kind").cloned(),
-            }) {
-            Ok(artifact) => json_response(
-                200,
-                crate::presentation::native_state_json::native_vector_artifact_inspection_json(
-                    &artifact,
-                ),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
-}
-
-fn physical_collections_vector_artifacts_warmup(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    let collection = req.matched.params.get("collection")?;
-    if let Some(deny) = crate::server::routes::common::collection_access_deny(
-        server,
-        req,
-        reddb_rql::ast::PolicyAction::Update,
-        collection,
-    ) {
-        return Some(deny);
-    }
-    Some(
-        match server
-            .native_use_cases()
-            .warmup_vector_artifact(InspectNativeArtifactInput {
-                collection: collection.to_string(),
-                artifact_kind: req.query.get("kind").cloned(),
-            }) {
-            Ok(artifact) => json_response(
-                200,
-                crate::presentation::native_state_json::native_vector_artifact_inspection_json(
-                    &artifact,
-                ),
-            ),
-            Err(err) => json_error(404, err.to_string()),
-        },
-    )
+    let input = InspectNativeArtifactInput {
+        collection: collection.to_string(),
+        artifact_kind: req.query.get("kind").cloned(),
+    };
+    let res = if warmup {
+        server.native_use_cases().warmup_vector_artifact(input)
+    } else {
+        server.native_use_cases().inspect_vector_artifact(input)
+    };
+    native_or_err(404, res, |a| {
+        native_state_json::native_vector_artifact_inspection_json(&a)
+    })
 }
 
 fn physical_collections_indexes(
@@ -802,28 +227,12 @@ fn physical_collections_indexes(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
-    if let Some(deny) = crate::server::routes::common::collection_access_deny(
-        server,
-        req,
-        reddb_rql::ast::PolicyAction::Select,
-        collection,
-    ) {
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
         return Some(deny);
     }
     let mut indexes = server.runtime.indexes_for_collection(collection);
     server.runtime.leave_out_index_counts(&mut indexes);
-    Some(json_response(
-        200,
-        crate::presentation::admin_json::indexes_json(&indexes),
-    ))
-}
-
-fn physical_collections_indexes_rebuild(
-    server: &RedDBServer,
-    req: &RouteRequest<'_>,
-) -> Option<HttpResponse> {
-    let collection = req.matched.params.get("collection")?;
-    Some(server.handle_rebuild_indexes(req.body.to_vec(), Some(collection)))
+    Some(json_response(200, admin_json::indexes_json(&indexes)))
 }
 
 #[cfg(test)]

@@ -4524,7 +4524,7 @@ mod tests {
         segment.insert(entity).unwrap();
 
         let mut meta = Metadata::new();
-        meta.set("role", MetadataValue::String("admin".to_string()));
+        meta.set("role", MetadataValue::String("admin".into()));
         meta.set("level", MetadataValue::Int(5));
 
         segment.set_metadata(EntityId::new(1), meta).unwrap();
@@ -4532,7 +4532,7 @@ mod tests {
         let retrieved = segment.get_metadata(EntityId::new(1)).unwrap();
         assert_eq!(
             retrieved.get("role"),
-            Some(&MetadataValue::String("admin".to_string()))
+            Some(&MetadataValue::String("admin".into()))
         );
     }
 

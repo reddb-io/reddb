@@ -201,9 +201,8 @@ pub fn parse_rank_of(sql: &str) -> Option<RedDBResult<RankOfRequest>> {
     if tokens.len() < 2 || !eq(&tokens[0], "RANK") || !eq(&tokens[1], "OF") {
         return None;
     }
-    let err = || {
-        RedDBError::Query("invalid RANK OF: expected RANK OF <id> IN <ranking-name>".to_string())
-    };
+    let err =
+        || RedDBError::Query("invalid RANK OF: expected RANK OF <id> IN <ranking-name>".into());
     let result = (|| {
         let id_str = tokens.get(2).ok_or_else(err)?;
         let entity_id = id_str.parse::<u64>().map_err(|_| err())?;

@@ -1,89 +1,27 @@
 use crate::server::route_catalog::{
-    ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
-    RouteMethod, RouteRegistry, RouteRequest, RouteStability,
+    RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteRegistry, RouteStability,
 };
-use crate::server::routes::common::STANDARD_MIDDLEWARE;
+use crate::server::routes::common::{routes, PUBLIC_SURFACES, STANDARD_MIDDLEWARE};
 use crate::server::*;
-
-const GEO_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
 
 const GEO_USER: RouteGroupDefaults = RouteGroupDefaults {
     family: "geo",
     audience: RouteAudience::Client,
     auth: RouteAuth::UserRequired,
-    surfaces: GEO_SURFACES,
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Stable,
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-macro_rules! geo_aliases {
-    ($method:expr, $pattern:expr) => {
-        &[RouteAlias::canonical(
-            $method,
-            $pattern,
-            "canonical v1 geo path",
-        )]
-    };
-}
-
-const GEO_ROUTES: &[RouteEntry] = &[
-    RouteEntry::with_aliases(
-        "geo.distance",
-        RouteMethod::Post,
-        "/geo/distance",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/distance"),
-        geo_distance,
-    ),
-    RouteEntry::with_aliases(
-        "geo.bearing",
-        RouteMethod::Post,
-        "/geo/bearing",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/bearing"),
-        geo_bearing,
-    ),
-    RouteEntry::with_aliases(
-        "geo.midpoint",
-        RouteMethod::Post,
-        "/geo/midpoint",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/midpoint"),
-        geo_midpoint,
-    ),
-    RouteEntry::with_aliases(
-        "geo.destination",
-        RouteMethod::Post,
-        "/geo/destination",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/destination"),
-        geo_destination,
-    ),
-    RouteEntry::with_aliases(
-        "geo.bounding_box",
-        RouteMethod::Post,
-        "/geo/bounding-box",
-        geo_aliases!(RouteMethod::Post, "/v1/geo/bounding-box"),
-        geo_bounding_box,
-    ),
-];
+const GEO_ROUTES: &[RouteEntry] = routes! {
+    "canonical v1 geo path";
+    Post "/geo/distance" => "/v1/geo/distance" | "geo.distance" => |_, r| Some(handlers_geo::handle_geo_distance(r.body.to_vec())),
+    Post "/geo/bearing" => "/v1/geo/bearing" | "geo.bearing" => |_, r| Some(handlers_geo::handle_geo_bearing(r.body.to_vec())),
+    Post "/geo/midpoint" => "/v1/geo/midpoint" | "geo.midpoint" => |_, r| Some(handlers_geo::handle_geo_midpoint(r.body.to_vec())),
+    Post "/geo/destination" => "/v1/geo/destination" | "geo.destination" => |_, r| Some(handlers_geo::handle_geo_destination(r.body.to_vec())),
+    Post "/geo/bounding-box" => "/v1/geo/bounding-box" | "geo.bounding_box" => |_, r| Some(handlers_geo::handle_geo_bounding_box(r.body.to_vec())),
+};
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(GEO_USER, GEO_ROUTES);
-}
-
-fn geo_distance(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_distance(req.body.to_vec()))
-}
-
-fn geo_bearing(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_bearing(req.body.to_vec()))
-}
-
-fn geo_midpoint(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_midpoint(req.body.to_vec()))
-}
-
-fn geo_destination(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_destination(req.body.to_vec()))
-}
-
-fn geo_bounding_box(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(handlers_geo::handle_geo_bounding_box(req.body.to_vec()))
 }

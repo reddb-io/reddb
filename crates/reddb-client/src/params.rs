@@ -304,8 +304,8 @@ mod tests {
         assert_eq!(42i32.into_value(), Value::Int(42));
         assert_eq!((-1i64).into_value(), Value::Int(-1));
         assert_eq!(2.5f64.into_value(), Value::Float(2.5));
-        assert_eq!("hi".into_value(), Value::Text("hi".to_string()));
-        assert_eq!(String::from("x").into_value(), Value::Text("x".to_string()));
+        assert_eq!("hi".into_value(), Value::Text("hi".into()));
+        assert_eq!(String::from("x").into_value(), Value::Text("x".into()));
     }
 
     #[test]

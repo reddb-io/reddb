@@ -389,7 +389,7 @@ impl RedDBRuntime {
     pub fn explain_query(&self, query: &str) -> RedDBResult<RuntimeQueryExplain> {
         let mode = detect_mode(query);
         if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".to_string()));
+            return Err(RedDBError::Query("unable to detect query mode".into()));
         }
         let (expr, cte_names) = if super::impl_core::has_with_prefix(query) {
             let parsed =
@@ -419,7 +419,7 @@ impl RedDBRuntime {
         }
         let mode = detect_mode(query);
         if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".to_string()));
+            return Err(RedDBError::Query("unable to detect query mode".into()));
         }
         let (expr, vectors, cte_names) = if super::impl_core::has_with_prefix(query) {
             let (parsed, vectors) = reddb_rql::parser::parse_for_binding(query)
@@ -3570,18 +3570,12 @@ impl RedDBRuntime {
             suggestion
                 .iter()
                 .map(|s| {
-                    let mut obj = crate::json::Map::new();
-                    obj.insert("rql".to_string(), crate::json::Value::String(s.rql.clone()));
-                    obj.insert("mutating".to_string(), crate::json::Value::Bool(s.mutating));
-                    obj.insert(
-                        "statement_type".to_string(),
-                        crate::json::Value::String(s.statement_type.to_string()),
-                    );
-                    obj.insert(
-                        "rationale".to_string(),
-                        crate::json::Value::String(s.rationale.clone()),
-                    );
-                    crate::json::Value::Object(obj)
+                    crate::json!({
+                        "rql": s.rql.clone(),
+                        "mutating": s.mutating,
+                        "statement_type": s.statement_type.to_string(),
+                        "rationale": s.rationale.clone(),
+                    })
                 })
                 .collect(),
         );
@@ -3869,7 +3863,7 @@ impl RedDBRuntime {
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
         let provider_name = provider_names
             .first()
-            .ok_or_else(|| RedDBError::Query("ASK provider list is empty".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("ASK provider list is empty".into()))?;
         let provider = crate::ai::parse_provider(provider_name)?;
         crate::runtime::ai::provider_gate::enforce(self, &provider)?;
         let provider_token = provider.token().to_string();
@@ -4044,43 +4038,20 @@ impl RedDBRuntime {
         now: crate::runtime::ai::cost_guard::Now,
     ) -> RedDBResult<()> {
         if self.ask_primary_sync_endpoint().is_some() {
-            let mut usage_json = crate::json::Map::new();
-            usage_json.insert(
-                "prompt_tokens".to_string(),
-                crate::json::Value::Number(f64::from(usage.prompt_tokens)),
-            );
-            usage_json.insert(
-                "completion_tokens".to_string(),
-                crate::json::Value::Number(f64::from(usage.completion_tokens)),
-            );
-            usage_json.insert(
-                "sources_bytes".to_string(),
-                crate::json::Value::Number(f64::from(usage.sources_bytes)),
-            );
-            usage_json.insert(
-                "estimated_cost_usd".to_string(),
-                crate::json::Value::Number(usage.estimated_cost_usd),
-            );
-            usage_json.insert(
-                "elapsed_ms".to_string(),
-                crate::json::Value::Number(f64::from(usage.elapsed_ms)),
-            );
+            let usage_json = crate::json_map!({
+                "prompt_tokens": f64::from(usage.prompt_tokens),
+                "completion_tokens": f64::from(usage.completion_tokens),
+                "sources_bytes": f64::from(usage.sources_bytes),
+                "estimated_cost_usd": usage.estimated_cost_usd,
+                "elapsed_ms": f64::from(usage.elapsed_ms),
+            });
 
-            let mut payload = crate::json::Map::new();
-            payload.insert(
-                "command".to_string(),
-                crate::json::Value::String("ask.side_effects.v1".to_string()),
-            );
-            payload.insert(
-                "tenant_key".to_string(),
-                crate::json::Value::String(tenant_key.to_string()),
-            );
-            payload.insert(
-                "now_epoch_secs".to_string(),
-                crate::json::Value::Number(now.epoch_secs as f64),
-            );
-            payload.insert("usage".to_string(), crate::json::Value::Object(usage_json));
-            if self.primary_took_ask_side_effects(crate::json::Value::Object(payload))? {
+            if self.primary_took_ask_side_effects(crate::json!({
+                "command": "ask.side_effects.v1",
+                "tenant_key": tenant_key.to_string(),
+                "now_epoch_secs": now.epoch_secs as f64,
+                "usage": crate::json::Value::Object(usage_json),
+            }))? {
                 return Ok(());
             }
         }
@@ -4295,37 +4266,21 @@ impl RedDBRuntime {
             return;
         }
 
-        let mut cache_entry = crate::json::Map::new();
-        cache_entry.insert(
-            "key".to_string(),
-            crate::json::Value::String(key.to_string()),
-        );
-        cache_entry.insert(
-            "ttl_ms".to_string(),
-            crate::json::Value::Number(ttl.as_millis().min(u64::MAX as u128) as f64),
-        );
-        cache_entry.insert(
-            "max_entries".to_string(),
-            crate::json::Value::Number(max_entries as f64),
-        );
-        cache_entry.insert(
-            "source_dependencies".to_string(),
-            crate::json::Value::Array(
+        let payload = crate::json!({
+            "command": "ask.cache_put.v1",
+            "cache_entry": crate::json!({
+            "key": key.to_string(),
+            "ttl_ms": ttl.as_millis().min(u64::MAX as u128) as f64,
+            "max_entries": max_entries as f64,
+            "source_dependencies": crate::json::Value::Array(
                 source_dependencies
                     .iter()
                     .cloned()
                     .map(crate::json::Value::String)
                     .collect(),
             ),
-        );
-        cache_entry.insert(
-            "payload".to_string(),
-            ask_answer_cache_payload_json(attempt),
-        );
-
-        let payload = crate::json!({
-            "command": "ask.cache_put.v1",
-            "cache_entry": crate::json::Value::Object(cache_entry),
+            "payload": ask_answer_cache_payload_json(attempt),
+        }),
         });
         let runtime = self.clone();
         std::thread::spawn(move || {
@@ -4380,7 +4335,7 @@ impl RedDBRuntime {
         let command = payload
             .get("command")
             .and_then(crate::json::Value::as_str)
-            .ok_or_else(|| RedDBError::Query("missing primary-sync command".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("missing primary-sync command".into()))?;
         if command == "ask.cache_put.v1" {
             self.apply_ask_cache_put_payload(payload)?;
             return Ok(crate::json!({"ok": true, "command": command}));
@@ -4424,19 +4379,17 @@ impl RedDBRuntime {
             .get("cache_entry")
             .and_then(crate::json::Value::as_object)
             .ok_or_else(|| {
-                RedDBError::Query("ask.cache_put.v1 cache_entry must be an object".to_string())
+                RedDBError::Query("ask.cache_put.v1 cache_entry must be an object".into())
             })?;
         let key = cache_entry
             .get("key")
             .and_then(crate::json::Value::as_str)
-            .ok_or_else(|| {
-                RedDBError::Query("ask.cache_put.v1 key must be a string".to_string())
-            })?;
+            .ok_or_else(|| RedDBError::Query("ask.cache_put.v1 key must be a string".into()))?;
         let ttl_ms = cache_entry
             .get("ttl_ms")
             .and_then(crate::json::Value::as_u64)
             .ok_or_else(|| {
-                RedDBError::Query("ask.cache_put.v1 ttl_ms must be an integer".to_string())
+                RedDBError::Query("ask.cache_put.v1 ttl_ms must be an integer".into())
             })?;
         let max_entries = cache_entry
             .get("max_entries")
@@ -4456,7 +4409,7 @@ impl RedDBRuntime {
         }
         let payload = cache_entry
             .get("payload")
-            .ok_or_else(|| RedDBError::Query("ask.cache_put.v1 payload is required".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("ask.cache_put.v1 payload is required".into()))?;
         let bytes = payload.to_string_compact().into_bytes();
         self.put_ask_answer_cache_payload(
             key,
@@ -4605,7 +4558,7 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     fn forward_ask_side_effects_to_primary(&self, payload: crate::json::Value) -> RedDBResult<()> {
         let endpoint = self.ask_primary_sync_endpoint().ok_or_else(|| {
-            RedDBError::Internal("ASK primary-sync requested outside replica role".to_string())
+            RedDBError::Internal("ASK primary-sync requested outside replica role".into())
         })?;
         let payload_json = crate::json::to_string(&payload)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -5648,19 +5601,11 @@ fn planner_exploratory_queries_json(
                 params,
                 purpose,
                 phase: QueryPhase::Explore,
-            } => {
-                let mut query = crate::json::Map::new();
-                query.insert("sql".to_string(), crate::json::Value::String(rql.clone()));
-                query.insert(
-                    "params".to_string(),
-                    crate::json::Value::Array(params.clone()),
-                );
-                query.insert(
-                    "purpose".to_string(),
-                    crate::json::Value::String(purpose.clone()),
-                );
-                Some(crate::json::Value::Object(query))
-            }
+            } => Some(crate::json!({
+                "sql": rql.clone(),
+                "params": crate::json::Value::Array(params.clone()),
+                "purpose": purpose.clone(),
+            })),
             _ => None,
         })
         .collect();
@@ -5678,16 +5623,11 @@ fn planner_reasoning_json(
 
     let mut steps = Vec::with_capacity(observations.len() + 1);
     for (index, observation) in observations.iter().enumerate() {
-        let mut step = crate::json::Map::new();
-        step.insert(
-            "sequence".to_string(),
-            crate::json::Value::Integer((index + 1) as i64),
-        );
-        step.insert(
-            "tool".to_string(),
-            crate::json::Value::String(observation.call.name().to_string()),
-        );
-        step.insert("arguments".to_string(), observation.call.arguments_json());
+        let mut step = crate::json_map!({
+            "sequence": crate::json::Value::Integer((index + 1) as i64),
+            "tool": observation.call.name().to_string(),
+            "arguments": observation.call.arguments_json(),
+        });
         let purpose = match &observation.call {
             PlannerToolCall::Catalog => "List collections visible to the caller",
             PlannerToolCall::DescribeCollection { .. } => {
@@ -5709,48 +5649,21 @@ fn planner_reasoning_json(
         steps.push(crate::json::Value::Object(step));
     }
 
-    let mut final_step = crate::json::Map::new();
-    final_step.insert(
-        "sequence".to_string(),
-        crate::json::Value::Integer((observations.len() + 1) as i64),
-    );
-    final_step.insert(
-        "tool".to_string(),
-        crate::json::Value::String("reddb_final_query".to_string()),
-    );
-    final_step.insert(
-        "phase".to_string(),
-        crate::json::Value::String(QueryPhase::Final.as_str().to_string()),
-    );
-    final_step.insert(
-        "purpose".to_string(),
-        crate::json::Value::String(final_purpose.to_string()),
-    );
-    final_step.insert(
-        "sql".to_string(),
-        crate::json::Value::String(final_query.to_string()),
-    );
-    final_step.insert(
-        "params".to_string(),
-        crate::json::Value::Array(final_params.to_vec()),
-    );
-    final_step.insert(
-        "evidence".to_string(),
-        crate::json::Value::String("answer_and_citations".to_string()),
-    );
-    steps.push(crate::json::Value::Object(final_step));
+    steps.push(crate::json!({
+        "sequence": crate::json::Value::Integer((observations.len() + 1) as i64),
+        "tool": "reddb_final_query",
+        "phase": QueryPhase::Final.as_str().to_string(),
+        "purpose": final_purpose.to_string(),
+        "sql": final_query.to_string(),
+        "params": crate::json::Value::Array(final_params.to_vec()),
+        "evidence": "answer_and_citations",
+    }));
 
-    let mut reasoning = crate::json::Map::new();
-    reasoning.insert(
-        "summary".to_string(),
-        crate::json::Value::String(plan.rationale.clone()),
-    );
-    reasoning.insert(
-        "evidence_policy".to_string(),
-        crate::json::Value::String("final_query_only".to_string()),
-    );
-    reasoning.insert("steps".to_string(), crate::json::Value::Array(steps));
-    crate::json::Value::Object(reasoning)
+    crate::json!({
+        "summary": plan.rationale.clone(),
+        "evidence_policy": "final_query_only",
+        "steps": crate::json::Value::Array(steps),
+    })
 }
 
 fn planner_observation_summary_json(output: &str) -> crate::json::Value {
@@ -5766,13 +5679,10 @@ fn planner_observation_summary_json(output: &str) -> crate::json::Value {
         .and_then(crate::json::Value::as_bool)
         .unwrap_or(false);
 
-    let mut summary = crate::json::Map::new();
-    summary.insert(
-        "rows".to_string(),
-        crate::json::Value::Integer(row_count as i64),
-    );
-    summary.insert("truncated".to_string(), crate::json::Value::Bool(truncated));
-    crate::json::Value::Object(summary)
+    crate::json!({
+        "rows": crate::json::Value::Integer(row_count as i64),
+        "truncated": truncated,
+    })
 }
 
 fn planner_sources_from_rows(
@@ -5801,10 +5711,7 @@ fn planner_sources_from_rows(
         let urn = format!("urn:reddb:ask-row:{}", idx + 1);
 
         let mut obj: crate::json::Map<String, crate::json::Value> = Default::default();
-        obj.insert(
-            "kind".to_string(),
-            crate::json::Value::String("row".to_string()),
-        );
+        obj.insert("kind".to_string(), crate::json::Value::String("row".into()));
         obj.insert("urn".to_string(), crate::json::Value::String(urn.clone()));
         obj.insert("payload".to_string(), payload_json);
         let source = crate::json::Value::Object(obj);
@@ -6394,7 +6301,7 @@ mod planner_scope_tests {
                 &scope,
                 &PlannerToolCall::Query {
                     rql: "SELECT id, name FROM travelers WHERE id <> $1".to_string(),
-                    params: vec![crate::json::Value::String("none".to_string())],
+                    params: vec![crate::json::Value::String("none".into())],
                     purpose: "resolve the visible traveler".to_string(),
                     phase: QueryPhase::Explore,
                 },
@@ -7128,31 +7035,22 @@ mod citation_wedge_tests {
                 .collect(),
         );
 
-        let mut usage = crate::json::Map::new();
-        usage.insert("prompt_tokens".into(), crate::json::Value::Number(1.0));
-        usage.insert("completion_tokens".into(), crate::json::Value::Number(1.0));
-        usage.insert("sources_bytes".into(), crate::json::Value::Number(0.0));
-        usage.insert(
-            "estimated_cost_usd".into(),
-            crate::json::Value::Number(0.000_015),
-        );
-        usage.insert("elapsed_ms".into(), crate::json::Value::Number(1.0));
+        let mut usage = crate::json_map!({
+            "prompt_tokens": 1.0,
+            "completion_tokens": 1.0,
+            "sources_bytes": 0.0,
+            "estimated_cost_usd": 0.000_015,
+            "elapsed_ms": 1.0,
+        });
 
-        let mut payload = crate::json::Map::new();
-        payload.insert(
-            "command".into(),
-            crate::json::Value::String("ask.side_effects.v1".into()),
-        );
-        payload.insert(
-            "tenant_key".into(),
-            crate::json::Value::String("tenant:acme".into()),
-        );
-        payload.insert("now_epoch_secs".into(), crate::json::Value::Number(1.0));
-        payload.insert("usage".into(), crate::json::Value::Object(usage.clone()));
-        payload.insert("audit_row".into(), audit_row);
-
-        rt.apply_primary_ask_side_effects_payload(&crate::json::Value::Object(payload))
-            .expect("side effects apply");
+        rt.apply_primary_ask_side_effects_payload(&crate::json!({
+            "command": crate::json::Value::String("ask.side_effects.v1".into()),
+            "tenant_key": crate::json::Value::String("tenant:acme".into()),
+            "now_epoch_secs": 1.0,
+            "usage": crate::json::Value::Object(usage.clone()),
+            "audit_row": audit_row,
+        }))
+        .expect("side effects apply");
 
         let manager = rt
             .db()
@@ -7166,66 +7064,41 @@ mod citation_wedge_tests {
             1
         );
 
-        let mut over_cap_payload = crate::json::Map::new();
-        over_cap_payload.insert(
-            "command".into(),
-            crate::json::Value::String("ask.side_effects.v1".into()),
-        );
-        over_cap_payload.insert(
-            "tenant_key".into(),
-            crate::json::Value::String("tenant:acme".into()),
-        );
-        over_cap_payload.insert("now_epoch_secs".into(), crate::json::Value::Number(1.0));
-        over_cap_payload.insert("usage".into(), crate::json::Value::Object(usage));
         let err = rt
-            .apply_primary_ask_side_effects_payload(&crate::json::Value::Object(over_cap_payload))
+            .apply_primary_ask_side_effects_payload(&crate::json!({
+                "command": crate::json::Value::String("ask.side_effects.v1".into()),
+                "tenant_key": crate::json::Value::String("tenant:acme".into()),
+                "now_epoch_secs": 1.0,
+                "usage": crate::json::Value::Object(usage),
+            }))
             .expect_err("second same-day cost should exceed primary cap");
         assert!(err.to_string().contains("daily_cost_cap_usd"), "{err}");
     }
 
     fn ask_cache_put_payload_for_test() -> crate::json::Value {
-        let mut cache_payload = crate::json::Map::new();
-        cache_payload.insert(
-            "answer".into(),
-            crate::json::Value::String("cached answer".into()),
-        );
-        cache_payload.insert(
-            "provider".into(),
-            crate::json::Value::String("openai".into()),
-        );
-        cache_payload.insert(
-            "model".into(),
-            crate::json::Value::String("gpt-4o-mini".into()),
-        );
-        cache_payload.insert("mode".into(), crate::json::Value::String("lenient".into()));
-        cache_payload.insert("retry_count".into(), crate::json::Value::Number(0.0));
-        cache_payload.insert("prompt_tokens".into(), crate::json::Value::Number(1.0));
-        cache_payload.insert("completion_tokens".into(), crate::json::Value::Number(1.0));
-        cache_payload.insert("cost_usd".into(), crate::json::Value::Number(0.000002));
+        let mut cache_payload = crate::json_map!({
+            "answer": crate::json::Value::String("cached answer".into()),
+            "provider": crate::json::Value::String("openai".into()),
+            "model": crate::json::Value::String("gpt-4o-mini".into()),
+            "mode": crate::json::Value::String("lenient".into()),
+            "retry_count": 0.0,
+            "prompt_tokens": 1.0,
+            "completion_tokens": 1.0,
+            "cost_usd": 0.000002,
+        });
 
-        let mut cache_entry = crate::json::Map::new();
-        cache_entry.insert(
-            "key".into(),
-            crate::json::Value::String("ask-cache-key".into()),
-        );
-        cache_entry.insert("ttl_ms".into(), crate::json::Value::Number(60_000.0));
-        cache_entry.insert("max_entries".into(), crate::json::Value::Number(16.0));
-        cache_entry.insert(
-            "source_dependencies".into(),
-            crate::json::Value::Array(vec![crate::json::Value::String("incidents".into())]),
-        );
-        cache_entry.insert("payload".into(), crate::json::Value::Object(cache_payload));
+        let mut cache_entry = crate::json_map!({
+            "key": crate::json::Value::String("ask-cache-key".into()),
+            "ttl_ms": 60_000.0,
+            "max_entries": 16.0,
+            "source_dependencies": crate::json::Value::Array(vec![crate::json::Value::String("incidents".into())]),
+            "payload": crate::json::Value::Object(cache_payload),
+        });
 
-        let mut payload = crate::json::Map::new();
-        payload.insert(
-            "command".into(),
-            crate::json::Value::String("ask.cache_put.v1".into()),
-        );
-        payload.insert(
-            "cache_entry".into(),
-            crate::json::Value::Object(cache_entry),
-        );
-        crate::json::Value::Object(payload)
+        crate::json!({
+            "command": crate::json::Value::String("ask.cache_put.v1".into()),
+            "cache_entry": crate::json::Value::Object(cache_entry),
+        })
     }
 
     #[test]

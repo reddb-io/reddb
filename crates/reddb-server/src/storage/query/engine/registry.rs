@@ -433,18 +433,9 @@ mod tests {
         let table = OpTable::new(
             vec![Var::new("dept"), Var::new("salary")],
             vec![
-                vec![
-                    Some(Value::String("A".to_string())),
-                    Some(Value::Integer(100)),
-                ],
-                vec![
-                    Some(Value::String("A".to_string())),
-                    Some(Value::Integer(200)),
-                ],
-                vec![
-                    Some(Value::String("B".to_string())),
-                    Some(Value::Integer(150)),
-                ],
+                vec![Some(Value::String("A".into())), Some(Value::Integer(100))],
+                vec![Some(Value::String("A".into())), Some(Value::Integer(200))],
+                vec![Some(Value::String("B".into())), Some(Value::Integer(150))],
             ],
         );
 
@@ -508,11 +499,11 @@ mod tests {
         assert_eq!(bindings.len(), 2);
         assert_eq!(
             bindings[0].get(&Var::new("xs")),
-            Some(&Value::String("1".to_string()))
+            Some(&Value::String("1".into()))
         );
         assert_eq!(
             bindings[1].get(&Var::new("xs")),
-            Some(&Value::String("2".to_string()))
+            Some(&Value::String("2".into()))
         );
     }
 

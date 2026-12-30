@@ -102,10 +102,10 @@ fn parse_vcs_quoted(input: &str) -> RedDBResult<(String, &str)> {
     let trimmed = input.trim_start();
     let rest = trimmed
         .strip_prefix('\'')
-        .ok_or_else(|| RedDBError::Query("expected quoted string".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("expected quoted string".into()))?;
     let end = rest
         .find('\'')
-        .ok_or_else(|| RedDBError::Query("unterminated quoted string".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("unterminated quoted string".into()))?;
     Ok((rest[..end].to_string(), rest[end + 1..].trim_start()))
 }
 
@@ -116,7 +116,7 @@ fn parse_vcs_atom(input: &str) -> RedDBResult<(String, &str)> {
     }
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     if end == 0 {
-        return Err(RedDBError::Query("expected VCS argument".to_string()));
+        return Err(RedDBError::Query("expected VCS argument".into()));
     }
     Ok((trimmed[..end].to_string(), trimmed[end..].trim_start()))
 }
@@ -175,7 +175,7 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
                 RuntimeVcsResetMode::Mixed
             };
             let rest = strip_keyword_ci(rest, "TO")
-                .ok_or_else(|| RedDBError::Query("expected TO in RESET".to_string()))?;
+                .ok_or_else(|| RedDBError::Query("expected TO in RESET".into()))?;
             let (target, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::Reset { mode, target })
@@ -201,7 +201,7 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
     if let Some(rest) = strip_keyword_ci(trimmed, "CHERRY") {
         return Some((|| {
             let rest = strip_keyword_ci(rest, "PICK")
-                .ok_or_else(|| RedDBError::Query("expected PICK in CHERRY PICK".to_string()))?;
+                .ok_or_else(|| RedDBError::Query("expected PICK in CHERRY PICK".into()))?;
             let (commit, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::CherryPick { commit })
@@ -219,7 +219,7 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         return Some((|| {
             let (key, rest) = parse_vcs_quoted(rest)?;
             let rest = strip_keyword_ci(rest, "USING")
-                .ok_or_else(|| RedDBError::Query("expected USING in RESOLVE".to_string()))?;
+                .ok_or_else(|| RedDBError::Query("expected USING in RESOLVE".into()))?;
             let (resolution, rest) = if let Some(rest) = strip_keyword_ci(rest, "OURS") {
                 (RuntimeVcsConflictResolution::Ours, rest)
             } else if let Some(rest) = strip_keyword_ci(rest, "THEIRS") {
@@ -457,11 +457,9 @@ impl RedDBRuntime {
             }
             RuntimeVcsCommand::ResolveConflict { key, resolution } => {
                 let value = match resolution {
-                    RuntimeVcsConflictResolution::Ours => {
-                        crate::json::Value::String("ours".to_string())
-                    }
+                    RuntimeVcsConflictResolution::Ours => crate::json::Value::String("ours".into()),
                     RuntimeVcsConflictResolution::Theirs => {
-                        crate::json::Value::String("theirs".to_string())
+                        crate::json::Value::String("theirs".into())
                     }
                 };
                 vcs.conflict_resolve(&key, value)?;

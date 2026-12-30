@@ -107,7 +107,7 @@ impl RedDBEngine {
         let db = self
             .db
             .as_ref()
-            .ok_or_else(|| RedDBError::InvalidConfig("in-memory mode".to_string()))?;
+            .ok_or_else(|| RedDBError::InvalidConfig("in-memory mode".into()))?;
         Ok(db.begin()?)
     }
 

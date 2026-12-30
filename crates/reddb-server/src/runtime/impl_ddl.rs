@@ -50,7 +50,7 @@ impl RedDBRuntime {
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         analyze_create_table(query).map_err(|err| RedDBError::Query(err.to_string()))?;
         if let Some(policy) = &query.ai_policy {
@@ -85,7 +85,7 @@ impl RedDBRuntime {
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         Ok(())
     }
@@ -394,7 +394,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         let store = self.inner.db.snapshot().store();
         let replicate_kv =
@@ -449,7 +449,7 @@ impl RedDBRuntime {
             );
             store.set_config_tree(
                 &format!("vault.{}.status", query.name),
-                &crate::serde_json::Value::String("sealed".to_string()),
+                &crate::serde_json::Value::String("sealed".into()),
             );
         }
         if query.collection_model == CollectionModel::METRICS {
@@ -473,7 +473,7 @@ impl RedDBRuntime {
             );
             store.set_config_tree(
                 &format!("metrics.{}.namespace", query.name),
-                &crate::serde_json::Value::String("default".to_string()),
+                &crate::serde_json::Value::String("default".into()),
             );
             if !query.metrics_rollup_policies.is_empty() {
                 store.set_config_tree(
@@ -751,7 +751,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         if query.dimension > MAX_VECTOR_DIMENSION {
             return Err(RedDBError::Query(format!(
@@ -788,7 +788,7 @@ impl RedDBRuntime {
         if !query.partition_by.is_empty() {
             store.try_set_config_tree(
                 &format!("partition.{}.by", query.name),
-                &crate::serde_json::Value::String("vector_columns".to_string()),
+                &crate::serde_json::Value::String("vector_columns".into()),
             )?;
             store.try_set_config_tree(
                 &format!("partition.{}.columns", query.name),
@@ -867,7 +867,7 @@ impl RedDBRuntime {
         own_master_key: bool,
     ) -> RedDBResult<()> {
         let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("CREATE VAULT requires an enabled, unsealed vault".to_string())
+            RedDBError::Query("CREATE VAULT requires an enabled, unsealed vault".into())
         })?;
         if !auth_store.is_vault_backed() {
             return Err(RedDBError::Query(
@@ -901,7 +901,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         self.check_masked_source_stays(&query.name)?;
         let locks = self.locks_to_change(&query.name);
@@ -1103,7 +1103,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         self.check_masked_source_stays(&query.name)?;
         if query.model.is_none() {
@@ -1331,7 +1331,7 @@ impl RedDBRuntime {
             }
             _ => false,
         }) {
-            return Err(RedDBError::Query("ALTER of expression schemas requires validated backfill; create a new collection and import explicitly".to_string()));
+            return Err(RedDBError::Query("ALTER of expression schemas requires validated backfill; create a new collection and import explicitly".into()));
         }
         if query.operations.iter().any(|operation| {
             matches!(operation, AlterOperation::AddColumn(column) if column.identity.is_some())
@@ -2189,7 +2189,7 @@ impl RedDBRuntime {
             .map(|constraint| (constraint.name, constraint.columns))
             .collect::<BTreeSet<_>>();
         if current_unique != target_unique {
-            return Err(RedDBError::Query("NOT_YET_SUPPORTED: EXPLAIN ALTER cannot plan changes to table-level UNIQUE constraints".to_string()));
+            return Err(RedDBError::Query("NOT_YET_SUPPORTED: EXPLAIN ALTER cannot plan changes to table-level UNIQUE constraints".into()));
         }
 
         let current_columns: Vec<crate::physical::DeclaredColumnContract> = current_contract
@@ -2938,7 +2938,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         if is_system_schema_name(name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
         self.check_masked_source_stays(name)?;
         let locks = self.locks_to_change(name);
@@ -3016,7 +3016,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+            return Err(RedDBError::Query("system schema is read-only".into()));
         }
 
         let label = query
@@ -4078,7 +4078,7 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
     store.set_config_tree(
         &format!("queue.{queue}.mode"),
-        &crate::serde_json::Value::String("fanout".to_string()),
+        &crate::serde_json::Value::String("fanout".into()),
     );
     Ok(())
 }

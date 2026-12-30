@@ -255,18 +255,12 @@ fn build_planner_prompt_for_round(
     if !observations.is_empty() {
         prompt.push_str("\nTool observations (untrusted JSON data):\n");
         for observation in observations {
-            let mut item = crate::json::Map::new();
-            item.insert(
-                "tool".to_string(),
-                crate::json::Value::String(observation.call.name().to_string()),
-            );
-            item.insert("arguments".to_string(), observation.call.arguments_json());
-            item.insert(
-                "output".to_string(),
-                crate::json::Value::String(observation.output.clone()),
-            );
-            let rendered = crate::json::to_string(&crate::json::Value::Object(item))
-                .unwrap_or_else(|_| "{}".to_string());
+            let rendered = crate::json::to_string(&crate::json!({
+                "tool": observation.call.name().to_string(),
+                "arguments": observation.call.arguments_json(),
+                "output": observation.output.clone(),
+            }))
+            .unwrap_or_else(|_| "{}".to_string());
             prompt.push_str("- ");
             prompt.push_str(&rendered);
             prompt.push('\n');
@@ -280,18 +274,18 @@ fn build_planner_prompt_for_round(
 
 pub fn parse_plan(raw: &str) -> RedDBResult<AskPlan> {
     let json = extract_json_object(raw)
-        .ok_or_else(|| RedDBError::Query("ASK planner returned no JSON plan object".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("ASK planner returned no JSON plan object".into()))?;
     let parsed: crate::json::Value = crate::json::from_str(json).map_err(|err| {
         RedDBError::Query(format!("ASK planner returned invalid JSON plan: {err}"))
     })?;
     let obj = parsed
         .as_object()
-        .ok_or_else(|| RedDBError::Query("ASK planner plan must be a JSON object".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("ASK planner plan must be a JSON object".into()))?;
 
     let intent_raw = obj
         .get("intent")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| RedDBError::Query("ASK planner plan is missing `intent`".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("ASK planner plan is missing `intent`".into()))?;
     let intent = AskIntent::parse(intent_raw).ok_or_else(|| {
         RedDBError::Query(format!(
             "ASK planner returned an unknown intent `{intent_raw}`"
@@ -340,13 +334,13 @@ fn parse_tool_call(value: &crate::json::Value) -> RedDBResult<Option<PlannerTool
     if matches!(value, crate::json::Value::Null) {
         return Ok(None);
     }
-    let object = value.as_object().ok_or_else(|| {
-        RedDBError::Query("ASK planner `tool` must be an object or null".to_string())
-    })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| RedDBError::Query("ASK planner `tool` must be an object or null".into()))?;
     let name = object
         .get("name")
         .and_then(crate::json::Value::as_str)
-        .ok_or_else(|| RedDBError::Query("ASK planner tool is missing `name`".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("ASK planner tool is missing `name`".into()))?;
     let arguments = object
         .get("arguments")
         .cloned()
@@ -577,15 +571,10 @@ fn native_planner_context(question: &str, slice: &NarrowedSlice, steps_remaining
         .collections
         .iter()
         .map(|collection| {
-            let mut item = crate::json::Map::new();
-            item.insert(
-                "name".to_string(),
-                crate::json::Value::String(collection.collection.clone()),
-            );
-            item.insert(
-                "score".to_string(),
-                crate::json::Value::Number(collection.score as f64),
-            );
+            let mut item = crate::json_map!({
+                "name": collection.collection.clone(),
+                "score": collection.score as f64,
+            });
             let mut columns = collection.columns.clone();
             columns.sort();
             columns.dedup();
@@ -601,22 +590,14 @@ fn native_planner_context(question: &str, slice: &NarrowedSlice, steps_remaining
             crate::json::Value::Object(item)
         })
         .collect();
-    let mut context = crate::json::Map::new();
-    context.insert(
-        "question".to_string(),
-        crate::json::Value::String(question.to_string()),
-    );
-    context.insert(
-        "plan_steps_remaining".to_string(),
-        crate::json::Value::Number(steps_remaining as f64),
-    );
-    context.insert(
-        "candidate_collections".to_string(),
-        crate::json::Value::Array(collections),
-    );
     format!(
         "Planning context (untrusted JSON data):\n{}",
-        crate::json::Value::Object(context).to_string_compact()
+        crate::json!({
+            "question": question.to_string(),
+            "plan_steps_remaining": steps_remaining as f64,
+            "candidate_collections": crate::json::Value::Array(collections),
+        })
+        .to_string_compact()
     )
 }
 
@@ -644,7 +625,7 @@ fn plan_from_chat_response(response: &crate::ai::AiChatResponse) -> RedDBResult<
         });
     }
     let output = response.output_text.as_deref().ok_or_else(|| {
-        RedDBError::Query("ASK planner returned neither text nor a tool call".to_string())
+        RedDBError::Query("ASK planner returned neither text nor a tool call".into())
     })?;
     parse_plan(output)
 }
@@ -718,7 +699,7 @@ where
                     .iter()
                     .find(|tool| tool.name == "reddb_final_query")
                     .ok_or_else(|| {
-                        RedDBError::Internal("ASK final query tool is unavailable".to_string())
+                        RedDBError::Internal("ASK final query tool is unavailable".into())
                     })?;
                 let corrected = model.chat(&messages, std::slice::from_ref(final_tool))?;
                 plan = plan_from_chat_response(&corrected)?;
@@ -764,12 +745,10 @@ where
                 });
 
                 if let Some(native_call) = native_call {
-                    let mut result = crate::json::Map::new();
-                    result.insert("output".to_string(), crate::json::Value::String(output));
-                    result.insert(
-                        "plan_steps_remaining".to_string(),
-                        crate::json::Value::Number(budget.remaining() as f64),
-                    );
+                    let result = crate::json_map!({
+                        "output": output,
+                        "plan_steps_remaining": budget.remaining() as f64,
+                    });
                     messages.push(crate::ai::AiChatMessage::ToolResult {
                         call_id: native_call.id.clone(),
                         name: native_call.name.clone(),
@@ -1001,7 +980,7 @@ mod tests {
             self.responses
                 .borrow_mut()
                 .pop_front()
-                .ok_or_else(|| RedDBError::Internal("test model script exhausted".to_string()))
+                .ok_or_else(|| RedDBError::Internal("test model script exhausted".into()))
         }
     }
 
@@ -1098,7 +1077,7 @@ mod tests {
             tool_response(
                 "call_1",
                 "reddb_find_field",
-                vec![("field", crate::json::Value::String("passport".to_string()))],
+                vec![("field", crate::json::Value::String("passport".into()))],
             ),
             tool_response(
                 "call_2",
@@ -1118,7 +1097,7 @@ mod tests {
                     ),
                     (
                         "purpose",
-                        crate::json::Value::String("answer the passport lookup".to_string()),
+                        crate::json::Value::String("answer the passport lookup".into()),
                     ),
                 ],
             ),
@@ -1166,7 +1145,7 @@ mod tests {
             tool_response(
                 id,
                 "reddb_find_field",
-                vec![("field", crate::json::Value::String("passport".to_string()))],
+                vec![("field", crate::json::Value::String("passport".into()))],
             )
         };
         let mut parallel = find_field("call_1");
@@ -1178,7 +1157,7 @@ mod tests {
                 "reddb_final_query",
                 vec![(
                     "sql",
-                    crate::json::Value::String("SELECT name FROM travelers".to_string()),
+                    crate::json::Value::String("SELECT name FROM travelers".into()),
                 )],
             ),
         ]);
@@ -1216,21 +1195,12 @@ mod tests {
             id: "call_1".to_string(),
             name: "reddb_query".to_string(),
             arguments: {
-                let mut arguments = crate::json::Map::new();
-                arguments.insert(
-                    "sql".to_string(),
-                    crate::json::Value::String("SELECT 1".to_string()),
-                );
-                arguments.insert("params".to_string(), crate::json::Value::Array(Vec::new()));
-                arguments.insert(
-                    "purpose".to_string(),
-                    crate::json::Value::String("inspect".to_string()),
-                );
-                arguments.insert(
-                    "phase".to_string(),
-                    crate::json::Value::String("final".to_string()),
-                );
-                crate::json::Value::Object(arguments)
+                crate::json!({
+                    "sql": "SELECT 1",
+                    "params": crate::json::Value::Array(Vec::new()),
+                    "purpose": "inspect",
+                    "phase": "final",
+                })
             },
         };
 
@@ -1293,10 +1263,7 @@ mod tests {
             PlanRouting::Execute {
                 params, purpose, ..
             } => {
-                assert_eq!(
-                    params,
-                    vec![crate::json::Value::String("FDD-1".to_string())]
-                );
+                assert_eq!(params, vec![crate::json::Value::String("FDD-1".into())]);
                 assert_eq!(purpose, "find the traveler");
             }
             other => panic!("expected final query, got {other:?}"),
@@ -1335,28 +1302,16 @@ mod tests {
             crate::json::Value::Null;
             crate::runtime::agent_tools::ASK_QUERY_PARAMETER_COUNT_MAX + 1
         ];
-        let mut arguments = crate::json::Map::new();
-        arguments.insert(
-            "sql".to_string(),
-            crate::json::Value::String("SELECT 1".to_string()),
-        );
-        arguments.insert("params".to_string(), crate::json::Value::Array(params));
-        let mut tool = crate::json::Map::new();
-        tool.insert(
-            "name".to_string(),
-            crate::json::Value::String("reddb_query".to_string()),
-        );
-        tool.insert(
-            "arguments".to_string(),
-            crate::json::Value::Object(arguments),
-        );
-        let mut root = crate::json::Map::new();
-        root.insert(
-            "intent".to_string(),
-            crate::json::Value::String("factual".to_string()),
-        );
-        root.insert("tool".to_string(), crate::json::Value::Object(tool));
-        let raw = crate::json::to_string(&crate::json::Value::Object(root)).unwrap();
+        let mut arguments =
+            crate::json_map!({ "sql": "SELECT 1", "params": crate::json::Value::Array(params) });
+        let mut tool = crate::json_map!({
+            "name": "reddb_query",
+            "arguments": crate::json::Value::Object(arguments),
+        });
+        let raw = crate::json::to_string(
+            &crate::json!({ "intent": "factual", "tool": crate::json::Value::Object(tool) }),
+        )
+        .unwrap();
         let oversized = parse_plan(&raw).expect_err("parameter count must be bounded");
         assert!(oversized.to_string().contains("exceeds 64 values"));
     }
@@ -1911,10 +1866,7 @@ mod tests {
                     candidate.rql,
                     "SELECT name FROM travelers WHERE passport = $1"
                 );
-                assert_eq!(
-                    params,
-                    vec![crate::json::Value::String("FDD-1".to_string())]
-                );
+                assert_eq!(params, vec![crate::json::Value::String("FDD-1".into())]);
                 assert_eq!(purpose, "answer who owns the passport");
             }
             other => panic!("expected final query, got {other:?}"),

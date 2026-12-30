@@ -572,7 +572,7 @@ reference"
         );
         assert_eq!(infer_literal_type(&JsonValue::Number(3.5)), DataType::Float);
         assert_eq!(
-            infer_literal_type(&JsonValue::String("hi".to_string())),
+            infer_literal_type(&JsonValue::String("hi".into())),
             DataType::Text
         );
         assert_eq!(

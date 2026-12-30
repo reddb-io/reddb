@@ -319,57 +319,31 @@ impl ModelRegistry {
 
 impl ModelVersion {
     pub fn to_json(&self) -> String {
-        let mut obj = Map::new();
-        obj.insert("model".to_string(), JsonValue::String(self.model.clone()));
-        obj.insert(
-            "version".to_string(),
-            JsonValue::Number(self.version as f64),
-        );
-        obj.insert(
-            "weights_hex".to_string(),
-            JsonValue::String(hex_encode(&self.weights_blob)),
-        );
-        obj.insert(
-            "hyperparams".to_string(),
-            JsonValue::String(self.hyperparams_json.clone()),
-        );
-        obj.insert(
-            "metrics".to_string(),
-            JsonValue::String(self.metrics_json.clone()),
-        );
-        obj.insert(
-            "training_data_hash".to_string(),
-            self.training_data_hash
+        crate::json!({
+            "model": self.model.clone(),
+            "version": self.version as f64,
+            "weights_hex": hex_encode(&self.weights_blob),
+            "hyperparams": self.hyperparams_json.clone(),
+            "metrics": self.metrics_json.clone(),
+            "training_data_hash": self.training_data_hash
                 .as_ref()
                 .map(|s| JsonValue::String(s.clone()))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert(
-            "training_sql".to_string(),
-            self.training_sql
+            "training_sql": self.training_sql
                 .as_ref()
                 .map(|s| JsonValue::String(s.clone()))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert(
-            "parent_version".to_string(),
-            self.parent_version
+            "parent_version": self.parent_version
                 .map(|v| JsonValue::Number(v as f64))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert(
-            "created_at".to_string(),
-            JsonValue::Number(self.created_at_ms as f64),
-        );
-        obj.insert(
-            "created_by".to_string(),
-            self.created_by
+            "created_at": self.created_at_ms as f64,
+            "created_by": self.created_by
                 .as_ref()
                 .map(|s| JsonValue::String(s.clone()))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert("archived".to_string(), JsonValue::Bool(self.archived));
-        JsonValue::Object(obj).to_string_compact()
+            "archived": self.archived,
+        })
+        .to_string_compact()
     }
 
     pub fn from_json(raw: &str) -> Option<Self> {
@@ -420,14 +394,12 @@ impl ModelVersion {
 }
 
 fn encode_model_active(active: Option<u32>) -> String {
-    let mut obj = Map::new();
-    obj.insert(
-        "active".to_string(),
-        active
+    crate::json!({
+        "active": active
             .map(|v| JsonValue::Number(v as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(obj).to_string_compact()
+    })
+    .to_string_compact()
 }
 
 fn decode_model_active(raw: &str) -> Option<u32> {

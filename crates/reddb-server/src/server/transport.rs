@@ -235,18 +235,15 @@ pub(crate) fn json_error_code(
 ) -> HttpResponse {
     let code = code.into();
     let message = message.into();
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(false));
-    object.insert("code".to_string(), JsonValue::String(code));
-    object.insert(
-        "error".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&message),
-    );
-    object.insert(
-        "message".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&message),
-    );
-    json_response(status, JsonValue::Object(object))
+    json_response(
+        status,
+        crate::json!({
+            "ok": false,
+            "code": code,
+            "error": crate::json_field::SerializedJsonField::tainted(&message),
+            "message": crate::json_field::SerializedJsonField::tainted(&message),
+        }),
+    )
 }
 
 pub(crate) fn run_use_case<O, F, P>(run: F, present: P) -> HttpResponse
@@ -376,14 +373,7 @@ mod transport_tests {
 
     #[test]
     fn run_use_case_returns_200_with_presented_body() {
-        let resp = run_use_case::<i32, _, _>(
-            || Ok(7),
-            |n| {
-                let mut m = Map::new();
-                m.insert("count".into(), JsonValue::Number(*n as f64));
-                JsonValue::Object(m)
-            },
-        );
+        let resp = run_use_case::<i32, _, _>(|| Ok(7), |n| crate::json!({ "count": *n as f64 }));
         assert_eq!(resp.status, 200);
         assert!(String::from_utf8_lossy(&resp.body).contains("\"count\":7"));
     }

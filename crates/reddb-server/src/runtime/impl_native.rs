@@ -4,7 +4,7 @@ impl RedDBRuntime {
     pub fn snapshots(&self) -> RedDBResult<Vec<SnapshotDescriptor>> {
         let snapshots = self.inner.db.snapshot().snapshots();
         if snapshots.is_empty() {
-            return Err(RedDBError::NotFound("physical metadata".to_string()));
+            return Err(RedDBError::NotFound("physical metadata".into()));
         }
         Ok(snapshots)
     }
@@ -66,7 +66,7 @@ impl RedDBRuntime {
             .snapshot()
             .store()
             .physical_file_header()
-            .ok_or_else(|| RedDBError::NotFound("native physical header".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native physical header".into()))
     }
 
     pub fn native_collection_roots(&self) -> RedDBResult<std::collections::BTreeMap<String, u64>> {
@@ -74,7 +74,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_collection_roots()
-            .ok_or_else(|| RedDBError::NotFound("native collection roots".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native collection roots".into()))
     }
 
     pub fn native_manifest_summary(&self) -> RedDBResult<NativeManifestSummary> {
@@ -82,7 +82,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_manifest_summary()
-            .ok_or_else(|| RedDBError::NotFound("native manifest summary".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native manifest summary".into()))
     }
 
     pub fn native_registry_summary(&self) -> RedDBResult<NativeRegistrySummary> {
@@ -90,7 +90,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_registry_summary()
-            .ok_or_else(|| RedDBError::NotFound("native registry summary".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native registry summary".into()))
     }
 
     pub fn native_recovery_summary(&self) -> RedDBResult<NativeRecoverySummary> {
@@ -98,7 +98,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_recovery_summary()
-            .ok_or_else(|| RedDBError::NotFound("native recovery summary".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native recovery summary".into()))
     }
 
     pub fn native_catalog_summary(&self) -> RedDBResult<NativeCatalogSummary> {
@@ -106,7 +106,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_catalog_summary()
-            .ok_or_else(|| RedDBError::NotFound("native catalog summary".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native catalog summary".into()))
     }
 
     pub fn native_physical_state(&self) -> RedDBResult<NativePhysicalState> {
@@ -114,7 +114,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_physical_state()
-            .ok_or_else(|| RedDBError::NotFound("native physical state".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native physical state".into()))
     }
 
     pub fn native_vector_artifact_pages(
@@ -124,7 +124,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_vector_artifact_pages()
-            .ok_or_else(|| RedDBError::NotFound("native vector artifact pages".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native vector artifact pages".into()))
     }
 
     pub fn inspect_native_vector_artifact(
@@ -201,9 +201,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_header_repair_policy()
-            .ok_or_else(|| {
-                RedDBError::NotFound("native physical header repair policy".to_string())
-            })?;
+            .ok_or_else(|| RedDBError::NotFound("native physical header repair policy".into()))?;
         Ok(match policy {
             crate::storage::NativeHeaderRepairPolicy::InSync => "in_sync",
             crate::storage::NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
@@ -258,7 +256,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .native_metadata_state_summary()
-            .ok_or_else(|| RedDBError::NotFound("native metadata state".to_string()))
+            .ok_or_else(|| RedDBError::NotFound("native metadata state".into()))
     }
 
     pub fn physical_authority_status(
@@ -317,7 +315,7 @@ impl RedDBRuntime {
                 })
                 .collect());
         }
-        Err(RedDBError::NotFound("physical metadata".to_string()))
+        Err(RedDBError::NotFound("physical metadata".into()))
     }
 
     pub fn manifest_events_filtered(
@@ -354,6 +352,6 @@ impl RedDBRuntime {
         if let Some(state) = self.inner.db.snapshot().native_physical_state() {
             return Ok(state.collection_roots);
         }
-        Err(RedDBError::NotFound("physical metadata".to_string()))
+        Err(RedDBError::NotFound("physical metadata".into()))
     }
 }

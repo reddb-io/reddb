@@ -79,6 +79,15 @@ pub use reddb_wire as wire_proto;
 
 pub use reddb_types::json;
 
+#[macro_export]
+macro_rules! json_map {
+    ({ $( $key:literal : $value:expr ),* $(,)? }) => {{
+        let mut map = $crate::json::Map::new();
+        $( map.insert($key.to_string(), $crate::json!($value)); )*
+        map
+    }};
+}
+
 pub mod prelude {
     pub use crate::api::{
         Capability, CapabilitySet, CatalogService, CatalogSnapshot, CollectionStats, DataOps,

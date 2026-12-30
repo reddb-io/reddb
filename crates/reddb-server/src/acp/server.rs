@@ -362,9 +362,7 @@ impl AcpServer {
             }),
         );
 
-        let mut result = Map::new();
-        result.insert("sessionId".into(), JsonValue::String(session_id));
-        protocol::build_result_message(id, JsonValue::Object(result))
+        protocol::build_result_message(id, crate::json!({ "sessionId": session_id }))
     }
 
     fn list_sessions(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> Dispatch {
@@ -417,11 +415,9 @@ impl AcpServer {
                 .cmp(&right.get("sessionId").and_then(JsonValue::as_str))
         });
 
-        let mut result = Map::new();
-        result.insert("sessions".into(), JsonValue::Array(sessions));
         Dispatch::Message(protocol::build_result_message(
             id,
-            JsonValue::Object(result),
+            crate::json!({ "sessions": JsonValue::Array(sessions) }),
         ))
     }
 
@@ -561,9 +557,10 @@ impl AcpServer {
             format!("message-{sequence}")
         });
         let accepted = user_message_id.as_ref().map(|message_id| {
-            let mut result = Map::new();
-            result.insert("messageId".into(), JsonValue::String(message_id.clone()));
-            protocol::build_result_message(Some(&id), JsonValue::Object(result))
+            protocol::build_result_message(
+                Some(&id),
+                crate::json!({ "messageId": message_id.clone() }),
+            )
         });
 
         Dispatch::Prompt {
@@ -640,69 +637,54 @@ impl AcpServer {
 }
 
 fn initialize_v1(id: Option<&JsonValue>) -> String {
-    let mut prompt_capabilities = Map::new();
-    prompt_capabilities.insert("audio".into(), JsonValue::Bool(false));
-    prompt_capabilities.insert("embeddedContext".into(), JsonValue::Bool(false));
-    prompt_capabilities.insert("image".into(), JsonValue::Bool(false));
+    let prompt_capabilities =
+        crate::json_map!({ "audio": false, "embeddedContext": false, "image": false });
 
-    let mut mcp_capabilities = Map::new();
-    mcp_capabilities.insert("http".into(), JsonValue::Bool(false));
-    mcp_capabilities.insert("sse".into(), JsonValue::Bool(false));
+    let mcp_capabilities = crate::json_map!({ "http": false, "sse": false });
 
     let mut session_capabilities = Map::new();
     session_capabilities.insert("close".into(), JsonValue::Object(Map::new()));
 
-    let mut capabilities = Map::new();
-    capabilities.insert("auth".into(), JsonValue::Object(Map::new()));
-    capabilities.insert("loadSession".into(), JsonValue::Bool(false));
-    capabilities.insert(
-        "mcpCapabilities".into(),
-        JsonValue::Object(mcp_capabilities),
-    );
-    capabilities.insert(
-        "promptCapabilities".into(),
-        JsonValue::Object(prompt_capabilities),
-    );
-    capabilities.insert(
-        "sessionCapabilities".into(),
-        JsonValue::Object(session_capabilities),
-    );
+    let capabilities = crate::json_map!({
+        "auth": JsonValue::Object(Map::new()),
+        "loadSession": false,
+        "mcpCapabilities": JsonValue::Object(mcp_capabilities),
+        "promptCapabilities": JsonValue::Object(prompt_capabilities),
+        "sessionCapabilities": JsonValue::Object(session_capabilities),
+    });
 
-    let mut result = Map::new();
-    result.insert("agentCapabilities".into(), JsonValue::Object(capabilities));
-    result.insert("agentInfo".into(), agent_info());
-    result.insert("authMethods".into(), JsonValue::Array(Vec::new()));
-    result.insert(
-        "protocolVersion".into(),
-        JsonValue::Integer(ACP_PROTOCOL_V1),
-    );
-    protocol::build_result_message(id, JsonValue::Object(result))
+    protocol::build_result_message(
+        id,
+        crate::json!({
+            "agentCapabilities": JsonValue::Object(capabilities),
+            "agentInfo": agent_info(),
+            "authMethods": JsonValue::Array(Vec::new()),
+            "protocolVersion": JsonValue::Integer(ACP_PROTOCOL_V1),
+        }),
+    )
 }
 
 fn initialize_v2(id: Option<&JsonValue>) -> String {
     let mut capabilities = Map::new();
     capabilities.insert("session".into(), JsonValue::Object(Map::new()));
 
-    let mut result = Map::new();
-    result.insert("authMethods".into(), JsonValue::Array(Vec::new()));
-    result.insert("capabilities".into(), JsonValue::Object(capabilities));
-    result.insert("info".into(), agent_info());
-    result.insert(
-        "protocolVersion".into(),
-        JsonValue::Integer(ACP_PROTOCOL_V2),
-    );
-    protocol::build_result_message(id, JsonValue::Object(result))
+    protocol::build_result_message(
+        id,
+        crate::json!({
+            "authMethods": JsonValue::Array(Vec::new()),
+            "capabilities": JsonValue::Object(capabilities),
+            "info": agent_info(),
+            "protocolVersion": JsonValue::Integer(ACP_PROTOCOL_V2),
+        }),
+    )
 }
 
 fn agent_info() -> JsonValue {
-    let mut info = Map::new();
-    info.insert("name".into(), JsonValue::String("reddb".into()));
-    info.insert("title".into(), JsonValue::String("RedDB ASK".into()));
-    info.insert(
-        "version".into(),
-        JsonValue::String(env!("CARGO_PKG_VERSION").into()),
-    );
-    JsonValue::Object(info)
+    crate::json!({
+        "name": JsonValue::String("reddb".into()),
+        "title": JsonValue::String("RedDB ASK".into()),
+        "version": JsonValue::String(env!("CARGO_PKG_VERSION").into()),
+    })
 }
 
 fn has_unadvertised_session_options(params: &JsonValue) -> bool {
@@ -719,13 +701,7 @@ fn has_unadvertised_session_options(params: &JsonValue) -> bool {
 }
 
 fn session_info(session_id: &str, session: &AcpSession) -> JsonValue {
-    let mut info = Map::new();
-    info.insert("cwd".into(), JsonValue::String(session.cwd.to_string()));
-    info.insert(
-        "sessionId".into(),
-        JsonValue::String(session_id.to_string()),
-    );
-    JsonValue::Object(info)
+    crate::json!({ "cwd": session.cwd.to_string(), "sessionId": session_id.to_string() })
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<BoundedLine> {
@@ -944,15 +920,13 @@ fn turn_messages_v1(
 }
 
 fn v1_text_update(session_id: &str, kind: &str, text: &str) -> String {
-    let mut content = Map::new();
-    content.insert("text".into(), JsonValue::String(text.to_string()));
-    content.insert("type".into(), JsonValue::String("text".into()));
+    let content =
+        crate::json_map!({ "text": text.to_string(), "type": JsonValue::String("text".into()) });
 
-    let mut update = Map::new();
-    update.insert("content".into(), JsonValue::Object(content));
-    update.insert("sessionUpdate".into(), JsonValue::String(kind.to_string()));
-
-    session_update(session_id, JsonValue::Object(update))
+    session_update(
+        session_id,
+        crate::json!({ "content": JsonValue::Object(content), "sessionUpdate": kind.to_string() }),
+    )
 }
 
 fn v1_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
@@ -965,9 +939,7 @@ fn v1_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
         .and_then(JsonValue::as_str)
         .unwrap_or(name);
 
-    let mut update = Map::new();
-    update.insert("name".into(), JsonValue::String(name.to_string()));
-    update.insert("rawInput".into(), step.clone());
+    let mut update = crate::json_map!({ "name": name.to_string(), "rawInput": step.clone() });
     if let Some(output) = step.get("observation") {
         update.insert("rawOutput".into(), output.clone());
     }
@@ -1032,21 +1004,18 @@ fn next_message_id(session: &AcpSession) -> String {
 }
 
 fn text_content(text: &str) -> JsonValue {
-    let mut content = Map::new();
-    content.insert("text".into(), JsonValue::String(text.to_string()));
-    content.insert("type".into(), JsonValue::String("text".into()));
-    JsonValue::Object(content)
+    crate::json!({ "text": text.to_string(), "type": JsonValue::String("text".into()) })
 }
 
 fn v2_message_update(session_id: &str, kind: &str, message_id: &str, content: JsonValue) -> String {
-    let mut update = Map::new();
-    update.insert("content".into(), content);
-    update.insert(
-        "messageId".into(),
-        JsonValue::String(message_id.to_string()),
-    );
-    update.insert("sessionUpdate".into(), JsonValue::String(kind.to_string()));
-    session_update(session_id, JsonValue::Object(update))
+    session_update(
+        session_id,
+        crate::json!({
+            "content": content,
+            "messageId": message_id.to_string(),
+            "sessionUpdate": kind.to_string(),
+        }),
+    )
 }
 
 fn v2_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
@@ -1059,10 +1028,11 @@ fn v2_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
         .and_then(JsonValue::as_str)
         .unwrap_or(name);
 
-    let mut update = Map::new();
-    update.insert("kind".into(), JsonValue::String("search".into()));
-    update.insert("name".into(), JsonValue::String(name.to_string()));
-    update.insert("rawInput".into(), step.clone());
+    let mut update = crate::json_map!({
+        "kind": JsonValue::String("search".into()),
+        "name": name.to_string(),
+        "rawInput": step.clone(),
+    });
     if let Some(output) = step.get("observation") {
         update.insert("rawOutput".into(), output.clone());
     }
@@ -1085,12 +1055,10 @@ fn v2_state_update(
     stop_reason: Option<&str>,
     error_message: Option<&str>,
 ) -> String {
-    let mut update = Map::new();
-    update.insert(
-        "sessionUpdate".into(),
-        JsonValue::String("state_update".into()),
-    );
-    update.insert("state".into(), JsonValue::String(state.to_string()));
+    let mut update = crate::json_map!({
+        "sessionUpdate": JsonValue::String("state_update".into()),
+        "state": state.to_string(),
+    });
     if let Some(stop_reason) = stop_reason {
         update.insert(
             "stopReason".into(),
@@ -1098,31 +1066,26 @@ fn v2_state_update(
         );
     }
     if let Some(message) = error_message {
-        let mut error = Map::new();
-        error.insert("code".into(), JsonValue::Integer(-32603));
-        error.insert("message".into(), JsonValue::String(message.to_string()));
-        update.insert("error".into(), JsonValue::Object(error));
+        update.insert(
+            "error".into(),
+            crate::json!({ "code": JsonValue::Integer(-32603), "message": message.to_string() }),
+        );
     }
     session_update(session_id, JsonValue::Object(update))
 }
 
 fn session_update(session_id: &str, update: JsonValue) -> String {
-    let mut params = Map::new();
-    params.insert(
-        "sessionId".into(),
-        JsonValue::String(session_id.to_string()),
-    );
-    params.insert("update".into(), update);
-    protocol::build_notification("session/update", JsonValue::Object(params))
+    protocol::build_notification(
+        "session/update",
+        crate::json!({ "sessionId": session_id.to_string(), "update": update }),
+    )
 }
 
 fn prompt_response(id: &JsonValue, stop_reason: &str) -> String {
-    let mut result = Map::new();
-    result.insert(
-        "stopReason".into(),
-        JsonValue::String(stop_reason.to_string()),
-    );
-    protocol::build_result_message(Some(id), JsonValue::Object(result))
+    protocol::build_result_message(
+        Some(id),
+        crate::json!({ "stopReason": stop_reason.to_string() }),
+    )
 }
 
 #[cfg(test)]

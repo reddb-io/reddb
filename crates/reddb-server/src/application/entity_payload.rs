@@ -151,7 +151,7 @@ pub(crate) fn parse_create_node_input(
         .get("label")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| {
-            RedDBError::Query("payload must contain a string field named 'label'".to_string())
+            RedDBError::Query("payload must contain a string field named 'label'".into())
         })?;
     refuse_unknown_names(
         payload,
@@ -177,15 +177,15 @@ pub(crate) fn parse_create_node_input(
             for table in tables {
                 let object = table
                     .as_object()
-                    .ok_or_else(|| RedDBError::Query("table links must be objects".to_string()))?;
+                    .ok_or_else(|| RedDBError::Query("table links must be objects".into()))?;
                 let key = object
                     .get("key")
                     .and_then(JsonValue::as_str)
-                    .ok_or_else(|| RedDBError::Query("table links require 'key'".to_string()))?;
+                    .ok_or_else(|| RedDBError::Query("table links require 'key'".into()))?;
                 let table_name = object
                     .get("table")
                     .and_then(JsonValue::as_str)
-                    .ok_or_else(|| RedDBError::Query("table links require 'table'".to_string()))?;
+                    .ok_or_else(|| RedDBError::Query("table links require 'table'".into()))?;
                 let row_id = parse_required_u64_field(object, "row_id", "table links")?;
                 table_links.push(CreateNodeTableLinkInput {
                     key: key.to_string(),
@@ -197,7 +197,7 @@ pub(crate) fn parse_create_node_input(
             for node in nodes {
                 let object = node
                     .as_object()
-                    .ok_or_else(|| RedDBError::Query("node links must be objects".to_string()))?;
+                    .ok_or_else(|| RedDBError::Query("node links must be objects".into()))?;
                 let target = parse_required_u64_field(object, "id", "node links")?;
                 let edge_label = object
                     .get("edge_label")
@@ -245,7 +245,7 @@ pub(crate) fn parse_create_edge_input(
         .get("label")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| {
-            RedDBError::Query("payload must contain a string field named 'label'".to_string())
+            RedDBError::Query("payload must contain a string field named 'label'".into())
         })?;
     ensure_non_tree_structural_edge_label(label)?;
     let from = parse_required_u64_json(payload, "from", "edge create payload")?;
@@ -294,13 +294,13 @@ pub(crate) fn parse_create_vector_input(
 
     if let Some(link) = payload.get("link").and_then(JsonValue::as_object) {
         if let Some(row) = link.get("row") {
-            let object = row.as_object().ok_or_else(|| {
-                RedDBError::Query("vector row link must be an object".to_string())
-            })?;
+            let object = row
+                .as_object()
+                .ok_or_else(|| RedDBError::Query("vector row link must be an object".into()))?;
             let table = object
                 .get("table")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| RedDBError::Query("vector row link requires 'table'".to_string()))?;
+                .ok_or_else(|| RedDBError::Query("vector row link requires 'table'".into()))?;
             let row_id = parse_required_u64_field(object, "row_id", "vector row link")?;
             link_row = Some(TableRef::new(table, row_id));
         }
@@ -382,14 +382,14 @@ fn parse_node_embeddings(payload: &JsonValue) -> RedDBResult<Vec<CreateNodeEmbed
     for value in values {
         let object = value
             .as_object()
-            .ok_or_else(|| RedDBError::Query("embeddings must be objects".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("embeddings must be objects".into()))?;
         let name = object
             .get("name")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("embeddings require 'name'".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("embeddings require 'name'".into()))?;
         let vector = object
             .get("vector")
-            .ok_or_else(|| RedDBError::Query("embeddings require 'vector'".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("embeddings require 'vector'".into()))?;
         out.push(CreateNodeEmbeddingInput {
             name: name.to_string(),
             vector: parse_f32_array_value(vector, "embeddings.vector")?,
@@ -497,9 +497,9 @@ mod tests {
         let payload = object(vec![
             (
                 "fields",
-                object(vec![("name", JsonValue::String("alice".to_string()))]),
+                object(vec![("name", JsonValue::String("alice".into()))]),
             ),
-            ("ttl", JsonValue::String("1.5s".to_string())),
+            ("ttl", JsonValue::String("1.5s".into())),
         ]);
 
         let input = parse_create_row_input("users".to_string(), &payload)
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn parse_create_node_input_rejects_duplicate_ttl_definition() {
         let payload = object(vec![
-            ("label", JsonValue::String("host-a".to_string())),
+            ("label", JsonValue::String("host-a".into())),
             ("ttl", JsonValue::Number(60.0)),
             ("metadata", object(vec![("_ttl", JsonValue::Number(30.0))])),
         ]);

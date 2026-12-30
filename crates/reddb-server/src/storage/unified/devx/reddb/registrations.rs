@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn an_unreadable_list_is_not_replaced() {
         let db = RedDB::new();
-        let broken = JsonValue::String("[{\"name\"".to_string());
+        let broken = JsonValue::String("[{\"name\"".into());
         db.store
             .try_set_storage_metadata(AGGREGATES, &broken)
             .expect("store");

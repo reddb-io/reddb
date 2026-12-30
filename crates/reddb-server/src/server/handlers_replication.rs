@@ -10,44 +10,23 @@ impl RedDBServer {
             JsonValue::Number(self.runtime.current_replication_term() as f64),
         );
         let profile = db.options().replication.failover_profile;
-        let mut profile_json = Map::new();
-        profile_json.insert(
-            "name".to_string(),
-            JsonValue::String(profile.name_str().to_string()),
-        );
-        profile_json.insert(
-            "lease_window_ms".to_string(),
-            JsonValue::Number(profile.lease_window_ms as f64),
-        );
-        profile_json.insert(
-            "member_health_score_threshold".to_string(),
-            JsonValue::Number(profile.member_health_score_threshold as f64),
-        );
-        profile_json.insert(
-            "promotion_grace_ms".to_string(),
-            JsonValue::Number(profile.promotion_grace_ms as f64),
-        );
-        profile_json.insert(
-            "max_clock_drift_ms".to_string(),
-            JsonValue::Number(profile.max_clock_drift_ms as f64),
-        );
-        profile_json.insert(
-            "lease_safety_margin_ms".to_string(),
-            JsonValue::Number(profile.lease_safety_margin_ms() as f64),
-        );
         object.insert(
             "failover_profile".to_string(),
-            JsonValue::Object(profile_json),
+            crate::json!({
+                "name": profile.name_str().to_string(),
+                "lease_window_ms": profile.lease_window_ms as f64,
+                "member_health_score_threshold": profile.member_health_score_threshold as f64,
+                "promotion_grace_ms": profile.promotion_grace_ms as f64,
+                "max_clock_drift_ms": profile.max_clock_drift_ms as f64,
+                "lease_safety_margin_ms": profile.lease_safety_margin_ms() as f64,
+            }),
         );
         match self.runtime.replication_role() {
             crate::replication::ReplicationRole::Standalone => {
-                object.insert(
-                    "role".to_string(),
-                    JsonValue::String("standalone".to_string()),
-                );
+                object.insert("role".to_string(), JsonValue::String("standalone".into()));
             }
             crate::replication::ReplicationRole::Primary => {
-                object.insert("role".to_string(), JsonValue::String("primary".to_string()));
+                object.insert("role".to_string(), JsonValue::String("primary".into()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(true));
                 object.insert(
                     "leader".to_string(),
@@ -93,23 +72,12 @@ impl RedDBServer {
                         .replica_snapshots()
                         .into_iter()
                         .map(|replica| {
-                            let mut replica_json = Map::new();
-                            replica_json
-                                .insert("id".to_string(), JsonValue::String(replica.id.clone()));
-                            replica_json.insert(
-                                "last_acked_lsn".to_string(),
-                                JsonValue::Number(replica.last_acked_lsn as f64),
-                            );
-                            replica_json.insert(
-                                "last_sent_lsn".to_string(),
-                                JsonValue::Number(replica.last_sent_lsn as f64),
-                            );
-                            replica_json.insert(
-                                "lag_lsn".to_string(),
-                                JsonValue::Number(
-                                    head_lsn.saturating_sub(replica.last_acked_lsn) as f64
-                                ),
-                            );
+                            let mut replica_json = crate::json_map!({
+                                "id": replica.id.clone(),
+                                "last_acked_lsn": replica.last_acked_lsn as f64,
+                                "last_sent_lsn": replica.last_sent_lsn as f64,
+                                "lag_lsn": head_lsn.saturating_sub(replica.last_acked_lsn) as f64,
+                            });
                             let lag_ms = now_ms.saturating_sub(replica.last_seen_at_unix_ms);
                             replica_json.insert(
                                 "lag_seconds".to_string(),
@@ -175,23 +143,12 @@ impl RedDBServer {
                         .slot_snapshots()
                         .into_iter()
                         .map(|slot| {
-                            let mut slot_json = Map::new();
-                            slot_json.insert(
-                                "id".to_string(),
-                                JsonValue::String(slot.replica_id.clone()),
-                            );
-                            slot_json.insert(
-                                "restart_lsn".to_string(),
-                                JsonValue::Number(slot.restart_lsn as f64),
-                            );
-                            slot_json.insert(
-                                "confirmed_lsn".to_string(),
-                                JsonValue::Number(slot.confirmed_lsn() as f64),
-                            );
-                            slot_json.insert(
-                                "invalidated".to_string(),
-                                JsonValue::Bool(slot.invalidation_reason.is_some()),
-                            );
+                            let mut slot_json = crate::json_map!({
+                                "id": slot.replica_id.clone(),
+                                "restart_lsn": slot.restart_lsn as f64,
+                                "confirmed_lsn": slot.confirmed_lsn() as f64,
+                                "invalidated": slot.invalidation_reason.is_some(),
+                            });
                             if let Some(reason) = slot.invalidation_reason {
                                 slot_json.insert(
                                     "invalidation_reason".to_string(),
@@ -205,7 +162,7 @@ impl RedDBServer {
                 }
             }
             crate::replication::ReplicationRole::Replica { primary_addr } => {
-                object.insert("role".to_string(), JsonValue::String("replica".to_string()));
+                object.insert("role".to_string(), JsonValue::String("replica".into()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(false));
                 object.insert(
                     "leader".to_string(),
@@ -335,11 +292,8 @@ impl RedDBServer {
             target_timeline,
             rewind_to_lsn,
         );
-        let value: JsonValue = crate::json::from_slice(&reply.encode_json()).unwrap_or_else(|_| {
-            let mut object = Map::new();
-            object.insert("ok".to_string(), JsonValue::Bool(true));
-            JsonValue::Object(object)
-        });
+        let value: JsonValue = crate::json::from_slice(&reply.encode_json())
+            .unwrap_or_else(|_| crate::json!({ "ok": true }));
         json_response(200, value)
     }
 
@@ -347,13 +301,10 @@ impl RedDBServer {
         crate::server::transport::run_use_case(
             || self.native_use_cases().create_snapshot(),
             |snapshot| {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "snapshot".to_string(),
-                    crate::presentation::native_json::snapshot_descriptor_json(snapshot),
-                );
-                JsonValue::Object(object)
+                crate::json!({
+                    "ok": true,
+                    "snapshot": crate::presentation::native_json::snapshot_descriptor_json(snapshot),
+                })
             },
         )
     }

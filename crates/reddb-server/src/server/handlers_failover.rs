@@ -267,11 +267,7 @@ impl RedDBServer {
                     applied_lsn,
                 );
                 let value: JsonValue = crate::json::from_slice(&reply.encode_json())
-                    .unwrap_or_else(|_| {
-                        let mut object = Map::new();
-                        object.insert("ok".to_string(), JsonValue::Bool(true));
-                        JsonValue::Object(object)
-                    });
+                    .unwrap_or_else(|_| crate::json!({ "ok": true }));
                 json_response(200, value)
             }
             Err(err) => {

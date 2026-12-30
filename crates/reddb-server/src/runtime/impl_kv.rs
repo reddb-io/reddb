@@ -2558,7 +2558,7 @@ impl RedDBRuntime {
 
     fn vault_encryption_key(&self, collection: &str) -> RedDBResult<[u8; 32]> {
         let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("vault sealed_unavailable: no key provider is configured".to_string())
+            RedDBError::Query("vault sealed_unavailable: no key provider is configured".into())
         })?;
         if !auth_store.is_vault_backed() {
             return Err(RedDBError::Query(
@@ -2570,7 +2570,7 @@ impl RedDBRuntime {
             return decode_vault_key(&hex_key);
         }
         auth_store.vault_secret_key().ok_or_else(|| {
-            RedDBError::Query("vault sealed_unavailable: cluster vault key is missing".to_string())
+            RedDBError::Query("vault sealed_unavailable: cluster vault key is missing".into())
         })
     }
 
@@ -2630,7 +2630,7 @@ impl RedDBRuntime {
                 aad.as_bytes(),
                 &payload[12..],
             )
-            .map_err(|_| RedDBError::Query("vault unseal failed: decryption failed".to_string()))?,
+            .map_err(|_| RedDBError::Query("vault unseal failed: decryption failed".into()))?,
         );
         let (value, consumed) =
             reddb_types::Value::from_bytes_with_limit(&plaintext, limit_bytes - cipher_bytes)
@@ -4562,49 +4562,25 @@ fn vault_fingerprint(value: &Value) -> String {
 }
 
 fn vault_entry_metadata_json(entry: &VaultEntry) -> crate::json::Value {
-    let mut object = crate::json::Map::new();
-    object.insert(
-        "key".to_string(),
-        crate::json::Value::String(entry.key.clone()),
-    );
-    object.insert(
-        "version".to_string(),
-        crate::json::Value::Number(entry.version as f64),
-    );
-    object.insert(
-        "fingerprint".to_string(),
-        if entry.tombstone {
+    crate::json!({
+        "key": entry.key.clone(),
+        "version": entry.version as f64,
+        "fingerprint": if entry.tombstone {
             crate::json::Value::Null
         } else {
             crate::json::Value::String(vault_fingerprint(&entry.value))
         },
-    );
-    object.insert(
-        "tenant".to_string(),
-        entry
+        "tenant": entry
             .tenant
             .as_ref()
             .map(|tenant| crate::json::Value::String(tenant.clone()))
             .unwrap_or(crate::json::Value::Null),
-    );
-    object.insert("tags".to_string(), vault_tags_json(&entry.metadata));
-    object.insert(
-        "actor".to_string(),
-        crate::json::Value::String(RedDBRuntime::current_vault_actor()),
-    );
-    object.insert(
-        "sequence_id".to_string(),
-        crate::json::Value::Number(entry.sequence_id as f64),
-    );
-    object.insert(
-        "tombstone".to_string(),
-        crate::json::Value::Bool(entry.tombstone),
-    );
-    object.insert(
-        "op".to_string(),
-        crate::json::Value::String(entry.op.clone()),
-    );
-    crate::json::Value::Object(object)
+        "tags": vault_tags_json(&entry.metadata),
+        "actor": RedDBRuntime::current_vault_actor(),
+        "sequence_id": entry.sequence_id as f64,
+        "tombstone": entry.tombstone,
+        "op": entry.op.clone(),
+    })
 }
 
 fn vault_tags_json(metadata: &Metadata) -> crate::json::Value {
@@ -4683,9 +4659,9 @@ fn vault_tags_value(metadata: &Metadata) -> Value {
 
 fn decode_vault_key(hex_key: &str) -> RedDBResult<[u8; 32]> {
     let bytes = hex::decode(hex_key)
-        .map_err(|_| RedDBError::Query("vault sealed_unavailable: bad key material".to_string()))?;
+        .map_err(|_| RedDBError::Query("vault sealed_unavailable: bad key material".into()))?;
     let key: [u8; 32] = bytes.try_into().map_err(|_| {
-        RedDBError::Query("vault sealed_unavailable: bad key material length".to_string())
+        RedDBError::Query("vault sealed_unavailable: bad key material length".into())
     })?;
     Ok(key)
 }

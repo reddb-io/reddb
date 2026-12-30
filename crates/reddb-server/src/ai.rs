@@ -215,7 +215,7 @@ pub fn openai_prompt(request: OpenAiPromptRequest) -> RedDBResult<AiPromptRespon
         ));
     }
     if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
+        return Err(RedDBError::Query("prompt cannot be empty".into()));
     }
 
     let url = format!(
@@ -258,7 +258,7 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
         ));
     }
     if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
+        return Err(RedDBError::Query("prompt cannot be empty".into()));
     }
 
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
@@ -329,7 +329,7 @@ pub async fn openai_prompt_async(
         ));
     }
     if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
+        return Err(RedDBError::Query("prompt cannot be empty".into()));
     }
 
     let url = format!(
@@ -391,7 +391,7 @@ pub fn openai_prompt_streaming(
         ));
     }
     if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
+        return Err(RedDBError::Query("prompt cannot be empty".into()));
     }
 
     let url = format!(
@@ -562,7 +562,7 @@ pub async fn anthropic_prompt_async(
         ));
     }
     if request.prompt.trim().is_empty() {
-        return Err(RedDBError::Query("prompt cannot be empty".to_string()));
+        return Err(RedDBError::Query("prompt cannot be empty".into()));
     }
 
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
@@ -642,7 +642,7 @@ fn build_openai_embedding_payload(
     }
     object.insert(
         "encoding_format".to_string(),
-        JsonValue::String("float".to_string()),
+        JsonValue::String("float".into()),
     );
     JsonValue::Object(object).to_string_compact()
 }
@@ -669,7 +669,7 @@ fn provider_error_message(body: &str) -> Option<String> {
 
 fn validate_chat_request(model: &str, request: &AiChatRequest) -> RedDBResult<()> {
     if model.trim().is_empty() {
-        return Err(RedDBError::Query("chat model cannot be empty".to_string()));
+        return Err(RedDBError::Query("chat model cannot be empty".into()));
     }
     if request.messages.is_empty() {
         return Err(RedDBError::Query(
@@ -693,21 +693,16 @@ fn validate_chat_request(model: &str, request: &AiChatRequest) -> RedDBResult<()
 }
 
 fn openai_tool_call_json(call: &AiToolCall) -> JsonValue {
-    let mut function = Map::new();
-    function.insert("name".to_string(), JsonValue::String(call.name.clone()));
-    function.insert(
-        "arguments".to_string(),
-        JsonValue::String(call.arguments.to_string_compact()),
-    );
+    let function = crate::json_map!({
+        "name": call.name.clone(),
+        "arguments": call.arguments.to_string_compact(),
+    });
 
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(call.id.clone()));
-    object.insert(
-        "type".to_string(),
-        JsonValue::String("function".to_string()),
-    );
-    object.insert("function".to_string(), JsonValue::Object(function));
-    JsonValue::Object(object)
+    crate::json!({
+        "id": call.id.clone(),
+        "type": "function",
+        "function": JsonValue::Object(function),
+    })
 }
 
 fn build_openai_chat_payload(model: &str, request: &AiChatRequest) -> String {
@@ -721,21 +716,18 @@ fn build_openai_chat_payload(model: &str, request: &AiChatRequest) -> String {
             let mut item = Map::new();
             match message {
                 AiChatMessage::System(content) => {
-                    item.insert("role".to_string(), JsonValue::String("system".to_string()));
+                    item.insert("role".to_string(), JsonValue::String("system".into()));
                     item.insert("content".to_string(), JsonValue::String(content.clone()));
                 }
                 AiChatMessage::User(content) => {
-                    item.insert("role".to_string(), JsonValue::String("user".to_string()));
+                    item.insert("role".to_string(), JsonValue::String("user".into()));
                     item.insert("content".to_string(), JsonValue::String(content.clone()));
                 }
                 AiChatMessage::Assistant {
                     content,
                     tool_calls,
                 } => {
-                    item.insert(
-                        "role".to_string(),
-                        JsonValue::String("assistant".to_string()),
-                    );
+                    item.insert("role".to_string(), JsonValue::String("assistant".into()));
                     item.insert(
                         "content".to_string(),
                         content
@@ -755,7 +747,7 @@ fn build_openai_chat_payload(model: &str, request: &AiChatRequest) -> String {
                 AiChatMessage::ToolResult {
                     call_id, content, ..
                 } => {
-                    item.insert("role".to_string(), JsonValue::String("tool".to_string()));
+                    item.insert("role".to_string(), JsonValue::String("tool".into()));
                     item.insert(
                         "tool_call_id".to_string(),
                         JsonValue::String(call_id.clone()),
@@ -773,27 +765,16 @@ fn build_openai_chat_payload(model: &str, request: &AiChatRequest) -> String {
             .tools
             .iter()
             .map(|tool| {
-                let mut function = Map::new();
-                function.insert("name".to_string(), JsonValue::String(tool.name.clone()));
-                function.insert(
-                    "description".to_string(),
-                    JsonValue::String(tool.description.clone()),
-                );
-                function.insert("parameters".to_string(), tool.input_schema.clone());
-                let mut item = Map::new();
-                item.insert(
-                    "type".to_string(),
-                    JsonValue::String("function".to_string()),
-                );
-                item.insert("function".to_string(), JsonValue::Object(function));
-                JsonValue::Object(item)
+                let function = crate::json_map!({
+                    "name": tool.name.clone(),
+                    "description": tool.description.clone(),
+                    "parameters": tool.input_schema.clone(),
+                });
+                crate::json!({ "type": "function", "function": JsonValue::Object(function) })
             })
             .collect();
         object.insert("tools".to_string(), JsonValue::Array(tools));
-        object.insert(
-            "tool_choice".to_string(),
-            JsonValue::String("auto".to_string()),
-        );
+        object.insert("tool_choice".to_string(), JsonValue::String("auto".into()));
     }
     if let Some(temperature) = request.temperature {
         object.insert(
@@ -814,19 +795,14 @@ fn build_openai_chat_payload(model: &str, request: &AiChatRequest) -> String {
 }
 
 fn anthropic_text_block(text: &str) -> JsonValue {
-    let mut block = Map::new();
-    block.insert("type".to_string(), JsonValue::String("text".to_string()));
-    block.insert("text".to_string(), JsonValue::String(text.to_string()));
-    JsonValue::Object(block)
+    crate::json!({ "type": "text", "text": text.to_string() })
 }
 
 fn build_anthropic_chat_payload(model: &str, request: &AiChatRequest) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-    object.insert(
-        "max_tokens".to_string(),
-        JsonValue::Number(request.max_output_tokens.unwrap_or(512) as f64),
-    );
+    let mut object = crate::json_map!({
+        "model": model.to_string(),
+        "max_tokens": request.max_output_tokens.unwrap_or(512) as f64,
+    });
 
     let systems = request
         .messages
@@ -851,51 +827,39 @@ fn build_anthropic_chat_payload(model: &str, request: &AiChatRequest) -> String 
             match message {
                 AiChatMessage::System(_) => return None,
                 AiChatMessage::User(content) => {
-                    item.insert("role".to_string(), JsonValue::String("user".to_string()));
+                    item.insert("role".to_string(), JsonValue::String("user".into()));
                     item.insert("content".to_string(), JsonValue::String(content.clone()));
                 }
                 AiChatMessage::Assistant {
                     content,
                     tool_calls,
                 } => {
-                    item.insert(
-                        "role".to_string(),
-                        JsonValue::String("assistant".to_string()),
-                    );
+                    item.insert("role".to_string(), JsonValue::String("assistant".into()));
                     let mut blocks = Vec::new();
                     if let Some(content) = content.as_deref().filter(|value| !value.is_empty()) {
                         blocks.push(anthropic_text_block(content));
                     }
                     for call in tool_calls {
-                        let mut block = Map::new();
-                        block.insert(
-                            "type".to_string(),
-                            JsonValue::String("tool_use".to_string()),
-                        );
-                        block.insert("id".to_string(), JsonValue::String(call.id.clone()));
-                        block.insert("name".to_string(), JsonValue::String(call.name.clone()));
-                        block.insert("input".to_string(), call.arguments.clone());
-                        blocks.push(JsonValue::Object(block));
+                        blocks.push(crate::json!({
+                            "type": "tool_use",
+                            "id": call.id.clone(),
+                            "name": call.name.clone(),
+                            "input": call.arguments.clone(),
+                        }));
                     }
                     item.insert("content".to_string(), JsonValue::Array(blocks));
                 }
                 AiChatMessage::ToolResult {
                     call_id, content, ..
                 } => {
-                    item.insert("role".to_string(), JsonValue::String("user".to_string()));
-                    let mut block = Map::new();
-                    block.insert(
-                        "type".to_string(),
-                        JsonValue::String("tool_result".to_string()),
-                    );
-                    block.insert(
-                        "tool_use_id".to_string(),
-                        JsonValue::String(call_id.clone()),
-                    );
-                    block.insert("content".to_string(), JsonValue::String(content.clone()));
+                    item.insert("role".to_string(), JsonValue::String("user".into()));
                     item.insert(
                         "content".to_string(),
-                        JsonValue::Array(vec![JsonValue::Object(block)]),
+                        JsonValue::Array(vec![crate::json!({
+                            "type": "tool_result",
+                            "tool_use_id": call_id.clone(),
+                            "content": content.clone(),
+                        })]),
                     );
                 }
             }
@@ -909,14 +873,11 @@ fn build_anthropic_chat_payload(model: &str, request: &AiChatRequest) -> String 
             .tools
             .iter()
             .map(|tool| {
-                let mut item = Map::new();
-                item.insert("name".to_string(), JsonValue::String(tool.name.clone()));
-                item.insert(
-                    "description".to_string(),
-                    JsonValue::String(tool.description.clone()),
-                );
-                item.insert("input_schema".to_string(), tool.input_schema.clone());
-                JsonValue::Object(item)
+                crate::json!({
+                    "name": tool.name.clone(),
+                    "description": tool.description.clone(),
+                    "input_schema": tool.input_schema.clone(),
+                })
             })
             .collect();
         object.insert("tools".to_string(), JsonValue::Array(tools));
@@ -941,12 +902,11 @@ fn build_openai_prompt_payload(
     let mut object = Map::new();
     object.insert("model".to_string(), JsonValue::String(model.to_string()));
 
-    let mut message = Map::new();
-    message.insert("role".to_string(), JsonValue::String("user".to_string()));
-    message.insert("content".to_string(), JsonValue::String(prompt.to_string()));
     object.insert(
         "messages".to_string(),
-        JsonValue::Array(vec![JsonValue::Object(message)]),
+        JsonValue::Array(vec![
+            crate::json!({ "role": "user", "content": prompt.to_string() }),
+        ]),
     );
 
     if let Some(temperature) = temperature {
@@ -969,9 +929,10 @@ fn build_openai_prompt_payload(
 
     if stream {
         object.insert("stream".to_string(), JsonValue::Bool(true));
-        let mut options = Map::new();
-        options.insert("include_usage".to_string(), JsonValue::Bool(true));
-        object.insert("stream_options".to_string(), JsonValue::Object(options));
+        object.insert(
+            "stream_options".to_string(),
+            crate::json!({ "include_usage": true }),
+        );
     }
 
     JsonValue::Object(object).to_string_compact()
@@ -983,19 +944,16 @@ fn build_anthropic_prompt_payload(
     temperature: Option<f32>,
     max_output_tokens: Option<usize>,
 ) -> String {
-    let mut object = Map::new();
-    object.insert("model".to_string(), JsonValue::String(model.to_string()));
-    object.insert(
-        "max_tokens".to_string(),
-        JsonValue::Number(max_output_tokens.unwrap_or(512) as f64),
-    );
+    let mut object = crate::json_map!({
+        "model": model.to_string(),
+        "max_tokens": max_output_tokens.unwrap_or(512) as f64,
+    });
 
-    let mut message = Map::new();
-    message.insert("role".to_string(), JsonValue::String("user".to_string()));
-    message.insert("content".to_string(), JsonValue::String(prompt.to_string()));
     object.insert(
         "messages".to_string(),
-        JsonValue::Array(vec![JsonValue::Object(message)]),
+        JsonValue::Array(vec![
+            crate::json!({ "role": "user", "content": prompt.to_string() }),
+        ]),
     );
 
     if let Some(temperature) = temperature {
@@ -1077,9 +1035,7 @@ fn parse_openai_prompt_response(
                 .and_then(JsonValue::as_array)
                 .and_then(extract_text_from_parts)
         })
-        .ok_or_else(|| {
-            RedDBError::Query("OpenAI prompt response missing text content".to_string())
-        })?;
+        .ok_or_else(|| RedDBError::Query("OpenAI prompt response missing text content".into()))?;
 
     let prompt_tokens = json
         .get("usage")
@@ -1238,7 +1194,7 @@ fn parse_anthropic_prompt_response(
     };
 
     let output_text = extract_text_from_parts(content_parts).ok_or_else(|| {
-        RedDBError::Query("Anthropic prompt response missing text content".to_string())
+        RedDBError::Query("Anthropic prompt response missing text content".into())
     })?;
 
     let prompt_tokens = json
@@ -1303,9 +1259,9 @@ fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<
         .get("choices")
         .and_then(JsonValue::as_array)
         .and_then(|choices| choices.first())
-        .ok_or_else(|| RedDBError::Query("OpenAI chat response contains no choices".to_string()))?;
+        .ok_or_else(|| RedDBError::Query("OpenAI chat response contains no choices".into()))?;
     let message = first_choice.get("message").ok_or_else(|| {
-        RedDBError::Query("OpenAI chat response missing assistant message".to_string())
+        RedDBError::Query("OpenAI chat response missing assistant message".into())
     })?;
     let output_text = message.get("content").and_then(|content| {
         content
@@ -1324,17 +1280,17 @@ fn parse_openai_chat_response(body: &str, requested_model: &str) -> RedDBResult<
         let id = item
             .get("id")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `id`".to_string()))?;
-        let function = item.get("function").ok_or_else(|| {
-            RedDBError::Query("OpenAI tool call is missing `function`".to_string())
-        })?;
+            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `id`".into()))?;
+        let function = item
+            .get("function")
+            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `function`".into()))?;
         let name = function
             .get("name")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `name`".to_string()))?;
-        let arguments = function.get("arguments").ok_or_else(|| {
-            RedDBError::Query("OpenAI tool call is missing `arguments`".to_string())
-        })?;
+            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `name`".into()))?;
+        let arguments = function
+            .get("arguments")
+            .ok_or_else(|| RedDBError::Query("OpenAI tool call is missing `arguments`".into()))?;
         tool_calls.push(AiToolCall {
             id: id.to_string(),
             name: name.to_string(),
@@ -1389,7 +1345,7 @@ fn parse_anthropic_chat_response(body: &str, requested_model: &str) -> RedDBResu
         .get("content")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| {
-            RedDBError::Query("Anthropic chat response missing 'content' array".to_string())
+            RedDBError::Query("Anthropic chat response missing 'content' array".into())
         })?;
     let output_text = extract_text_from_parts(content);
     let mut tool_calls = Vec::new();
@@ -1400,16 +1356,14 @@ fn parse_anthropic_chat_response(body: &str, requested_model: &str) -> RedDBResu
         let id = block
             .get("id")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `id`".to_string()))?;
+            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `id`".into()))?;
         let name = block
             .get("name")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| {
-                RedDBError::Query("Anthropic tool call is missing `name`".to_string())
-            })?;
-        let arguments = block.get("input").ok_or_else(|| {
-            RedDBError::Query("Anthropic tool call is missing `input`".to_string())
-        })?;
+            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `name`".into()))?;
+        let arguments = block
+            .get("input")
+            .ok_or_else(|| RedDBError::Query("Anthropic tool call is missing `input`".into()))?;
         tool_calls.push(AiToolCall {
             id: id.to_string(),
             name: name.to_string(),
@@ -1548,7 +1502,7 @@ pub(crate) mod tests {
                         name: "reddb_find_field".to_string(),
                         arguments: object(vec![(
                             "field",
-                            JsonValue::String("passport_number".to_string()),
+                            JsonValue::String("passport_number".into()),
                         )]),
                     }],
                 },
@@ -1561,7 +1515,7 @@ pub(crate) mod tests {
             tools: vec![AiToolDefinition {
                 name: "reddb_find_field".to_string(),
                 description: "Find a visible field".to_string(),
-                input_schema: object(vec![("type", JsonValue::String("object".to_string()))]),
+                input_schema: object(vec![("type", JsonValue::String("object".into()))]),
             }],
             temperature: Some(0.0),
             seed: Some(7),
@@ -4280,13 +4234,11 @@ pub fn grpc_embeddings(
         })
         .collect();
 
-    let mut obj = Map::new();
-    obj.insert(
-        "provider".to_string(),
-        JsonValue::String(response.provider.to_string()),
-    );
-    obj.insert("model".to_string(), JsonValue::String(response.model));
-    obj.insert("embeddings".to_string(), JsonValue::Array(embeddings_json));
+    let mut obj = crate::json_map!({
+        "provider": response.provider.to_string(),
+        "model": response.model,
+        "embeddings": JsonValue::Array(embeddings_json),
+    });
     if let Some(pt) = response.prompt_tokens {
         obj.insert("prompt_tokens".to_string(), JsonValue::Number(pt as f64));
     }
@@ -4331,30 +4283,15 @@ fn grpc_embeddings_local(
         })
         .collect();
 
-    let mut obj = Map::new();
-    obj.insert(
-        "provider".to_string(),
-        JsonValue::String(response.provider.to_string()),
-    );
-    obj.insert("model".to_string(), JsonValue::String(response.name));
-    obj.insert(
-        "model_source".to_string(),
-        JsonValue::String(response.source),
-    );
-    obj.insert(
-        "model_revision".to_string(),
-        JsonValue::String(response.revision),
-    );
-    obj.insert(
-        "model_engine".to_string(),
-        JsonValue::String(response.engine),
-    );
-    obj.insert(
-        "dimensions".to_string(),
-        JsonValue::Number(response.dimensions as f64),
-    );
-    obj.insert("embeddings".to_string(), JsonValue::Array(embeddings_json));
-    Ok(JsonValue::Object(obj))
+    Ok(crate::json!({
+        "provider": response.provider.to_string(),
+        "model": response.name,
+        "model_source": response.source,
+        "model_revision": response.revision,
+        "model_engine": response.engine,
+        "dimensions": response.dimensions as f64,
+        "embeddings": JsonValue::Array(embeddings_json),
+    }))
 }
 
 pub fn grpc_prompt(
@@ -4585,7 +4522,7 @@ pub fn provider_mode_to_provider(mode: AiProviderMode) -> AiProvider {
 
 pub(crate) fn validate_custom_provider_url(url: &str) -> crate::RedDBResult<()> {
     let uri = url.parse::<http::Uri>().map_err(|_| {
-        crate::RedDBError::Query("AI endpoint must be an absolute http(s) URL".to_string())
+        crate::RedDBError::Query("AI endpoint must be an absolute http(s) URL".into())
     })?;
     if !matches!(uri.scheme_str(), Some("http" | "https"))
         || uri.host().is_none_or(str::is_empty)

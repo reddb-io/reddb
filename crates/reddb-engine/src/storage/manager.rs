@@ -5961,7 +5961,7 @@ mod tests {
                 ))
                 .unwrap();
             let mut meta = Metadata::new();
-            meta.set("os", MetadataValue::String("linux".to_string()));
+            meta.set("os", MetadataValue::String("linux".into()));
             manager.set_metadata(id, meta).unwrap();
             if sealed {
                 manager.force_seal().unwrap();
@@ -5987,7 +5987,7 @@ mod tests {
                 let manager = Arc::clone(&manager);
                 std::thread::spawn(move || {
                     let mut meta = Metadata::new();
-                    meta.set("os", MetadataValue::String("bsd".to_string()));
+                    meta.set("os", MetadataValue::String("bsd".into()));
                     manager.set_metadata(id, meta).unwrap();
                 })
             };
@@ -6038,7 +6038,7 @@ mod tests {
             let manager = Arc::clone(&manager);
             std::thread::spawn(move || {
                 let mut meta = Metadata::new();
-                meta.set("os", MetadataValue::String("bsd".to_string()));
+                meta.set("os", MetadataValue::String("bsd".into()));
                 manager.set_metadata(id, meta).unwrap();
             })
         };
@@ -6087,7 +6087,7 @@ mod tests {
         let mut meta = Metadata::new();
         meta.set(
             "os",
-            super::super::metadata::MetadataValue::String("linux".to_string()),
+            super::super::metadata::MetadataValue::String("linux".into()),
         );
 
         manager.set_metadata(id, meta).unwrap();
@@ -7567,7 +7567,7 @@ mod tests {
         let mut meta = Metadata::new();
         meta.set(
             "os",
-            super::super::metadata::MetadataValue::String("linux".to_string()),
+            super::super::metadata::MetadataValue::String("linux".into()),
         );
         manager.set_metadata(ids[9], meta).expect("set metadata");
         manager.force_seal().expect("seal");

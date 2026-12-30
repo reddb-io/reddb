@@ -1576,7 +1576,7 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
         "k1",
         888,
         None,
-        Some(reddb_server::json::Value::String("v1".to_string())),
+        Some(reddb_server::json::Value::String("v1".into())),
     );
     let polled = cdc.poll(0, 1024);
     assert_eq!(polled.len(), 300 + 1 + 5 + 1);

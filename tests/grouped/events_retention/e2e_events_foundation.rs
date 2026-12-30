@@ -494,11 +494,11 @@ fn redact_applied_per_subscription_independently() {
 
     assert_eq!(
         masked["after"]["email"],
-        serde_json::Value::String("[REDACTED]".to_string())
+        serde_json::Value::String("[REDACTED]".into())
     );
     assert_eq!(
         unredacted["after"]["email"],
-        serde_json::Value::String("a@b.com".to_string())
+        serde_json::Value::String("a@b.com".into())
     );
 }
 
