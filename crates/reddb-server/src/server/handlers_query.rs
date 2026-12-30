@@ -186,6 +186,135 @@ fn is_http_prepared_cache_eligible(
     true
 }
 
+fn is_causal_bookmark_timeout_message(msg: &str) -> bool {
+    use crate::cluster::live_coordinator::CAUSAL_BOOKMARK_TIMEOUT;
+    msg.starts_with(CAUSAL_BOOKMARK_TIMEOUT)
+        || msg.starts_with("causal read wait timed out")
+        || msg.starts_with("timed out waiting for causal bookmark")
+}
+
+fn is_cluster_scatter_unavailable_message(msg: &str) -> bool {
+    use crate::cluster::live_coordinator::SCATTER_UNAVAILABLE;
+    msg.starts_with(SCATTER_UNAVAILABLE)
+        || msg.starts_with("cluster scatter")
+        || msg.starts_with("incomplete scatter read")
+}
+
+fn map_cluster_query_error(err: &RedDBError) -> Option<HttpResponse> {
+    use crate::cluster::live_coordinator::{
+        CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE,
+    };
+    match err {
+        RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
+            Some(json_error_code(503, "cluster_unavailable", msg))
+        }
+        RedDBError::Query(msg) if is_causal_bookmark_timeout_message(msg) => {
+            Some(json_error_code(503, "causal_bookmark_timeout", msg))
+        }
+        RedDBError::Query(msg)
+            if msg == OWNER_UNAVAILABLE
+                || msg == MIRROR_QUORUM_UNAVAILABLE
+                || is_cluster_scatter_unavailable_message(msg) =>
+        {
+            Some(json_error_code(503, "cluster_unavailable", msg))
+        }
+        RedDBError::Query(msg) if msg == FORWARD_UNCERTAIN => {
+            Some(json_error_code(504, "forward_uncertain", msg))
+        }
+        RedDBError::CommitUncertain { .. } => {
+            Some(json_error_code(504, "commit_uncertain", err.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn lookup_query_header<'a>(
+    headers: &'a BTreeMap<String, String>,
+    lower_name: &str,
+) -> Option<&'a str> {
+    headers
+        .get(lower_name)
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(lower_name))
+                .map(|(_, value)| value)
+        })
+        .map(String::as_str)
+}
+
+fn parse_header_bookmark_wait_timeout_ms(
+    headers: &BTreeMap<String, String>,
+) -> Result<Option<u64>, HttpResponse> {
+    let Some(raw) = lookup_query_header(headers, "x-reddb-bookmark-wait-timeout-ms") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| !b.is_ascii_digit()) {
+        return Err(json_error_code(
+            400,
+            "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            "'X-RedDB-Bookmark-Wait-Timeout-Ms' must be a non-negative integer",
+        ));
+    }
+    let parsed = trimmed.parse::<u64>().map_err(|_| {
+        json_error_code(
+            400,
+            "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            "'X-RedDB-Bookmark-Wait-Timeout-Ms' must be an unsigned 64-bit integer",
+        )
+    })?;
+    Ok(Some(
+        parsed.min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS),
+    ))
+}
+
+fn parse_header_causal_fallback(
+    headers: &BTreeMap<String, String>,
+) -> Result<Option<String>, HttpResponse> {
+    let Some(raw) = lookup_query_header(headers, "x-reddb-causal-fallback") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    match trimmed {
+        "wait_then_forward" | "fail_closed" => Ok(Some(trimmed.to_string())),
+        _ => Err(json_error_code(
+            400,
+            "INVALID_CAUSAL_FALLBACK",
+            format!(
+                "invalid X-RedDB-Causal-Fallback value '{trimmed}'; \
+                 expected 'wait_then_forward' or 'fail_closed'"
+            ),
+        )),
+    }
+}
+
+fn resolve_query_request_with_options(
+    body: &[u8],
+    headers: &BTreeMap<String, String>,
+    query_params: &BTreeMap<String, String>,
+) -> Result<(ParsedQueryRequest, crate::runtime::QueryRequestOptions), HttpResponse> {
+    let mut request = extract_query_request_with_http_context(body, headers, query_params)?;
+    let header_bookmark_wait_timeout_ms = parse_header_bookmark_wait_timeout_ms(headers)?;
+    let header_causal_fallback = parse_header_causal_fallback(headers)?;
+    if request.bookmark_wait_timeout_ms.is_none() {
+        request.bookmark_wait_timeout_ms = header_bookmark_wait_timeout_ms;
+    }
+    if request.causal_fallback.is_none() {
+        request.causal_fallback = header_causal_fallback;
+    }
+    let options = crate::runtime::QueryRequestOptions {
+        operation_id: request.operation_id.clone(),
+        operation_created_at_ms: request.operation_created_at_ms,
+        allow_partial_regions: request.allow_partial_regions,
+        range_trace: request.range_trace,
+        min_bookmark: request.min_bookmark.clone(),
+        bookmark_wait_timeout_ms: request.bookmark_wait_timeout_ms,
+        causal_fallback: request.causal_fallback.clone(),
+    };
+    Ok((request, options))
+}
+
 impl RedDBServer {
     pub(crate) fn handle_query(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_query_with_format(
@@ -211,33 +340,19 @@ impl RedDBServer {
         headers: &BTreeMap<String, String>,
         query_params: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let request = match extract_query_request_with_http_context(&body, headers, query_params) {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
+        let (request, request_options) =
+            match resolve_query_request_with_options(&body, headers, query_params) {
+                Ok(parsed) => parsed,
+                Err(response) => return response,
+            };
         let ParsedQueryRequest {
             query,
             entity_types,
             capabilities,
             commit_policy,
             params,
-            operation_id,
-            operation_created_at_ms,
-            allow_partial_regions,
-            range_trace,
-            min_bookmark,
-            bookmark_wait_timeout_ms,
-            causal_fallback,
+            ..
         } = request;
-        let request_options = crate::runtime::QueryRequestOptions {
-            operation_id,
-            operation_created_at_ms,
-            allow_partial_regions,
-            range_trace,
-            min_bookmark,
-            bookmark_wait_timeout_ms,
-            causal_fallback,
-        };
         let stream_ask = is_stream_ask_query(&query);
         let params = params.unwrap_or_default();
 
@@ -337,92 +452,13 @@ impl RedDBServer {
                     }
                     return response;
                 }
-                if result.statement_type == "select" {
-                    use crate::presentation::query_result_json::write_http_query_json_with_metadata;
-                    use crate::presentation::query_result_toon::{
-                        write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
-                    };
-                    use crate::runtime::memory_buffers::QueryBufferError;
-                    let extra_headers = if format != QueryResponseFormat::Json {
-                        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
-                            "Accept",
-                        )
-                        .map(|v| vec![("Vary", v)])
-                        .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    return match self.runtime.serialize_query_json_with(|out| match format {
-                        QueryResponseFormat::Json => write_http_query_json_with_metadata(
-                            &result,
-                            &entity_types,
-                            &capabilities,
-                            envelope_metadata_ref,
-                            out,
-                        ),
-                        QueryResponseFormat::Toon => {
-                            write_runtime_query_toon(&result, &entity_types, &capabilities, out)
-                        }
-                        QueryResponseFormat::Toonl => {
-                            write_runtime_query_toonl(&result, &entity_types, &capabilities, out)
-                        }
-                    }) {
-                        Ok(body) => HttpResponse {
-                            status: 200,
-                            body,
-                            content_type: format.content_type(),
-                            extra_headers,
-                        },
-                        Err(QueryBufferError::ResultLimit) => {
-                            json_error(413, "query result exceeds max_result_bytes")
-                        }
-                        Err(QueryBufferError::MemoryBudget) => HttpResponse {
-                            status: 507,
-                            body: bytes::Bytes::from_static(
-                                br#"{"ok":false,"error":{"code":"memory_limit_exceeded","message":"query response exceeds the shared memory budget"}}"#,
-                            ),
-                            content_type: "application/json",
-                            extra_headers: Vec::new(),
-                        },
-                    };
-                }
-                use crate::presentation::query_result_json::write_runtime_query_json_with_metadata;
-                use crate::presentation::query_result_toon::{
-                    write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
-                };
-                let mut body = String::with_capacity(match format {
-                    QueryResponseFormat::Json => 384,
-                    QueryResponseFormat::Toon | QueryResponseFormat::Toonl => 128,
-                });
-                match format {
-                    QueryResponseFormat::Json => write_runtime_query_json_with_metadata(
-                        &result,
-                        &entity_types,
-                        &capabilities,
-                        envelope_metadata_ref,
-                        &mut body,
-                    ),
-                    QueryResponseFormat::Toon => {
-                        write_runtime_query_toon(&result, &entity_types, &capabilities, &mut body)
-                    }
-                    QueryResponseFormat::Toonl => {
-                        write_runtime_query_toonl(&result, &entity_types, &capabilities, &mut body)
-                    }
-                }
-                .expect("writing query response to String cannot fail");
-                let extra_headers = if format != QueryResponseFormat::Json {
-                    crate::server::header_escape_guard::HeaderEscapeGuard::header_value("Accept")
-                        .map(|v| vec![("Vary", v)])
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                HttpResponse {
-                    status: 200,
-                    body: body.into_bytes().into(),
-                    content_type: format.content_type(),
-                    extra_headers,
-                }
+                self.encode_query_ok_response(
+                    &result,
+                    &entity_types,
+                    &capabilities,
+                    format,
+                    envelope_metadata_ref,
+                )
             }
             Err(err) => {
                 if stream_ask {
@@ -455,28 +491,8 @@ impl RedDBServer {
                     object.insert("validation".to_string(), validation.clone());
                     return json_response(422, crate::json::Value::Object(object));
                 }
-                use crate::cluster::live_coordinator::{
-                    CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE,
-                    OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
-                };
-                match &err {
-                    RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
-                        return json_error_code(503, "cluster_unavailable", msg);
-                    }
-                    RedDBError::Query(msg)
-                        if msg == OWNER_UNAVAILABLE
-                            || msg == MIRROR_QUORUM_UNAVAILABLE
-                            || msg == SCATTER_UNAVAILABLE =>
-                    {
-                        return json_error_code(503, "cluster_unavailable", msg);
-                    }
-                    RedDBError::Query(msg) if msg == FORWARD_UNCERTAIN => {
-                        return json_error_code(504, "forward_uncertain", msg);
-                    }
-                    RedDBError::CommitUncertain { .. } => {
-                        return json_error_code(504, "commit_uncertain", err.to_string());
-                    }
-                    _ => {}
+                if let Some(response) = map_cluster_query_error(&err) {
+                    return response;
                 }
                 if let RedDBError::MovedRedirect(moved) = &err {
                     let encoded_bytes = reddb_wire::encode_moved_redirect(moved);
@@ -548,6 +564,94 @@ impl RedDBServer {
                 let (status, msg) = map_runtime_error(&err);
                 json_error(status, msg)
             }
+        }
+    }
+
+    fn encode_query_ok_response(
+        &self,
+        result: &crate::runtime::RuntimeQueryResult,
+        entity_types: &Option<Vec<String>>,
+        capabilities: &Option<Vec<String>>,
+        format: crate::presentation::query_result_toon::QueryResponseFormat,
+        envelope_metadata: Option<&crate::runtime::QueryEnvelopeMetadata>,
+    ) -> HttpResponse {
+        use crate::presentation::query_result_json::{
+            write_http_query_json_with_metadata, write_runtime_query_json_with_metadata,
+        };
+        use crate::presentation::query_result_toon::{
+            write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
+        };
+        use crate::runtime::memory_buffers::QueryBufferError;
+
+        let extra_headers = if format != QueryResponseFormat::Json {
+            crate::server::header_escape_guard::HeaderEscapeGuard::header_value("Accept")
+                .map(|v| vec![("Vary", v)])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if result.statement_type == "select" {
+            return match self.runtime.serialize_query_json_with(|out| match format {
+                QueryResponseFormat::Json => write_http_query_json_with_metadata(
+                    result,
+                    entity_types,
+                    capabilities,
+                    envelope_metadata,
+                    out,
+                ),
+                QueryResponseFormat::Toon => {
+                    write_runtime_query_toon(result, entity_types, capabilities, out)
+                }
+                QueryResponseFormat::Toonl => {
+                    write_runtime_query_toonl(result, entity_types, capabilities, out)
+                }
+            }) {
+                Ok(body) => HttpResponse {
+                    status: 200,
+                    body,
+                    content_type: format.content_type(),
+                    extra_headers,
+                },
+                Err(QueryBufferError::ResultLimit) => {
+                    json_error(413, "query result exceeds max_result_bytes")
+                }
+                Err(QueryBufferError::MemoryBudget) => HttpResponse {
+                    status: 507,
+                    body: bytes::Bytes::from_static(
+                        br#"{"ok":false,"error":{"code":"memory_limit_exceeded","message":"query response exceeds the shared memory budget"}}"#,
+                    ),
+                    content_type: "application/json",
+                    extra_headers: Vec::new(),
+                },
+            };
+        }
+
+        let mut body = String::with_capacity(match format {
+            QueryResponseFormat::Json => 384,
+            QueryResponseFormat::Toon | QueryResponseFormat::Toonl => 128,
+        });
+        match format {
+            QueryResponseFormat::Json => write_runtime_query_json_with_metadata(
+                result,
+                entity_types,
+                capabilities,
+                envelope_metadata,
+                &mut body,
+            ),
+            QueryResponseFormat::Toon => {
+                write_runtime_query_toon(result, entity_types, capabilities, &mut body)
+            }
+            QueryResponseFormat::Toonl => {
+                write_runtime_query_toonl(result, entity_types, capabilities, &mut body)
+            }
+        }
+        .expect("writing query response to String cannot fail");
+        HttpResponse {
+            status: 200,
+            body: body.into_bytes().into(),
+            content_type: format.content_type(),
+            extra_headers,
         }
     }
 
@@ -4841,5 +4945,435 @@ mod tests {
             "{}",
             body_str(&bad_fallback_resp)
         );
+    }
+
+    #[test]
+    fn http_query_maps_causal_bookmark_timeout_and_scatter_unavailability_to_503() {
+        use crate::cluster::live_coordinator::{
+            CAUSAL_BOOKMARK_TIMEOUT, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
+            MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
+        };
+
+        for msg in [
+            CAUSAL_BOOKMARK_TIMEOUT.to_string(),
+            format!("{CAUSAL_BOOKMARK_TIMEOUT}: range 7 behind lsn 42"),
+            "causal read wait timed out after 250ms for memories[range 7]".to_string(),
+            "timed out waiting for causal bookmark lsn 42; applied=40".to_string(),
+        ] {
+            let resp = super::map_cluster_query_error(&RedDBError::Query(msg.clone()))
+                .expect("causal bookmark timeout maps to HTTP response");
+            assert_eq!(resp.status, 503, "{msg}: {}", body_str(&resp));
+            let parsed: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("error json");
+            assert_eq!(
+                parsed.get("ok").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                parsed.get("code").and_then(crate::json::Value::as_str),
+                Some("causal_bookmark_timeout"),
+                "{msg}"
+            );
+            assert_eq!(
+                parsed.get("error").and_then(crate::json::Value::as_str),
+                Some(msg.as_str())
+            );
+        }
+
+        for err in [
+            RedDBError::ReadOnly(CLUSTER_NOT_READY.to_string()),
+            RedDBError::Query(OWNER_UNAVAILABLE.to_string()),
+            RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.to_string()),
+            RedDBError::Query(SCATTER_UNAVAILABLE.to_string()),
+            RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: missing eu-west")),
+            RedDBError::Query(
+                "cluster scatter read unavailable: region eu-west unreachable".to_string(),
+            ),
+            RedDBError::Query(
+                "incomplete scatter read at catalog_version 7: 1 omitted partition(s), \
+                 missing regions [eu-west]"
+                    .to_string(),
+            ),
+        ] {
+            let resp = super::map_cluster_query_error(&err)
+                .expect("cluster unavailability maps to HTTP response");
+            assert_eq!(resp.status, 503, "{err}: {}", body_str(&resp));
+            let parsed: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("error json");
+            assert_eq!(
+                parsed.get("code").and_then(crate::json::Value::as_str),
+                Some("cluster_unavailable"),
+                "{err}"
+            );
+        }
+
+        let uncertain =
+            super::map_cluster_query_error(&RedDBError::Query(FORWARD_UNCERTAIN.to_string()))
+                .expect("forward uncertain maps to 504");
+        assert_eq!(uncertain.status, 504, "{}", body_str(&uncertain));
+
+        for client_msg in [
+            "invalid causal bookmark: invalid prefix",
+            "table not found: cluster causal bookmark timeout",
+            "table not found: cluster scatter",
+        ] {
+            assert!(
+                super::map_cluster_query_error(&RedDBError::Query(client_msg.to_string()))
+                    .is_none(),
+                "client error must not map to 503: {client_msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_query_resolves_partial_regions_and_causal_options_from_body_and_headers() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-RedDB-Allow-Partial-Regions".to_string(),
+            "true".to_string(),
+        );
+        headers.insert(
+            "X-RedDB-Min-Bookmark".to_string(),
+            "rbm2.0000000000000001.hdr".to_string(),
+        );
+        headers.insert(
+            "X-RedDB-Bookmark-Wait-Timeout-Ms".to_string(),
+            "99999".to_string(),
+        );
+        headers.insert(
+            "X-RedDB-Causal-Fallback".to_string(),
+            "fail_closed".to_string(),
+        );
+        let empty_query = BTreeMap::new();
+
+        for body in [
+            br#"{"query":"SELECT 1"}"#.as_slice(),
+            b"SELECT 1".as_slice(),
+        ] {
+            let (_req, opts) =
+                match super::resolve_query_request_with_options(body, &headers, &empty_query) {
+                    Ok(parsed) => parsed,
+                    Err(resp) => panic!("unexpected HTTP {}: {}", resp.status, body_str(&resp)),
+                };
+            assert!(opts.allow_partial_regions);
+            assert_eq!(
+                opts.min_bookmark.as_deref(),
+                Some("rbm2.0000000000000001.hdr")
+            );
+            assert_eq!(
+                opts.bookmark_wait_timeout_ms,
+                Some(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS)
+            );
+            assert_eq!(opts.causal_fallback.as_deref(), Some("fail_closed"));
+        }
+
+        let body_override = br#"{
+            "query": "SELECT 1",
+            "allow_partial_regions": false,
+            "min_bookmark": "rbm2.0000000000000002.body",
+            "bookmark_wait_timeout_ms": 1200,
+            "causal_fallback": "wait_then_forward"
+        }"#;
+        let (_req, body_opts) = match super::resolve_query_request_with_options(
+            body_override,
+            &headers,
+            &empty_query,
+        ) {
+            Ok(parsed) => parsed,
+            Err(resp) => panic!("unexpected HTTP {}: {}", resp.status, body_str(&resp)),
+        };
+        assert!(!body_opts.allow_partial_regions);
+        assert_eq!(
+            body_opts.min_bookmark.as_deref(),
+            Some("rbm2.0000000000000002.body")
+        );
+        assert_eq!(body_opts.bookmark_wait_timeout_ms, Some(1200));
+        assert_eq!(
+            body_opts.causal_fallback.as_deref(),
+            Some("wait_then_forward")
+        );
+
+        let valid_body = br#"{"query":"SELECT 1"}"#;
+        for (name, val, expected_code) in [
+            (
+                "x-reddb-bookmark-wait-timeout-ms",
+                "",
+                "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            ),
+            (
+                "x-reddb-bookmark-wait-timeout-ms",
+                "-5",
+                "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            ),
+            (
+                "x-reddb-bookmark-wait-timeout-ms",
+                "+5",
+                "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            ),
+            (
+                "x-reddb-bookmark-wait-timeout-ms",
+                "12.5",
+                "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            ),
+            (
+                "x-reddb-bookmark-wait-timeout-ms",
+                "99999999999999999999999999",
+                "INVALID_BOOKMARK_WAIT_TIMEOUT_MS",
+            ),
+            ("x-reddb-causal-fallback", "", "INVALID_CAUSAL_FALLBACK"),
+            (
+                "x-reddb-causal-fallback",
+                "ignore",
+                "INVALID_CAUSAL_FALLBACK",
+            ),
+            (
+                "x-reddb-causal-fallback",
+                "FAIL_CLOSED",
+                "INVALID_CAUSAL_FALLBACK",
+            ),
+        ] {
+            let mut bad_headers = BTreeMap::new();
+            bad_headers.insert(name.to_string(), val.to_string());
+            let resp = match super::resolve_query_request_with_options(
+                valid_body,
+                &bad_headers,
+                &empty_query,
+            ) {
+                Ok(_) => panic!("expected 400 for header {name}={val}"),
+                Err(resp) => resp,
+            };
+            assert_eq!(resp.status, 400, "{name}={val}: {}", body_str(&resp));
+            let parsed: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("error json");
+            assert_eq!(
+                parsed.get("code").and_then(crate::json::Value::as_str),
+                Some(expected_code),
+                "{name}={val}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_query_routes_sql_vector_and_hybrid_with_causal_and_partial_options() {
+        let server = make_server();
+        assert_eq!(
+            server
+                .handle_query(br#"{"query":"CREATE TABLE docs_http (id INTEGER)"}"#.to_vec())
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .handle_query(
+                    br#"{"query":"CREATE VECTOR vecs_http DIM 2 METRIC cosine"}"#.to_vec()
+                )
+                .status,
+            200
+        );
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert(
+            "x-reddb-allow-partial-regions".to_string(),
+            "true".to_string(),
+        );
+        headers.insert(
+            "x-reddb-min-bookmark".to_string(),
+            "rbm2.0000000000000001.hdr".to_string(),
+        );
+        headers.insert(
+            "x-reddb-bookmark-wait-timeout-ms".to_string(),
+            "2500".to_string(),
+        );
+        headers.insert(
+            "x-reddb-causal-fallback".to_string(),
+            "wait_then_forward".to_string(),
+        );
+
+        let queries = [
+            ("SELECT id FROM docs_http", "table"),
+            (
+                "VECTOR SEARCH vecs_http SIMILAR TO [1.0, 0.0] LIMIT 2",
+                "vector",
+            ),
+            (
+                "HYBRID SELECT * FROM docs_http VECTOR SEARCH vecs_http SIMILAR TO [1.0, 0.0] FUSION RRF LIMIT 2",
+                "hybrid",
+            ),
+        ];
+
+        for path in ["/query", "/v1/query"] {
+            for (query, expected_statement) in queries {
+                let body = format!(
+                    r#"{{"query":"{query}","allow_partial_regions":true,"causal_fallback":"fail_closed"}}"#
+                );
+                let resp = server.route(HttpRequest {
+                    method: "POST".to_string(),
+                    path: path.to_string(),
+                    query: BTreeMap::new(),
+                    headers: headers.clone(),
+                    body: body.into_bytes(),
+                });
+                assert_eq!(
+                    resp.status,
+                    200,
+                    "{path} {expected_statement}: {}",
+                    body_str(&resp)
+                );
+                let parsed: crate::json::Value =
+                    crate::json::from_str(&body_str(&resp)).expect("response json");
+                assert_eq!(
+                    parsed.get("statement").and_then(crate::json::Value::as_str),
+                    Some(expected_statement),
+                    "{path}: {}",
+                    body_str(&resp)
+                );
+                assert!(
+                    parsed.get("bookmark").is_none(),
+                    "single-node read without bookmark must omit bookmark"
+                );
+                assert!(
+                    parsed.get("freshness").is_none(),
+                    "single-node read without scatter freshness must omit freshness"
+                );
+                assert!(crate::runtime::current_query_request_options().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn http_query_envelope_serializes_rbm2_bookmark_and_freshness_only_when_populated() {
+        use crate::cluster::scatter_partial::{
+            build_scatter_report, OmittedPartition, RegionFreshnessStatus,
+        };
+        use crate::presentation::query_result_toon::QueryResponseFormat;
+        use reddb_wire::replication::{RangeBookmarkEntry, RangeCausalBookmark};
+
+        let server = make_server();
+        let rbm2_token = RangeCausalBookmark::single(
+            7,
+            RangeBookmarkEntry::for_collection("memories", 3, 2, 42),
+        )
+        .expect("valid rbm2 bookmark")
+        .encode_token();
+        assert!(rbm2_token.starts_with("rbm2."), "{rbm2_token}");
+
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            "us-east".to_string(),
+            RegionFreshnessStatus::Present {
+                applied_lsn: 42,
+                lag_ms: 5,
+                max_event_ts_ns: Some(1_700_000_000_000_000_000),
+            },
+        );
+        let omitted = vec![OmittedPartition {
+            collection: "telemetry".to_string(),
+            range_id: 9,
+            region: "eu-west".to_string(),
+            reason: "region_unreachable".to_string(),
+        }];
+        let report =
+            build_scatter_report(true, 7, regions, omitted).expect("opt-in partial scatter report");
+
+        let scope = crate::runtime::QueryExecutionMetadataScope::enter(
+            crate::runtime::QueryRequestOptions {
+                allow_partial_regions: true,
+                range_trace: false,
+                min_bookmark: Some(rbm2_token.clone()),
+                bookmark_wait_timeout_ms: Some(1_000),
+                causal_fallback: Some("fail_closed".to_string()),
+                ..crate::runtime::QueryRequestOptions::default()
+            },
+        );
+        crate::runtime::record_query_freshness(report);
+        let envelope_metadata = scope.finish();
+        assert!(crate::runtime::current_query_request_options().is_none());
+        assert!(!envelope_metadata.is_empty());
+
+        let mut select_result = crate::runtime::RuntimeQueryResult::ok_records(
+            "SELECT id FROM memories".to_string(),
+            vec!["id".to_string()],
+            vec![vec![("id".to_string(), Value::Integer(7))]],
+            "select",
+        );
+        select_result.bookmark = Some(rbm2_token.clone());
+
+        let mut insert_result = crate::runtime::RuntimeQueryResult::dml_result(
+            "INSERT INTO memories (id) VALUES (7)".to_string(),
+            1,
+            "insert",
+            "cluster-coordinator",
+        );
+        insert_result.bookmark = Some(rbm2_token.clone());
+
+        for result in [&select_result, &insert_result] {
+            let resp = server.encode_query_ok_response(
+                result,
+                &None,
+                &None,
+                QueryResponseFormat::Json,
+                Some(&envelope_metadata),
+            );
+            assert_eq!(resp.status, 200, "{}", body_str(&resp));
+            let parsed: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("envelope json");
+            assert_eq!(
+                parsed.get("bookmark").and_then(crate::json::Value::as_str),
+                Some(rbm2_token.as_str())
+            );
+            let freshness = parsed
+                .get("freshness")
+                .and_then(crate::json::Value::as_object)
+                .expect("freshness object present");
+            assert_eq!(
+                freshness
+                    .get("completeness")
+                    .and_then(crate::json::Value::as_str),
+                Some("partial")
+            );
+            assert_eq!(
+                freshness
+                    .get("catalog_version")
+                    .and_then(crate::json::Value::as_u64),
+                Some(7)
+            );
+            assert_eq!(
+                freshness
+                    .get("regions")
+                    .and_then(|r| r.get("eu-west"))
+                    .and_then(|r| r.get("status"))
+                    .and_then(crate::json::Value::as_str),
+                Some("missing")
+            );
+            assert_eq!(
+                freshness
+                    .get("regions")
+                    .and_then(|r| r.get("us-east"))
+                    .and_then(|r| r.get("status"))
+                    .and_then(crate::json::Value::as_str),
+                Some("present")
+            );
+            assert!(parsed.get("range_trace").is_none());
+        }
+
+        let plain_select = crate::runtime::RuntimeQueryResult::ok_records(
+            "SELECT id FROM memories".to_string(),
+            vec!["id".to_string()],
+            vec![vec![("id".to_string(), Value::Integer(7))]],
+            "select",
+        );
+        let plain_resp = server.encode_query_ok_response(
+            &plain_select,
+            &None,
+            &None,
+            QueryResponseFormat::Json,
+            None,
+        );
+        assert_eq!(plain_resp.status, 200, "{}", body_str(&plain_resp));
+        let plain_body = body_str(&plain_resp);
+        assert!(!plain_body.contains("\"bookmark\""), "{plain_body}");
+        assert!(!plain_body.contains("\"freshness\""), "{plain_body}");
+        assert!(!plain_body.contains("\"range_trace\""), "{plain_body}");
     }
 }
