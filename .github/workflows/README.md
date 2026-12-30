@@ -267,6 +267,16 @@ patch number in its checkout. This lets Cargo verify changed packages on
 main when the checked-in version already exists on crates.io. The binaries
 keep their checked-in version. Publication always verifies the real version.
 
+The trial also keeps instrumented dependencies in a separate cache for each
+GNU Linux server target. Compare two successful runs on the same commit.
+Read the native job summaries for Cargo artifact counts and seconds per pass.
+An exact cache hit alone does not show how much compilation was avoided.
+Check CPU usage and throttling, peak memory where available, and target size
+against the runner limits. Compare queue time and the last platform to finish
+before changing capacity. The trial regenerates the training data on each
+run, discards the optimized output directory after smoke testing and skips
+cache saves on failed jobs. Normal releases keep their previous cache keys.
+
 In the trial, each native platform builds its embedded library on a separate
 hosted runner alongside the server. This keeps Cargo from enabling server
 features in library dependencies. Check both the `ffi-<platform>` and

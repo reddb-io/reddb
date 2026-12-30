@@ -310,6 +310,112 @@ for (const trial of ['true', 'false']) {
             self.assertIn('readelf ', step['run'])
             self.assertIn(' version', step['run'])
 
+    def test_native_dependency_cache_is_scoped_to_gnu_trial_servers(self):
+        job = RELEASE['jobs']['build']
+        cache, = (s for s in job['steps'] if 'Swatinem/rust-cache@' in s.get('uses', ''))
+        self.assertNotIn('cache-workspace-crates', cache['with'])
+        self.assertEqual(cache['with']['workspaces'].strip(), '. -> target')
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const [job, cache] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+for (const trial of ['true', 'false', '']) {
+  for (const part of ['server', 'ffi', '']) {
+    for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc', 'aarch64-apple-darwin']) {
+      const ctx = {matrix:{target, part}, runner:{os:'Linux'}, needs:{plan:{outputs:{native_trial:trial}}}};
+      const render = text => text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, expr) => vm.runInNewContext(expr, ctx));
+      ctx.env = {CACHE_PGO_DEPS:render(job.env.CACHE_PGO_DEPS)};
+      const enabled = trial === 'true' && part === 'server' && target.endsWith('-linux-gnu');
+      assert.equal(ctx.env.CACHE_PGO_DEPS, String(enabled));
+      const normal = 'release-Linux-' + target + (part ? '-trial-' + part : '');
+      assert.equal(render(cache['shared-key']), enabled ? 'release-Linux-' + target + '-trial-pgo' : normal);
+      assert.equal(render(cache['cache-on-failure']), String(!enabled));
+    }
+  }
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([job, cache['with']]), text=True, check=True)
+
+    def test_native_build_reuses_dependencies_but_retrains_and_rebuilds(self):
+        steps = RELEASE['jobs']['build']['steps']
+        build = next(s['run'] for s in steps if s.get('name') == 'Build')
+        cleanup = next(s for s in steps if 'discard profile-dependent' in s.get('name', ''))
+        self.assertEqual(cleanup['if'], "env.CACHE_PGO_DEPS == 'true' && needs.plan.outputs.archives == ''")
+        target = 'x86_64-unknown-linux-gnu'
+        fixture = r"""
+set -euo pipefail
+export RUNNER_TEMP="$PWD/temp" GITHUB_STEP_SUMMARY="$PWD/summary" NATIVE_CACHE_HIT=false
+mkdir -p temp sysroot/lib/rustlib
+printf '%s\n' '#!/bin/bash' 'cp "$4" "$3"' > sysroot/lib/rustlib/llvm-profdata
+chmod +x sysroot/lib/rustlib/llvm-profdata
+rustup() { :; }
+rustc() { echo "$PWD/sysroot"; }
+cargo() {
+  case "$*" in
+    *--bin\ red_client*|*reddb-io-ffi*) return 0 ;;
+  esac
+  bash fake-cargo "$@"
+}
+python3() {
+  if [[ "$1" == scripts/ci/pgo-train.py ]]; then
+    test -f "$2"
+    test "$5" == --require-profraw
+    test -z "$(ls -A "$4")"
+    echo "$RUN" > "$4/new.profraw"
+  else
+    test "$1" == .github/scripts/measure_pgo.py
+    test "$2" == cargo
+    shift 2
+    python "$METER" bash fake-cargo "$@"
+  fi
+}
+"""
+        fake_cargo = r"""
+set -euo pipefail
+if [[ "$1 $2 $3" == "build --locked --release" ]]; then
+  out="$CARGO_TARGET_DIR/$TARGET/release"
+  mkdir -p "$out"
+  fresh=false
+  if [[ -e "$out/dependency" ]]; then fresh=true; fi
+  touch "$out/dependency" "$out/red"
+else
+  test "$1 $2 $3 $4" == 'build --locked --profile release-pgo'
+  out="target/$TARGET/release-pgo"
+  test ! -f "$out/red"
+  mkdir -p "$out"
+  cp "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS##*-Cprofile-use=}" "$out/red"
+  fresh=false
+fi
+echo "{\"reason\":\"compiler-artifact\",\"fresh\":$fresh}"
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'fake-cargo').write_text(fake_cargo, newline='\n')
+            for run, trial in [('cold', True), ('warm', True), ('ordinary', False)]:
+                script = build.replace('${{ matrix.part }}', 'server' if trial else '')
+                if trial:
+                    script += '\n' + cleanup['run']
+                script = script.replace('${{ matrix.target }}', target).replace('${{ matrix.asset_name }}', 'linux-x86_64')
+                subprocess.run(['bash', '-ec', fixture + script], cwd=root, check=True,
+                               env={**os.environ, 'TARGET': target, 'RUN': run, 'CACHE_PGO_DEPS': str(trial).lower(),
+                                    'METER': str(ROOT / '.github/scripts/measure_pgo.py')})
+                self.assertEqual((root / 'target' / target / 'release/red').read_text().strip(), run)
+                self.assertFalse((root / 'temp/pgo-data-linux-x86_64').exists())
+                self.assertFalse((root / 'temp/pgo-gen-target-linux-x86_64').exists())
+            summary = (root / 'summary').read_text()
+            self.assertEqual(summary.count('Instrumented build'), 2)
+            self.assertEqual(summary.count('Optimized build'), 2)
+            self.assertEqual(summary.count('reused 1, built 0'), 1)
+
+    def test_native_build_measurement_preserves_cargo_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'summary'
+            proc = subprocess.run([sys.executable, ROOT / '.github/scripts/measure_pgo.py',
+                                   sys.executable, '-c', 'raise SystemExit(101)'],
+                                  env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)})
+            self.assertEqual(proc.returncode, 101)
+            self.assertFalse(summary.exists())
+
     def test_only_arm_static_trial_keeps_pgo_dependencies(self):
         job = RELEASE['jobs']['build-static']
         cache = next(s['with'] for s in job['steps'] if 'Swatinem/rust-cache@' in s.get('uses', ''))
