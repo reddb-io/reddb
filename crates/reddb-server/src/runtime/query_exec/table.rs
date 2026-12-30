@@ -1906,7 +1906,13 @@ pub(crate) fn explain_table_index_policy(
     );
     let uses_document_projection =
         runtime_projections_use_document_path(&effective_projections, query);
+    let allows_document_candidate_index = uses_document_projection
+        && effective_filter.is_some()
+        && !projections_require_runtime_projection(&effective_projections)
+        && query.expand.is_none()
+        && query.sessionize.is_none();
     if (requires_runtime_projection || uses_document_projection)
+        && !allows_document_candidate_index
         && !has_direct_rid_lookup
         && !has_cron_window
         && !has_expression_residual
@@ -3132,6 +3138,30 @@ fn execute_runtime_canonical_table_query_inner(
                     &effective_projections,
                     &candidates,
                 );
+            }
+        }
+    }
+
+    // ── DOCUMENT-PATH CANDIDATE INDEX PATH ───────────────────────────────────
+    // Narrow document-path projections (e.g. `SELECT body.level AS severity
+    // FROM events WHERE body.service.tier = 'edge'`) using secondary hash or
+    // B-tree indexes, then execute the canonical table plan over only those
+    // candidates so document projection, aliasing, residual WHERE, ORDER BY,
+    // and pagination stay exact.
+    if uses_document_projection
+        && !requires_mvcc_index_fallback
+        && !projections_require_runtime_projection(&effective_projections)
+        && effective_group_by.is_empty()
+        && effective_having.is_none()
+        && query.expand.is_none()
+        && query.sessionize.is_none()
+        && !is_universal_query_source(&query.table)
+    {
+        if let (Some(idx_store), Some(ref filter)) = (index_store, &effective_filter) {
+            if let Some(records) =
+                try_execute_indexed_document_projection(db, query, filter, idx_store)?
+            {
+                return Ok(records);
             }
         }
     }
@@ -5125,6 +5155,182 @@ fn execute_table_plan_with_candidates(
         candidate_ids,
     };
     execute_runtime_canonical_table_node(db, &plan.root, &context)
+}
+
+fn try_execute_indexed_document_projection(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &Filter,
+    idx_store: &super::index_store::IndexStore,
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    if idx_store.has_unique_index(&query.table) {
+        if let Some((col, value_bytes, value, idx)) =
+            super::helpers::find_unique_hash_only_equality_index(filter, &query.table, idx_store)
+        {
+            cluster_scatter_read_record_hash_probe(&query.table);
+            let generation = idx_store.indexed_mutation_generation_for(&query.table);
+            let entity_ids = idx_store
+                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
+                .map_err(|err| {
+                    RedDBError::Internal(format!("unique hash index lookup failed: {err}"))
+                })?;
+            if entity_ids.is_empty()
+                && super::helpers::hash_column_literal_matches_declared_type(
+                    db,
+                    &query.table,
+                    col,
+                    value,
+                )
+                && !idx_store.indexed_mutation_active_for(&query.table)
+                && generation == idx_store.indexed_mutation_generation_for(&query.table)
+            {
+                cluster_scatter_read_mark_enforced(&query.table);
+                return Ok(Some(Vec::new()));
+            }
+            if !entity_ids.is_empty() {
+                return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
+            }
+        }
+    }
+
+    let prefix_range = like_prefix_candidates(db, &query.table, filter);
+    let lookup_filter = prefix_range.as_ref().unwrap_or(filter);
+    let defer_btree_to_hash =
+        super::helpers::hash_only_conjunct_beats_paged_btree(db, &query.table, idx_store, filter);
+    let paged_result = if defer_btree_to_hash {
+        None
+    } else {
+        idx_store
+            .paged_btree_lookup_with_rows(&query.table, lookup_filter, &[], None)?
+            .0
+    };
+    let mut sorted_res = match paged_result {
+        Some(ids) => Some(ids),
+        None => try_sorted_index_lookup(lookup_filter, &query.table, idx_store, None)?,
+    };
+    let equality_index = std::cell::OnceCell::new();
+    let has_equality_index = || match filter {
+        Filter::In {
+            field: FieldRef::TableColumn { column, .. },
+            ..
+        } => idx_store
+            .find_hash_index_for_column(&query.table, column)
+            .is_some(),
+        _ => {
+            equality_index
+                .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+                .is_some()
+                || super::helpers::has_hash_in_conjunct(filter, &query.table, idx_store)
+        }
+    };
+    if !defer_btree_to_hash
+        && sorted_res.is_none()
+        && needs_every_row(query)
+        && !has_equality_index()
+    {
+        sorted_res = idx_store.paged_btree_wide_lookup(&query.table, lookup_filter)?;
+    }
+    if let Some(entity_ids) = sorted_res {
+        cluster_scatter_read_record_sorted_probe(&query.table);
+        if entity_ids.is_empty() {
+            cluster_scatter_read_mark_enforced(&query.table);
+            return Ok(Some(Vec::new()));
+        }
+        return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
+    }
+
+    if let Some((value_bytes, idx)) =
+        equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+    {
+        cluster_scatter_read_record_hash_probe(&query.table);
+        let generation = idx_store.indexed_mutation_generation_for(&query.table);
+        let entity_ids = idx_store
+            .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
+            .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
+        if entity_ids.is_empty()
+            && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
+            && !idx_store.indexed_mutation_active_for(&query.table)
+            && generation == idx_store.indexed_mutation_generation_for(&query.table)
+        {
+            cluster_scatter_read_mark_enforced(&query.table);
+            return Ok(Some(Vec::new()));
+        }
+        if !entity_ids.is_empty() {
+            return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
+        }
+    }
+
+    if let Some((column, values, idx)) =
+        super::helpers::find_hash_in_conjunct(filter, &query.table, idx_store)
+    {
+        let keys_max = db
+            .store()
+            .get_collection(&query.table)
+            .map_or(0, |manager| manager.count() / 32)
+            .max(128);
+        if !values.is_empty() && values.len() <= keys_max.max(1024) {
+            let generation = idx_store.indexed_mutation_generation_for(&query.table);
+            let lookup_name = idx.hash_lookup_name();
+            let resident_ids = idx_store
+                .hash
+                .lookup_union_owned(
+                    &query.table,
+                    lookup_name.as_ref(),
+                    values.iter().map(|value| {
+                        super::helpers::hash_lookup_key(value)
+                            .expect("invariant: validated IN hash keys")
+                    }),
+                )
+                .map_err(|err| {
+                    RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
+                })?;
+            let entity_ids_opt = match resident_ids {
+                Some(ids) => Some(ids),
+                None if values.len() <= keys_max => Some(super::helpers::hash_in_lookup_by_key(
+                    &query.table,
+                    lookup_name.as_ref(),
+                    values,
+                    idx_store,
+                )?),
+                None => None,
+            };
+            if let Some(mut entity_ids) = entity_ids_opt {
+                if entity_ids.len() > 1 {
+                    let slice = entity_ids.as_mut_slice();
+                    slice.sort_unstable_by_key(|id| id.raw());
+                    let mut unique = 1usize;
+                    for i in 1..slice.len() {
+                        if slice[i] != slice[unique - 1] {
+                            slice[unique] = slice[i];
+                            unique += 1;
+                        }
+                    }
+                    entity_ids.truncate(unique);
+                }
+                if entity_ids.is_empty()
+                    && super::helpers::hash_column_in_values_match_declared_type(
+                        db,
+                        &query.table,
+                        column,
+                        values,
+                    )
+                    && !idx_store.indexed_mutation_active_for(&query.table)
+                    && generation == idx_store.indexed_mutation_generation_for(&query.table)
+                {
+                    cluster_scatter_read_record_hash_probe(&query.table);
+                    cluster_scatter_read_mark_enforced(&query.table);
+                    return Ok(Some(Vec::new()));
+                }
+                if !entity_ids.is_empty() {
+                    cluster_scatter_read_record_hash_probe(&query.table);
+                    return execute_table_plan_with_candidates(db, query, Some(&entity_ids))
+                        .map(Some);
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Materialize computed SELECT-alias values referenced by ORDER BY onto the

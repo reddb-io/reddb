@@ -448,7 +448,6 @@ pub struct CoveringScanRequest<'a> {
     pub order_by: &'a [CoveringOrderClause<'a>],
     pub offset: usize,
     pub limit: Option<usize>,
-    pub rows_max: usize,
 }
 
 /// Result returned by a successful covering B-tree scan.

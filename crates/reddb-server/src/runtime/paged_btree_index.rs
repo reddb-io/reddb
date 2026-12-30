@@ -7622,10 +7622,25 @@ mod tests {
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .unwrap();
         deny_scan(&runtime);
-        // Each payload is 14 KiB. Three rows fit the cap, six force the ID fallback.
+        // Pure index-column projections are served directly by covering B-tree
+        // scans with zero heap point fetches.
+        POINT_FETCHES.set(0);
+        let mut covered = ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5",
+        );
+        covered.sort_unstable();
+        assert_eq!(covered, vec![3, 4, 5]);
+        assert_eq!(
+            POINT_FETCHES.get(),
+            0,
+            "covering SELECT id should avoid heap fetches"
+        );
+        // Each payload is 14 KiB. Projecting `payload` requires heap rows:
+        // three rows fit the 64 KiB reuse cap, six force the ID fallback.
         for (end, expected_fetches) in [(5, 3), (8, 12)] {
             POINT_FETCHES.set(0);
-            let sql = format!("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
+            let sql = format!("SELECT id, payload FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, (3..=end).collect::<Vec<_>>());
@@ -7642,7 +7657,7 @@ mod tests {
             ("label LIKE 'key-0%'", (0..10).collect(), 20),
         ] {
             POINT_FETCHES.set(0);
-            let sql = format!("SELECT id FROM ordered_rows WHERE {filter}");
+            let sql = format!("SELECT id, payload FROM ordered_rows WHERE {filter}");
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, expected, "{sql}");
@@ -8175,6 +8190,11 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
             .expect("declare");
+        assert!(runtime
+            .db()
+            .store()
+            .secondary_index_root("ordered_rows", "ordered_label_id")
+            .is_some());
         assert_eq!(lookup(&runtime), Some(1));
         // Simulate a store that reopened with an unpublished optional
         // user-declared index (e.g. crash before secondary publication or
@@ -8191,9 +8211,16 @@ mod tests {
         drop(runtime);
 
         let runtime = open(&options);
-        // Opening did not take a checkpoint to build it: the index declines
-        // and the statement reads the collection.
-        assert_eq!(lookup(&runtime), None);
+        // Opening did not take a checkpoint to build the optional composite
+        // index; published single-column indexes (or a collection scan) still
+        // answer the statement accurately until the next checkpoint builds it.
+        assert_eq!(
+            runtime
+                .db()
+                .store()
+                .secondary_index_root("ordered_rows", "ordered_label_id"),
+            None
+        );
         assert_eq!(
             ids(
                 &runtime,
@@ -8203,6 +8230,11 @@ mod tests {
         );
         // The next checkpoint builds it.
         runtime.flush().expect("checkpoint");
+        assert!(runtime
+            .db()
+            .store()
+            .secondary_index_root("ordered_rows", "ordered_label_id")
+            .is_some());
         assert_eq!(lookup(&runtime), Some(1));
     }
 

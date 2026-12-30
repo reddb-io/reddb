@@ -1498,6 +1498,7 @@ impl IndexStore {
         let Some(segments) = build_covering_segments(&bounds, mode) else {
             return Ok(None);
         };
+        let rows_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
 
         let col_count = provider.projection.columns.len();
         let index_schema: Arc<Vec<Arc<str>>> = Arc::new(
@@ -1574,7 +1575,7 @@ impl IndexStore {
                     return Ok(VisitControl::Continue);
                 }
 
-                if accepted.len() >= req.rows_max {
+                if accepted.len() >= rows_max {
                     return Ok(VisitControl::Refused);
                 }
                 let row_bytes = std::mem::size_of::<CoveringKeyRow>()

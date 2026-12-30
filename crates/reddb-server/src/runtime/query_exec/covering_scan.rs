@@ -36,7 +36,6 @@ use crate::runtime::authz::policy_columns::collect_filter_columns;
 use crate::runtime::index_store::IndexStore;
 use crate::runtime::join_filter::evaluate_runtime_filter_result_with_db;
 use crate::runtime::masking::active_table_has_masking;
-use crate::runtime::materialization_limit::max_materialized_rows;
 use crate::storage::query::is_universal_entity_source;
 use crate::storage::query::planner::index_only::{
     is_lossless_covering_data_type, is_reserved_envelope_column, CoveringOrderClause,
@@ -153,8 +152,6 @@ pub(super) fn try_read(
         },
         None => None,
     };
-    let rows_max = max_materialized_rows(db)?;
-
     let request = CoveringScanRequest {
         table: table_name,
         projected_columns: &projected_columns,
@@ -164,7 +161,6 @@ pub(super) fn try_read(
         order_by: &order_clauses,
         offset,
         limit,
-        rows_max,
     };
 
     let Some(mut output) =
