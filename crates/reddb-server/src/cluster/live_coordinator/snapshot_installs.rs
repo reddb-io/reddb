@@ -3,13 +3,17 @@ use parking_lot::{Mutex, RwLock};
 use reddb_file::control_store::{
     load_range_installs, persist_range_installs, PendingRangeInstalls,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 struct State {
     pending: PendingRangeInstalls,
+    /// Copies of a restarted node that no owner has checked yet. They have every
+    /// row that they had before, so a further restart must not take them for
+    /// interrupted ones: these marks are never saved.
+    unchecked: HashSet<(String, u64)>,
     generations: HashMap<String, u64>,
 }
 
@@ -19,10 +23,26 @@ pub(crate) struct ReadGeneration {
     pub(super) completed: u64,
 }
 
+impl State {
+    /// The installs that a restart must find again.
+    fn interrupted(&self) -> PendingRangeInstalls {
+        let mut pending = self.pending.clone();
+        for (collection, range_id) in &self.unchecked {
+            if let Some(ranges) = pending.get_mut(collection) {
+                ranges.remove(range_id);
+                if ranges.is_empty() {
+                    pending.remove(collection);
+                }
+            }
+        }
+        pending
+    }
+}
+
 /// Serialize durable changes without holding the heartbeat/read lock across fsync.
 #[derive(Default)]
 pub(super) struct SnapshotInstalls {
-    // Some(path) proves the entire current pending set was synced there.
+    // Some(path) proves that every interrupted install was synced there.
     // A returning member fences all ranges in memory before the first write.
     durable_at: Mutex<Option<PathBuf>>,
     state: RwLock<State>,
@@ -51,6 +71,16 @@ impl SnapshotInstalls {
         self.all_finished.load(Ordering::Acquire)
     }
 
+    /// Close the copy of a restarted node until an owner has checked it.
+    pub(super) fn begin_unchecked(&self, collection: &str, range_id: u64, slot_end: u16) {
+        let _durable = self.durable_at.lock();
+        let mut state = self.state.write();
+        let ranges = state.pending.entry(collection.into()).or_default();
+        if ranges.insert(range_id, slot_end).is_none() {
+            state.unchecked.insert((collection.into(), range_id));
+        }
+    }
+
     pub(super) fn begin(
         &self,
         path: Option<&Path>,
@@ -65,7 +95,7 @@ impl SnapshotInstalls {
             .entry(collection.into())
             .or_default()
             .insert(range_id, slot_end);
-        if previous != Some(slot_end) {
+        if state.unchecked.remove(&(collection.into(), range_id)) || previous != Some(slot_end) {
             *durable = None;
         }
         if let Some(path) = path {
@@ -73,7 +103,7 @@ impl SnapshotInstalls {
                 return Ok(());
             }
             *durable = None;
-            let pending = state.pending.clone();
+            let pending = state.interrupted();
             drop(state);
             persist_range_installs(path, &pending).map_err(|e| e.to_string())?;
             *durable = Some(path.to_owned());
@@ -89,7 +119,10 @@ impl SnapshotInstalls {
         slot_end: u16,
     ) -> Result<(), String> {
         let mut durable = self.durable_at.lock();
-        let mut pending = self.state.read().pending.clone();
+        let (mut pending, mut interrupted) = {
+            let state = self.state.read();
+            (state.pending.clone(), state.interrupted())
+        };
         let ranges = pending
             .get_mut(collection)
             .ok_or("missing snapshot fence")?;
@@ -99,15 +132,22 @@ impl SnapshotInstalls {
         if ranges.is_empty() {
             pending.remove(collection);
         }
+        if let Some(ranges) = interrupted.get_mut(collection) {
+            ranges.remove(&range_id);
+            if ranges.is_empty() {
+                interrupted.remove(collection);
+            }
+        }
         *durable = None;
         if let Some(path) = path {
-            persist_range_installs(path, &pending).map_err(|e| e.to_string())?;
+            persist_range_installs(path, &interrupted).map_err(|e| e.to_string())?;
         }
         if pending.is_empty() {
             self.all_finished.store(true, Ordering::Release);
         }
         let mut state = self.state.write();
         state.pending = pending;
+        state.unchecked.remove(&(collection.into(), range_id));
         *durable = path.map(Path::to_owned);
         *state.generations.entry(collection.into()).or_default() += 1;
         Ok(())
@@ -123,6 +163,10 @@ impl SnapshotInstalls {
                 *durable = None;
                 ranges.insert(retained.range_id, retained.slot_end);
                 ranges.insert(moved.range_id, moved.slot_end);
+                let key = |range: &WireRangeOwnership| (range.collection.clone(), range.range_id);
+                if state.unchecked.contains(&key(retained)) {
+                    state.unchecked.insert(key(moved));
+                }
             }
         }
     }
@@ -288,5 +332,32 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("range-installs.json"), br#"{"orders":{"1":"#).unwrap();
         assert!(SnapshotInstalls::default().load(&path).is_err());
+    }
+
+    /// One range gets a full copy after a restart, then the node restarts again.
+    /// Only that range may count as interrupted.
+    #[test]
+    fn a_second_restart_finds_only_the_interrupted_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.rdb");
+        let found = || {
+            let next = SnapshotInstalls::default();
+            next.load(&path).unwrap();
+            let state = next.state.read();
+            let ranges = state.pending.get("kv").cloned().unwrap_or_default();
+            ranges.into_keys().collect::<Vec<u64>>()
+        };
+        let installs = SnapshotInstalls::default();
+        for range in 0..3 {
+            installs.begin_unchecked("kv", range, 8192);
+        }
+        assert_eq!((installs.incomplete_count(), found()), (3, vec![]));
+        installs.begin(Some(&path), "kv", 0, 8192).unwrap();
+        assert_eq!(found(), [0]);
+        installs.finish(Some(&path), "kv", 0, 8192).unwrap();
+        assert_eq!((installs.incomplete_count(), found()), (2, vec![]));
+        installs.begin(Some(&path), "kv", 1, 8192).unwrap();
+        installs.begin(Some(&path), "kv", 2, 8192).unwrap();
+        assert_eq!(found(), [1, 2]);
     }
 }
