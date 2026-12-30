@@ -19,6 +19,8 @@ const STAGE_RELAY_BOOKMARK_MAGIC: &[u8; 4] = b"RRP1";
 const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
+const REPLICA_STAGE_WAL_PAD_MAGIC: &[u8; 4] = b"RRW0";
+const REPLICA_STAGE_WAL_PAD_HEADER_LEN: usize = 20;
 
 pub(super) fn staged_len(record: &[u8]) -> u64 {
     (REPLICA_STAGE_WAL_HEADER_LEN + record.len()) as u64
@@ -123,11 +125,75 @@ impl StageRelayBookmark {
 
 pub(super) struct ReplicaStageWal {
     file: std::fs::File,
-    write_through: bool,
+    #[cfg(target_os = "linux")]
+    wt_file: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    direct_file: Option<(std::fs::File, usize)>,
+    #[cfg(target_os = "linux")]
+    aligned_buf: crate::storage::wal::writer::AlignedWalBuf,
     scratch: Vec<u8>,
     write_offset: u64,
     preallocated_bytes: u64,
+    #[cfg(target_os = "linux")]
+    wrapped_high_water: u64,
     max_staged_lsn: u64,
+}
+
+fn parse_stage_wal_pad(bytes: &[u8], cursor: usize, prev_lsn: u64) -> Option<usize> {
+    if prev_lsn == 0 || cursor + REPLICA_STAGE_WAL_PAD_HEADER_LEN > bytes.len() {
+        return None;
+    }
+    if &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_PAD_MAGIC {
+        return None;
+    }
+    let pad_lsn = u64::from_le_bytes(bytes[cursor + 4..cursor + 12].try_into().ok()?);
+    if pad_lsn != prev_lsn {
+        return None;
+    }
+    let pad_body_len =
+        u32::from_le_bytes(bytes[cursor + 12..cursor + 16].try_into().ok()?) as usize;
+    let expected_crc = u32::from_le_bytes(bytes[cursor + 16..cursor + 20].try_into().ok()?);
+    let pad_end = cursor
+        .checked_add(REPLICA_STAGE_WAL_PAD_HEADER_LEN)?
+        .checked_add(pad_body_len)?;
+    if pad_end > bytes.len() {
+        return None;
+    }
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(REPLICA_STAGE_WAL_PAD_MAGIC);
+    hasher.update(&pad_lsn.to_le_bytes());
+    hasher.update(&(pad_body_len as u32).to_le_bytes());
+    if hasher.finalize() != expected_crc {
+        return None;
+    }
+    Some(pad_end)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn append_stage_wal_sector_pad(scratch: &mut Vec<u8>, batch_max_lsn: u64, sector_align: usize) {
+    debug_assert!(sector_align >= REPLICA_STAGE_WAL_PAD_HEADER_LEN);
+    debug_assert!(batch_max_lsn > 0);
+    let rem = scratch.len() % sector_align;
+    if rem == 0 {
+        return;
+    }
+    let mut pad_total = sector_align - rem;
+    if pad_total < REPLICA_STAGE_WAL_PAD_HEADER_LEN {
+        pad_total += sector_align;
+    }
+    let pad_body_len = u32::try_from(pad_total - REPLICA_STAGE_WAL_PAD_HEADER_LEN)
+        .expect("sector padding fits in u32");
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(REPLICA_STAGE_WAL_PAD_MAGIC);
+    hasher.update(&batch_max_lsn.to_le_bytes());
+    hasher.update(&pad_body_len.to_le_bytes());
+    let crc = hasher.finalize();
+    scratch.extend_from_slice(REPLICA_STAGE_WAL_PAD_MAGIC);
+    scratch.extend_from_slice(&batch_max_lsn.to_le_bytes());
+    scratch.extend_from_slice(&pad_body_len.to_le_bytes());
+    scratch.extend_from_slice(&crc.to_le_bytes());
+    scratch.resize(scratch.len() + pad_body_len as usize, 0u8);
+    debug_assert_eq!(scratch.len() % sector_align, 0);
 }
 
 fn scan_stage_wal_valid_end(file: &mut std::fs::File) -> std::io::Result<u64> {
@@ -137,8 +203,17 @@ fn scan_stage_wal_valid_end(file: &mut std::fs::File) -> std::io::Result<u64> {
     file.read_to_end(&mut bytes)?;
     let mut cursor = 0usize;
     let mut prev_lsn = 0u64;
-    while cursor + REPLICA_STAGE_WAL_HEADER_LEN <= bytes.len() {
-        if &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC {
+    while cursor < bytes.len() {
+        if bytes.len() - cursor >= 4 && &bytes[cursor..cursor + 4] == REPLICA_STAGE_WAL_PAD_MAGIC {
+            let Some(pad_end) = parse_stage_wal_pad(&bytes, cursor, prev_lsn) else {
+                break;
+            };
+            cursor = pad_end;
+            continue;
+        }
+        if cursor + REPLICA_STAGE_WAL_HEADER_LEN > bytes.len()
+            || &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC
+        {
             break;
         }
         let lsn = u64::from_le_bytes(
@@ -217,9 +292,10 @@ impl ReplicaStageWal {
             .write(true)
             .open(path)?;
         let file_len = file.seek(std::io::SeekFrom::End(0))?;
-        let (write_offset, preallocated_bytes) = if file_len == 0 {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        let (write_offset, preallocated_bytes, wrapped_high_water) = if file_len == 0 {
             let prealloc = zero_fill_file_to(&mut file, REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES)?;
-            (0, prealloc)
+            (0, prealloc, 0)
         } else {
             let valid_end = scan_stage_wal_valid_end(&mut file)?;
             let prealloc = if file_len < REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES {
@@ -227,34 +303,58 @@ impl ReplicaStageWal {
             } else {
                 file_len
             };
-            (valid_end, prealloc)
+            (valid_end, prealloc, file_len)
         };
         #[cfg(target_os = "linux")]
-        let (file, write_through) =
-            if reddb_file::FsProfile::probe_path(path).fua_write_through_safe {
-                use std::os::unix::fs::OpenOptionsExt;
-                match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DSYNC)
-                    .open(path)
-                {
-                    Ok(wt) => (wt, true),
-                    Err(_) => (file, false),
-                }
+        let (direct_file, wt_file) = {
+            let fs_profile = reddb_file::FsProfile::probe_path(path);
+            if fs_profile.fua_write_through_safe {
+                let direct = crate::storage::wal::writer::try_open_direct_dsync(
+                    path,
+                    &fs_profile,
+                    preallocated_bytes,
+                );
+                let wt = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_DSYNC)
+                        .open(path)
+                        .ok()
+                };
+                (direct, wt)
             } else {
-                (file, false)
-            };
-        #[cfg(not(target_os = "linux"))]
-        let write_through = false;
+                (None, None)
+            }
+        };
         Ok(Self {
             file,
-            write_through,
+            #[cfg(target_os = "linux")]
+            wt_file,
+            #[cfg(target_os = "linux")]
+            direct_file,
+            #[cfg(target_os = "linux")]
+            aligned_buf: crate::storage::wal::writer::AlignedWalBuf::new(),
             scratch: Vec::with_capacity(16 * 1024),
             write_offset,
             preallocated_bytes,
+            #[cfg(target_os = "linux")]
+            wrapped_high_water,
             max_staged_lsn: initial_lsn,
         })
+    }
+    fn ensure_preallocated(&mut self, needed_end: u64) -> std::io::Result<()> {
+        if needed_end <= self.preallocated_bytes {
+            return Ok(());
+        }
+        let chunk = REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES;
+        let target = needed_end
+            .checked_add(chunk - 1)
+            .map(|v| (v / chunk) * chunk)
+            .unwrap_or(needed_end);
+        self.preallocated_bytes = zero_fill_file_to(&mut self.file, target)?;
+        Ok(())
     }
     pub(super) fn append_batch_and_sync(
         &mut self,
@@ -268,7 +368,7 @@ impl ReplicaStageWal {
             .iter()
             .map(|(_, _, payload)| REPLICA_STAGE_WAL_HEADER_LEN + payload.len())
             .sum::<usize>()
-            .saturating_add(4);
+            .saturating_add(reddb_file::WAL_DIRECT_SECTOR_BYTES * 2);
         self.scratch.reserve(est_bytes);
         let mut batch_max = self.max_staged_lsn;
         for &(lsn, term, payload) in records {
@@ -295,44 +395,61 @@ impl ReplicaStageWal {
             self.scratch.extend_from_slice(payload);
             batch_max = batch_max.max(lsn);
         }
+        let start_offset = self.write_offset;
+        #[cfg(target_os = "linux")]
+        if let Some((_, sector_align)) = self.direct_file {
+            if start_offset % (sector_align as u64) == 0 {
+                use std::os::unix::fs::FileExt;
+                append_stage_wal_sector_pad(&mut self.scratch, batch_max, sector_align);
+                let payload_written = self.scratch.len() as u64;
+                let end_offset = start_offset.checked_add(payload_written).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "replica stage WAL offset overflow",
+                    )
+                })?;
+                if end_offset < self.wrapped_high_water {
+                    self.scratch.resize(self.scratch.len() + sector_align, 0u8);
+                }
+                let io_end = start_offset.saturating_add(self.scratch.len() as u64);
+                self.ensure_preallocated(io_end)?;
+                let aligned = self.aligned_buf.copy_aligned(&self.scratch)?;
+                if let Some((ref direct_file, _)) = self.direct_file {
+                    direct_file.write_all_at(aligned, start_offset)?;
+                }
+                self.aligned_buf.shrink_if_oversized();
+                self.write_offset = end_offset;
+                self.max_staged_lsn = batch_max;
+                return Ok((batch_max, start_offset, end_offset));
+            }
+        }
         let payload_written = self.scratch.len() as u64;
         self.scratch.extend_from_slice(&[0u8; 4]);
-        let start_offset = self.write_offset;
-        let end_offset = start_offset.saturating_add(payload_written);
-        let extends_file = end_offset.saturating_add(4) > self.preallocated_bytes;
+        let end_offset = start_offset.checked_add(payload_written).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "replica stage WAL offset overflow",
+            )
+        })?;
+        self.ensure_preallocated(end_offset.saturating_add(4))?;
         #[cfg(target_os = "linux")]
-        if self.write_through {
+        if let Some(ref wt_file) = self.wt_file {
             use std::os::unix::fs::FileExt;
-            self.file.write_all_at(&self.scratch, start_offset)?;
-            if extends_file {
-                self.file.sync_all()?;
-            }
+            wt_file.write_all_at(&self.scratch, start_offset)?;
         } else {
             use std::io::{Seek, Write};
             self.file.seek(std::io::SeekFrom::Start(start_offset))?;
             self.file.write_all(&self.scratch)?;
-            if extends_file {
-                self.file.sync_all()?;
-            } else {
-                self.file.sync_data()?;
-            }
+            self.file.sync_data()?;
         }
         #[cfg(not(target_os = "linux"))]
         {
             use std::io::{Seek, Write};
-            let _ = self.write_through;
             self.file.seek(std::io::SeekFrom::Start(start_offset))?;
             self.file.write_all(&self.scratch)?;
-            if extends_file {
-                self.file.sync_all()?;
-            } else {
-                self.file.sync_data()?;
-            }
+            self.file.sync_data()?;
         }
         self.write_offset = end_offset;
-        if extends_file {
-            self.preallocated_bytes = end_offset.saturating_add(4);
-        }
         self.max_staged_lsn = batch_max;
         Ok((batch_max, start_offset, end_offset))
     }
@@ -340,6 +457,10 @@ impl ReplicaStageWal {
         if safe_reset_lsn >= self.max_staged_lsn
             && self.write_offset >= REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES
         {
+            #[cfg(target_os = "linux")]
+            {
+                self.wrapped_high_water = self.wrapped_high_water.max(self.write_offset);
+            }
             self.write_offset = 0;
             return true;
         }
@@ -349,9 +470,13 @@ impl ReplicaStageWal {
         use std::io::Seek;
         self.file.set_len(0)?;
         self.file.seek(std::io::SeekFrom::Start(0))?;
-        self.file.sync_data()?;
+        self.file.sync_all()?;
         self.write_offset = 0;
         self.preallocated_bytes = 0;
+        #[cfg(target_os = "linux")]
+        {
+            self.wrapped_high_water = 0;
+        }
         Ok(())
     }
 }
@@ -385,6 +510,16 @@ pub(super) fn read_staged_wal_range(
     let mut cursor = 0usize;
     let mut prev_lsn = 0u64;
     while cursor < bytes.len() {
+        if bytes.len() - cursor >= 4 && &bytes[cursor..cursor + 4] == REPLICA_STAGE_WAL_PAD_MAGIC {
+            let Some(pad_end) = parse_stage_wal_pad(&bytes, cursor, prev_lsn) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt padding inside replica stage WAL bookmark range",
+                ));
+            };
+            cursor = pad_end;
+            continue;
+        }
         crate::bail_if!(
             cursor + REPLICA_STAGE_WAL_HEADER_LEN > bytes.len()
                 || &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC,
@@ -477,8 +612,17 @@ pub(super) fn read_staged_wal_records_after(
     let mut cursor = 0usize;
     let mut prev_lsn = 0u64;
     let mut highest = after_lsn;
-    while cursor + REPLICA_STAGE_WAL_HEADER_LEN <= bytes.len() {
-        if &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC {
+    while cursor < bytes.len() {
+        if bytes.len() - cursor >= 4 && &bytes[cursor..cursor + 4] == REPLICA_STAGE_WAL_PAD_MAGIC {
+            let Some(pad_end) = parse_stage_wal_pad(&bytes, cursor, prev_lsn) else {
+                break;
+            };
+            cursor = pad_end;
+            continue;
+        }
+        if cursor + REPLICA_STAGE_WAL_HEADER_LEN > bytes.len()
+            || &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC
+        {
             break;
         }
         let lsn = u64::from_le_bytes(
@@ -2976,7 +3120,10 @@ mod tests {
             .expect("append after wrap");
         assert_eq!(staged, 6);
         assert_eq!(start, 0);
-        assert!(end < 128);
+        assert!(
+            end <= reddb_file::WAL_DIRECT_SECTOR_BYTES as u64,
+            "expected wrapped end within one sector, got {end}"
+        );
         drop(wal);
         let recovered = read_staged_wal_records_after(&path, 5).expect("recover after wrap");
         assert_eq!(recovered.len(), 1);
@@ -2984,5 +3131,114 @@ mod tests {
         assert_eq!(recovered[0].1, small);
         let reopened = ReplicaStageWal::open(&path, 6).expect("reopen after wrap");
         assert_eq!(reopened.write_offset, end);
+    }
+    #[test]
+    fn replica_stage_wal_sector_padded_waves_and_stale_pad_rejection() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for align in [
+            reddb_file::WAL_DIRECT_MIN_SECTOR_BYTES,
+            reddb_file::WAL_DIRECT_SECTOR_BYTES,
+        ] {
+            let path = dir.path().join(format!("padded_{align}.bin"));
+            let mut raw = Vec::new();
+            let push_rrw1 = |buf: &mut Vec<u8>, lsn: u64, term: u64, payload: &[u8]| {
+                let len = payload.len() as u32;
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(&lsn.to_le_bytes());
+                hasher.update(&term.to_le_bytes());
+                hasher.update(&len.to_le_bytes());
+                hasher.update(payload);
+                buf.extend_from_slice(REPLICA_STAGE_WAL_MAGIC);
+                buf.extend_from_slice(&lsn.to_le_bytes());
+                buf.extend_from_slice(&term.to_le_bytes());
+                buf.extend_from_slice(&len.to_le_bytes());
+                buf.extend_from_slice(&hasher.finalize().to_le_bytes());
+                buf.extend_from_slice(payload);
+            };
+            let tight_payload = vec![b'x'; align - REPLICA_STAGE_WAL_HEADER_LEN - 8];
+            let wave1_start = 0u64;
+            push_rrw1(&mut raw, 10, 1, &tight_payload);
+            append_stage_wal_sector_pad(&mut raw, 10, align);
+            let wave1_end = raw.len() as u64;
+            assert_eq!(wave1_end % (align as u64), 0);
+            assert_eq!(wave1_end, (align * 2) as u64);
+            push_rrw1(&mut raw, 11, 1, b"rec-11");
+            let mid_end = raw.len() as u64;
+            push_rrw1(&mut raw, 12, 1, b"rec-12");
+            append_stage_wal_sector_pad(&mut raw, 12, align);
+            let wave2_end = raw.len() as u64;
+            assert_eq!(wave2_end % (align as u64), 0);
+            let stale_start = raw.len();
+            let mut stale = vec![0u8; 4];
+            append_stage_wal_sector_pad(&mut stale, 3, align);
+            raw.extend_from_slice(&stale[4..]);
+            {
+                let mut f = std::fs::File::create(&path).expect("create");
+                f.write_all(&raw).expect("write");
+                f.sync_all().expect("sync");
+            }
+            let mut f = std::fs::File::open(&path).expect("open");
+            assert_eq!(
+                scan_stage_wal_valid_end(&mut f).expect("scan"),
+                wave2_end,
+                "scanner must accept valid RRW0 waves and stop before stale-LSN RRW0"
+            );
+            let all = read_staged_wal_records_after(&path, 0).expect("read all");
+            assert_eq!(all.len(), 3);
+            assert_eq!(all[0].0, 10);
+            assert_eq!(all[1], (11, b"rec-11".to_vec()));
+            assert_eq!(all[2], (12, b"rec-12".to_vec()));
+            let ranged =
+                read_staged_wal_range(&path, wave1_start, wave2_end, 10, 12).expect("range all");
+            assert_eq!(ranged.len(), 3);
+            let split1 =
+                read_staged_wal_range(&path, wave1_end, mid_end, 11, 11).expect("range split1");
+            assert_eq!(split1, vec![(11, b"rec-11".to_vec())]);
+            let split2 =
+                read_staged_wal_range(&path, mid_end, wave2_end, 12, 12).expect("range split2");
+            assert_eq!(split2, vec![(12, b"rec-12".to_vec())]);
+            assert!(
+                read_staged_wal_range(&path, wave1_start, raw.len() as u64, 10, 12).is_err(),
+                "stale RRW0 must fail closed inside bookmark range"
+            );
+            let mut corrupt = raw[..stale_start].to_vec();
+            let pad_crc_offset = REPLICA_STAGE_WAL_HEADER_LEN + tight_payload.len() + 16;
+            corrupt[pad_crc_offset] ^= 0xff;
+            let corrupt_path = dir.path().join(format!("corrupt_{align}.bin"));
+            std::fs::write(&corrupt_path, &corrupt).expect("write corrupt");
+            assert!(
+                read_staged_wal_range(&corrupt_path, wave1_start, wave2_end, 10, 12).is_err(),
+                "corrupt RRW0 CRC must fail closed"
+            );
+            let mut cf = std::fs::File::open(&corrupt_path).expect("open corrupt");
+            assert_eq!(
+                scan_stage_wal_valid_end(&mut cf).expect("scan corrupt"),
+                (REPLICA_STAGE_WAL_HEADER_LEN + tight_payload.len()) as u64
+            );
+        }
+    }
+    #[test]
+    fn replica_stage_wal_extends_in_4mib_chunks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wal_stage_grow.bin");
+        let mut wal = ReplicaStageWal::open(&path, 0).expect("open");
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").len(),
+            REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES
+        );
+        let chunk = vec![b'B'; 1024 * 1024];
+        for lsn in 1..=5u64 {
+            wal.append_batch_and_sync(&[(lsn, 1, chunk.as_slice())])
+                .expect("append");
+        }
+        let grown_len = std::fs::metadata(&path).expect("grown meta").len();
+        assert_eq!(
+            grown_len,
+            REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES * 2,
+            "growing past 4 MiB must preallocate in 4 MiB chunks"
+        );
+        let recovered = read_staged_wal_records_after(&path, 0).expect("read grown");
+        assert_eq!(recovered.len(), 5);
     }
 }
