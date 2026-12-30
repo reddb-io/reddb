@@ -29,6 +29,16 @@ class RunnerPolicy(unittest.TestCase):
                 self.assertEqual(cache['with'].get('save-if'), "${{ github.ref == 'refs/heads/main' }}")
                 self.assertNotIn('github.ref', cache.get('if', ''))
 
+    def test_pr_compilers_read_shared_cache_without_writing_private_copies(self):
+        suite = yaml.safe_load((ROOT / '.github/workflows/tests.yml').read_text())
+        mode = suite['env'].get('SCCACHE_GHA_RW_MODE')
+        self.assertEqual(mode, "${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}")
+        for key in ('build-unit', 'shards', 'extra'):
+            env = suite['jobs'][key]['env']
+            self.assertEqual(env['SCCACHE_GHA_ENABLED'], 'true')
+            self.assertEqual(env['RUSTC_WRAPPER'], 'sccache')
+            self.assertNotIn('SCCACHE_GHA_RW_MODE', env)
+
     def test_nightly_clippy_precedes_native_and_feature_tests(self):
         ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         steps = ci['jobs']['quality']['steps']
