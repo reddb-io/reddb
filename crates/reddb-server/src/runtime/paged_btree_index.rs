@@ -727,6 +727,7 @@ impl Range {
     }
 }
 
+#[derive(Clone)]
 struct ScopedFamily {
     prefix: Vec<u8>,
     family: u8,

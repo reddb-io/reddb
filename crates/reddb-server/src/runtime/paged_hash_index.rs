@@ -1419,6 +1419,8 @@ impl PagedHashIndex for RuntimeHashIndex {
         runtime: &RedDBRuntime,
         manager: &crate::storage::unified::SegmentManager,
         key: &[u8],
+        projected_columns: Option<&[&str]>,
+        row_limit: usize,
         visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
         let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 4)
@@ -1426,7 +1428,15 @@ impl PagedHashIndex for RuntimeHashIndex {
             .max(1);
         let mut limit = ceiling.min(64 * 1024);
         loop {
-            match self.try_lookup_entities_with_limit(runtime, manager, key, limit, visit) {
+            match self.try_lookup_entities_with_limit(
+                runtime,
+                manager,
+                key,
+                projected_columns,
+                row_limit,
+                limit,
+                visit,
+            ) {
                 Err(HashIndexError::ReadLimit { required_bytes, .. })
                     if required_bytes > limit && required_bytes <= ceiling =>
                 {
@@ -1784,11 +1794,14 @@ impl RuntimeHashIndex {
             .or_else(|| runtime.try_reserve_query_buffer(bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_lookup_entities_with_limit(
         &self,
         runtime: &RedDBRuntime,
         manager: &crate::storage::unified::SegmentManager,
         key: &[u8],
+        projected_columns: Option<&[&str]>,
+        row_limit: usize,
         limit: usize,
         visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
@@ -1799,6 +1812,8 @@ impl RuntimeHashIndex {
                 runtime,
                 manager,
                 key,
+                projected_columns,
+                row_limit,
                 &matches,
                 read_bytes_max,
                 visit,
@@ -1811,17 +1826,25 @@ impl RuntimeHashIndex {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unfenced_lookup_entities(
         &self,
         runtime: &RedDBRuntime,
         manager: &crate::storage::unified::SegmentManager,
         key: &[u8],
+        projected_columns: Option<&[&str]>,
+        row_limit: usize,
         matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
         read_bytes_max: usize,
         visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<UnfencedEntities, HashIndexError> {
         use std::sync::atomic::Ordering;
         const MULTI_CANDIDATE_INLINE_MAX: usize = 8;
+        const INLINE_LIMIT_MAX: usize = 64;
+
+        if row_limit == 0 {
+            return Ok(UnfencedEntities::Done);
+        }
 
         let store = runtime.db().store();
         let generation = self.generation.0.load(Ordering::Acquire);
@@ -1901,6 +1924,21 @@ impl RuntimeHashIndex {
                 UnfencedEntities::Fallback
             }
         };
+        let effective_projected: Vec<&str> = match projected_columns {
+            Some(cols) if !cols.is_empty() => {
+                if let Some(mut probe_cols) = self.projection.projected_probe_columns(manager) {
+                    for &col in cols {
+                        if !probe_cols.contains(&col) {
+                            probe_cols.push(col);
+                        }
+                    }
+                    probe_cols
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
         if candidates.len() == 1 {
             let id = candidates[0];
             let is_published = untouched_published == 1;
@@ -1922,7 +1960,10 @@ impl RuntimeHashIndex {
                 Some(Ok(SingleOutcome::Fallback)) => Ok(after_replaced(id)),
                 Some(Ok(SingleOutcome::Done)) => Ok(UnfencedEntities::Done),
                 Some(Err(err)) => Err(err),
-                None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
+                None => match manager
+                    .try_get_projected(id, read_bytes_max, &effective_projected)
+                    .map_err(storage_error)?
+                {
                     Some(entity) if is_published && replaced(&entity) => Ok(after_replaced(id)),
                     Some(entity) => {
                         if matches(&entity)? {
@@ -1941,7 +1982,8 @@ impl RuntimeHashIndex {
                 },
             };
         }
-        if candidates.len() > MULTI_CANDIDATE_INLINE_MAX {
+        let bounded_stop = candidates.len() > MULTI_CANDIDATE_INLINE_MAX;
+        if bounded_stop && (row_limit > INLINE_LIMIT_MAX || self.projection.is_document) {
             return Ok(UnfencedEntities::Fallback);
         }
         let mut tagged: Vec<(EntityId, bool)> = candidates
@@ -1949,28 +1991,47 @@ impl RuntimeHashIndex {
             .enumerate()
             .map(|(pos, id)| (id, pos < untouched_published))
             .collect();
-        tagged.sort_unstable_by_key(|&(id, is_pub)| (id, is_pub));
-        tagged.dedup_by_key(|(id, _)| *id);
+        if !tagged.windows(2).all(|w| w[0].0 < w[1].0) {
+            tagged.sort_unstable_by_key(|&(id, is_pub)| (id, is_pub));
+            tagged.dedup_by_key(|(id, _)| *id);
+        }
 
-        let mut verified: Vec<UnifiedEntity> = Vec::with_capacity(tagged.len());
+        let mut verified: Vec<UnifiedEntity> = Vec::with_capacity(if bounded_stop {
+            tagged.len().min(row_limit)
+        } else {
+            tagged.len()
+        });
         let mut retained_bytes = 0usize;
         for (id, is_published) in tagged {
             enum MultiOutcome {
+                Replaced,
                 Fallback,
                 Matched(UnifiedEntity),
                 Skipped,
             }
             let resident = manager.get_with(id, |entity| {
                 if is_published && replaced(entity) {
-                    Ok(MultiOutcome::Fallback)
+                    Ok(MultiOutcome::Replaced)
                 } else if matches(entity)? {
-                    Ok(MultiOutcome::Matched(entity.clone()))
+                    if bounded_stop {
+                        match runtime
+                            .snapshot_manager()
+                            .try_autocommit_point_visible(entity.xmin, entity.xmax)
+                        {
+                            Some(true) => Ok(MultiOutcome::Matched(entity.clone())),
+                            Some(false) => Ok(MultiOutcome::Skipped),
+                            None => Ok(MultiOutcome::Fallback),
+                        }
+                    } else {
+                        Ok(MultiOutcome::Matched(entity.clone()))
+                    }
                 } else {
                     Ok(MultiOutcome::Skipped)
                 }
             });
             match resident {
-                Some(Ok(MultiOutcome::Fallback)) => return Ok(after_replaced(id)),
+                Some(Ok(MultiOutcome::Replaced)) => return Ok(after_replaced(id)),
+                Some(Ok(MultiOutcome::Fallback)) => return Ok(UnfencedEntities::Fallback),
                 Some(Ok(MultiOutcome::Matched(entity))) => {
                     retained_bytes = retained_bytes.saturating_add(
                         crate::storage::unified::memory_size::entity_bytes(&entity),
@@ -1979,15 +2040,31 @@ impl RuntimeHashIndex {
                         return Ok(UnfencedEntities::Fallback);
                     }
                     verified.push(entity);
+                    if bounded_stop && verified.len() >= row_limit {
+                        break;
+                    }
                 }
                 Some(Ok(MultiOutcome::Skipped)) => {}
                 Some(Err(err)) => return Err(err),
-                None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
+                None => match manager
+                    .try_get_projected(id, read_bytes_max, &effective_projected)
+                    .map_err(storage_error)?
+                {
                     Some(entity) if is_published && replaced(&entity) => {
                         return Ok(after_replaced(id));
                     }
                     Some(entity) => {
                         if matches(&entity)? {
+                            if bounded_stop {
+                                match runtime
+                                    .snapshot_manager()
+                                    .try_autocommit_point_visible(entity.xmin, entity.xmax)
+                                {
+                                    Some(true) => {}
+                                    Some(false) => continue,
+                                    None => return Ok(UnfencedEntities::Fallback),
+                                }
+                            }
                             retained_bytes = retained_bytes.saturating_add(
                                 crate::storage::unified::memory_size::entity_bytes(&entity),
                             );
@@ -1995,6 +2072,9 @@ impl RuntimeHashIndex {
                                 return Ok(UnfencedEntities::Fallback);
                             }
                             verified.push(entity);
+                            if bounded_stop && verified.len() >= row_limit {
+                                break;
+                            }
                         }
                     }
                     None if is_published && retired.contains(&id) => {}
@@ -2007,6 +2087,9 @@ impl RuntimeHashIndex {
                     None => return Ok(UnfencedEntities::Fallback),
                 },
             }
+        }
+        if self.generation.0.load(Ordering::Acquire) != generation {
+            return Ok(UnfencedEntities::Retry);
         }
         for entity in &verified {
             if !visit(entity) {

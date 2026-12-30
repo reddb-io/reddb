@@ -718,14 +718,7 @@ fn decode_single_param(
         ValueType::Boolean => Ok(Value::Boolean(napi_get_bool(env, val)?)),
         ValueType::Number => Ok(decode_js_number(napi_get_f64(env, val)?)),
         ValueType::BigInt => decode_js_bigint(env, val),
-        ValueType::String => {
-            let text = napi_get_string(env, val)?;
-            if let Some(uuid_bytes) = try_parse_uuid_str(&text) {
-                Ok(Value::Uuid(uuid_bytes))
-            } else {
-                Ok(Value::text(text))
-            }
-        }
+        ValueType::String => Ok(Value::text(napi_get_string(env, val)?)),
         ValueType::Object => decode_js_object_param(env, val, object_proto_cache),
         other => Err(reddb_error(
             "UNSUPPORTED_PARAM",
@@ -1071,44 +1064,6 @@ fn single_key_json(key: &str, value: JsonValue) -> JsonValue {
     let mut map = JsonMap::new();
     map.insert(key.to_string(), value);
     JsonValue::Object(map)
-}
-
-fn try_parse_uuid_str(text: &str) -> Option<[u8; 16]> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 36
-        || bytes[8] != b'-'
-        || bytes[13] != b'-'
-        || bytes[18] != b'-'
-        || bytes[23] != b'-'
-    {
-        return None;
-    }
-
-    let mut out = [0u8; 16];
-    let mut out_idx = 0;
-    let mut src_idx = 0;
-    while src_idx < 36 {
-        if src_idx == 8 || src_idx == 13 || src_idx == 18 || src_idx == 23 {
-            src_idx += 1;
-            continue;
-        }
-        let hi = hex_nibble(bytes[src_idx])?;
-        let lo = hex_nibble(bytes[src_idx + 1])?;
-        out[out_idx] = (hi << 4) | lo;
-        out_idx += 1;
-        src_idx += 2;
-    }
-    Some(out)
-}
-
-#[inline]
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(crate) fn outcome_to_napi<'env>(
