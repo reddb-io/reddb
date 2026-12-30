@@ -419,6 +419,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.native_trial == 'true' && needs.platforms.outputs.matrix_trial || needs.platforms.outputs.matrix_native) }}
+    env:
+      CACHE_PGO_DEPS: >-
+        ${{ needs.plan.outputs.native_trial == 'true' && matrix.part == 'server' &&
+            (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -482,11 +486,12 @@ jobs:
         if: needs.plan.outputs.archives == '' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: native_cache
         if: needs.plan.outputs.archives == ''
         with:
-          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ matrix.part == 'server' && '-trial-server' || matrix.part == 'ffi' && '-trial-ffi' || '' }}
+          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ env.CACHE_PGO_DEPS == 'true' && '-trial-pgo' || matrix.part == 'server' && '-trial-server' || matrix.part == 'ffi' && '-trial-ffi' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: "true"
+          cache-on-failure: ${{ env.CACHE_PGO_DEPS != 'true' }}
           workspaces: |
             . -> target
 
@@ -494,6 +499,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         shell: bash
         env:
+          NATIVE_CACHE_HIT: ${{ steps.native_cache.outputs.cache-hit }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
@@ -508,6 +514,12 @@ jobs:
             PGO_DIR="$RUNNER_TEMP/pgo-data-${{ matrix.asset_name }}"
             PGO_GEN_TARGET="$RUNNER_TEMP/pgo-gen-target-${{ matrix.asset_name }}"
             rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
+            measure=()
+            if [[ "${CACHE_PGO_DEPS:-false}" == true ]]; then
+              PGO_GEN_TARGET="$PWD/target/pgo-gen"
+              measure=(python3 .github/scripts/measure_pgo.py)
+              echo "### Native PGO trial (exact cache hit: $NATIVE_CACHE_HIT)" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
             mkdir -p "$PGO_DIR"
             rustup component add llvm-tools-preview
             LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
@@ -520,7 +532,7 @@ jobs:
               CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
               CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
               CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
-              cargo build --locked --release --target ${{ matrix.target }} --bin red
+              "${measure[@]}" cargo build --locked --release --target ${{ matrix.target }} --bin red
 
             echo "=== PGO Clean-Room Training (${{ matrix.target }}) ==="
             python3 scripts/ci/pgo-train.py \
@@ -530,12 +542,14 @@ jobs:
 
             "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR"/*.profraw
             test -s "$PGO_DIR/merged.profdata"
-            rm -rf "$PGO_GEN_TARGET"
+            if [[ "${CACHE_PGO_DEPS:-false}" != true ]]; then
+              rm -rf "$PGO_GEN_TARGET"
+            fi
 
             echo "=== PGO Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, profile-use) ==="
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
               CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
-              cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
+              "${measure[@]}" cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
 
             mkdir -p "target/${{ matrix.target }}/release"
             cp "target/${{ matrix.target }}/release-pgo/red" "target/${{ matrix.target }}/release/red"
@@ -660,6 +674,19 @@ jobs:
             echo "red_client smoke: expected exit 1 (no URI), got $rc"
             exit 1
           fi
+
+      - name: Report trial resource usage and discard profile-dependent outputs
+        if: env.CACHE_PGO_DEPS == 'true' && needs.plan.outputs.archives == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "- Target directory before cleanup (MiB) $(du -sm target | cut -f1)"
+            if [[ -r /sys/fs/cgroup/memory.peak ]]; then
+              echo "- Cgroup peak memory (MiB) $(($(cat /sys/fs/cgroup/memory.peak) / 1048576))"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf "target/${{ matrix.target }}/release-pgo"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
