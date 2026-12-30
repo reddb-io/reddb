@@ -482,6 +482,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ matrix.part == 'server' && '-trial-server' || matrix.part == 'ffi' && '-trial-ffi' || '' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target
@@ -679,6 +680,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: ${{ env.CACHE_PGO_DEPS == 'true' && 'trial-pgo-musl' || 'release-musl' }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: ${{ env.CACHE_PGO_DEPS != 'true' }}
           workspaces: |
             . -> target
@@ -870,6 +872,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-addon-${{ runner.os }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: drivers/node -> target
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -1053,6 +1056,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-cargo-package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target

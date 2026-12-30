@@ -273,6 +273,11 @@ time. Compare runs only if training succeeded on both. The final build keeps
 the release optimization settings. Ordinary releases keep their original
 cache and discard the instrumented build directory.
 
+Native builds, static builds, Node addons and crates.io package checks can
+restore compatible Rust caches from `main`. Only runs on `main` save them.
+GitHub scopes other writes to their branch or tag, so the next tag cannot
+reuse them. A retry on the same tag may need to rebuild dependencies.
+
 The remaining release jobs, including publication, use GitHub runners:
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025` and `macos-15`.
 The ARM64 release leg remains native. Platform switches below retain their
