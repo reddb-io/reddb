@@ -146,6 +146,14 @@ struct LegRangeCut {
 
 impl LegRangeCut {
     fn from_range(range: &RangeOwnership) -> Self {
+        if range.shard_key_mode() == ShardKeyMode::Ordered {
+            return Self {
+                range_id: range.range_id().value(),
+                slot_start: 0,
+                slot_end: PRODUCTION_HASH_SLOT_COUNT,
+                epoch: range.epoch().value(),
+            };
+        }
         let slot_start = match range.bounds().lower() {
             RangeBound::Min => 0,
             RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
@@ -169,7 +177,34 @@ struct DecodedLegCut {
     raw_commit_policy: String,
     collection: String,
     owner_id: String,
+    pruned: bool,
     ranges: Vec<LegRangeCut>,
+}
+
+fn encode_leg_cut_v2(
+    collection: &str,
+    owner_id: &str,
+    pruned: bool,
+    ranges: &[RangeOwnership],
+) -> Result<String, String> {
+    let mut v2_ranges: Vec<crate::cluster::partitioning::LegCutV2Range> = ranges
+        .iter()
+        .map(|range| crate::cluster::partitioning::LegCutV2Range {
+            range_id: range.range_id().value(),
+            logical_partition_id: range.logical_partition_id().map(ToOwned::to_owned),
+            bounds: range.bounds().clone(),
+            ownership_epoch: range.epoch().value(),
+        })
+        .collect();
+    v2_ranges.sort();
+    let cut = crate::cluster::partitioning::LegCutV2 {
+        version: crate::cluster::partitioning::LEG_CUT_V2_VERSION,
+        collection: collection.to_string(),
+        owner_id: owner_id.to_string(),
+        pruned,
+        ranges: v2_ranges,
+    };
+    cut.encode().map_err(|err| err.to_string())
 }
 
 fn encode_leg_cut_v1(
@@ -265,6 +300,60 @@ fn decode_leg_cut(encoded: &str) -> Result<Option<DecodedLegCut>, String> {
     if !encoded.starts_with(LEG_CUT_ANY_PREFIX) {
         return Ok(None);
     }
+    if encoded.starts_with(crate::cluster::partitioning::LEG_CUT_V2_PREFIX) {
+        let cut = crate::cluster::partitioning::LegCutV2::decode(encoded)
+            .map_err(|err| err.to_string())?;
+        let mut ranges: Vec<LegRangeCut> = cut
+            .ranges
+            .iter()
+            .map(|r| {
+                let is_hash_bounds = match (r.bounds.lower(), r.bounds.upper()) {
+                    (RangeBound::Min, RangeBound::Max) => true,
+                    (RangeBound::Min, RangeBound::Key(u)) => u.len() == 2,
+                    (RangeBound::Key(l), RangeBound::Max) => l.len() == 2,
+                    (RangeBound::Key(l), RangeBound::Key(u)) => l.len() == 2 && u.len() == 2,
+                    _ => false,
+                };
+                let (slot_start, slot_end) = if is_hash_bounds {
+                    let lo = match r.bounds.lower() {
+                        RangeBound::Min => 0,
+                        RangeBound::Key(bytes) if bytes.len() == 2 => {
+                            u16::from_be_bytes([bytes[0], bytes[1]])
+                        }
+                        _ => 0,
+                    };
+                    let hi = match r.bounds.upper() {
+                        RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+                        RangeBound::Key(bytes) if bytes.len() == 2 => {
+                            u16::from_be_bytes([bytes[0], bytes[1]])
+                        }
+                        _ => PRODUCTION_HASH_SLOT_COUNT,
+                    };
+                    if lo < hi && hi <= PRODUCTION_HASH_SLOT_COUNT {
+                        (lo, hi)
+                    } else {
+                        (0, PRODUCTION_HASH_SLOT_COUNT)
+                    }
+                } else {
+                    (0, PRODUCTION_HASH_SLOT_COUNT)
+                };
+                LegRangeCut {
+                    range_id: r.range_id,
+                    slot_start,
+                    slot_end,
+                    epoch: r.ownership_epoch,
+                }
+            })
+            .collect();
+        ranges.sort_unstable();
+        return Ok(Some(DecodedLegCut {
+            raw_commit_policy: String::new(),
+            collection: cut.collection,
+            owner_id: cut.owner_id,
+            pruned: cut.pruned,
+            ranges,
+        }));
+    }
     let Some(rest) = encoded.strip_prefix(LEG_CUT_V1_PREFIX) else {
         return Err(format!(
             "incompatible scatter leg cut version in '{encoded}'"
@@ -290,6 +379,7 @@ fn decode_leg_cut(encoded: &str) -> Result<Option<DecodedLegCut>, String> {
         raw_commit_policy: raw_commit_policy.to_string(),
         collection: collection.to_string(),
         owner_id: owner_id.to_string(),
+        pruned: false,
         ranges,
     }))
 }
@@ -529,6 +619,8 @@ thread_local! {
         const { Cell::new(ClusterReadContext { preference: ClusterReadPreference::OwnerStrong, read_only: false }) };
     static MIRROR_SCATTER_RANGE_SCOPE: RefCell<Option<Vec<LegRangeCut>>> =
         const { RefCell::new(None) };
+    static OWNER_PRUNED_SCATTER_RANGE_SCOPE: RefCell<Option<Vec<LegRangeCut>>> =
+        const { RefCell::new(None) };
 }
 
 pub struct ClusterReadContextGuard {
@@ -590,6 +682,35 @@ impl Drop for MirrorScatterRangeScopeGuard {
 
 fn current_mirror_scatter_cuts() -> Option<Vec<LegRangeCut>> {
     MIRROR_SCATTER_RANGE_SCOPE.with(|cell| cell.borrow().clone())
+}
+
+struct OwnerPrunedScatterRangeScopeGuard {
+    previous: Option<Vec<LegRangeCut>>,
+}
+
+impl OwnerPrunedScatterRangeScopeGuard {
+    fn enter(cuts: Vec<LegRangeCut>) -> Self {
+        let previous =
+            OWNER_PRUNED_SCATTER_RANGE_SCOPE.with(|cell| cell.borrow_mut().replace(cuts));
+        Self { previous }
+    }
+}
+
+impl Drop for OwnerPrunedScatterRangeScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        OWNER_PRUNED_SCATTER_RANGE_SCOPE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn current_owner_pruned_range_ids() -> Option<BTreeSet<u64>> {
+    OWNER_PRUNED_SCATTER_RANGE_SCOPE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|cuts| cuts.iter().map(|c| c.range_id).collect())
+    })
 }
 
 struct ForwardedContextGuard {
@@ -799,6 +920,7 @@ struct ClusterRangeWriteScope {
     time_bucket_ns: Option<u64>,
     slot_start: u16,
     slot_end: u16,
+    ordered_filter: Option<(crate::cluster::partitioning::PartitionSpec, RangeBounds)>,
     matched_entity_ids: HashSet<u64>,
 }
 
@@ -813,6 +935,7 @@ impl ClusterRangeWriteScopeGuard {
         time_bucket_ns: Option<u64>,
         slot_start: u16,
         slot_end: u16,
+        ordered_filter: Option<(crate::cluster::partitioning::PartitionSpec, RangeBounds)>,
     ) -> Self {
         let scope = ClusterRangeWriteScope {
             collection,
@@ -820,6 +943,7 @@ impl ClusterRangeWriteScopeGuard {
             time_bucket_ns,
             slot_start,
             slot_end,
+            ordered_filter,
             matched_entity_ids: HashSet::new(),
         };
         let prev = CLUSTER_RANGE_WRITE_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
@@ -868,10 +992,11 @@ pub(crate) fn filter_cluster_range_write_targets(
                     scope.time_bucket_ns,
                     scope.slot_start,
                     scope.slot_end,
+                    scope.ordered_filter.clone(),
                 )
             })
     });
-    let Some((shard_col, time_bucket_ns, slot_start, slot_end)) = active else {
+    let Some((shard_col, time_bucket_ns, slot_start, slot_end, ordered_filter)) = active else {
         return Ok(ids);
     };
     let mut kept = Vec::with_capacity(ids.len());
@@ -880,13 +1005,19 @@ pub(crate) fn filter_cluster_range_write_targets(
         let Some(entity) = store.try_get(table, id, usize::MAX)? else {
             continue;
         };
-        let Some(ent_key) =
-            extract_entity_shard_key_for_collection(&entity, &shard_col, time_bucket_ns)
-        else {
-            continue;
+        let in_range = if let Some((ref pspec, ref bounds)) = ordered_filter {
+            LiveClusterCoordinator::encode_entity_partition_routing_key(pspec, &entity)
+                .is_some_and(|kb| bounds.contains(&kb))
+        } else {
+            let Some(ent_key) =
+                extract_entity_shard_key_for_collection(&entity, &shard_col, time_bucket_ns)
+            else {
+                continue;
+            };
+            let slot = hash_shard_key_to_slot(&ent_key).value();
+            slot >= slot_start && slot < slot_end
         };
-        let slot = hash_shard_key_to_slot(&ent_key).value();
-        if slot >= slot_start && slot < slot_end {
+        if in_range {
             matched.push(entity.id.raw());
             matched.push(entity.logical_id().raw());
             kept.push(id);
@@ -1433,15 +1564,25 @@ pub struct WireRangeOwnership {
 
 impl WireRangeOwnership {
     pub fn from_range(range: &RangeOwnership) -> Self {
-        let slot_start = match range.bounds().lower() {
-            RangeBound::Min => 0,
-            RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
-            _ => 0,
-        };
-        let slot_end = match range.bounds().upper() {
-            RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
-            RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
-            _ => PRODUCTION_HASH_SLOT_COUNT,
+        let (slot_start, slot_end) = match range.shard_key_mode() {
+            ShardKeyMode::Ordered => (0, PRODUCTION_HASH_SLOT_COUNT),
+            ShardKeyMode::Hash => {
+                let start = match range.bounds().lower() {
+                    RangeBound::Min => 0,
+                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                        u16::from_be_bytes([bytes[0], bytes[1]])
+                    }
+                    _ => 0,
+                };
+                let end = match range.bounds().upper() {
+                    RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                        u16::from_be_bytes([bytes[0], bytes[1]])
+                    }
+                    _ => PRODUCTION_HASH_SLOT_COUNT,
+                };
+                (start, end)
+            }
         };
         Self {
             collection: range.collection().as_str().to_string(),
@@ -1465,23 +1606,37 @@ impl WireRangeOwnership {
     }
 
     pub fn to_range_ownership(&self) -> Result<RangeOwnership, String> {
+        self.to_range_ownership_with_metadata(None, None, None)
+    }
+
+    pub(crate) fn to_range_ownership_with_metadata(
+        &self,
+        explicit_bounds: Option<RangeBounds>,
+        range_bounds: Option<RangeBounds>,
+        logical_partition_id: Option<String>,
+    ) -> Result<RangeOwnership, String> {
         let collection = CollectionId::new(&self.collection).map_err(|e| e.to_string())?;
         let mode = if self.shard_key_mode.eq_ignore_ascii_case("ordered") {
             ShardKeyMode::Ordered
         } else {
             ShardKeyMode::Hash
         };
-        let lower = if self.slot_start == 0 {
-            RangeBound::Min
-        } else {
-            RangeBound::key(self.slot_start.to_be_bytes())
+        let bounds = match explicit_bounds {
+            Some(b) => b,
+            None => {
+                let lower = if self.slot_start == 0 {
+                    RangeBound::Min
+                } else {
+                    RangeBound::key(self.slot_start.to_be_bytes())
+                };
+                let upper = if self.slot_end >= PRODUCTION_HASH_SLOT_COUNT {
+                    RangeBound::Max
+                } else {
+                    RangeBound::key(self.slot_end.to_be_bytes())
+                };
+                RangeBounds::new(lower, upper).map_err(|e| e.to_string())?
+            }
         };
-        let upper = if self.slot_end >= PRODUCTION_HASH_SLOT_COUNT {
-            RangeBound::Max
-        } else {
-            RangeBound::key(self.slot_end.to_be_bytes())
-        };
-        let bounds = RangeBounds::new(lower, upper).map_err(|e| e.to_string())?;
         let owner = node_identity_for_id(&self.owner_id);
         let replicas: Vec<NodeIdentity> = self
             .hot_mirror_replicas
@@ -1500,6 +1655,12 @@ impl WireRangeOwnership {
             replicas.clone(),
             placement,
         );
+        if let Some(rb) = range_bounds {
+            entry = entry.with_range_bounds(rb);
+        }
+        if let Some(pid) = logical_partition_id {
+            entry = entry.with_logical_partition_id(pid);
+        }
         while entry.epoch().value() < self.ownership_epoch {
             entry = entry.transfer_to(owner.clone(), replicas.clone());
         }
@@ -1508,6 +1669,15 @@ impl WireRangeOwnership {
         }
         Ok(entry)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireRangePartitionMeta {
+    pub range_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_bounds: Option<RangeBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_partition_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1654,6 +1824,27 @@ pub enum ClusterCatalogEvent {
         ranges: Vec<WireRangeOwnership>,
         #[serde(default)]
         time_bucket_ns: Option<u64>,
+    },
+    EstablishPartitionedCollection {
+        collection: String,
+        shard_column: String,
+        shard_key_mode: String,
+        ranges: Vec<WireRangeOwnership>,
+        #[serde(default)]
+        time_bucket_ns: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        range_metadata: Vec<WireRangePartitionMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colocated_with: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_policy: Option<crate::cluster::placement_policy::EffectivePlacementPolicy>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        partition_policies:
+            BTreeMap<String, crate::cluster::placement_policy::EffectivePlacementPolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition_spec: Option<crate::cluster::partitioning::PartitionSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_mappings: Vec<crate::cluster::partitioning::PartitionRangeMapping>,
     },
     UpdateRange {
         range: WireRangeOwnership,
@@ -2759,6 +2950,10 @@ pub struct LiveClusterCoordinator {
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
     draining_peers: RwLock<BTreeSet<String>>,
     failure_domains: RwLock<FailureDomains>,
+    placement_policies: RwLock<crate::cluster::placement_policy::PlacementPolicyStore>,
+    partition_catalog: RwLock<crate::cluster::partitioning::PartitionCatalog>,
+    collection_partition_schemes:
+        RwLock<BTreeMap<String, crate::cluster::partitioning::CompositePartitionScheme>>,
     pinned_entity_id_node_tag: AtomicU16,
     bound_identity: OnceLock<reddb_file::ClusterNodeIdentityRecord>,
     managed: managed::Reconciliation,
@@ -2885,6 +3080,13 @@ impl LiveClusterCoordinator {
             peers: RwLock::new(peer_map),
             draining_peers: RwLock::new(BTreeSet::new()),
             failure_domains: RwLock::new(failure_domains),
+            placement_policies: RwLock::new(
+                crate::cluster::placement_policy::PlacementPolicyStore::new(),
+            ),
+            partition_catalog: RwLock::new(
+                crate::cluster::partitioning::PartitionCatalog::multi_collection(),
+            ),
+            collection_partition_schemes: RwLock::new(BTreeMap::new()),
             pinned_entity_id_node_tag: AtomicU16::new(0),
             bound_identity: OnceLock::new(),
             managed: managed::Reconciliation::default(),
@@ -3152,6 +3354,101 @@ impl LiveClusterCoordinator {
         *domains = FailureDomains::from_map(rebuilt);
     }
 
+    pub fn placement_policies(
+        &self,
+    ) -> &RwLock<crate::cluster::placement_policy::PlacementPolicyStore> {
+        &self.placement_policies
+    }
+
+    pub fn partition_catalog(&self) -> &RwLock<crate::cluster::partitioning::PartitionCatalog> {
+        &self.partition_catalog
+    }
+
+    pub fn configure_database_placement_policy(
+        &self,
+        database: &str,
+        policy: crate::cluster::placement_policy::PlacementPolicyLayer,
+    ) -> RedDBResult<()> {
+        self.placement_policies
+            .write()
+            .set_database_policy(database, policy)
+            .map(|_| ())
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+    }
+
+    pub fn configure_collection_placement_policy(
+        &self,
+        database: &str,
+        collection: &str,
+        policy: crate::cluster::placement_policy::PlacementPolicyLayer,
+    ) -> RedDBResult<()> {
+        self.placement_policies
+            .write()
+            .set_collection_policy(database, collection, policy)
+            .map(|_| ())
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+    }
+
+    pub fn configure_partition_placement_policy(
+        &self,
+        database: &str,
+        collection: &str,
+        partition_id: &str,
+        policy: crate::cluster::placement_policy::PlacementPolicyLayer,
+    ) -> RedDBResult<()> {
+        self.placement_policies
+            .write()
+            .set_partition_policy(database, collection, partition_id, policy)
+            .map(|_| ())
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+    }
+
+    pub fn configure_collection_colocation(
+        &self,
+        database: &str,
+        collection: &str,
+        target_collection: &str,
+    ) -> RedDBResult<()> {
+        self.placement_policies
+            .write()
+            .set_colocate_with(database, collection, target_collection)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+    }
+
+    pub fn register_collection_partition_scheme(
+        &self,
+        collection: &str,
+        scheme: crate::cluster::partitioning::CompositePartitionScheme,
+    ) -> RedDBResult<()> {
+        let trimmed = collection.trim();
+        if trimmed.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "partition scheme collection name must not be empty".to_string(),
+            ));
+        }
+        let spec = crate::cluster::partitioning::PartitionSpec::from_composite(scheme.clone());
+        spec.validate()
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        self.collection_partition_schemes
+            .write()
+            .insert(trimmed.to_string(), scheme.clone());
+        if let Ok(coll_id) = CollectionId::new(trimmed) {
+            let placed: Vec<RangeOwnership> =
+                self.catalog.read().ranges_for(&coll_id).cloned().collect();
+            if !placed.is_empty() {
+                if let Some((built_spec, mappings)) =
+                    self.build_partition_mappings_for_existing_ranges(&scheme, &placed)
+                {
+                    let _ = self
+                        .partition_catalog
+                        .write()
+                        .register_collection(trimmed, built_spec, mappings);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn member_layout_views(&self) -> Vec<crate::cluster::failure_domain::MemberLayoutView> {
         use crate::cluster::failure_domain::{FailureDomainMap, MemberLayoutView};
 
@@ -3177,6 +3474,31 @@ impl LiveClusterCoordinator {
                 }
             })
             .collect()
+    }
+
+    fn live_member_layout_views(&self) -> Vec<crate::cluster::failure_domain::MemberLayoutView> {
+        let mut views = self.member_layout_views();
+        let max_age = Duration::from_millis(self.config.failover_unreachable_ms.max(1));
+        let live_peers = self.supervisor.recently_seen_peers(max_age);
+        let ever_seen = self
+            .supervisor
+            .recently_seen_peers(Duration::from_secs(86_400));
+        if self.supervisor.is_control_leader() {
+            if !ever_seen.is_empty() {
+                for view in &mut views {
+                    if view.node_id != self.config.node_id {
+                        view.is_active = live_peers.contains(&view.node_id);
+                    }
+                }
+            }
+        } else if !ever_seen.is_empty() {
+            for view in &mut views {
+                if view.node_id != self.config.node_id && ever_seen.contains(&view.node_id) {
+                    view.is_active = live_peers.contains(&view.node_id);
+                }
+            }
+        }
+        views
     }
 
     pub fn known_ddl_collections(&self) -> Vec<String> {
@@ -3686,6 +4008,78 @@ impl LiveClusterCoordinator {
                 drop(catalog);
                 self.invalidate_bloom_collection(&collection);
             }
+            ClusterCatalogEvent::EstablishPartitionedCollection {
+                collection,
+                shard_column,
+                shard_key_mode,
+                ranges,
+                time_bucket_ns,
+                range_metadata,
+                partition_spec,
+                partition_mappings,
+                ..
+            } => {
+                self.shard_columns
+                    .write()
+                    .insert(collection.clone(), shard_column);
+                if let Some(interval) = time_bucket_ns.filter(|&v| v > 0) {
+                    self.hypertable_time_buckets
+                        .write()
+                        .insert(collection.clone(), interval);
+                } else {
+                    self.hypertable_time_buckets.write().remove(&collection);
+                }
+                let meta_by_id: BTreeMap<u64, WireRangePartitionMeta> = range_metadata
+                    .into_iter()
+                    .map(|m| (m.range_id, m))
+                    .collect();
+                let is_ordered = shard_key_mode.eq_ignore_ascii_case("ordered");
+                let mut catalog = self.catalog.write();
+                if let Ok(coll_id) = CollectionId::new(&collection) {
+                    let mode = if is_ordered {
+                        ShardKeyMode::Ordered
+                    } else {
+                        ShardKeyMode::Hash
+                    };
+                    let _ = catalog.declare_collection(coll_id, mode);
+                }
+                for wire_range in ranges {
+                    let meta = meta_by_id.get(&wire_range.range_id);
+                    let explicit_bounds = is_ordered
+                        .then(|| meta.and_then(|m| m.range_bounds.clone()))
+                        .flatten();
+                    let range_bounds = meta.and_then(|m| m.range_bounds.clone());
+                    let logical_partition_id = meta.and_then(|m| m.logical_partition_id.clone());
+                    if let Ok(range) = wire_range.to_range_ownership_with_metadata(
+                        explicit_bounds,
+                        range_bounds,
+                        logical_partition_id,
+                    ) {
+                        let _ = catalog.apply_update(range);
+                    }
+                }
+                drop(catalog);
+                if let Some(spec) = partition_spec {
+                    if let crate::cluster::partitioning::PartitionSpec::Composite {
+                        ref scheme,
+                        ..
+                    } = spec
+                    {
+                        self.collection_partition_schemes
+                            .write()
+                            .entry(collection.clone())
+                            .or_insert_with(|| scheme.clone());
+                    }
+                    if !partition_mappings.is_empty() {
+                        let _ = self.partition_catalog.write().register_collection(
+                            &collection,
+                            spec,
+                            partition_mappings,
+                        );
+                    }
+                }
+                self.invalidate_bloom_collection(&collection);
+            }
             ClusterCatalogEvent::UpdateRange { range } => {
                 self.apply_range_updates_batch(vec![range], false, evictions);
             }
@@ -3823,15 +4217,32 @@ impl LiveClusterCoordinator {
         let mut resume_epochs = Vec::new();
         let mut release_displaced = Vec::new();
         let rebalance_on_return = failover && self.supervisor.inventory_id().is_none();
+        let mut partition_updates: Vec<(String, u64, String, u64)> = Vec::new();
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
-                if let Ok(entry) = range.to_range_ownership() {
-                    let prior = catalog.range(entry.collection(), entry.range_id());
-                    let previous =
-                        prior.map_or(RangeRole::NoCopy, |r| r.role_of(&self.local_identity));
+                let prior = CollectionId::new(&range.collection)
+                    .ok()
+                    .and_then(|cid| catalog.range(&cid, RangeId::new(range.range_id)).cloned());
+                let explicit_bounds = prior
+                    .as_ref()
+                    .filter(|old| old.shard_key_mode() == ShardKeyMode::Ordered)
+                    .map(|old| old.bounds().clone());
+                let range_bounds = prior.as_ref().and_then(|old| old.range_bounds().cloned());
+                let logical_partition_id = prior
+                    .as_ref()
+                    .and_then(|old| old.logical_partition_id().map(ToOwned::to_owned));
+                if let Ok(entry) = range.to_range_ownership_with_metadata(
+                    explicit_bounds,
+                    range_bounds,
+                    logical_partition_id,
+                ) {
+                    let previous = prior
+                        .as_ref()
+                        .map_or(RangeRole::NoCopy, |r| r.role_of(&self.local_identity));
                     let current = entry.role_of(&self.local_identity);
                     let resume_from = prior
+                        .as_ref()
                         .filter(|old| {
                             failover
                                 && previous == RangeRole::Replica
@@ -3843,9 +4254,12 @@ impl LiveClusterCoordinator {
                         .map(|old| old.epoch().value());
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
+                    let new_owner_id = node_id_from_identity(entry.owner());
+                    let new_epoch = entry.epoch().value();
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
+                    partition_updates.push((coll_name.clone(), rid, new_owner_id, new_epoch));
                     self.invalidate_bloom_range(&coll_name, rid);
                     if rebalance_on_return {
                         self.managed.note_displacement(&coll_name);
@@ -3875,6 +4289,38 @@ impl LiveClusterCoordinator {
                     {
                         release_displaced.push((key, range));
                     }
+                }
+            }
+        }
+        if !partition_updates.is_empty() {
+            let mut by_coll: BTreeMap<String, Vec<(u64, String, u64)>> = BTreeMap::new();
+            for (coll, rid, owner_id, epoch) in partition_updates {
+                by_coll
+                    .entry(coll)
+                    .or_default()
+                    .push((rid, owner_id, epoch));
+            }
+            let mut part_cat = self.partition_catalog.write();
+            for (coll, updates) in by_coll {
+                let Some(spec) = part_cat.collection_spec(&coll).cloned() else {
+                    continue;
+                };
+                let Some(mut mappings) = part_cat.collection_ranges(&coll).map(|r| r.to_vec())
+                else {
+                    continue;
+                };
+                let mut changed = false;
+                for (rid, owner_id, epoch) in updates {
+                    if let Some(m) = mappings.iter_mut().find(|m| m.range_id == rid) {
+                        if m.owner_id != owner_id || m.epoch != epoch {
+                            m.owner_id = owner_id;
+                            m.epoch = epoch;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let _ = part_cat.register_collection(&coll, spec, mappings);
                 }
             }
         }
@@ -4505,8 +4951,8 @@ impl LiveClusterCoordinator {
         payload: &[u8],
     ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
         use ClusterCatalogEvent::{
-            BeginDrainMember, EstablishCollection, FailoverRanges, ForceRemoveMember, RemoveMember,
-            SetTieringPolicy, UpdateRange,
+            BeginDrainMember, EstablishCollection, EstablishPartitionedCollection, FailoverRanges,
+            ForceRemoveMember, RemoveMember, SetTieringPolicy, UpdateRange,
         };
         let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
             Ok(ClusterCatalogEvent::RegisterPeers { .. })
@@ -4532,6 +4978,7 @@ impl LiveClusterCoordinator {
             Ok(
                 event @ (SetTieringPolicy { .. }
                 | EstablishCollection { .. }
+                | EstablishPartitionedCollection { .. }
                 | FailoverRanges { .. }
                 | BeginDrainMember { .. }
                 | RemoveMember { .. }
@@ -4699,71 +5146,420 @@ impl LiveClusterCoordinator {
             EstablishCollection {
                 collection, ranges, ..
             } => {
-                let rf = if spread_key.is_some() {
-                    self.tiering_policies
-                        .read()
-                        .get(&collection)
-                        .and_then(|p| p.replication_factor)
-                        .map(usize::from)
-                        .unwrap_or_else(|| self.config.replication_factor.max(1))
-                } else {
-                    self.initial_replication_factor(&collection, members)
+                let (local_colocation, local_policy) = {
+                    let store = self.placement_policies.read();
+                    let colocation = store
+                        .resolve_colocation_root("default", &collection)
+                        .map_err(|err| err.to_string())?;
+                    let has_policy = store.database_policy("default").is_some()
+                        || store.collection_policy("default", &collection).is_some();
+                    let policy = if has_policy {
+                        Some(
+                            store
+                                .resolve_effective_policy("default", &collection, None)
+                                .map_err(|err| err.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    (colocation, policy)
                 };
-                if rf > members
-                    || ranges.iter().any(|r| {
-                        usize::from(r.replication_factor) != rf
-                            || r.hot_mirror_replicas.len() + 1 != rf
-                    })
-                {
-                    return Err(format!(
-                        "placement for `{collection}` must match replication_factor {rf} on the leader"
-                    ));
-                }
-                for r in &ranges {
-                    for holder in std::iter::once(r.owner_id.as_str())
-                        .chain(r.hot_mirror_replicas.iter().map(String::as_str))
+                if local_colocation.is_some() || local_policy.is_some() {
+                    let live_views = self.live_member_layout_views();
+                    self.validate_proposed_collection_placement(
+                        &collection,
+                        &ranges,
+                        &[],
+                        local_colocation.as_deref(),
+                        local_policy.as_ref(),
+                        &BTreeMap::new(),
+                        &live_views,
+                        &draining,
+                        members,
+                        spread_key,
+                    )?;
+                } else {
+                    let rf = if spread_key.is_some() {
+                        self.tiering_policies
+                            .read()
+                            .get(&collection)
+                            .and_then(|p| p.replication_factor)
+                            .map(usize::from)
+                            .unwrap_or_else(|| self.config.replication_factor.max(1))
+                    } else {
+                        self.initial_replication_factor(&collection, members)
+                    };
+                    if rf > members
+                        || ranges.iter().any(|r| {
+                            usize::from(r.replication_factor) != rf
+                                || r.hot_mirror_replicas.len() + 1 != rf
+                        })
                     {
-                        if draining.contains(holder) {
-                            return Err(format!(
-                                "placement for `{collection}` range {} targets draining member `{holder}`",
-                                r.range_id
-                            ));
-                        }
+                        return Err(format!(
+                            "placement for `{collection}` must match replication_factor {rf} on the leader"
+                        ));
                     }
-                }
-                if let Some(key) = spread_key {
-                    crate::cluster::failure_domain::validate_collection_placement(
-                        &self.member_layout_views(),
-                        rf,
-                        Some(key),
-                        None,
-                    )
-                    .map_err(|err| err.to_string())?;
-                    let domains = self.failure_domains.read();
                     for r in &ranges {
-                        let mut seen_domains = BTreeSet::new();
                         for holder in std::iter::once(r.owner_id.as_str())
                             .chain(r.hot_mirror_replicas.iter().map(String::as_str))
                         {
-                            let Some(val) = domains.domain_value(holder, key) else {
+                            if draining.contains(holder) {
                                 return Err(format!(
-                                    "placement for `{collection}` range {} includes member `{holder}` without `{key}` failure domain",
-                                    r.range_id
-                                ));
-                            };
-                            if !seen_domains.insert(val) {
-                                return Err(format!(
-                                    "placement for `{collection}` range {} co-locates replicas in `{key}={val}`",
+                                    "placement for `{collection}` range {} targets draining member `{holder}`",
                                     r.range_id
                                 ));
                             }
                         }
                     }
+                    if let Some(key) = spread_key {
+                        crate::cluster::failure_domain::validate_collection_placement(
+                            &self.member_layout_views(),
+                            rf,
+                            Some(key),
+                            None,
+                        )
+                        .map_err(|err| err.to_string())?;
+                        let domains = self.failure_domains.read();
+                        for r in &ranges {
+                            let mut seen_domains = BTreeSet::new();
+                            for holder in std::iter::once(r.owner_id.as_str())
+                                .chain(r.hot_mirror_replicas.iter().map(String::as_str))
+                            {
+                                let Some(val) = domains.domain_value(holder, key) else {
+                                    return Err(format!(
+                                        "placement for `{collection}` range {} includes member `{holder}` without `{key}` failure domain",
+                                        r.range_id
+                                    ));
+                                };
+                                if !seen_domains.insert(val) {
+                                    return Err(format!(
+                                        "placement for `{collection}` range {} co-locates replicas in `{key}={val}`",
+                                        r.range_id
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            EstablishPartitionedCollection {
+                collection,
+                ranges,
+                range_metadata,
+                colocated_with,
+                effective_policy,
+                partition_policies,
+                ..
+            } => {
+                let live_views = self.live_member_layout_views();
+                self.validate_proposed_collection_placement(
+                    &collection,
+                    &ranges,
+                    &range_metadata,
+                    colocated_with.as_deref(),
+                    effective_policy.as_ref(),
+                    &partition_policies,
+                    &live_views,
+                    &draining,
+                    members,
+                    spread_key,
+                )?;
             }
             _ => unreachable!(),
         }
         Ok(Some(guard))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_proposed_collection_placement(
+        &self,
+        collection: &str,
+        ranges: &[WireRangeOwnership],
+        range_metadata: &[WireRangePartitionMeta],
+        colocated_with: Option<&str>,
+        effective_policy: Option<&crate::cluster::placement_policy::EffectivePlacementPolicy>,
+        partition_policies: &BTreeMap<
+            String,
+            crate::cluster::placement_policy::EffectivePlacementPolicy,
+        >,
+        live_views: &[crate::cluster::failure_domain::MemberLayoutView],
+        draining: &BTreeSet<String>,
+        members: usize,
+        cluster_spread_key: Option<&str>,
+    ) -> Result<(), String> {
+        if ranges.is_empty() {
+            return Err(format!(
+                "placement for `{collection}` must include >= 1 range"
+            ));
+        }
+        let views_by_id: BTreeMap<&str, &crate::cluster::failure_domain::MemberLayoutView> =
+            live_views.iter().map(|v| (v.node_id.as_str(), v)).collect();
+        let meta_by_id: BTreeMap<u64, &WireRangePartitionMeta> =
+            range_metadata.iter().map(|m| (m.range_id, m)).collect();
+
+        for r in ranges {
+            for holder in std::iter::once(r.owner_id.as_str())
+                .chain(r.hot_mirror_replicas.iter().map(String::as_str))
+            {
+                if draining.contains(holder) {
+                    return Err(format!(
+                        "placement for `{collection}` range {} targets draining member `{holder}`",
+                        r.range_id
+                    ));
+                }
+                let Some(view) = views_by_id.get(holder) else {
+                    return Err(format!(
+                        "placement for `{collection}` range {} targets unknown member `{holder}`",
+                        r.range_id
+                    ));
+                };
+                if !view.is_active_data_member() {
+                    return Err(format!(
+                        "placement for `{collection}` range {} targets inactive or witness member `{holder}`",
+                        r.range_id
+                    ));
+                }
+            }
+        }
+
+        let validate_range_against_policy =
+            |r: &WireRangeOwnership,
+             policy: &crate::cluster::placement_policy::EffectivePlacementPolicy|
+             -> Result<(), String> {
+                crate::cluster::placement_policy::validate_policy_against_topology(
+                    policy, live_views,
+                )
+                .map_err(|err| err.to_string())?;
+                let total_copies = 1usize.saturating_add(r.hot_mirror_replicas.len());
+                if total_copies < policy.replication_factor() {
+                    return Err(format!(
+                        "placement for `{collection}` range {} has {total_copies} copies, below policy RF {}",
+                        r.range_id,
+                        policy.replication_factor()
+                    ));
+                }
+                let owner_view = views_by_id
+                    .get(r.owner_id.as_str())
+                    .copied()
+                    .ok_or_else(|| format!("unknown owner `{}`", r.owner_id))?;
+                if let Some(fixed_home) = policy.fixed_home.as_deref() {
+                    if owner_view.failure_domains.region() != Some(fixed_home) {
+                        return Err(format!(
+                            "placement for `{collection}` range {} owner `{}` is outside fixed_home {fixed_home:?}",
+                            r.range_id, r.owner_id
+                        ));
+                    }
+                }
+                if let Some(owner_region) = owner_view.failure_domains.region() {
+                    if !policy.is_owner_region_permitted(owner_region) {
+                        return Err(format!(
+                            "placement for `{collection}` range {} owner region {owner_region:?} is not permitted by policy",
+                            r.range_id
+                        ));
+                    }
+                } else if policy.owner_regions.is_some() || policy.replica_regions.is_some() {
+                    return Err(format!(
+                        "placement for `{collection}` range {} owner `{}` lacks region label required by residency policy",
+                        r.range_id, r.owner_id
+                    ));
+                }
+                let mut copy_views = Vec::with_capacity(total_copies);
+                copy_views.push(owner_view);
+                for mirror_id in &r.hot_mirror_replicas {
+                    let mirror_view = views_by_id
+                        .get(mirror_id.as_str())
+                        .copied()
+                        .ok_or_else(|| format!("unknown mirror `{mirror_id}`"))?;
+                    if let Some(reg) = mirror_view.failure_domains.region() {
+                        if !policy.is_replica_region_permitted(reg) {
+                            return Err(format!(
+                                "placement for `{collection}` range {} mirror region {reg:?} is not permitted by policy",
+                                r.range_id
+                            ));
+                        }
+                    } else if policy.replica_regions.is_some() {
+                        return Err(format!(
+                            "placement for `{collection}` range {} mirror `{mirror_id}` lacks region label required by residency policy",
+                            r.range_id
+                        ));
+                    }
+                    copy_views.push(mirror_view);
+                }
+                let covered_regions: BTreeSet<&str> = copy_views
+                    .iter()
+                    .filter_map(|v| v.failure_domains.region())
+                    .collect();
+                if policy.min_regions > 1 && covered_regions.len() < policy.min_regions {
+                    return Err(format!(
+                        "placement for `{collection}` range {} spans {} regions, below min_regions {}",
+                        r.range_id,
+                        covered_regions.len(),
+                        policy.min_regions
+                    ));
+                }
+                if let Some(required) = policy.required_regions.as_ref() {
+                    for req_region in required {
+                        if !covered_regions.contains(req_region.as_str()) {
+                            return Err(format!(
+                                "placement for `{collection}` range {} does not cover required region {req_region:?}",
+                                r.range_id
+                            ));
+                        }
+                    }
+                }
+                if let Some(spread) = policy.spread_level() {
+                    let key = spread.as_key();
+                    let mut seen = BTreeSet::new();
+                    for v in &copy_views {
+                        let Some(val) = v.failure_domains.domain_value(key) else {
+                            return Err(format!(
+                                "placement for `{collection}` range {} member `{}` missing `{key}` failure domain",
+                                r.range_id, v.node_id
+                            ));
+                        };
+                        if !seen.insert(val) {
+                            return Err(format!(
+                                "placement for `{collection}` range {} co-locates copies in `{key}={val}`",
+                                r.range_id
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+        if let Some(anchor_name) = colocated_with {
+            let anchor_id = CollectionId::new(anchor_name).map_err(|e| e.to_string())?;
+            let mut anchor_ranges: Vec<RangeOwnership> = self
+                .catalog
+                .read()
+                .ranges_for(&anchor_id)
+                .cloned()
+                .collect();
+            if anchor_ranges.is_empty() {
+                return Err(format!(
+                    "cannot colocate `{collection}` with `{anchor_name}`: anchor collection has no placed ranges"
+                ));
+            }
+            anchor_ranges.sort_by(|left, right| {
+                let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
+                let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
+                lk.cmp(rk)
+                    .then_with(|| left.bounds().cmp(right.bounds()))
+                    .then_with(|| left.range_id().cmp(&right.range_id()))
+            });
+            if anchor_ranges.len() != ranges.len() {
+                return Err(format!(
+                    "cannot colocate `{collection}` with `{anchor_name}`: anchor has {} ranges, proposed {}",
+                    anchor_ranges.len(),
+                    ranges.len()
+                ));
+            }
+            for (r, anchor) in ranges.iter().zip(anchor_ranges.iter()) {
+                let anchor_owner = node_id_from_identity(anchor.owner());
+                let anchor_mirrors: BTreeSet<String> = anchor
+                    .hot_mirror_replicas()
+                    .iter()
+                    .map(node_id_from_identity)
+                    .collect();
+                let proposed_mirrors: BTreeSet<&String> = r.hot_mirror_replicas.iter().collect();
+                let mirrors_match = r.hot_mirror_replicas.len() == anchor_mirrors.len()
+                    && proposed_mirrors.len() == anchor_mirrors.len()
+                    && anchor_mirrors.iter().all(|m| proposed_mirrors.contains(m));
+                if r.owner_id != anchor_owner || !mirrors_match {
+                    return Err(format!(
+                        "colocated placement for `{collection}` range {} does not match anchor `{anchor_name}` range {}",
+                        r.range_id,
+                        anchor.range_id()
+                    ));
+                }
+                let pid = meta_by_id
+                    .get(&r.range_id)
+                    .and_then(|m| m.logical_partition_id.as_deref())
+                    .or_else(|| anchor.logical_partition_id());
+                if let Some(policy) = pid
+                    .and_then(|p| partition_policies.get(p))
+                    .or(effective_policy)
+                {
+                    validate_range_against_policy(r, policy)?;
+                }
+            }
+            return Ok(());
+        }
+
+        if effective_policy.is_some() || !partition_policies.is_empty() {
+            for r in ranges {
+                let pid = meta_by_id
+                    .get(&r.range_id)
+                    .and_then(|m| m.logical_partition_id.as_deref());
+                if let Some(policy) = pid
+                    .and_then(|p| partition_policies.get(p))
+                    .or(effective_policy)
+                {
+                    if usize::from(r.replication_factor) != policy.replication_factor()
+                        || r.hot_mirror_replicas.len() + 1 != policy.replication_factor()
+                    {
+                        return Err(format!(
+                            "placement for `{collection}` range {} must match policy replication_factor {}",
+                            r.range_id,
+                            policy.replication_factor()
+                        ));
+                    }
+                    validate_range_against_policy(r, policy)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let rf = if cluster_spread_key.is_some() {
+            self.tiering_policies
+                .read()
+                .get(collection)
+                .and_then(|p| p.replication_factor)
+                .map(usize::from)
+                .unwrap_or_else(|| self.config.replication_factor.max(1))
+        } else {
+            self.initial_replication_factor(collection, members)
+        };
+        if rf > members
+            || ranges.iter().any(|r| {
+                usize::from(r.replication_factor) != rf || r.hot_mirror_replicas.len() + 1 != rf
+            })
+        {
+            return Err(format!(
+                "placement for `{collection}` must match replication_factor {rf} on the leader"
+            ));
+        }
+        if let Some(key) = cluster_spread_key {
+            crate::cluster::failure_domain::validate_collection_placement(
+                live_views,
+                rf,
+                Some(key),
+                None,
+            )
+            .map_err(|err| err.to_string())?;
+            let domains = self.failure_domains.read();
+            for r in ranges {
+                let mut seen_domains = BTreeSet::new();
+                for holder in std::iter::once(r.owner_id.as_str())
+                    .chain(r.hot_mirror_replicas.iter().map(String::as_str))
+                {
+                    let Some(val) = domains.domain_value(holder, key) else {
+                        return Err(format!(
+                            "placement for `{collection}` range {} includes member `{holder}` without `{key}` failure domain",
+                            r.range_id
+                        ));
+                    };
+                    if !seen_domains.insert(val) {
+                        return Err(format!(
+                            "placement for `{collection}` range {} co-locates replicas in `{key}={val}`",
+                            r.range_id
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_tiering_policy(
@@ -4839,7 +5635,74 @@ impl LiveClusterCoordinator {
                     .entry(collection.to_string())
                     .or_insert(interval);
             }
+            if self
+                .partition_catalog
+                .read()
+                .collection_spec(collection)
+                .is_none()
+            {
+                if let Some(scheme) = self
+                    .collection_partition_schemes
+                    .read()
+                    .get(collection)
+                    .cloned()
+                {
+                    let placed: Vec<RangeOwnership> =
+                        self.catalog.read().ranges_for(&coll_id).cloned().collect();
+                    if let Some((spec, mappings)) =
+                        self.build_partition_mappings_for_existing_ranges(&scheme, &placed)
+                    {
+                        let _ = self
+                            .partition_catalog
+                            .write()
+                            .register_collection(collection, spec, mappings);
+                    }
+                }
+            }
             return Ok(());
+        }
+
+        let colocation_root = self
+            .placement_policies
+            .read()
+            .resolve_colocation_root("default", collection)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let pre_registered_catalog = {
+            let pc = self.partition_catalog.read();
+            match (
+                pc.collection_spec(collection),
+                pc.collection_ranges(collection),
+            ) {
+                (Some(spec), Some(ranges)) => Some((spec.clone(), ranges.to_vec())),
+                _ => None,
+            }
+        };
+        let registered_scheme = self
+            .collection_partition_schemes
+            .read()
+            .get(collection)
+            .cloned();
+        let has_db_or_coll_policy = {
+            let store = self.placement_policies.read();
+            store.database_policy("default").is_some()
+                || store.collection_policy("default", collection).is_some()
+        };
+        if colocation_root.is_some()
+            || has_db_or_coll_policy
+            || pre_registered_catalog.is_some()
+            || registered_scheme.is_some()
+        {
+            return self
+                .ensure_collection_placed_with_policy_or_partitioning(
+                    &coll_id,
+                    collection,
+                    shard_column,
+                    time_bucket_ns,
+                    colocation_root,
+                    pre_registered_catalog,
+                    registered_scheme,
+                )
+                .await;
         }
 
         let draining = self.draining_peers.read().clone();
@@ -4987,6 +5850,840 @@ impl LiveClusterCoordinator {
         while Instant::now() < deadline {
             self.sync_from_supervisor_log();
             if self.catalog.read().ranges_for(&coll_id).next().is_some() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        self.apply_catalog_event(event);
+        Ok(())
+    }
+
+    fn slot_bounds_for_span(slot_start: u16, slot_end: u16) -> Result<RangeBounds, String> {
+        let lower = if slot_start == 0 {
+            RangeBound::Min
+        } else {
+            RangeBound::key(slot_start.to_be_bytes())
+        };
+        let upper = if slot_end >= PRODUCTION_HASH_SLOT_COUNT {
+            RangeBound::Max
+        } else {
+            RangeBound::key(slot_end.to_be_bytes())
+        };
+        RangeBounds::new(lower, upper).map_err(|err| err.to_string())
+    }
+
+    fn synthetic_slot_span(idx: usize, total: usize) -> (u16, u16) {
+        let total_u32 = u32::try_from(total.max(1)).unwrap_or(u32::MAX);
+        let idx_u32 = u32::try_from(idx).unwrap_or(0);
+        let slots = u32::from(PRODUCTION_HASH_SLOT_COUNT);
+        let start = u16::try_from((idx_u32.saturating_mul(slots)) / total_u32).unwrap_or(0);
+        let end = if idx.saturating_add(1) >= total {
+            PRODUCTION_HASH_SLOT_COUNT
+        } else {
+            u16::try_from(((idx_u32.saturating_add(1)).saturating_mul(slots)) / total_u32)
+                .unwrap_or(PRODUCTION_HASH_SLOT_COUNT)
+        };
+        if start < end {
+            (start, end)
+        } else {
+            (
+                start.min(PRODUCTION_HASH_SLOT_COUNT.saturating_sub(1)),
+                PRODUCTION_HASH_SLOT_COUNT,
+            )
+        }
+    }
+
+    fn is_ordered_partition_spec(spec: &crate::cluster::partitioning::PartitionSpec) -> bool {
+        use crate::cluster::partitioning::PartitionSpec;
+        match spec {
+            PartitionSpec::Hash { .. } => false,
+            PartitionSpec::Range { .. } | PartitionSpec::List { .. } => true,
+            PartitionSpec::Composite { scheme, .. } => {
+                scheme.list_level().is_some() || scheme.time_range_level().is_some()
+            }
+        }
+    }
+
+    fn build_partition_mappings_for_existing_ranges(
+        &self,
+        scheme: &crate::cluster::partitioning::CompositePartitionScheme,
+        placed: &[RangeOwnership],
+    ) -> Option<(
+        crate::cluster::partitioning::PartitionSpec,
+        Vec<crate::cluster::partitioning::PartitionRangeMapping>,
+    )> {
+        use crate::cluster::partitioning::{
+            PartitionRangeMapping, PartitionSpec, PhysicalRangeBinding,
+        };
+        if placed.is_empty() {
+            return None;
+        }
+        if scheme.list_level().is_none() && scheme.time_range_level().is_none() {
+            let (col, _) = scheme.hash_level()?;
+            let bucket_count = u16::try_from(placed.len()).ok()?;
+            let mut mappings = Vec::with_capacity(placed.len());
+            for range in placed {
+                let wire = WireRangeOwnership::from_range(range);
+                let binding = PhysicalRangeBinding {
+                    range_id: wire.range_id,
+                    owner_id: wire.owner_id,
+                    epoch: wire.ownership_epoch.max(1),
+                    slot_start: wire.slot_start,
+                    slot_end: wire.slot_end,
+                };
+                mappings.push(PartitionRangeMapping::for_hash_binding(&binding).ok()?);
+            }
+            return Some((
+                PartitionSpec::Hash {
+                    column: col.to_owned(),
+                    bucket_count,
+                },
+                mappings,
+            ));
+        }
+        let (_, _, built_spec, mut built_mappings) =
+            self.build_specs_and_mappings_from_scheme(scheme).ok()?;
+        if built_mappings.len() != placed.len() {
+            return None;
+        }
+        let mut sorted_placed: Vec<&RangeOwnership> = placed.iter().collect();
+        sorted_placed.sort_by(|left, right| {
+            let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
+            let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
+            lk.cmp(rk)
+                .then_with(|| left.bounds().cmp(right.bounds()))
+                .then_with(|| left.range_id().cmp(&right.range_id()))
+        });
+        for (idx, mapping) in built_mappings.iter_mut().enumerate() {
+            let matched = sorted_placed
+                .iter()
+                .copied()
+                .find(|r| r.range_bounds().unwrap_or_else(|| r.bounds()) == &mapping.range_bounds)
+                .or_else(|| sorted_placed.get(idx).copied())?;
+            mapping.range_id = matched.range_id().value();
+            mapping.owner_id = node_id_from_identity(matched.owner());
+            mapping.epoch = matched.epoch().value().max(1);
+        }
+        Some((built_spec, built_mappings))
+    }
+
+    fn build_specs_and_mappings_from_scheme(
+        &self,
+        scheme: &crate::cluster::partitioning::CompositePartitionScheme,
+    ) -> RedDBResult<(
+        ShardKeyMode,
+        Vec<crate::cluster::placement::PlannedRangeSpec>,
+        crate::cluster::partitioning::PartitionSpec,
+        Vec<crate::cluster::partitioning::PartitionRangeMapping>,
+    )> {
+        use crate::cluster::partitioning::{
+            hash_bucket_slot_span, CompositeKeyPrefix, LogicalPartitionId, PartitionRangeMapping,
+            PartitionSpec, PhysicalRangeBinding, DEFAULT_LIST_GROUP,
+        };
+        use crate::cluster::placement::PlannedRangeSpec;
+
+        let list_level = scheme.list_level();
+        let time_level = scheme.time_range_level();
+        let hash_level = scheme.hash_level();
+
+        if list_level.is_none() && time_level.is_none() {
+            let Some((col, bucket_count)) = hash_level else {
+                return Err(RedDBError::InvalidOperation(
+                    "partition scheme has no valid levels".to_string(),
+                ));
+            };
+            let buckets = bucket_count.clamp(1, PRODUCTION_HASH_SLOT_COUNT);
+            let mut specs = Vec::with_capacity(usize::from(buckets));
+            let mut mappings = Vec::with_capacity(usize::from(buckets));
+            for bucket in 0..buckets {
+                let (slot_start, slot_end) = hash_bucket_slot_span(bucket, buckets)
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                let range_id = u64::from(bucket) + 1;
+                let bounds = Self::slot_bounds_for_span(slot_start, slot_end)
+                    .map_err(RedDBError::InvalidOperation)?;
+                specs.push(PlannedRangeSpec::new(
+                    RangeId::new(range_id),
+                    ShardKeyMode::Hash,
+                    bounds,
+                ));
+                let binding = PhysicalRangeBinding {
+                    range_id,
+                    owner_id: "placeholder".to_owned(),
+                    epoch: 1,
+                    slot_start,
+                    slot_end,
+                };
+                mappings.push(
+                    PartitionRangeMapping::for_hash_binding(&binding)
+                        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?,
+                );
+            }
+            return Ok((
+                ShardKeyMode::Hash,
+                specs,
+                PartitionSpec::Hash {
+                    column: col.to_owned(),
+                    bucket_count: buckets,
+                },
+                mappings,
+            ));
+        }
+
+        let catalog_entries: Vec<crate::cluster::partitioning::PartitionEntry> = {
+            let pc = self.partition_catalog.read();
+            if pc.scheme() == scheme && !pc.is_empty() {
+                pc.partitions().cloned().collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !catalog_entries.is_empty() {
+            let mut specs = Vec::new();
+            let mut mappings = Vec::new();
+            for entry in &catalog_entries {
+                for binding in &entry.ranges {
+                    let mapping = PartitionRangeMapping::from_composite_binding(
+                        entry.logical_partition_id.clone(),
+                        &entry.prefix,
+                        binding,
+                    )
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                    let spec = PlannedRangeSpec::new(
+                        RangeId::new(mapping.range_id),
+                        ShardKeyMode::Ordered,
+                        mapping.range_bounds.clone(),
+                    )
+                    .with_range_bounds(mapping.range_bounds.clone())
+                    .with_logical_partition_id(entry.logical_partition_id.as_str());
+                    specs.push(spec);
+                    mappings.push(mapping);
+                }
+            }
+            return Ok((
+                ShardKeyMode::Ordered,
+                specs,
+                PartitionSpec::from_composite(scheme.clone()),
+                mappings,
+            ));
+        }
+
+        if let (Some((list_col, groups, allow_default)), None, None) =
+            (list_level, time_level, hash_level)
+        {
+            let mut group_names: Vec<String> = groups.keys().cloned().collect();
+            if allow_default {
+                group_names.push(DEFAULT_LIST_GROUP.to_owned());
+            }
+            let mut specs = Vec::with_capacity(group_names.len());
+            let mut mappings = Vec::with_capacity(group_names.len());
+            for (idx, group) in group_names.into_iter().enumerate() {
+                let range_id = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+                let pid = LogicalPartitionId::new(group.clone())
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                let mapping = PartitionRangeMapping::for_list_group(
+                    range_id,
+                    pid,
+                    "placeholder",
+                    1,
+                    group.clone(),
+                    None,
+                )
+                .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                let spec = PlannedRangeSpec::new(
+                    RangeId::new(range_id),
+                    ShardKeyMode::Ordered,
+                    mapping.range_bounds.clone(),
+                )
+                .with_range_bounds(mapping.range_bounds.clone())
+                .with_logical_partition_id(group);
+                specs.push(spec);
+                mappings.push(mapping);
+            }
+            return Ok((
+                ShardKeyMode::Ordered,
+                specs,
+                PartitionSpec::List {
+                    column: list_col.to_owned(),
+                    groups: groups.clone(),
+                    allow_default,
+                    has_null_partition: false,
+                },
+                mappings,
+            ));
+        }
+
+        if let (Some((_, groups, allow_default)), None, Some((_, bucket_count))) =
+            (list_level, time_level, hash_level)
+        {
+            let buckets = bucket_count.clamp(1, PRODUCTION_HASH_SLOT_COUNT);
+            let mut group_names: Vec<String> = groups.keys().cloned().collect();
+            if allow_default {
+                group_names.push(DEFAULT_LIST_GROUP.to_owned());
+            }
+            let mut specs =
+                Vec::with_capacity(group_names.len().saturating_mul(usize::from(buckets)));
+            let mut mappings = Vec::with_capacity(specs.capacity());
+            let mut next_range_id = 1u64;
+            for group in group_names {
+                let pid = LogicalPartitionId::new(group.clone())
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                let prefix = CompositeKeyPrefix {
+                    list_group: Some(group.clone()),
+                    window_start_ns: None,
+                    window_end_ns: None,
+                    hash_slot: None,
+                };
+                for bucket in 0..buckets {
+                    let (slot_start, slot_end) = hash_bucket_slot_span(bucket, buckets)
+                        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                    let range_id = next_range_id;
+                    next_range_id = next_range_id.saturating_add(1);
+                    let binding = PhysicalRangeBinding {
+                        range_id,
+                        owner_id: "placeholder".to_owned(),
+                        epoch: 1,
+                        slot_start,
+                        slot_end,
+                    };
+                    let mapping = PartitionRangeMapping::from_composite_binding(
+                        pid.clone(),
+                        &prefix,
+                        &binding,
+                    )
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                    let spec = PlannedRangeSpec::new(
+                        RangeId::new(range_id),
+                        ShardKeyMode::Ordered,
+                        mapping.range_bounds.clone(),
+                    )
+                    .with_range_bounds(mapping.range_bounds.clone())
+                    .with_logical_partition_id(group.clone());
+                    specs.push(spec);
+                    mappings.push(mapping);
+                }
+            }
+            return Ok((
+                ShardKeyMode::Ordered,
+                specs,
+                PartitionSpec::from_composite(scheme.clone()),
+                mappings,
+            ));
+        }
+
+        if let (None, Some((range_col, window_ns, retention_cutoff_ns)), None) =
+            (list_level, time_level, hash_level)
+        {
+            let pid = LogicalPartitionId::new("default")
+                .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+            let mut mapping =
+                PartitionRangeMapping::for_int_range(1, Some(pid), "placeholder", 1, None, None)
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+            mapping.int_range = None;
+            let spec = PlannedRangeSpec::new(
+                RangeId::new(1),
+                ShardKeyMode::Ordered,
+                mapping.range_bounds.clone(),
+            )
+            .with_range_bounds(mapping.range_bounds.clone())
+            .with_logical_partition_id("default");
+            return Ok((
+                ShardKeyMode::Ordered,
+                vec![spec],
+                PartitionSpec::Range {
+                    column: range_col.to_owned(),
+                    window_ns: Some(window_ns),
+                    retention_cutoff_ns,
+                    has_null_partition: false,
+                },
+                vec![mapping],
+            ));
+        }
+
+        if let Some((_, window_ns, _)) = time_level {
+            let buckets = hash_level
+                .map(|(_, b)| b.clamp(1, PRODUCTION_HASH_SLOT_COUNT))
+                .unwrap_or(1);
+            let group_list: Vec<Option<String>> = match list_level {
+                Some((_, groups, allow_default)) => {
+                    let mut names: Vec<Option<String>> = groups.keys().cloned().map(Some).collect();
+                    if allow_default {
+                        names.push(Some(DEFAULT_LIST_GROUP.to_owned()));
+                    }
+                    names
+                }
+                None => vec![None],
+            };
+            let mut specs = Vec::new();
+            let mut mappings = Vec::new();
+            let mut next_range_id = 1u64;
+            for group in group_list {
+                let label = match &group {
+                    Some(g) => format!("{g}:w0"),
+                    None => "w0".to_owned(),
+                };
+                let pid = LogicalPartitionId::new(label.clone())
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                let prefix = CompositeKeyPrefix {
+                    list_group: group,
+                    window_start_ns: Some(0),
+                    window_end_ns: Some(window_ns),
+                    hash_slot: None,
+                };
+                for bucket in 0..buckets {
+                    let (slot_start, slot_end) = hash_bucket_slot_span(bucket, buckets)
+                        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                    let range_id = next_range_id;
+                    next_range_id = next_range_id.saturating_add(1);
+                    let binding = PhysicalRangeBinding {
+                        range_id,
+                        owner_id: "placeholder".to_owned(),
+                        epoch: 1,
+                        slot_start,
+                        slot_end,
+                    };
+                    let mapping = PartitionRangeMapping::from_composite_binding(
+                        pid.clone(),
+                        &prefix,
+                        &binding,
+                    )
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                    let spec = PlannedRangeSpec::new(
+                        RangeId::new(range_id),
+                        ShardKeyMode::Ordered,
+                        mapping.range_bounds.clone(),
+                    )
+                    .with_range_bounds(mapping.range_bounds.clone())
+                    .with_logical_partition_id(label.clone());
+                    specs.push(spec);
+                    mappings.push(mapping);
+                }
+            }
+            return Ok((
+                ShardKeyMode::Ordered,
+                specs,
+                PartitionSpec::from_composite(scheme.clone()),
+                mappings,
+            ));
+        }
+
+        Err(RedDBError::InvalidOperation(
+            "unsupported partition scheme configuration".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_collection_placed_with_policy_or_partitioning(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        collection: &str,
+        shard_column: &str,
+        time_bucket_ns: Option<u64>,
+        colocation_root: Option<String>,
+        pre_registered_catalog: Option<(
+            crate::cluster::partitioning::PartitionSpec,
+            Vec<crate::cluster::partitioning::PartitionRangeMapping>,
+        )>,
+        registered_scheme: Option<crate::cluster::partitioning::CompositePartitionScheme>,
+    ) -> RedDBResult<()> {
+        use crate::cluster::placement::{plan_collection_placement_with_policy, PlannedRangeSpec};
+
+        let draining = self.draining_peers.read().clone();
+        let data_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
+            .cloned()
+            .collect();
+        if data_peers.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "cluster has no active non-draining data members configured".into(),
+            ));
+        }
+        let member_count = data_peers.len();
+        let default_num_ranges = if self.config.ranges_per_collection > 0 {
+            self.config.ranges_per_collection
+        } else {
+            member_count.max(1)
+        }
+        .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
+
+        let (mode, planned_specs, mut target_partition_spec, mut target_partition_mappings): (
+            ShardKeyMode,
+            Vec<PlannedRangeSpec>,
+            Option<crate::cluster::partitioning::PartitionSpec>,
+            Vec<crate::cluster::partitioning::PartitionRangeMapping>,
+        ) = if let Some(ref anchor_name) = colocation_root {
+            let anchor_id = CollectionId::new(anchor_name)
+                .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+            let mut anchor_ranges: Vec<RangeOwnership> = self
+                .catalog
+                .read()
+                .ranges_for(&anchor_id)
+                .cloned()
+                .collect();
+            if anchor_ranges.is_empty() {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "cannot colocate collection `{collection}` with `{anchor_name}`: anchor collection has no placed ranges"
+                )));
+            }
+            anchor_ranges.sort_by(|left, right| {
+                let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
+                let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
+                lk.cmp(rk)
+                    .then_with(|| left.bounds().cmp(right.bounds()))
+                    .then_with(|| left.range_id().cmp(&right.range_id()))
+            });
+            let mode = anchor_ranges[0].shard_key_mode();
+            let mut specs = Vec::with_capacity(anchor_ranges.len());
+            for (idx, anchor) in anchor_ranges.iter().enumerate() {
+                let range_id = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+                let mut spec =
+                    PlannedRangeSpec::new(RangeId::new(range_id), mode, anchor.bounds().clone());
+                if let Some(rb) = anchor.range_bounds() {
+                    spec = spec.with_range_bounds(rb.clone());
+                }
+                if let Some(pid) = anchor.logical_partition_id() {
+                    spec = spec.with_logical_partition_id(pid);
+                }
+                specs.push(spec);
+            }
+            let (part_spec, part_maps) = if let Some((s, m)) = pre_registered_catalog {
+                (Some(s), m)
+            } else if let Some(ref scheme) = registered_scheme {
+                let (_, _, built_spec, mut built_maps) =
+                    self.build_specs_and_mappings_from_scheme(scheme)?;
+                if built_maps.len() == specs.len() {
+                    for (idx, mapping) in built_maps.iter_mut().enumerate() {
+                        if let Some(matched) = specs.iter().find(|sp| {
+                            sp.range_bounds.as_ref().unwrap_or(&sp.bounds) == &mapping.range_bounds
+                        }) {
+                            mapping.range_id = matched.range_id.value();
+                        } else if let Some(sp) = specs.get(idx) {
+                            mapping.range_id = sp.range_id.value();
+                        }
+                    }
+                    (Some(built_spec), built_maps)
+                } else {
+                    (None, Vec::new())
+                }
+            } else {
+                let anchor_part = {
+                    let pc = self.partition_catalog.read();
+                    match (
+                        pc.collection_spec(anchor_name),
+                        pc.collection_ranges(anchor_name),
+                    ) {
+                        (Some(s), Some(m)) if m.len() == specs.len() => {
+                            Some((s.clone(), m.to_vec()))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((s, mut m)) = anchor_part {
+                    for (idx, mapping) in m.iter_mut().enumerate() {
+                        if let Some(matched) = specs.iter().find(|sp| {
+                            sp.range_bounds.as_ref().unwrap_or(&sp.bounds) == &mapping.range_bounds
+                        }) {
+                            mapping.range_id = matched.range_id.value();
+                        } else if let Some(sp) = specs.get(idx) {
+                            mapping.range_id = sp.range_id.value();
+                        }
+                    }
+                    (Some(s), m)
+                } else {
+                    (None, Vec::new())
+                }
+            };
+            (mode, specs, part_spec, part_maps)
+        } else if let Some((spec, existing_mappings)) = pre_registered_catalog {
+            let is_ordered = Self::is_ordered_partition_spec(&spec);
+            let mode = if is_ordered {
+                ShardKeyMode::Ordered
+            } else {
+                ShardKeyMode::Hash
+            };
+            let mut specs = Vec::with_capacity(existing_mappings.len());
+            for (idx, mapping) in existing_mappings.iter().enumerate() {
+                let bounds = if is_ordered {
+                    mapping.range_bounds.clone()
+                } else {
+                    let (lo, hi) = mapping
+                        .slot_span
+                        .unwrap_or_else(|| Self::synthetic_slot_span(idx, existing_mappings.len()));
+                    Self::slot_bounds_for_span(lo, hi).map_err(RedDBError::InvalidOperation)?
+                };
+                let mut planned =
+                    PlannedRangeSpec::new(RangeId::new(mapping.range_id), mode, bounds);
+                if is_ordered {
+                    planned = planned.with_range_bounds(mapping.range_bounds.clone());
+                }
+                if let Some(ref pid) = mapping.logical_partition_id {
+                    planned = planned.with_logical_partition_id(pid.as_str());
+                }
+                specs.push(planned);
+            }
+            (mode, specs, Some(spec), existing_mappings)
+        } else if let Some(ref scheme) = registered_scheme {
+            let (mode, specs, part_spec, part_maps) =
+                self.build_specs_and_mappings_from_scheme(scheme)?;
+            (mode, specs, Some(part_spec), part_maps)
+        } else {
+            let mut specs = Vec::with_capacity(default_num_ranges);
+            for idx in 0..default_num_ranges {
+                let (slot_start, slot_end) = Self::synthetic_slot_span(idx, default_num_ranges);
+                let range_id = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+                let bounds = Self::slot_bounds_for_span(slot_start, slot_end)
+                    .map_err(RedDBError::InvalidOperation)?;
+                specs.push(PlannedRangeSpec::new(
+                    RangeId::new(range_id),
+                    ShardKeyMode::Hash,
+                    bounds,
+                ));
+            }
+            (ShardKeyMode::Hash, specs, None, Vec::new())
+        };
+
+        let policy_store = self.placement_policies.read().clone();
+        let has_explicit_policy = colocation_root.is_some()
+            || policy_store.database_policy("default").is_some()
+            || policy_store
+                .collection_policy("default", collection)
+                .is_some()
+            || planned_specs.iter().any(|s| {
+                s.logical_partition_id.as_deref().is_some_and(|pid| {
+                    policy_store
+                        .partition_policy("default", collection, pid)
+                        .is_some()
+                })
+            });
+
+        let live_views = self.live_member_layout_views();
+        let placed_ranges: Vec<RangeOwnership> = if has_explicit_policy {
+            let catalog_snapshot = self.catalog.read().clone();
+            let plan = plan_collection_placement_with_policy(
+                "default",
+                coll_id,
+                &planned_specs,
+                &policy_store,
+                &catalog_snapshot,
+                &live_views,
+            )
+            .map_err(|err| {
+                RedDBError::InvalidOperation(format!(
+                    "placement policy cannot be satisfied for `{collection}`: {err}"
+                ))
+            })?;
+            plan.ranges
+        } else {
+            let spread_key = self
+                .config
+                .spread_key
+                .as_ref()
+                .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+            let rf = if spread_key.is_some() {
+                self.tiering_policies
+                    .read()
+                    .get(collection)
+                    .and_then(|p| p.replication_factor)
+                    .map(usize::from)
+                    .unwrap_or_else(|| self.config.replication_factor.max(1))
+            } else {
+                self.initial_replication_factor(collection, member_count)
+            };
+            if rf > member_count {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "replication_factor {rf} for `{collection}` exceeds {member_count} data members"
+                )));
+            }
+            if let Some(key) = spread_key {
+                crate::cluster::failure_domain::validate_collection_placement(
+                    &live_views,
+                    rf,
+                    Some(key),
+                    None,
+                )
+                .map_err(|err| {
+                    RedDBError::InvalidOperation(format!("cannot place `{collection}`: {err}"))
+                })?;
+            }
+            let first_owner = self.catalog.read().range_count() % member_count;
+            let pre_owner_by_id: BTreeMap<u64, &str> = target_partition_mappings
+                .iter()
+                .map(|m| (m.range_id, m.owner_id.as_str()))
+                .collect();
+            let mut ranges = Vec::with_capacity(planned_specs.len());
+            for (idx, spec) in planned_specs.iter().enumerate() {
+                let preferred_owner = pre_owner_by_id
+                    .get(&spec.range_id.value())
+                    .copied()
+                    .filter(|oid| data_peers.iter().any(|p| p.node_id == *oid));
+                let owner_idx = preferred_owner
+                    .and_then(|oid| data_peers.iter().position(|p| p.node_id == oid))
+                    .unwrap_or((first_owner + idx) % member_count);
+                let owner_id = data_peers[owner_idx].node_id.clone();
+                let mirror_ids = if let Some(key) = spread_key {
+                    crate::cluster::failure_domain::select_strict_spread_mirrors(
+                        &owner_id,
+                        &live_views,
+                        rf,
+                        Some(key),
+                        None,
+                    )
+                    .map_err(|err| {
+                        RedDBError::InvalidOperation(format!(
+                            "cannot satisfy strict `{key}` spread for `{collection}` range {}: {err}",
+                            spec.range_id
+                        ))
+                    })?
+                } else {
+                    let candidates = (1..member_count).map(|offset| {
+                        data_peers[(owner_idx + offset) % member_count]
+                            .node_id
+                            .as_str()
+                    });
+                    self.failure_domains
+                        .read()
+                        .mirrors(&owner_id, candidates, rf - 1)
+                };
+                let owner_ident = node_identity_for_id(&owner_id);
+                let replica_idents: Vec<NodeIdentity> = mirror_ids
+                    .iter()
+                    .map(|id| node_identity_for_id(id))
+                    .collect();
+                let mut entry = RangeOwnership::establish(
+                    coll_id.clone(),
+                    spec.range_id,
+                    spec.shard_key_mode,
+                    spec.bounds.clone(),
+                    owner_ident,
+                    replica_idents,
+                    PlacementMetadata::with_replication_factor(rf),
+                );
+                if let Some(ref rb) = spec.range_bounds {
+                    entry = entry.with_range_bounds(rb.clone());
+                }
+                if let Some(ref pid) = spec.logical_partition_id {
+                    entry = entry.with_logical_partition_id(pid.clone());
+                }
+                ranges.push(entry);
+            }
+            ranges
+        };
+
+        let total_placed = placed_ranges.len();
+        let mut wire_ranges = Vec::with_capacity(total_placed);
+        let mut range_metadata = Vec::with_capacity(total_placed);
+        let mut placed_owner_by_id: BTreeMap<u64, String> = BTreeMap::new();
+        for range in &placed_ranges {
+            let owner_id = node_id_from_identity(range.owner());
+            let mirrors: Vec<String> = range
+                .hot_mirror_replicas()
+                .iter()
+                .map(node_id_from_identity)
+                .collect();
+            let rf_u16 =
+                u16::try_from(range.placement().replication_factor().max(1)).unwrap_or(u16::MAX);
+            let w = WireRangeOwnership::from_range(range);
+            let (slot_start, slot_end) = (w.slot_start, w.slot_end);
+            let rid = range.range_id().value();
+            placed_owner_by_id.insert(rid, owner_id.clone());
+            wire_ranges.push(WireRangeOwnership {
+                collection: collection.to_string(),
+                range_id: rid,
+                shard_key_mode: match mode {
+                    ShardKeyMode::Hash => "hash".to_string(),
+                    ShardKeyMode::Ordered => "ordered".to_string(),
+                },
+                slot_start,
+                slot_end,
+                owner_id,
+                hot_mirror_replicas: mirrors,
+                replication_factor: rf_u16,
+                ownership_epoch: 1,
+                catalog_version: 1,
+            });
+            let meta_bounds = range
+                .range_bounds()
+                .cloned()
+                .or_else(|| (mode == ShardKeyMode::Ordered).then(|| range.bounds().clone()));
+            let meta_pid = range.logical_partition_id().map(ToOwned::to_owned);
+            if meta_bounds.is_some() || meta_pid.is_some() {
+                range_metadata.push(WireRangePartitionMeta {
+                    range_id: rid,
+                    range_bounds: meta_bounds,
+                    logical_partition_id: meta_pid,
+                });
+            }
+        }
+
+        for mapping in &mut target_partition_mappings {
+            if let Some(owner_id) = placed_owner_by_id.get(&mapping.range_id) {
+                mapping.owner_id = owner_id.clone();
+                mapping.epoch = 1;
+            }
+        }
+        if target_partition_spec.is_some() && target_partition_mappings.is_empty() {
+            target_partition_spec = None;
+        }
+
+        let effective_policy = if has_explicit_policy {
+            Some(
+                policy_store
+                    .resolve_effective_policy("default", collection, None)
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut partition_policies = BTreeMap::new();
+        if has_explicit_policy {
+            for meta in &range_metadata {
+                if let Some(ref pid) = meta.logical_partition_id {
+                    if !partition_policies.contains_key(pid) {
+                        let eff = policy_store
+                            .resolve_effective_policy("default", collection, Some(pid))
+                            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                        partition_policies.insert(pid.clone(), eff);
+                    }
+                }
+            }
+        }
+
+        let event = ClusterCatalogEvent::EstablishPartitionedCollection {
+            collection: collection.to_string(),
+            shard_column: shard_column.to_string(),
+            shard_key_mode: match mode {
+                ShardKeyMode::Hash => "hash".to_string(),
+                ShardKeyMode::Ordered => "ordered".to_string(),
+            },
+            ranges: wire_ranges,
+            time_bucket_ns,
+            range_metadata,
+            colocated_with: colocation_root,
+            effective_policy,
+            partition_policies,
+            partition_spec: target_partition_spec,
+            partition_mappings: target_partition_mappings,
+        };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
+
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose collection placement: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::InvalidOperation(format!(
+                "collection placement rejected by cluster leader: {}",
+                reply.error
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.catalog.read().ranges_for(coll_id).next().is_some() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -5360,6 +7057,7 @@ impl LiveClusterCoordinator {
         let local_id = self.local_identity.clone();
         let shard_col = self.shard_column_for(&wire.collection);
         let time_bucket = self.time_bucket_ns_for(&wire.collection);
+        let ordered_spec = self.ordered_partition_spec_for(&wire.collection);
         let counter = Arc::clone(&self.evicted_range_rows_total);
         let bg_lock = background.map(|_| Arc::clone(&self.background_eviction_lock));
         let range_lock = self.range_write_lock(&wire.collection, wire.range_id);
@@ -5387,6 +7085,7 @@ impl LiveClusterCoordinator {
                 &wire,
                 &shard_col,
                 time_bucket,
+                ordered_spec.as_ref(),
                 &counter,
             )
         };
@@ -5409,6 +7108,18 @@ impl LiveClusterCoordinator {
         self.recovery_wal.lock().forget_range(collection, range_id);
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
+        let ordered_filter: Option<(crate::cluster::partitioning::PartitionSpec, RangeBounds)> =
+            self.ordered_partition_spec_for(collection)
+                .and_then(|spec| {
+                    let coll_id = CollectionId::new(collection).ok()?;
+                    let bounds = self
+                        .catalog
+                        .read()
+                        .range(&coll_id, RangeId::new(range_id))?
+                        .bounds()
+                        .clone();
+                    Some((spec, bounds))
+                });
         let db = runtime.db();
         let store = db.store();
         let Some(coll) = store.get_collection(collection) else {
@@ -5416,13 +7127,18 @@ impl LiveClusterCoordinator {
         };
         let mut to_delete = Vec::new();
         coll.try_scan_for_each(None, usize::MAX, |entity| {
-            if let Some(ent_key) =
+            let in_range = if let Some((ref pspec, ref bounds)) = ordered_filter {
+                Self::encode_entity_partition_routing_key(pspec, entity)
+                    .is_some_and(|kb| bounds.contains(&kb))
+            } else {
                 extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
-            {
-                let slot = hash_shard_key_to_slot(&ent_key).value();
-                if slot >= slot_start && slot < slot_end {
-                    to_delete.push(entity.id);
-                }
+                    .is_some_and(|ent_key| {
+                        let slot = hash_shard_key_to_slot(&ent_key).value();
+                        slot >= slot_start && slot < slot_end
+                    })
+            };
+            if in_range {
+                to_delete.push(entity.id);
             }
             true
         })
@@ -5563,6 +7279,18 @@ impl LiveClusterCoordinator {
             .as_millis() as u64;
         let shard = self.shard_column_for(collection);
         let bucket = self.time_bucket_ns_for(collection);
+        let ordered_filter: Option<(crate::cluster::partitioning::PartitionSpec, RangeBounds)> =
+            self.ordered_partition_spec_for(collection)
+                .and_then(|spec| {
+                    let coll_id = CollectionId::new(collection).ok()?;
+                    let bounds = self
+                        .catalog
+                        .read()
+                        .range(&coll_id, RangeId::new(range.range_id))?
+                        .bounds()
+                        .clone();
+                    Some((spec, bounds))
+                });
         let mut records = Vec::new();
         let mut interned = Vec::new();
         let mut resident_meta_indices = Vec::new();
@@ -5576,12 +7304,18 @@ impl LiveClusterCoordinator {
                 if !crate::storage::SegmentManager::scan_entity_visible(None, &entity) {
                     return true;
                 }
-                let Some(key) = extract_entity_shard_key_for_collection(&entity, &shard, bucket)
-                else {
-                    return true;
+                let in_range = if let Some((ref pspec, ref bounds)) = ordered_filter {
+                    Self::encode_entity_partition_routing_key(pspec, &entity)
+                        .is_some_and(|kb| bounds.contains(&kb))
+                } else {
+                    extract_entity_shard_key_for_collection(&entity, &shard, bucket).is_some_and(
+                        |key| {
+                            let slot = hash_shard_key_to_slot(&key).value();
+                            (range.slot_start..range.slot_end).contains(&slot)
+                        },
+                    )
                 };
-                let slot = hash_shard_key_to_slot(&key).value();
-                if !(range.slot_start..range.slot_end).contains(&slot) {
+                if !in_range {
                     return true;
                 }
                 let record_index = records.len();
@@ -5648,12 +7382,29 @@ impl LiveClusterCoordinator {
         let collection = &range.collection;
         let shard = self.shard_column_for(collection);
         let bucket = self.time_bucket_ns_for(collection);
+        let ordered_filter: Option<(crate::cluster::partitioning::PartitionSpec, RangeBounds)> =
+            self.ordered_partition_spec_for(collection)
+                .and_then(|spec| {
+                    let coll_id = CollectionId::new(collection).ok()?;
+                    let bounds = self
+                        .catalog
+                        .read()
+                        .range(&coll_id, RangeId::new(range.range_id))?
+                        .bounds()
+                        .clone();
+                    Some((spec, bounds))
+                });
         coll.try_scan_for_each(None, usize::MAX, |entity| {
-            let Some(key) = extract_entity_shard_key_for_collection(entity, &shard, bucket) else {
-                return true;
+            let in_range = if let Some((ref pspec, ref bounds)) = ordered_filter {
+                Self::encode_entity_partition_routing_key(pspec, entity)
+                    .is_some_and(|kb| bounds.contains(&kb))
+            } else {
+                extract_entity_shard_key_for_collection(entity, &shard, bucket).is_some_and(|key| {
+                    let slot = hash_shard_key_to_slot(&key).value();
+                    (range.slot_start..range.slot_end).contains(&slot)
+                })
             };
-            let slot = hash_shard_key_to_slot(&key).value();
-            if (range.slot_start..range.slot_end).contains(&slot) {
+            if in_range {
                 visit(entity);
             }
             true
@@ -8679,6 +10430,49 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+        let (classified, parsed_expr) = if parsed_expr.is_none() {
+            if let ClusterStatement::SingleKeyOp { ref collection, .. } = classified {
+                if self.collection_uses_ordered_partition_routing(collection) {
+                    if let Ok((expr, vectors)) = reddb_rql::modes::parse_multi_for_binding(sql) {
+                        let bound = if !vectors.searches().is_empty() {
+                            crate::storage::query::user_params::bind_with_vectors(
+                                &expr, &vectors, params,
+                            )
+                            .ok()
+                        } else if params.is_empty() {
+                            Some(expr)
+                        } else {
+                            Some(
+                                crate::storage::query::user_params::bind(&expr, params)
+                                    .unwrap_or(expr),
+                            )
+                        };
+                        if let Some(bound_expr) = bound {
+                            classify_cluster_query_with_expr(
+                                runtime,
+                                sql,
+                                params,
+                                Some(&bound_expr),
+                                |coll| self.shard_column_for(coll),
+                                |coll| self.time_bucket_ns_for(coll),
+                            )
+                        } else {
+                            (classified, parsed_expr)
+                        }
+                    } else {
+                        (classified, parsed_expr)
+                    }
+                } else {
+                    (classified, parsed_expr)
+                }
+            } else {
+                (classified, parsed_expr)
+            }
+        } else {
+            (classified, parsed_expr)
+        };
+        let classified =
+            self.refine_statement_for_partition_catalog(classified, parsed_expr.as_ref());
         let classified = match self.refused_upsert(parsed_expr.as_ref()) {
             Some(reason) => ClusterStatement::Unsupported(reason),
             None => classified,
@@ -8848,11 +10642,16 @@ impl LiveClusterCoordinator {
                 if !local_only {
                     if is_create {
                         let sql = with_its_tenant(sql);
+                        let create_partition_by = match parsed_expr.as_ref() {
+                            Some(QueryExpr::CreateTable(ct)) => ct.partition_by.clone(),
+                            _ => None,
+                        };
                         self.block_on_cluster(self.broadcast_ddl_and_place(
                             &collection,
                             &sql,
                             &shard_column,
                             time_bucket_ns,
+                            create_partition_by.as_ref(),
                         ))??;
                     } else {
                         let broadcast_sql = if !params.is_empty() {
@@ -8988,6 +10787,15 @@ impl LiveClusterCoordinator {
                                 params,
                                 parsed_expr,
                             )?;
+                            if !local_only {
+                                self.emit_single_range_trace(
+                                    &coll_id,
+                                    range.range_id().value(),
+                                    self.config.node_id.clone(),
+                                    range.epoch().value(),
+                                    crate::cluster::range_trace::RangeTouchKind::PointRead,
+                                );
+                            }
                             if incoming_hops == 0 && !local_only {
                                 self.local_handled_requests_total
                                     .fetch_add(1, Ordering::Relaxed);
@@ -9041,6 +10849,15 @@ impl LiveClusterCoordinator {
                         incoming_hops,
                         read_pref,
                     )?;
+                    if !local_only {
+                        self.emit_single_range_trace(
+                            &coll_id,
+                            range.range_id().value(),
+                            target_mirror.node_id.clone(),
+                            range.epoch().value(),
+                            crate::cluster::range_trace::RangeTouchKind::PointRead,
+                        );
+                    }
                     return Ok(Some(res));
                 }
                 let snapshot_read = (!is_write)
@@ -9196,6 +11013,19 @@ impl LiveClusterCoordinator {
                                 )
                                 .map(Some)
                             };
+                            if res.is_ok() && !local_only {
+                                self.emit_single_range_trace(
+                                    &coll_id,
+                                    range_id.value(),
+                                    self.config.node_id.clone(),
+                                    epoch.value(),
+                                    if is_write {
+                                        crate::cluster::range_trace::RangeTouchKind::PointWrite
+                                    } else {
+                                        crate::cluster::range_trace::RangeTouchKind::PointRead
+                                    },
+                                );
+                            }
                             if res.is_ok() && incoming_hops == 0 && !local_only {
                                 self.local_handled_requests_total
                                     .fetch_add(1, Ordering::Relaxed);
@@ -9274,6 +11104,19 @@ impl LiveClusterCoordinator {
                                     return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()))
                                 }
                                 Ok(Some(res)) => {
+                                    if !local_only {
+                                        self.emit_single_range_trace(
+                                            &coll_id,
+                                            hint.range_id().value(),
+                                            node_id_from_identity(hint.owner()),
+                                            hint.epoch().value(),
+                                            if is_write {
+                                                crate::cluster::range_trace::RangeTouchKind::PointWrite
+                                            } else {
+                                                crate::cluster::range_trace::RangeTouchKind::PointRead
+                                            },
+                                        );
+                                    }
                                     if let Some(QueryExpr::QueueCommand(cmd)) = parsed_expr.as_ref()
                                     {
                                         let notify_target = match cmd {
@@ -9407,6 +11250,15 @@ impl LiveClusterCoordinator {
                             true,
                             requested_commit_policy,
                         )?;
+                        if !local_only {
+                            self.emit_single_range_trace(
+                                &coll_id,
+                                range_id.value(),
+                                self.config.node_id.clone(),
+                                epoch.value(),
+                                crate::cluster::range_trace::RangeTouchKind::BatchInsert,
+                            );
+                        }
                         if incoming_hops == 0 && !local_only {
                             self.local_handled_requests_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -9429,20 +11281,31 @@ impl LiveClusterCoordinator {
                         &self.routing_policy(),
                     );
                     return match decision {
-                        RouteDecision::Forward { ref hint } => Ok(Some(
-                            self.forward_single_key_to_owner(
-                                &decision,
-                                &routed,
-                                hint,
-                                &shard_keys[0],
-                                sql,
-                                params,
-                                requested_commit_policy,
-                                incoming_hops,
-                                None,
-                            )?
-                            .ok_or_else(|| RedDBError::Query(OWNER_UNAVAILABLE.into()))?,
-                        )),
+                        RouteDecision::Forward { ref hint } => {
+                            let res = self
+                                .forward_single_key_to_owner(
+                                    &decision,
+                                    &routed,
+                                    hint,
+                                    &shard_keys[0],
+                                    sql,
+                                    params,
+                                    requested_commit_policy,
+                                    incoming_hops,
+                                    None,
+                                )?
+                                .ok_or_else(|| RedDBError::Query(OWNER_UNAVAILABLE.into()))?;
+                            if !local_only {
+                                self.emit_single_range_trace(
+                                    &coll_id,
+                                    hint.range_id().value(),
+                                    node_id_from_identity(hint.owner()),
+                                    hint.epoch().value(),
+                                    crate::cluster::range_trace::RangeTouchKind::BatchInsert,
+                                );
+                            }
+                            Ok(Some(res))
+                        }
                         RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
                             self.build_moved_redirect(&hint, &shard_keys[0], reason),
                         )),
@@ -9460,6 +11323,17 @@ impl LiveClusterCoordinator {
                     return Err(RedDBError::InvalidOperation(err.to_string()));
                 }
 
+                let batch_trace_entries: Vec<(u64, String, u64)> =
+                    if !local_only && Self::range_trace_enabled() {
+                        grouped
+                            .keys()
+                            .map(|(owner, rid, epoch)| {
+                                (rid.value(), node_id_from_identity(owner), epoch.value())
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let conflict = batch_insert::retry_key(
                     parsed_expr.as_ref(),
                     &self.shard_column_for(&collection),
@@ -9477,6 +11351,13 @@ impl LiveClusterCoordinator {
                     incoming_hops,
                     deadline,
                 )?;
+                if !local_only && Self::range_trace_enabled() {
+                    self.emit_multi_range_trace(
+                        &coll_id,
+                        &batch_trace_entries,
+                        crate::cluster::range_trace::RangeTouchKind::BatchInsert,
+                    );
+                }
                 Ok(Some(RuntimeQueryResult::dml_result(
                     sql.to_string(),
                     total_affected,
@@ -10044,7 +11925,13 @@ impl LiveClusterCoordinator {
         let mut write_state = range_lock.lock();
         self.require_complete_range(coll_id.as_str(), range_id)?;
         let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
-        let (replica_addrs, needed_remote_acks, range_slot_start, range_slot_end) = {
+        let (
+            replica_addrs,
+            needed_remote_acks,
+            range_slot_start,
+            range_slot_end,
+            range_ordered_bounds,
+        ) = {
             let catalog = self.catalog.read();
             let range = if let Some(key) = shard_key {
                 catalog
@@ -10106,22 +11993,29 @@ impl LiveClusterCoordinator {
                 }
                 range
             };
-            let slot_start = match range.bounds().lower() {
-                RangeBound::Min => 0,
-                RangeBound::Key(bytes) if bytes.len() >= 2 => {
-                    u16::from_be_bytes([bytes[0], bytes[1]])
-                }
-                _ => 0,
-            };
-            let slot_end = match range.bounds().upper() {
-                RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
-                RangeBound::Key(bytes) if bytes.len() >= 2 => {
-                    u16::from_be_bytes([bytes[0], bytes[1]])
-                }
-                _ => PRODUCTION_HASH_SLOT_COUNT,
+            let ordered_bounds =
+                (range.shard_key_mode() == ShardKeyMode::Ordered).then(|| range.bounds().clone());
+            let (slot_start, slot_end) = if ordered_bounds.is_some() {
+                (0, PRODUCTION_HASH_SLOT_COUNT)
+            } else {
+                let start = match range.bounds().lower() {
+                    RangeBound::Min => 0,
+                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                        u16::from_be_bytes([bytes[0], bytes[1]])
+                    }
+                    _ => 0,
+                };
+                let end = match range.bounds().upper() {
+                    RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                        u16::from_be_bytes([bytes[0], bytes[1]])
+                    }
+                    _ => PRODUCTION_HASH_SLOT_COUNT,
+                };
+                (start, end)
             };
             let (addrs, needed) = write_state.targets(self, range, effective_policy)?;
-            (addrs, needed, slot_start, slot_end)
+            (addrs, needed, slot_start, slot_end, ordered_bounds)
         };
         if !self.supervisor.has_valid_cluster_lease() {
             return Err(RedDBError::ReadOnly(format!(
@@ -10133,6 +12027,7 @@ impl LiveClusterCoordinator {
         let coll_name = coll_id.as_str().to_string();
         let shard_col = self.shard_column_for(&coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
+        let ordered_spec = self.ordered_partition_spec_for(&coll_name);
         let db_for_fsync = runtime.db();
         let store_for_fsync = db_for_fsync.store();
         let (
@@ -10177,7 +12072,17 @@ impl LiveClusterCoordinator {
                 }
                 let entity_id = entity_opt.as_ref().map_or(entity_id, |e| e.id.raw());
                 if let Some(ref entity) = entity_opt {
-                    if let Some(ent_key) =
+                    if let (Some(ref pspec), Some(ref obounds)) =
+                        (&ordered_spec, &range_ordered_bounds)
+                    {
+                        if let Some(ent_key) =
+                            Self::encode_entity_partition_routing_key(pspec, entity)
+                        {
+                            if !obounds.contains(&ent_key) {
+                                continue;
+                            }
+                        }
+                    } else if let Some(ent_key) =
                         extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket_ns)
                     {
                         let slot = hash_shard_key_to_slot(&ent_key).value();
@@ -10748,7 +12653,7 @@ impl LiveClusterCoordinator {
             ));
         }
         let (local_ranges, remote_owners, expected_all): (
-            Vec<(RangeId, OwnershipEpoch, u16, u16)>,
+            Vec<(RangeId, OwnershipEpoch, u16, u16, Option<RangeBounds>)>,
             Vec<(String, String, Vec<LegRangeCut>)>,
             BTreeSet<u64>,
         ) = {
@@ -10758,7 +12663,10 @@ impl LiveClusterCoordinator {
                 return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
             }
             ranges.sort_by(|a, b| cmp_range_bound(a.bounds().lower(), b.bounds().lower()));
-            if !ranges_cover_full_keyspace(&ranges) {
+            let all_hash = ranges
+                .iter()
+                .all(|r| r.shard_key_mode() == ShardKeyMode::Hash);
+            if all_hash && !ranges_cover_full_keyspace(&ranges) {
                 return Err(RedDBError::Query(format!(
                     "cluster scatter-write aborted for `{coll_name}`: incomplete range keyspace coverage"
                 )));
@@ -10773,12 +12681,20 @@ impl LiveClusterCoordinator {
                 let cut = LegRangeCut::from_range(range);
                 let owner_id = node_id_from_identity(range.owner());
                 if owner_id == self.config.node_id {
-                    local_r.push((rid, range.epoch(), cut.slot_start, cut.slot_end));
+                    let ordered_bounds = (range.shard_key_mode() == ShardKeyMode::Ordered)
+                        .then(|| range.bounds().clone());
+                    local_r.push((
+                        rid,
+                        range.epoch(),
+                        cut.slot_start,
+                        cut.slot_end,
+                        ordered_bounds,
+                    ));
                 } else {
                     by_owner.entry(owner_id).or_default().push(cut);
                 }
             }
-            local_r.sort_by_key(|(rid, _, _, _)| rid.value());
+            local_r.sort_by_key(|(rid, _, _, _, _)| rid.value());
 
             let mut remotes = Vec::with_capacity(by_owner.len());
             if !local_only {
@@ -10805,15 +12721,24 @@ impl LiveClusterCoordinator {
                 "cluster owner lease expired for `{coll_name}` — scatter-write refused before mutation"
             )));
         }
-        for &(range_id, _, _, _) in &local_ranges {
+        for &(range_id, _, _, _, _) in &local_ranges {
             self.require_complete_range(coll_name, range_id)?;
         }
 
+        let ordered_spec = self.ordered_partition_spec_for(coll_name);
         let ack_timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let execute_local_ranges = || -> RedDBResult<(u64, Vec<u64>)> {
             let mut local_affected = 0u64;
             let mut served = Vec::with_capacity(local_ranges.len());
-            for &(range_id, epoch, slot_start, slot_end) in &local_ranges {
+            for (range_id, epoch, slot_start, slot_end, ordered_bounds) in &local_ranges {
+                let range_id = *range_id;
+                let epoch = *epoch;
+                let slot_start = *slot_start;
+                let slot_end = *slot_end;
+                let ordered_filter = ordered_spec
+                    .as_ref()
+                    .zip(ordered_bounds.as_ref())
+                    .map(|(s, b)| (s.clone(), b.clone()));
                 let expr_for_range = parsed_expr.clone();
                 let shard_col_ref = shard_col.as_str();
                 let res = self.execute_local_range_write_for_range(
@@ -10830,6 +12755,7 @@ impl LiveClusterCoordinator {
                             time_bucket_ns,
                             slot_start,
                             slot_end,
+                            ordered_filter.clone(),
                         );
                         let res = match expr_for_range {
                             Some(expr) => runtime.execute_prepared_query(sql, expr)?,
@@ -11030,9 +12956,13 @@ impl LiveClusterCoordinator {
         }
 
         let check_owned_ranges = || -> RedDBResult<()> {
+            let scoped_ids = current_owner_pruned_range_ids();
             if self.collection_install_incomplete(coll_name)
                 && self.catalog.read().ranges_for(coll_id).any(|range| {
                     range.owner() == &self.local_identity
+                        && scoped_ids
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&range.range_id().value()))
                         && self.range_install_incomplete(coll_name, range.range_id().value())
                 })
             {
@@ -11181,6 +13111,20 @@ impl LiveClusterCoordinator {
                     let hidden = local
                         .as_mut()
                         .and_then(|tq| project_shard_field(tq, source));
+                    let (partition_aliases, added_partition_hidden): (
+                        Vec<(String, String)>,
+                        Vec<String>,
+                    ) = local
+                        .as_mut()
+                        .map(|tq| {
+                            self.project_missing_partition_columns(
+                                coll_name,
+                                source,
+                                hidden.as_deref(),
+                                tq,
+                            )
+                        })
+                        .unwrap_or_default();
                     leg_plan = local
                         .as_mut()
                         .map(|tq| plan_and_inject_scatter_sort_keys(tq, true))
@@ -11191,7 +13135,11 @@ impl LiveClusterCoordinator {
                         .is_some_and(|p| !p.hidden_columns.is_empty());
                     let key = hidden.as_deref().unwrap_or(source);
                     let mut raw = if let Some(mut tq) = local.filter(|q| {
-                        hidden.is_some() || injected_sort || q.limit.is_some() || q.offset.is_some()
+                        hidden.is_some()
+                            || !added_partition_hidden.is_empty()
+                            || injected_sort
+                            || q.limit.is_some()
+                            || q.offset.is_some()
                     }) {
                         tq.limit = None;
                         tq.offset = None;
@@ -11221,17 +13169,36 @@ impl LiveClusterCoordinator {
                             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                         }
                     }
-                    self.filter_result_to_owned_ranges(
-                        &mut raw,
-                        coll_id,
-                        &shard_col,
-                        key,
-                        time_bucket_ns,
-                    )?;
+                    if let Some(allowed) = current_owner_pruned_range_ids() {
+                        self.filter_result_to_range_ids_with_aliases(
+                            &mut raw,
+                            coll_id,
+                            &shard_col,
+                            key,
+                            time_bucket_ns,
+                            &allowed,
+                            &partition_aliases,
+                        )?;
+                    } else {
+                        self.filter_result_to_owned_ranges_with_aliases(
+                            &mut raw,
+                            coll_id,
+                            &shard_col,
+                            key,
+                            time_bucket_ns,
+                            &partition_aliases,
+                        )?;
+                    }
                     if let Some(hidden) = hidden {
                         raw.result.columns.retain(|c| c != &hidden);
                         for row in &mut raw.result.records {
                             row.remove_column(&hidden);
+                        }
+                    }
+                    for hidden_col in &added_partition_hidden {
+                        raw.result.columns.retain(|c| c != hidden_col);
+                        for row in &mut raw.result.records {
+                            row.remove_column(hidden_col);
                         }
                     }
                     raw
@@ -11256,6 +13223,40 @@ impl LiveClusterCoordinator {
 
         if local_only {
             return execute_local_leg();
+        }
+
+        let pruned_decision = self.plan_pruned_scatter_targets(coll_id, parsed_tq.as_ref());
+        let is_pruned = pruned_decision.as_ref().is_some_and(|d| d.is_pruned);
+        let trace_kind = match pruned_decision.as_ref() {
+            Some(d) if d.is_pruned && d.is_point_like => {
+                crate::cluster::range_trace::RangeTouchKind::PointRead
+            }
+            Some(d) if d.is_pruned => crate::cluster::range_trace::RangeTouchKind::PrunedScan,
+            _ => crate::cluster::range_trace::RangeTouchKind::ScatterRead,
+        };
+        if pruned_decision
+            .as_ref()
+            .is_some_and(|d| d.is_pruned && d.target_range_ids.is_empty())
+        {
+            self.emit_multi_range_trace(coll_id, &[], trace_kind);
+            if is_count_star {
+                return Ok(build_count_star_result_with_name(sql, count_star_col, 0));
+            }
+            if let Some(ref spec) = agg_spec {
+                let empty_leg = encode_partial_agg_result(sql, spec, &BTreeMap::new());
+                return merge_partial_agg_results(sql, spec, vec![empty_leg]);
+            }
+            return Ok(RuntimeQueryResult {
+                query: sql.to_string(),
+                mode: QueryMode::Sql,
+                statement: "table",
+                engine: "cluster-pruned",
+                result: UnifiedResult::empty(),
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            });
         }
 
         let sort_plan = if is_count_star || agg_spec.is_some() {
@@ -11284,31 +13285,57 @@ impl LiveClusterCoordinator {
                 skip_scatter_sleep = false;
                 self.sync_from_supervisor_log();
             }
-            let (expected_all, expected_full_cut, local_expected_cut, remote_owners): (
+            let (
+                is_ordered_collection,
+                expected_all,
+                expected_full_cut,
+                local_expected_cut,
+                remote_owners,
+                consulted_trace_entries,
+            ): (
+                bool,
                 BTreeSet<u64>,
                 Vec<LegRangeCut>,
                 Vec<LegRangeCut>,
-                Vec<(String, Vec<LegRangeCut>)>,
+                Vec<(String, Vec<LegRangeCut>, Vec<RangeOwnership>)>,
+                Vec<(u64, String, u64)>,
             ) = {
                 let catalog = self.catalog.read();
+                let ordered = catalog.shard_key_mode(coll_id) == Some(ShardKeyMode::Ordered);
                 let mut all_ids = BTreeSet::new();
                 let mut full_cut = Vec::new();
                 let mut local_cuts = Vec::new();
-                let mut by_owner: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
+                let mut by_owner: BTreeMap<String, (Vec<LegRangeCut>, Vec<RangeOwnership>)> =
+                    BTreeMap::new();
+                let mut trace_entries = Vec::new();
                 for range in catalog.ranges_for(coll_id) {
+                    if let Some(ref decision) = pruned_decision {
+                        if decision.is_pruned
+                            && !decision
+                                .target_range_ids
+                                .contains(&range.range_id().value())
+                        {
+                            continue;
+                        }
+                    }
                     let cut = LegRangeCut::from_range(range);
                     all_ids.insert(cut.range_id);
                     full_cut.push(cut);
                     let owner_id = node_id_from_identity(range.owner());
+                    trace_entries.push((cut.range_id, owner_id.clone(), cut.epoch));
                     if owner_id == self.config.node_id {
                         local_cuts.push(cut);
                     } else {
-                        by_owner.entry(owner_id).or_default().push(cut);
+                        let entry = by_owner.entry(owner_id).or_default();
+                        entry.0.push(cut);
+                        if is_pruned || ordered {
+                            entry.1.push(range.clone());
+                        }
                     }
                 }
                 full_cut.sort_unstable();
                 local_cuts.sort_unstable();
-                for cuts in by_owner.values_mut() {
+                for (cuts, _) in by_owner.values_mut() {
                     cuts.sort_unstable();
                 }
                 let _policy = ReadFanoutPolicy::explicit(ReadFanoutBudget::new(
@@ -11317,25 +13344,47 @@ impl LiveClusterCoordinator {
                     1_000_000,
                 ));
                 (
+                    ordered,
                     all_ids,
                     full_cut,
                     local_cuts,
-                    by_owner.into_iter().collect(),
+                    by_owner
+                        .into_iter()
+                        .map(|(owner, (cuts, ranges))| (owner, cuts, ranges))
+                        .collect(),
+                    trace_entries,
                 )
             };
-            if !collection_cut_is_complete(&expected_full_cut) {
+            let cut_valid = if is_pruned || is_ordered_collection {
+                !expected_full_cut.is_empty() && expected_full_cut.iter().all(|c| c.epoch > 0)
+            } else {
+                collection_cut_is_complete(&expected_full_cut)
+            };
+            if !cut_valid {
                 continue;
             }
             let local_expected: Vec<u64> = local_expected_cut.iter().map(|c| c.range_id).collect();
 
             if remote_owners.is_empty() {
+                let _pruned_local_guard = is_pruned
+                    .then(|| OwnerPrunedScatterRangeScopeGuard::enter(local_expected_cut.clone()));
                 let Some(local_result) = try_local_leg()? else {
                     continue;
                 };
+                drop(_pruned_local_guard);
                 let local_after_cut = self.owned_range_cuts_now(coll_id);
-                if local_after_cut != local_expected_cut || local_expected_cut.is_empty() {
+                let local_cut_ok = if is_pruned {
+                    !local_expected_cut.is_empty()
+                        && local_expected_cut
+                            .iter()
+                            .all(|c| local_after_cut.contains(c))
+                } else {
+                    local_after_cut == local_expected_cut && !local_expected_cut.is_empty()
+                };
+                if !local_cut_ok {
                     continue;
                 }
+                self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
                 if let Some(ref spec) = agg_spec {
                     let merged = merge_partial_agg_results(sql, spec, vec![local_result])?;
                     return Ok(merged);
@@ -11370,15 +13419,19 @@ impl LiveClusterCoordinator {
             let round = self.block_on_cluster(async {
                 let mut set = JoinSet::new();
                 let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-                for (owner_id, expected_cuts) in remote_owners {
+                for (owner_id, expected_cuts, owner_ranges) in remote_owners {
                     let coord = Arc::clone(self);
                     let sql_owned = sql.to_string();
                     let params_owned = params_json.clone();
                     let coll = coll_id.clone();
                     let expected_ranges: Vec<u64> =
                         expected_cuts.iter().map(|c| c.range_id).collect();
-                    let cut_envelope =
-                        encode_leg_cut_v1("", coll.as_str(), &owner_id, &expected_cuts);
+                    let cut_envelope = if is_pruned || is_ordered_collection {
+                        encode_leg_cut_v2(coll.as_str(), &owner_id, is_pruned, &owner_ranges)
+                            .map_err(RedDBError::Internal)?
+                    } else {
+                        encode_leg_cut_v1("", coll.as_str(), &owner_id, &expected_cuts)
+                    };
                     let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
                         (expected_cuts[0].range_id, expected_cuts[0].epoch)
                     } else {
@@ -11502,11 +13555,18 @@ impl LiveClusterCoordinator {
                 let local_res = if local_expected.is_empty()
                     && crate::runtime::execution_context::current_auth_identity().is_none()
                     && crate::runtime::execution_context::current_tenant().is_none()
-                    && self.can_use_direct_storage_scan(runtime, coll_id, parsed_tq.as_ref())
+                    && (is_pruned
+                        || self.can_use_direct_storage_scan(runtime, coll_id, parsed_tq.as_ref()))
                 {
                     None
                 } else {
-                    let Some(result) = try_local_leg()? else {
+                    let local_attempt = {
+                        let _pruned_local_guard = is_pruned.then(|| {
+                            OwnerPrunedScatterRangeScopeGuard::enter(local_expected_cut.clone())
+                        });
+                        try_local_leg()?
+                    };
+                    let Some(result) = local_attempt else {
                         set.shutdown().await;
                         return Ok(None);
                     };
@@ -11534,7 +13594,14 @@ impl LiveClusterCoordinator {
                 continue;
             }
             let local_after_cut = self.owned_range_cuts_now(coll_id);
-            if local_after_cut != local_expected_cut {
+            let local_cut_ok = if is_pruned {
+                local_expected_cut
+                    .iter()
+                    .all(|c| local_after_cut.contains(c))
+            } else {
+                local_after_cut == local_expected_cut
+            };
+            if !local_cut_ok {
                 continue;
             }
             let mut combined_cuts: Vec<LegRangeCut> = local_expected_cut.clone();
@@ -11551,12 +13618,13 @@ impl LiveClusterCoordinator {
             let exact = combined_cuts == expected_full_cut
                 && scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all);
             if exact {
-                completed = Some((local_result, remote_replies));
+                completed = Some((local_result, remote_replies, consulted_trace_entries));
                 break;
             }
         }
-        let (local_result, mut remote_replies) =
+        let (local_result, mut remote_replies, consulted_trace_entries) =
             completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
+        self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
         let local_result = match local_result {
             Some(result) => result,
             None => decode_forward_reply_to_runtime_result(
@@ -11735,6 +13803,11 @@ impl LiveClusterCoordinator {
         };
         let source = scatter_shard_field(shard_col);
         push_unique(source);
+        if let Some(part_spec) = self.ordered_partition_spec_for(coll_id.as_str()) {
+            for pcol in part_spec.partition_columns() {
+                push_unique(pcol);
+            }
+        }
         for g in &spec.group_cols {
             push_unique(g);
         }
@@ -11773,25 +13846,48 @@ impl LiveClusterCoordinator {
 
         let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(scan_tq))?;
         let mut owned_filter = self.owned_hash_filter_for(coll_id, time_bucket_ns);
+        let ordered_spec = self.ordered_partition_spec_for(coll_id.as_str());
+        let scoped_ids = current_owner_pruned_range_ids();
         let catalog = self.catalog.read();
         let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
 
         for rec in &raw.result.records {
-            let owned = match rec.get(source) {
-                Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
-                    .route_shard_key(coll_id, &native_document_key(val))
-                    .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner),
-                Some(val) => {
-                    if let Some(ref mut hf) = owned_filter {
-                        hf.is_value_owned(val)
-                    } else {
-                        let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
-                        catalog
-                            .route_shard_key(coll_id, &key_bytes)
-                            .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
+            let owned = if let Some(ref pspec) = ordered_spec {
+                Self::encode_record_partition_routing_key(pspec, rec, &[]).is_some_and(|kb| {
+                    catalog.route_shard_key(coll_id, &kb).is_some_and(|r| {
+                        r.role_of(&self.local_identity) == RangeRole::Owner
+                            && scoped_ids
+                                .as_ref()
+                                .is_none_or(|a| a.contains(&r.range_id().value()))
+                    })
+                })
+            } else {
+                match rec.get(source) {
+                    Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
+                        .route_shard_key(coll_id, &native_document_key(val))
+                        .is_some_and(|r| {
+                            r.role_of(&self.local_identity) == RangeRole::Owner
+                                && scoped_ids
+                                    .as_ref()
+                                    .is_none_or(|a| a.contains(&r.range_id().value()))
+                        }),
+                    Some(val) => {
+                        if let Some(ref mut hf) = owned_filter {
+                            hf.is_value_owned(val)
+                        } else {
+                            let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
+                            catalog
+                                .route_shard_key(coll_id, &key_bytes)
+                                .is_some_and(|r| {
+                                    r.role_of(&self.local_identity) == RangeRole::Owner
+                                        && scoped_ids
+                                            .as_ref()
+                                            .is_none_or(|a| a.contains(&r.range_id().value()))
+                                })
+                        }
                     }
+                    None => false,
                 }
-                None => false,
             };
             if !owned {
                 continue;
@@ -11821,9 +13917,14 @@ impl LiveClusterCoordinator {
         if catalog.shard_key_mode(coll_id) != Some(ShardKeyMode::Hash) {
             return None;
         }
+        let scoped_ids = current_owner_pruned_range_ids();
         let mut spans: Vec<(u16, u16)> = Vec::new();
         for range in catalog.ranges_for(coll_id) {
-            if range.role_of(&self.local_identity) == RangeRole::Owner {
+            if range.role_of(&self.local_identity) == RangeRole::Owner
+                && scoped_ids
+                    .as_ref()
+                    .is_none_or(|a| a.contains(&range.range_id().value()))
+            {
                 let wire = WireRangeOwnership::from_range(range);
                 spans.push((wire.slot_start, wire.slot_end));
             }
@@ -11841,9 +13942,14 @@ impl LiveClusterCoordinator {
         if catalog.shard_key_mode(coll_id) != Some(ShardKeyMode::Hash) {
             return None;
         }
+        let scoped_ids = current_owner_pruned_range_ids();
         let mut spans: Vec<(u16, u16)> = Vec::new();
         for range in catalog.ranges_for(coll_id) {
-            if range.role_of(&self.local_identity) == RangeRole::Owner {
+            if range.role_of(&self.local_identity) == RangeRole::Owner
+                && scoped_ids
+                    .as_ref()
+                    .is_none_or(|a| a.contains(&range.range_id().value()))
+            {
                 let wire = WireRangeOwnership::from_range(range);
                 spans.push((wire.slot_start, wire.slot_end));
             }
@@ -12711,12 +14817,19 @@ impl LiveClusterCoordinator {
         };
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
         let owned_hash = self.owned_hash_filter_for(coll_id, time_bucket_ns);
+        let ordered_spec = self.ordered_partition_spec_for(coll_id.as_str());
+        let scoped_ids = current_owner_pruned_range_ids();
         let owned_ordered: Option<Vec<RangeOwnership>> = if owned_hash.is_none() {
             let owned: Vec<RangeOwnership> = self
                 .catalog
                 .read()
                 .ranges_for(coll_id)
-                .filter(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
+                .filter(|r| {
+                    r.role_of(&self.local_identity) == RangeRole::Owner
+                        && scoped_ids
+                            .as_ref()
+                            .is_none_or(|a| a.contains(&r.range_id().value()))
+                })
                 .cloned()
                 .collect();
             if owned.is_empty() {
@@ -12761,9 +14874,12 @@ impl LiveClusterCoordinator {
                 {
                     return true;
                 }
-                if let Some(key_bytes) =
+                let key_opt = if let Some(ref pspec) = ordered_spec {
+                    Self::encode_entity_partition_routing_key(pspec, entity)
+                } else {
                     extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
-                {
+                };
+                if let Some(key_bytes) = key_opt {
                     let is_owned = if let Some(filter) = owned_filter.as_mut() {
                         let slot = hash_shard_key_to_slot(&key_bytes).value();
                         filter.contains_slot(slot)
@@ -12839,9 +14955,12 @@ impl LiveClusterCoordinator {
 
         let owned_ranges = owned_ordered.unwrap_or_default();
         coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
-            if let Some(key_bytes) =
+            let key_opt = if let Some(ref pspec) = ordered_spec {
+                Self::encode_entity_partition_routing_key(pspec, entity)
+            } else {
                 extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
-            {
+            };
+            if let Some(key_bytes) = key_opt {
                 if owned_ranges.iter().any(|r| r.bounds().contains(&key_bytes)) {
                     count += 1;
                 }
@@ -12874,39 +14993,76 @@ impl LiveClusterCoordinator {
             return Ok(direct_count);
         }
         let source = scatter_shard_field(shard_col);
-        tq.columns = vec![Projection::Column(source.to_string())];
-        tq.select_items = vec![SelectItem::Expr {
-            expr: Expr::Column {
-                field: reddb_rql::ast::FieldRef::TableColumn {
-                    table: coll_id.as_str().to_string(),
-                    column: source.to_string(),
+        let ordered_spec = self.ordered_partition_spec_for(coll_id.as_str());
+        let mut proj_cols: Vec<String> = vec![source.to_string()];
+        if let Some(ref pspec) = ordered_spec {
+            for pcol in pspec.partition_columns() {
+                if !proj_cols.iter().any(|c| c.eq_ignore_ascii_case(pcol)) {
+                    proj_cols.push(pcol.to_string());
+                }
+            }
+        }
+        tq.columns = proj_cols
+            .iter()
+            .map(|c| Projection::Column(c.clone()))
+            .collect();
+        tq.select_items = proj_cols
+            .iter()
+            .map(|c| SelectItem::Expr {
+                expr: Expr::Column {
+                    field: reddb_rql::ast::FieldRef::TableColumn {
+                        table: coll_id.as_str().to_string(),
+                        column: c.clone(),
+                    },
+                    span: reddb_rql::ast::Span::default(),
                 },
-                span: reddb_rql::ast::Span::default(),
-            },
-            alias: None,
-        }];
+                alias: None,
+            })
+            .collect();
         tq.limit = None;
         tq.offset = None;
         let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?;
         let mut owned_filter = self.owned_hash_filter_for(coll_id, time_bucket_ns);
+        let scoped_ids = current_owner_pruned_range_ids();
         let catalog = self.catalog.read();
         let mut count = 0u64;
         for rec in &raw.result.records {
-            let owned = match rec.get(source) {
-                Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
-                    .route_shard_key(coll_id, &native_document_key(val))
-                    .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner),
-                Some(val) => {
-                    if let Some(ref mut hf) = owned_filter {
-                        hf.is_value_owned(val)
-                    } else {
-                        let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
-                        catalog
-                            .route_shard_key(coll_id, &key_bytes)
-                            .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
+            let owned = if let Some(ref pspec) = ordered_spec {
+                Self::encode_record_partition_routing_key(pspec, rec, &[]).is_some_and(|kb| {
+                    catalog.route_shard_key(coll_id, &kb).is_some_and(|r| {
+                        r.role_of(&self.local_identity) == RangeRole::Owner
+                            && scoped_ids
+                                .as_ref()
+                                .is_none_or(|a| a.contains(&r.range_id().value()))
+                    })
+                })
+            } else {
+                match rec.get(source) {
+                    Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
+                        .route_shard_key(coll_id, &native_document_key(val))
+                        .is_some_and(|r| {
+                            r.role_of(&self.local_identity) == RangeRole::Owner
+                                && scoped_ids
+                                    .as_ref()
+                                    .is_none_or(|a| a.contains(&r.range_id().value()))
+                        }),
+                    Some(val) => {
+                        if let Some(ref mut hf) = owned_filter {
+                            hf.is_value_owned(val)
+                        } else {
+                            let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
+                            catalog
+                                .route_shard_key(coll_id, &key_bytes)
+                                .is_some_and(|r| {
+                                    r.role_of(&self.local_identity) == RangeRole::Owner
+                                        && scoped_ids
+                                            .as_ref()
+                                            .is_none_or(|a| a.contains(&r.range_id().value()))
+                                })
+                        }
                     }
+                    None => false,
                 }
-                None => false,
             };
             if owned {
                 count += 1;
@@ -12999,13 +15155,14 @@ impl LiveClusterCoordinator {
         Ok(Some(count))
     }
 
-    fn filter_result_to_owned_ranges(
+    fn filter_result_to_owned_ranges_with_aliases(
         &self,
         result: &mut RuntimeQueryResult,
         coll_id: &CollectionId,
         shard_col: &str,
         key: &str,
         time_bucket_ns: Option<u64>,
+        partition_aliases: &[(String, String)],
     ) -> RedDBResult<()> {
         let optional_content = shard_col == "content"
             && self
@@ -13013,9 +15170,21 @@ impl LiveClusterCoordinator {
                 .db()
                 .collection_contract_arc(coll_id.as_str())
                 .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Vector);
+        let ordered_spec = self.ordered_partition_spec_for(coll_id.as_str());
         let catalog = self.catalog.read();
         let mut missing = false;
         result.result.records.retain(|rec| {
+            if let Some(ref pspec) = ordered_spec {
+                let Some(key_bytes) =
+                    Self::encode_record_partition_routing_key(pspec, rec, partition_aliases)
+                else {
+                    missing = true;
+                    return false;
+                };
+                return catalog
+                    .route_shard_key(coll_id, &key_bytes)
+                    .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner);
+            }
             let Some(val) = rec.get(key).or(optional_content.then_some(&Value::Null)) else {
                 missing = true;
                 return false;
@@ -13045,15 +15214,49 @@ impl LiveClusterCoordinator {
         time_bucket_ns: Option<u64>,
         allowed_range_ids: &BTreeSet<u64>,
     ) -> RedDBResult<()> {
+        self.filter_result_to_range_ids_with_aliases(
+            result,
+            coll_id,
+            shard_col,
+            key,
+            time_bucket_ns,
+            allowed_range_ids,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn filter_result_to_range_ids_with_aliases(
+        &self,
+        result: &mut RuntimeQueryResult,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        key: &str,
+        time_bucket_ns: Option<u64>,
+        allowed_range_ids: &BTreeSet<u64>,
+        partition_aliases: &[(String, String)],
+    ) -> RedDBResult<()> {
         let optional_content = shard_col == "content"
             && self
                 .runtime_ref()?
                 .db()
                 .collection_contract_arc(coll_id.as_str())
                 .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Vector);
+        let ordered_spec = self.ordered_partition_spec_for(coll_id.as_str());
         let catalog = self.catalog.read();
         let mut missing = false;
         result.result.records.retain(|rec| {
+            if let Some(ref pspec) = ordered_spec {
+                let Some(key_bytes) =
+                    Self::encode_record_partition_routing_key(pspec, rec, partition_aliases)
+                else {
+                    missing = true;
+                    return false;
+                };
+                return catalog
+                    .route_shard_key(coll_id, &key_bytes)
+                    .is_some_and(|r| allowed_range_ids.contains(&r.range_id().value()));
+            }
             let Some(val) = rec.get(key).or(optional_content.then_some(&Value::Null)) else {
                 missing = true;
                 return false;
@@ -13072,6 +15275,441 @@ impl LiveClusterCoordinator {
         }
         result.result.pre_serialized_json = None;
         Ok(())
+    }
+
+    fn range_trace_enabled() -> bool {
+        crate::runtime::current_query_request_options().is_some_and(|opts| opts.range_trace)
+    }
+
+    fn logical_partition_id_for_range(
+        &self,
+        coll_id: &CollectionId,
+        range_id: u64,
+    ) -> Option<String> {
+        if let Some(pid) = self
+            .catalog
+            .read()
+            .range(coll_id, RangeId::new(range_id))
+            .and_then(|r| r.logical_partition_id().map(ToOwned::to_owned))
+        {
+            return Some(pid);
+        }
+        self.partition_catalog
+            .read()
+            .collection_ranges(coll_id.as_str())
+            .and_then(|ranges| {
+                ranges
+                    .iter()
+                    .find(|r| r.range_id == range_id)
+                    .and_then(|r| {
+                        r.logical_partition_id
+                            .as_ref()
+                            .map(|id| id.as_str().to_owned())
+                    })
+            })
+    }
+
+    fn emit_single_range_trace(
+        &self,
+        coll_id: &CollectionId,
+        range_id: u64,
+        owner_id: String,
+        ownership_epoch: u64,
+        kind: crate::cluster::range_trace::RangeTouchKind,
+    ) {
+        if !Self::range_trace_enabled() {
+            return;
+        }
+        let mut trace = crate::cluster::range_trace::QueryRangeTrace::new();
+        trace.record(crate::cluster::range_trace::RangeTouch {
+            collection: coll_id.as_str().to_owned(),
+            logical_partition_id: self.logical_partition_id_for_range(coll_id, range_id),
+            range_id,
+            owner_id,
+            ownership_epoch,
+            kind,
+        });
+        crate::runtime::record_query_range_trace(trace);
+    }
+
+    fn emit_multi_range_trace(
+        &self,
+        coll_id: &CollectionId,
+        entries: &[(u64, String, u64)],
+        kind: crate::cluster::range_trace::RangeTouchKind,
+    ) {
+        if !Self::range_trace_enabled() {
+            return;
+        }
+        let mut trace = crate::cluster::range_trace::QueryRangeTrace::new();
+        for (range_id, owner_id, ownership_epoch) in entries {
+            trace.record(crate::cluster::range_trace::RangeTouch {
+                collection: coll_id.as_str().to_owned(),
+                logical_partition_id: self.logical_partition_id_for_range(coll_id, *range_id),
+                range_id: *range_id,
+                owner_id: owner_id.clone(),
+                ownership_epoch: *ownership_epoch,
+                kind,
+            });
+        }
+        crate::runtime::record_query_range_trace(trace);
+    }
+
+    fn ordered_partition_spec_for(
+        &self,
+        collection: &str,
+    ) -> Option<crate::cluster::partitioning::PartitionSpec> {
+        let spec = self
+            .partition_catalog
+            .read()
+            .collection_spec(collection)?
+            .clone();
+        Self::is_ordered_partition_spec(&spec).then_some(spec)
+    }
+
+    fn collection_uses_ordered_partition_routing(&self, collection: &str) -> bool {
+        self.ordered_partition_spec_for(collection).is_some()
+    }
+
+    fn project_missing_partition_columns(
+        &self,
+        collection: &str,
+        shard_source: &str,
+        shard_hidden: Option<&str>,
+        tq: &mut TableQuery,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let Some(spec) = self.ordered_partition_spec_for(collection) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut aliases = Vec::new();
+        let mut added = Vec::new();
+        for pcol in spec.partition_columns() {
+            if pcol.eq_ignore_ascii_case(shard_source) {
+                if let Some(h) = shard_hidden {
+                    aliases.push((pcol.to_owned(), h.to_owned()));
+                }
+                continue;
+            }
+            if let Some(hidden_col) = project_shard_field(tq, pcol) {
+                aliases.push((pcol.to_owned(), hidden_col.clone()));
+                added.push(hidden_col);
+            }
+        }
+        (aliases, added)
+    }
+
+    fn plan_pruned_scatter_targets(
+        &self,
+        coll_id: &CollectionId,
+        parsed_tq: Option<&TableQuery>,
+    ) -> Option<PrunedScatterDecision> {
+        use crate::cluster::partitioning::ScatterPredicate;
+        use crate::cluster::range_trace::RangeTouchKind;
+
+        let pc = self.partition_catalog.read();
+        let spec = pc.collection_spec(coll_id.as_str())?;
+        let predicate = match parsed_tq {
+            Some(tq) => table_query_to_scatter_predicate(tq, spec),
+            None => ScatterPredicate::Unbounded,
+        };
+        let plan = pc.plan_pruned_scatter(coll_id.as_str(), &predicate).ok()?;
+        let is_pruned = !plan.is_full_scatter;
+        let is_point_like = is_pruned
+            && plan.targets.len() == 1
+            && !plan.trace.is_empty()
+            && plan
+                .trace
+                .iter()
+                .all(|t| t.kind == RangeTouchKind::PointRead);
+        Some(PrunedScatterDecision {
+            target_range_ids: plan.target_range_ids.into_iter().collect(),
+            is_pruned,
+            is_point_like,
+        })
+    }
+
+    fn refine_statement_for_partition_catalog(
+        &self,
+        classified: ClusterStatement,
+        parsed_expr: Option<&QueryExpr>,
+    ) -> ClusterStatement {
+        let Some(expr) = parsed_expr else {
+            return classified;
+        };
+        match expr {
+            QueryExpr::Insert(ins) => {
+                let Some(spec) = self.ordered_partition_spec_for(&ins.table) else {
+                    return classified;
+                };
+                if ins.source.is_some() {
+                    return classified;
+                }
+                let rows: Vec<Vec<Value>> = if !ins.values.is_empty() {
+                    ins.values.clone()
+                } else {
+                    ins.value_exprs
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|e| match e {
+                                    Expr::Literal { value, .. } => value.clone(),
+                                    _ => Value::Null,
+                                })
+                                .collect()
+                        })
+                        .collect()
+                };
+                if rows.is_empty() {
+                    return classified;
+                }
+                let now_ns = i64::try_from(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos(),
+                )
+                .unwrap_or(i64::MAX);
+                let pcols: Vec<String> = spec
+                    .partition_columns()
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let mut shard_keys = Vec::with_capacity(rows.len());
+                let pc = self.partition_catalog.read();
+                for row in &rows {
+                    let mut raw_values: BTreeMap<String, Option<Value>> = BTreeMap::new();
+                    let mut pk_values: BTreeMap<
+                        String,
+                        Option<crate::cluster::partitioning::PartitionKeyValue>,
+                    > = BTreeMap::new();
+                    for pcol in &pcols {
+                        let val_opt = if !ins.columns.is_empty() {
+                            ins.columns
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(pcol))
+                                .and_then(|idx| row.get(idx))
+                                .cloned()
+                        } else if pcols.len() == 1 {
+                            row.first().cloned()
+                        } else {
+                            None
+                        };
+                        match val_opt {
+                            Some(Value::Null) => {
+                                raw_values.insert(pcol.clone(), None);
+                                pk_values.insert(pcol.clone(), None);
+                            }
+                            Some(v) => {
+                                let pk = value_to_partition_key_value_for_column(&spec, pcol, &v);
+                                raw_values.insert(pcol.clone(), Some(v));
+                                pk_values.insert(pcol.clone(), pk);
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Err(err) = pc.route_collection_write(&ins.table, &pk_values, now_ns) {
+                        return ClusterStatement::Unsupported(err.to_string());
+                    }
+                    let Some(key_bytes) =
+                        encode_partition_routing_key_for_values(&spec, &raw_values)
+                    else {
+                        return ClusterStatement::Unsupported(format!(
+                            "unable to encode partition routing key for `{}`",
+                            ins.table
+                        ));
+                    };
+                    shard_keys.push(key_bytes);
+                }
+                if shard_keys.len() == 1 {
+                    if let Some(first_key) = shard_keys.first().cloned() {
+                        return ClusterStatement::SingleKeyOp {
+                            collection: ins.table.clone(),
+                            shard_key: first_key,
+                            is_write: true,
+                        };
+                    }
+                }
+                ClusterStatement::MultiRowInsert {
+                    collection: ins.table.clone(),
+                    entity_type: ins.entity_type,
+                    columns: ins.columns.clone(),
+                    rows,
+                    shard_keys,
+                }
+            }
+            QueryExpr::Table(tq) => {
+                if matches!(
+                    classified,
+                    ClusterStatement::LocalOnly
+                        | ClusterStatement::ClusterBroadcastSelect
+                        | ClusterStatement::Unsupported(_)
+                ) {
+                    return classified;
+                }
+                let Some(spec) = self.ordered_partition_spec_for(&tq.table) else {
+                    return classified;
+                };
+                if let Some(eq_values) = extract_all_partition_eq_values(
+                    tq.where_expr.as_ref(),
+                    tq.filter.as_ref(),
+                    &spec,
+                ) {
+                    if let Some(key_bytes) =
+                        encode_partition_routing_key_for_values(&spec, &eq_values)
+                    {
+                        if let Ok(coll_id) = CollectionId::new(&tq.table) {
+                            if self
+                                .catalog
+                                .read()
+                                .route_shard_key(&coll_id, &key_bytes)
+                                .is_some()
+                            {
+                                return ClusterStatement::SingleKeyOp {
+                                    collection: tq.table.clone(),
+                                    shard_key: key_bytes,
+                                    is_write: false,
+                                };
+                            }
+                        }
+                    }
+                }
+                let is_count_star = is_count_star_query(tq);
+                let has_filter = tq.where_expr.is_some() || tq.filter.is_some();
+                ClusterStatement::ScatterRead {
+                    collection: tq.table.clone(),
+                    is_count_star,
+                    has_filter,
+                    limit: tq.limit,
+                }
+            }
+            QueryExpr::Update(upd) => {
+                let Some(spec) = self.ordered_partition_spec_for(&upd.table) else {
+                    return classified;
+                };
+                if !matches!(classified, ClusterStatement::SingleKeyOp { .. }) {
+                    return classified;
+                }
+                if let Some(eq_values) = extract_all_partition_eq_values(
+                    upd.where_expr.as_ref(),
+                    upd.filter.as_ref(),
+                    &spec,
+                ) {
+                    if let Some(key_bytes) =
+                        encode_partition_routing_key_for_values(&spec, &eq_values)
+                    {
+                        return ClusterStatement::SingleKeyOp {
+                            collection: upd.table.clone(),
+                            shard_key: key_bytes,
+                            is_write: true,
+                        };
+                    }
+                }
+                classify_scatter_update(upd, &self.shard_column_for(&upd.table))
+            }
+            QueryExpr::Delete(del) => {
+                let Some(spec) = self.ordered_partition_spec_for(&del.table) else {
+                    return classified;
+                };
+                if !matches!(classified, ClusterStatement::SingleKeyOp { .. }) {
+                    return classified;
+                }
+                if let Some(eq_values) = extract_all_partition_eq_values(
+                    del.where_expr.as_ref(),
+                    del.filter.as_ref(),
+                    &spec,
+                ) {
+                    if let Some(key_bytes) =
+                        encode_partition_routing_key_for_values(&spec, &eq_values)
+                    {
+                        return ClusterStatement::SingleKeyOp {
+                            collection: del.table.clone(),
+                            shard_key: key_bytes,
+                            is_write: true,
+                        };
+                    }
+                }
+                classify_scatter_delete(del)
+            }
+            _ => classified,
+        }
+    }
+
+    fn encode_record_partition_routing_key(
+        spec: &crate::cluster::partitioning::PartitionSpec,
+        rec: &UnifiedRecord,
+        aliases: &[(String, String)],
+    ) -> Option<Vec<u8>> {
+        let mut vals: BTreeMap<String, Option<Value>> = BTreeMap::new();
+        for pcol in spec.partition_columns() {
+            let alias = aliases
+                .iter()
+                .find(|(c, _)| c.eq_ignore_ascii_case(pcol))
+                .map(|(_, a)| a.as_str());
+            let found = alias
+                .and_then(|a| rec.get(a))
+                .or_else(|| record_get_ci(rec, pcol))?;
+            if matches!(found, Value::Null) {
+                vals.insert(pcol.to_owned(), None);
+            } else {
+                vals.insert(pcol.to_owned(), Some(found.clone()));
+            }
+        }
+        encode_partition_routing_key_for_values(spec, &vals)
+    }
+
+    fn encode_entity_partition_routing_key(
+        spec: &crate::cluster::partitioning::PartitionSpec,
+        entity: &crate::storage::UnifiedEntity,
+    ) -> Option<Vec<u8>> {
+        let mut vals: BTreeMap<String, Option<Value>> = BTreeMap::new();
+        for pcol in spec.partition_columns() {
+            let found = match &entity.data {
+                crate::storage::EntityData::Row(row) => row
+                    .named
+                    .as_ref()
+                    .and_then(|named| {
+                        named
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(pcol))
+                            .map(|(_, v)| v.clone())
+                    })
+                    .or_else(|| {
+                        row.schema.as_ref().and_then(|schema| {
+                            schema
+                                .iter()
+                                .position(|n| n.eq_ignore_ascii_case(pcol))
+                                .and_then(|idx| row.columns.get(idx))
+                                .cloned()
+                        })
+                    }),
+                crate::storage::EntityData::TimeSeries(point) => {
+                    if pcol.eq_ignore_ascii_case("metric") {
+                        Some(Value::text(point.metric.clone()))
+                    } else if pcol.eq_ignore_ascii_case("timestamp") {
+                        Some(Value::UnsignedInteger(point.timestamp_ns))
+                    } else if let Some((_, tag)) = point
+                        .tags
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(pcol))
+                    {
+                        Some(Value::text(tag.clone()))
+                    } else {
+                        point
+                            .fields
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(pcol))
+                            .map(|(_, v)| v.clone())
+                    }
+                }
+                _ => None,
+            }?;
+            if matches!(found, Value::Null) {
+                vals.insert(pcol.to_owned(), None);
+            } else {
+                vals.insert(pcol.to_owned(), Some(found));
+            }
+        }
+        encode_partition_routing_key_for_values(spec, &vals)
     }
 
     fn verify_mirror_cuts_now(
@@ -13164,18 +15802,33 @@ impl LiveClusterCoordinator {
 
         let mut leg_plan = None;
         let mut result = if is_count_star {
+            let ordered_spec = self.ordered_partition_spec_for(coll_name);
+            let mut mirror_proj_cols: Vec<String> = vec![source.to_string()];
+            if let Some(ref pspec) = ordered_spec {
+                for pcol in pspec.partition_columns() {
+                    if !mirror_proj_cols
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(pcol))
+                    {
+                        mirror_proj_cols.push(pcol.to_string());
+                    }
+                }
+            }
             if !has_filter && !Self::collection_requires_client_identity(runtime, coll_name) {
                 let mut local_tq = TableQuery::new(coll_name);
-                local_tq.select_items = vec![SelectItem::Expr {
-                    expr: Expr::Column {
-                        field: reddb_rql::ast::FieldRef::TableColumn {
-                            table: coll_name.to_string(),
-                            column: source.to_string(),
+                local_tq.select_items = mirror_proj_cols
+                    .iter()
+                    .map(|c| SelectItem::Expr {
+                        expr: Expr::Column {
+                            field: reddb_rql::ast::FieldRef::TableColumn {
+                                table: coll_name.to_string(),
+                                column: c.clone(),
+                            },
+                            span: reddb_rql::ast::Span::default(),
                         },
-                        span: reddb_rql::ast::Span::default(),
-                    },
-                    alias: None,
-                }];
+                        alias: None,
+                    })
+                    .collect();
                 let mut raw = runtime.execute_prepared_query(sql, QueryExpr::Table(local_tq))?;
                 self.filter_result_to_range_ids(
                     &mut raw,
@@ -13192,16 +15845,19 @@ impl LiveClusterCoordinator {
                 )
             } else if let Some(mut tq) = parsed_tq.clone() {
                 let tbl = tq.alias.clone().unwrap_or_else(|| tq.table.clone());
-                tq.select_items = vec![SelectItem::Expr {
-                    expr: Expr::Column {
-                        field: reddb_rql::ast::FieldRef::TableColumn {
-                            table: tbl,
-                            column: source.to_string(),
+                tq.select_items = mirror_proj_cols
+                    .iter()
+                    .map(|c| SelectItem::Expr {
+                        expr: Expr::Column {
+                            field: reddb_rql::ast::FieldRef::TableColumn {
+                                table: tbl.clone(),
+                                column: c.clone(),
+                            },
+                            span: reddb_rql::ast::Span::default(),
                         },
-                        span: reddb_rql::ast::Span::default(),
-                    },
-                    alias: None,
-                }];
+                        alias: None,
+                    })
+                    .collect();
                 tq.limit = None;
                 tq.offset = None;
                 tq.order_by.clear();
@@ -13264,6 +15920,18 @@ impl LiveClusterCoordinator {
             let hidden = local
                 .as_mut()
                 .and_then(|tq| project_shard_field(tq, source));
+            let (partition_aliases, added_partition_hidden): (Vec<(String, String)>, Vec<String>) =
+                local
+                    .as_mut()
+                    .map(|tq| {
+                        self.project_missing_partition_columns(
+                            coll_name,
+                            source,
+                            hidden.as_deref(),
+                            tq,
+                        )
+                    })
+                    .unwrap_or_default();
             leg_plan = local
                 .as_mut()
                 .map(|tq| plan_and_inject_scatter_sort_keys(tq, true))
@@ -13274,7 +15942,11 @@ impl LiveClusterCoordinator {
                 .is_some_and(|p| !p.hidden_columns.is_empty());
             let key = hidden.as_deref().unwrap_or(source);
             let mut raw = if let Some(mut tq) = local.filter(|q| {
-                hidden.is_some() || injected_sort || q.limit.is_some() || q.offset.is_some()
+                hidden.is_some()
+                    || !added_partition_hidden.is_empty()
+                    || injected_sort
+                    || q.limit.is_some()
+                    || q.offset.is_some()
             }) {
                 tq.limit = None;
                 tq.offset = None;
@@ -13282,18 +15954,25 @@ impl LiveClusterCoordinator {
             } else {
                 runtime.execute_query_with_params(sql, params)?
             };
-            self.filter_result_to_range_ids(
+            self.filter_result_to_range_ids_with_aliases(
                 &mut raw,
                 coll_id,
                 &shard_col,
                 key,
                 time_bucket_ns,
                 &allowed_ids,
+                &partition_aliases,
             )?;
             if let Some(hidden) = hidden {
                 raw.result.columns.retain(|c| c != &hidden);
                 for row in &mut raw.result.records {
                     row.remove_column(&hidden);
+                }
+            }
+            for hidden_col in &added_partition_hidden {
+                raw.result.columns.retain(|c| c != hidden_col);
+                for row in &mut raw.result.records {
+                    row.remove_column(hidden_col);
                 }
             }
             raw
@@ -13362,6 +16041,39 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+        let pruned_decision = self.plan_pruned_scatter_targets(coll_id, parsed_tq.as_ref());
+        let is_pruned = pruned_decision.as_ref().is_some_and(|d| d.is_pruned);
+        let trace_kind = match pruned_decision.as_ref() {
+            Some(d) if d.is_pruned && d.is_point_like => {
+                crate::cluster::range_trace::RangeTouchKind::PointRead
+            }
+            Some(d) if d.is_pruned => crate::cluster::range_trace::RangeTouchKind::PrunedScan,
+            _ => crate::cluster::range_trace::RangeTouchKind::ScatterRead,
+        };
+        if pruned_decision
+            .as_ref()
+            .is_some_and(|d| d.is_pruned && d.target_range_ids.is_empty())
+        {
+            self.emit_multi_range_trace(coll_id, &[], trace_kind);
+            if is_count_star {
+                return Ok(build_count_star_result_with_name(sql, count_star_col, 0));
+            }
+            if let Some(ref spec) = agg_spec {
+                let empty_leg = encode_partial_agg_result(sql, spec, &BTreeMap::new());
+                return merge_partial_agg_results(sql, spec, vec![empty_leg]);
+            }
+            return Ok(RuntimeQueryResult {
+                query: sql.to_string(),
+                mode: QueryMode::Sql,
+                statement: "table",
+                engine: "cluster-pruned",
+                result: UnifiedResult::empty(),
+                affected_rows: 0,
+                statement_type: "select",
+                bookmark: None,
+                notice: None,
+            });
+        }
         let sort_plan = if is_count_star || agg_spec.is_some() {
             None
         } else if let Some(ref tq) = parsed_tq {
@@ -13375,18 +16087,39 @@ impl LiveClusterCoordinator {
         let reachable_peers = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
-        let (expected_all, expected_full_cut, local_mirror_cuts, remote_mirrors): (
+        let (
+            is_ordered_collection,
+            expected_all,
+            expected_full_cut,
+            local_mirror_cuts,
+            remote_mirrors,
+            consulted_trace_entries,
+        ): (
+            bool,
             BTreeSet<u64>,
             Vec<LegRangeCut>,
             Vec<LegRangeCut>,
-            Vec<(String, Vec<LegRangeCut>)>,
+            Vec<(String, Vec<LegRangeCut>, Vec<RangeOwnership>)>,
+            Vec<(u64, String, u64)>,
         ) = {
             let catalog = self.catalog.read();
+            let ordered = catalog.shard_key_mode(coll_id) == Some(ShardKeyMode::Ordered);
             let mut all_ids = BTreeSet::new();
             let mut full_cut = Vec::new();
             let mut local_cuts = Vec::new();
-            let mut by_mirror: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
+            let mut by_mirror: BTreeMap<String, (Vec<LegRangeCut>, Vec<RangeOwnership>)> =
+                BTreeMap::new();
+            let mut trace_entries = Vec::new();
             for range in catalog.ranges_for(coll_id) {
+                if let Some(ref decision) = pruned_decision {
+                    if decision.is_pruned
+                        && !decision
+                            .target_range_ids
+                            .contains(&range.range_id().value())
+                    {
+                        continue;
+                    }
+                }
                 let cut = LegRangeCut::from_range(range);
                 all_ids.insert(cut.range_id);
                 full_cut.push(cut);
@@ -13419,29 +16152,42 @@ impl LiveClusterCoordinator {
                 }
                 if eligible.iter().any(|m| m.node_id == self.config.node_id) {
                     local_cuts.push(cut);
+                    trace_entries.push((cut.range_id, self.config.node_id.clone(), cut.epoch));
                 } else {
                     eligible
                         .sort_by(|a, b| a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id)));
                     let chosen = &eligible[(cut.range_id as usize) % eligible.len()];
-                    by_mirror
-                        .entry(chosen.node_id.clone())
-                        .or_default()
-                        .push(cut);
+                    trace_entries.push((cut.range_id, chosen.node_id.clone(), cut.epoch));
+                    let entry = by_mirror.entry(chosen.node_id.clone()).or_default();
+                    entry.0.push(cut);
+                    if is_pruned || ordered {
+                        entry.1.push(range.clone());
+                    }
                 }
             }
             full_cut.sort_unstable();
             local_cuts.sort_unstable();
-            for cuts in by_mirror.values_mut() {
+            for (cuts, _) in by_mirror.values_mut() {
                 cuts.sort_unstable();
             }
             (
+                ordered,
                 all_ids,
                 full_cut,
                 local_cuts,
-                by_mirror.into_iter().collect(),
+                by_mirror
+                    .into_iter()
+                    .map(|(mirror, (cuts, ranges))| (mirror, cuts, ranges))
+                    .collect(),
+                trace_entries,
             )
         };
-        if !collection_cut_is_complete(&expected_full_cut) {
+        let cut_valid = if is_pruned || is_ordered_collection {
+            !expected_full_cut.is_empty() && expected_full_cut.iter().all(|c| c.epoch > 0)
+        } else {
+            collection_cut_is_complete(&expected_full_cut)
+        };
+        if !cut_valid {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         if !remote_mirrors.is_empty()
@@ -13483,13 +16229,17 @@ impl LiveClusterCoordinator {
             let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
             self.block_on_cluster(async {
                 let mut set = JoinSet::new();
-                for (mirror_id, expected_cuts) in remote_mirrors {
+                for (mirror_id, expected_cuts, mirror_ranges) in remote_mirrors {
                     let coord = Arc::clone(self);
                     let sql_owned = sql.to_string();
                     let params_owned = params_json.clone();
                     let coll = coll_id.clone();
-                    let cut_envelope =
-                        encode_leg_cut_v1("", coll.as_str(), &mirror_id, &expected_cuts);
+                    let cut_envelope = if is_pruned || is_ordered_collection {
+                        encode_leg_cut_v2(coll.as_str(), &mirror_id, is_pruned, &mirror_ranges)
+                            .map_err(RedDBError::Internal)?
+                    } else {
+                        encode_leg_cut_v1("", coll.as_str(), &mirror_id, &expected_cuts)
+                    };
                     let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
                         (expected_cuts[0].range_id, expected_cuts[0].epoch)
                     } else {
@@ -13590,6 +16340,7 @@ impl LiveClusterCoordinator {
         {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
+        self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
 
         let local_result = match local_result {
             Some(result) => result,
@@ -13691,7 +16442,62 @@ impl LiveClusterCoordinator {
         sql: &str,
         shard_column: &str,
         time_bucket_ns: Option<u64>,
+        partition_by: Option<&reddb_rql::ast::PartitionSpec>,
     ) -> RedDBResult<()> {
+        if let Some(ast_spec) = partition_by {
+            let already_registered = self
+                .collection_partition_schemes
+                .read()
+                .contains_key(collection)
+                || self
+                    .partition_catalog
+                    .read()
+                    .collection_spec(collection)
+                    .is_some();
+            if !already_registered {
+                let data_peer_count = {
+                    let draining = self.draining_peers.read();
+                    self.peers
+                        .read()
+                        .values()
+                        .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
+                        .count()
+                };
+                let default_buckets = if self.config.ranges_per_collection > 0 {
+                    self.config.ranges_per_collection
+                } else {
+                    data_peer_count.max(1)
+                }
+                .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
+                let bucket_count = u16::try_from(default_buckets).unwrap_or(1);
+                let level = match ast_spec.kind {
+                    reddb_rql::ast::PartitionKind::Hash => {
+                        crate::cluster::partitioning::PartitionLevel::Hash {
+                            column: ast_spec.column.clone(),
+                            bucket_count,
+                        }
+                    }
+                    reddb_rql::ast::PartitionKind::Range => {
+                        crate::cluster::partitioning::PartitionLevel::TimeRange {
+                            column: ast_spec.column.clone(),
+                            window_ns: 3_600_000_000_000,
+                            retention_cutoff_ns: None,
+                        }
+                    }
+                    reddb_rql::ast::PartitionKind::List => {
+                        crate::cluster::partitioning::PartitionLevel::List {
+                            column: ast_spec.column.clone(),
+                            groups: BTreeMap::new(),
+                            allow_default: true,
+                        }
+                    }
+                };
+                let scheme =
+                    crate::cluster::partitioning::CompositePartitionScheme::new(vec![level])
+                        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                self.register_collection_partition_scheme(collection, scheme)?;
+            }
+        }
         self.known_ddl_sqls.write().insert(
             collection.to_string(),
             (sql.to_string(), shard_column.to_string()),
@@ -14156,12 +16962,14 @@ impl LiveClusterCoordinator {
         let coll_name = coll_id.as_str().to_string();
         let shard_col = self.shard_column_for(&coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
+        let ordered_spec = self.ordered_partition_spec_for(&coll_name);
 
         struct AdmittedRange {
             range_id: RangeId,
             epoch: OwnershipEpoch,
             slot_start: u16,
             slot_end: u16,
+            ordered_bounds: Option<RangeBounds>,
             replica_addrs: Vec<String>,
             needed_remote_acks: usize,
         }
@@ -14206,19 +17014,26 @@ impl LiveClusterCoordinator {
                         }
                         other => RedDBError::ReadOnly(other.to_string()),
                     })?;
-                let slot_start = match range.bounds().lower() {
-                    RangeBound::Min => 0,
-                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
-                        u16::from_be_bytes([bytes[0], bytes[1]])
-                    }
-                    _ => 0,
-                };
-                let slot_end = match range.bounds().upper() {
-                    RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
-                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
-                        u16::from_be_bytes([bytes[0], bytes[1]])
-                    }
-                    _ => PRODUCTION_HASH_SLOT_COUNT,
+                let ordered_bounds = (range.shard_key_mode() == ShardKeyMode::Ordered)
+                    .then(|| range.bounds().clone());
+                let (slot_start, slot_end) = if ordered_bounds.is_some() {
+                    (0, PRODUCTION_HASH_SLOT_COUNT)
+                } else {
+                    let start = match range.bounds().lower() {
+                        RangeBound::Min => 0,
+                        RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                            u16::from_be_bytes([bytes[0], bytes[1]])
+                        }
+                        _ => 0,
+                    };
+                    let end = match range.bounds().upper() {
+                        RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+                        RangeBound::Key(bytes) if bytes.len() >= 2 => {
+                            u16::from_be_bytes([bytes[0], bytes[1]])
+                        }
+                        _ => PRODUCTION_HASH_SLOT_COUNT,
+                    };
+                    (start, end)
                 };
                 let (replica_addrs, needed_remote_acks) =
                     state.targets(self, range, effective_policy)?;
@@ -14227,6 +17042,7 @@ impl LiveClusterCoordinator {
                     epoch,
                     slot_start,
                     slot_end,
+                    ordered_bounds,
                     replica_addrs,
                     needed_remote_acks,
                 });
@@ -14284,18 +17100,36 @@ impl LiveClusterCoordinator {
                 )?;
                 let entity_id = entity_opt.as_ref().map_or(event.entity_id, |e| e.id.raw());
                 let target_idx = if let Some(ref entity) = entity_opt {
-                    let Some(ent_key) =
-                        extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket_ns)
-                    else {
-                        continue;
-                    };
-                    let slot = hash_shard_key_to_slot(&ent_key).value();
-                    match admitted
-                        .iter()
-                        .position(|r| slot >= r.slot_start && slot < r.slot_end)
-                    {
-                        Some(i) => i,
-                        None => continue,
+                    if let Some(ref pspec) = ordered_spec {
+                        let Some(ent_key) =
+                            Self::encode_entity_partition_routing_key(pspec, entity)
+                        else {
+                            continue;
+                        };
+                        match admitted.iter().position(|r| {
+                            r.ordered_bounds
+                                .as_ref()
+                                .is_some_and(|b| b.contains(&ent_key))
+                        }) {
+                            Some(i) => i,
+                            None => continue,
+                        }
+                    } else {
+                        let Some(ent_key) = extract_entity_shard_key_for_collection(
+                            entity,
+                            &shard_col,
+                            time_bucket_ns,
+                        ) else {
+                            continue;
+                        };
+                        let slot = hash_shard_key_to_slot(&ent_key).value();
+                        match admitted
+                            .iter()
+                            .position(|r| slot >= r.slot_start && slot < r.slot_end)
+                        {
+                            Some(i) => i,
+                            None => continue,
+                        }
                     }
                 } else {
                     continue;
@@ -14722,6 +17556,7 @@ impl LiveClusterCoordinator {
             }
         };
         let mut mirror_cut_mode = false;
+        let mut owner_pruned_cut_mode = false;
         let expected_local_cut: Option<(CollectionId, Vec<LegRangeCut>)> = if let Some(ref cut) =
             leg_cut
         {
@@ -14743,8 +17578,22 @@ impl LiveClusterCoordinator {
                     ..Default::default()
                 };
             };
+            let normalized_cuts: Vec<LegRangeCut> =
+                if self.catalog.read().shard_key_mode(&coll_id) == Some(ShardKeyMode::Ordered) {
+                    cut.ranges
+                        .iter()
+                        .map(|c| LegRangeCut {
+                            range_id: c.range_id,
+                            slot_start: 0,
+                            slot_end: PRODUCTION_HASH_SLOT_COUNT,
+                            epoch: c.epoch,
+                        })
+                        .collect()
+                } else {
+                    cut.ranges.clone()
+                };
             if read_pref.uses_mirrors() {
-                if !self.verify_mirror_cuts_now(&coll_id, &cut.ranges, read_pref) {
+                if !self.verify_mirror_cuts_now(&coll_id, &normalized_cuts, read_pref) {
                     return ClusterForwardReply {
                         error: SCATTER_UNAVAILABLE.into(),
                         ..Default::default()
@@ -14753,14 +17602,21 @@ impl LiveClusterCoordinator {
                 mirror_cut_mode = true;
             } else {
                 let actual_before = self.owned_range_cuts_now(&coll_id);
-                if actual_before != cut.ranges {
+                let cut_matches = if cut.pruned {
+                    !normalized_cuts.is_empty()
+                        && normalized_cuts.iter().all(|c| actual_before.contains(c))
+                } else {
+                    actual_before == normalized_cuts
+                };
+                if !cut_matches {
                     return ClusterForwardReply {
                         error: SCATTER_UNAVAILABLE.into(),
                         ..Default::default()
                     };
                 }
+                owner_pruned_cut_mode = cut.pruned;
             }
-            Some((coll_id, cut.ranges.clone()))
+            Some((coll_id, normalized_cuts))
         } else if req.local_only && !req.collection.is_empty() {
             if read_pref.uses_mirrors() {
                 return ClusterForwardReply {
@@ -14933,6 +17789,13 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+        let _owner_pruned_scope_guard = if owner_pruned_cut_mode {
+            expected_local_cut
+                .as_ref()
+                .map(|(_, cuts)| OwnerPrunedScatterRangeScopeGuard::enter(cuts.clone()))
+        } else {
+            None
+        };
 
         let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
         let exec =
@@ -14951,6 +17814,9 @@ impl LiveClusterCoordinator {
             if let Some((ref coll_id, ref expected_cuts)) = expected_local_cut {
                 let still_valid = if mirror_cut_mode {
                     self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref)
+                } else if owner_pruned_cut_mode {
+                    let actual_after = self.owned_range_cuts_now(coll_id);
+                    expected_cuts.iter().all(|c| actual_after.contains(c))
                 } else {
                     self.owned_range_cuts_now(coll_id) == *expected_cuts
                 };
@@ -19123,6 +21989,644 @@ fn extract_equality_key_from_where(
     None
 }
 
+struct PrunedScatterDecision {
+    target_range_ids: BTreeSet<u64>,
+    is_pruned: bool,
+    is_point_like: bool,
+}
+
+fn find_partition_list_group(
+    raw: &str,
+    groups: &BTreeMap<String, Vec<String>>,
+    allow_default: bool,
+) -> Option<String> {
+    groups
+        .iter()
+        .find(|(_, members)| members.iter().any(|v| v == raw))
+        .map(|(name, _)| name.clone())
+        .or_else(|| {
+            allow_default.then(|| crate::cluster::partitioning::DEFAULT_LIST_GROUP.to_owned())
+        })
+}
+
+fn value_as_list_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Text(s) => Some(s.to_string()),
+        Value::Integer(n) | Value::BigInt(n) => Some(n.to_string()),
+        Value::UnsignedInteger(u) => Some(u.to_string()),
+        Value::Boolean(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn value_as_ordered_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) | Value::TimestampMs(n) => {
+            Some(*n)
+        }
+        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+        _ => None,
+    }
+}
+
+fn encode_partition_routing_key_for_values(
+    spec: &crate::cluster::partitioning::PartitionSpec,
+    values: &BTreeMap<String, Option<Value>>,
+) -> Option<Vec<u8>> {
+    use crate::cluster::partitioning::{
+        encode_ordered_i64, encode_partition_key_prefix, hash_key_to_slot, PartitionSpec,
+    };
+
+    let lookup = |col: &str| -> Option<Option<&Value>> {
+        values
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(col))
+            .map(|(_, v)| v.as_ref())
+    };
+    match spec {
+        PartitionSpec::Hash { column, .. } => {
+            let val = lookup(column)??;
+            Some(value_to_shard_key_bytes(val))
+        }
+        PartitionSpec::List {
+            column,
+            groups,
+            allow_default,
+            has_null_partition,
+        } => {
+            let Some(val) = lookup(column)? else {
+                return has_null_partition.then(|| vec![0x00u8]);
+            };
+            let raw = value_as_list_text(val)?;
+            let group = find_partition_list_group(&raw, groups, *allow_default)?;
+            let slot = hash_key_to_slot(raw.as_bytes());
+            let prefix = encode_partition_key_prefix(Some(&group), None, Some(slot));
+            let mut out = Vec::with_capacity(prefix.len() + 1);
+            out.push(0x01u8);
+            out.extend_from_slice(&prefix);
+            Some(out)
+        }
+        PartitionSpec::Range {
+            column,
+            has_null_partition,
+            ..
+        } => {
+            let Some(val) = lookup(column)? else {
+                return has_null_partition.then(|| vec![0x00u8]);
+            };
+            if let Some(n) = value_as_ordered_i64(val) {
+                let mut out = Vec::with_capacity(9);
+                out.push(0x01u8);
+                out.extend_from_slice(&encode_ordered_i64(n));
+                return Some(out);
+            }
+            match val {
+                Value::Text(s) => {
+                    let mut out = Vec::with_capacity(s.len() + 1);
+                    out.push(0x01u8);
+                    out.extend_from_slice(s.as_bytes());
+                    Some(out)
+                }
+                Value::Blob(b) => Some(b.clone()),
+                _ => None,
+            }
+        }
+        PartitionSpec::Composite {
+            scheme,
+            null_partition_columns,
+        } => {
+            let list_group = match scheme.list_level() {
+                Some((col, groups, allow_default)) => {
+                    let Some(val) = lookup(col)? else {
+                        return null_partition_columns.contains(col).then(|| vec![0x00u8]);
+                    };
+                    let raw = value_as_list_text(val)?;
+                    Some(find_partition_list_group(&raw, groups, allow_default)?)
+                }
+                None => None,
+            };
+            let window_start_ns = match scheme.time_range_level() {
+                Some((col, window_ns, _)) => {
+                    let Some(val) = lookup(col)? else {
+                        return null_partition_columns.contains(col).then(|| vec![0x00u8]);
+                    };
+                    let ts = value_as_ordered_i64(val)?;
+                    let start = ts.div_euclid(window_ns).checked_mul(window_ns)?;
+                    Some(start)
+                }
+                None => None,
+            };
+            let hash_slot = match scheme.hash_level() {
+                Some((col, _)) => {
+                    let Some(val) = lookup(col)? else {
+                        return null_partition_columns.contains(col).then(|| vec![0x00u8]);
+                    };
+                    hash_key_to_slot(&value_to_shard_key_bytes(val))
+                }
+                None => 0u16,
+            };
+            Some(encode_partition_key_prefix(
+                list_group.as_deref(),
+                window_start_ns,
+                Some(hash_slot),
+            ))
+        }
+    }
+}
+
+fn canonical_partition_column<'a>(
+    spec: &'a crate::cluster::partitioning::PartitionSpec,
+    field: &reddb_rql::ast::FieldRef,
+) -> Option<&'a str> {
+    let col_name = field_ref_column_name(field)?;
+    spec.partition_columns()
+        .into_iter()
+        .find(|pcol| pcol.eq_ignore_ascii_case(&col_name))
+}
+
+fn value_to_partition_key_value_for_column(
+    spec: &crate::cluster::partitioning::PartitionSpec,
+    column: &str,
+    value: &Value,
+) -> Option<crate::cluster::partitioning::PartitionKeyValue> {
+    use crate::cluster::partitioning::{PartitionKeyValue, PartitionSpec};
+
+    if matches!(value, Value::Null) {
+        return None;
+    }
+    let is_hash = match spec {
+        PartitionSpec::Hash { column: c, .. } => c.eq_ignore_ascii_case(column),
+        PartitionSpec::Composite { scheme, .. } => scheme
+            .hash_level()
+            .is_some_and(|(c, _)| c.eq_ignore_ascii_case(column)),
+        _ => false,
+    };
+    if is_hash {
+        return Some(PartitionKeyValue::Bytes(value_to_shard_key_bytes(value)));
+    }
+    let is_list = match spec {
+        PartitionSpec::List { column: c, .. } => c.eq_ignore_ascii_case(column),
+        PartitionSpec::Composite { scheme, .. } => scheme
+            .list_level()
+            .is_some_and(|(c, _, _)| c.eq_ignore_ascii_case(column)),
+        _ => false,
+    };
+    if is_list {
+        return value_as_list_text(value).map(PartitionKeyValue::Text);
+    }
+    if let Some(n) = value_as_ordered_i64(value) {
+        return Some(PartitionKeyValue::TimestampNs(n));
+    }
+    match value {
+        Value::Text(s) => Some(PartitionKeyValue::Text(s.to_string())),
+        Value::Blob(b) => Some(PartitionKeyValue::Bytes(b.clone())),
+        _ => None,
+    }
+}
+
+fn table_query_to_scatter_predicate(
+    tq: &TableQuery,
+    spec: &crate::cluster::partitioning::PartitionSpec,
+) -> crate::cluster::partitioning::ScatterPredicate {
+    use crate::cluster::partitioning::ScatterPredicate;
+
+    match (tq.where_expr.as_ref(), tq.filter.as_ref()) {
+        (None, None) => ScatterPredicate::Unbounded,
+        (Some(expr), None) => expr_to_scatter_predicate(expr, spec, 0),
+        (None, Some(filter)) => filter_to_scatter_predicate(filter, spec, 0),
+        (Some(expr), Some(filter)) => ScatterPredicate::And(vec![
+            expr_to_scatter_predicate(expr, spec, 1),
+            filter_to_scatter_predicate(filter, spec, 1),
+        ]),
+    }
+}
+
+fn bin_op_to_range_compare(
+    op: BinOp,
+    flipped: bool,
+) -> Option<crate::cluster::partitioning::RangeCompareOp> {
+    use crate::cluster::partitioning::RangeCompareOp;
+    match (op, flipped) {
+        (BinOp::Gt, false) | (BinOp::Lt, true) => Some(RangeCompareOp::Gt),
+        (BinOp::Ge, false) | (BinOp::Le, true) => Some(RangeCompareOp::Ge),
+        (BinOp::Lt, false) | (BinOp::Gt, true) => Some(RangeCompareOp::Lt),
+        (BinOp::Le, false) | (BinOp::Ge, true) => Some(RangeCompareOp::Le),
+        _ => None,
+    }
+}
+
+fn compare_op_to_range_compare(
+    op: CompareOp,
+    flipped: bool,
+) -> Option<crate::cluster::partitioning::RangeCompareOp> {
+    use crate::cluster::partitioning::RangeCompareOp;
+    match (op, flipped) {
+        (CompareOp::Gt, false) | (CompareOp::Lt, true) => Some(RangeCompareOp::Gt),
+        (CompareOp::Ge, false) | (CompareOp::Le, true) => Some(RangeCompareOp::Ge),
+        (CompareOp::Lt, false) | (CompareOp::Gt, true) => Some(RangeCompareOp::Lt),
+        (CompareOp::Le, false) | (CompareOp::Ge, true) => Some(RangeCompareOp::Le),
+        _ => None,
+    }
+}
+
+fn expr_to_scatter_predicate(
+    expr: &Expr,
+    spec: &crate::cluster::partitioning::PartitionSpec,
+    depth: usize,
+) -> crate::cluster::partitioning::ScatterPredicate {
+    use crate::cluster::partitioning::{ScatterPredicate, SCATTER_PREDICATE_MAX_DEPTH};
+
+    let non_prunable = |reason: &str| ScatterPredicate::NonPrunable {
+        reason: reason.to_owned(),
+    };
+    if depth >= SCATTER_PREDICATE_MAX_DEPTH {
+        return non_prunable("predicate depth limit exceeded");
+    }
+    match expr {
+        Expr::BinaryOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => ScatterPredicate::And(vec![
+            expr_to_scatter_predicate(lhs, spec, depth + 1),
+            expr_to_scatter_predicate(rhs, spec, depth + 1),
+        ]),
+        Expr::BinaryOp {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+            ..
+        } => ScatterPredicate::Or(vec![
+            expr_to_scatter_predicate(lhs, spec, depth + 1),
+            expr_to_scatter_predicate(rhs, spec, depth + 1),
+        ]),
+        Expr::BinaryOp {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (Expr::Column { field, .. }, Expr::Literal { value, .. })
+            | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                let Some(col) = canonical_partition_column(spec, field) else {
+                    return non_prunable("non-partition equality column");
+                };
+                let Some(pk) = value_to_partition_key_value_for_column(spec, col, value) else {
+                    return non_prunable("unconvertible equality literal");
+                };
+                ScatterPredicate::Eq {
+                    column: col.to_owned(),
+                    value: pk,
+                }
+            }
+            _ => non_prunable("complex equality expression"),
+        },
+        Expr::BinaryOp { op, lhs, rhs, .. }
+            if matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le) =>
+        {
+            match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. }) => {
+                    let Some(col) = canonical_partition_column(spec, field) else {
+                        return non_prunable("non-partition comparison column");
+                    };
+                    let Some(range_op) = bin_op_to_range_compare(*op, false) else {
+                        return non_prunable("unsupported compare op");
+                    };
+                    let Some(pk) = value_to_partition_key_value_for_column(spec, col, value) else {
+                        return non_prunable("unconvertible comparison literal");
+                    };
+                    ScatterPredicate::Compare {
+                        column: col.to_owned(),
+                        op: range_op,
+                        value: pk,
+                    }
+                }
+                (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                    let Some(col) = canonical_partition_column(spec, field) else {
+                        return non_prunable("non-partition comparison column");
+                    };
+                    let Some(range_op) = bin_op_to_range_compare(*op, true) else {
+                        return non_prunable("unsupported compare op");
+                    };
+                    let Some(pk) = value_to_partition_key_value_for_column(spec, col, value) else {
+                        return non_prunable("unconvertible comparison literal");
+                    };
+                    ScatterPredicate::Compare {
+                        column: col.to_owned(),
+                        op: range_op,
+                        value: pk,
+                    }
+                }
+                _ => non_prunable("complex comparison expression"),
+            }
+        }
+        Expr::InList {
+            target,
+            values,
+            negated: false,
+            ..
+        } => {
+            let Expr::Column { field, .. } = target.as_ref() else {
+                return non_prunable("non-column IN target");
+            };
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition IN column");
+            };
+            let mut converted = Vec::with_capacity(values.len());
+            for item in values {
+                let Expr::Literal { value, .. } = item else {
+                    return non_prunable("non-literal IN element");
+                };
+                let Some(pk) = value_to_partition_key_value_for_column(spec, col, value) else {
+                    return non_prunable("unconvertible IN literal");
+                };
+                converted.push(pk);
+            }
+            ScatterPredicate::InList {
+                column: col.to_owned(),
+                values: converted,
+            }
+        }
+        Expr::Between {
+            target,
+            low,
+            high,
+            negated: false,
+            ..
+        } => {
+            let Expr::Column { field, .. } = target.as_ref() else {
+                return non_prunable("non-column BETWEEN target");
+            };
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition BETWEEN column");
+            };
+            let (Expr::Literal { value: lo_val, .. }, Expr::Literal { value: hi_val, .. }) =
+                (low.as_ref(), high.as_ref())
+            else {
+                return non_prunable("non-literal BETWEEN bounds");
+            };
+            let (Some(lo_pk), Some(hi_pk)) = (
+                value_to_partition_key_value_for_column(spec, col, lo_val),
+                value_to_partition_key_value_for_column(spec, col, hi_val),
+            ) else {
+                return non_prunable("unconvertible BETWEEN bounds");
+            };
+            ScatterPredicate::Between {
+                column: col.to_owned(),
+                low: lo_pk,
+                high: hi_pk,
+            }
+        }
+        Expr::IsNull {
+            operand,
+            negated: false,
+            ..
+        } => {
+            let Expr::Column { field, .. } = operand.as_ref() else {
+                return non_prunable("non-column IS NULL operand");
+            };
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition IS NULL column");
+            };
+            ScatterPredicate::IsNull {
+                column: col.to_owned(),
+            }
+        }
+        _ => non_prunable("unsupported predicate expression"),
+    }
+}
+
+fn filter_to_scatter_predicate(
+    filter: &Filter,
+    spec: &crate::cluster::partitioning::PartitionSpec,
+    depth: usize,
+) -> crate::cluster::partitioning::ScatterPredicate {
+    use crate::cluster::partitioning::{ScatterPredicate, SCATTER_PREDICATE_MAX_DEPTH};
+
+    let non_prunable = |reason: &str| ScatterPredicate::NonPrunable {
+        reason: reason.to_owned(),
+    };
+    if depth >= SCATTER_PREDICATE_MAX_DEPTH {
+        return non_prunable("predicate depth limit exceeded");
+    }
+    match filter {
+        Filter::And(l, r) => ScatterPredicate::And(vec![
+            filter_to_scatter_predicate(l, spec, depth + 1),
+            filter_to_scatter_predicate(r, spec, depth + 1),
+        ]),
+        Filter::Or(l, r) => ScatterPredicate::Or(vec![
+            filter_to_scatter_predicate(l, spec, depth + 1),
+            filter_to_scatter_predicate(r, spec, depth + 1),
+        ]),
+        Filter::Compare { field, op, value } => {
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition filter column");
+            };
+            let Some(pk) = value_to_partition_key_value_for_column(spec, col, value) else {
+                return non_prunable("unconvertible filter value");
+            };
+            if *op == CompareOp::Eq {
+                ScatterPredicate::Eq {
+                    column: col.to_owned(),
+                    value: pk,
+                }
+            } else if let Some(range_op) = compare_op_to_range_compare(*op, false) {
+                ScatterPredicate::Compare {
+                    column: col.to_owned(),
+                    op: range_op,
+                    value: pk,
+                }
+            } else {
+                non_prunable("unsupported filter compare op")
+            }
+        }
+        Filter::CompareExpr { lhs, op, rhs } => {
+            let bin = match op {
+                CompareOp::Eq => BinOp::Eq,
+                CompareOp::Ne => BinOp::Ne,
+                CompareOp::Lt => BinOp::Lt,
+                CompareOp::Le => BinOp::Le,
+                CompareOp::Gt => BinOp::Gt,
+                CompareOp::Ge => BinOp::Ge,
+            };
+            expr_to_scatter_predicate(
+                &Expr::BinaryOp {
+                    op: bin,
+                    lhs: Box::new(lhs.clone()),
+                    rhs: Box::new(rhs.clone()),
+                    span: reddb_rql::ast::Span::default(),
+                },
+                spec,
+                depth + 1,
+            )
+        }
+        Filter::In { field, values } => {
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition IN column");
+            };
+            let mut converted = Vec::with_capacity(values.len());
+            for value in values {
+                let Some(pk) = value_to_partition_key_value_for_column(spec, col, value) else {
+                    return non_prunable("unconvertible IN literal");
+                };
+                converted.push(pk);
+            }
+            ScatterPredicate::InList {
+                column: col.to_owned(),
+                values: converted,
+            }
+        }
+        Filter::Between { field, low, high } => {
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition BETWEEN column");
+            };
+            let (Some(lo_pk), Some(hi_pk)) = (
+                value_to_partition_key_value_for_column(spec, col, low),
+                value_to_partition_key_value_for_column(spec, col, high),
+            ) else {
+                return non_prunable("unconvertible BETWEEN bounds");
+            };
+            ScatterPredicate::Between {
+                column: col.to_owned(),
+                low: lo_pk,
+                high: hi_pk,
+            }
+        }
+        Filter::IsNull(field) => {
+            let Some(col) = canonical_partition_column(spec, field) else {
+                return non_prunable("non-partition IS NULL column");
+            };
+            ScatterPredicate::IsNull {
+                column: col.to_owned(),
+            }
+        }
+        _ => non_prunable("unsupported filter expression"),
+    }
+}
+
+fn extract_all_partition_eq_values(
+    where_expr: Option<&Expr>,
+    filter: Option<&Filter>,
+    spec: &crate::cluster::partitioning::PartitionSpec,
+) -> Option<BTreeMap<String, Option<Value>>> {
+    fn record_eq(
+        out: &mut BTreeMap<String, Option<Value>>,
+        conflict: &mut bool,
+        col: &str,
+        val: Option<Value>,
+    ) {
+        if let Some(existing) = out.get(col) {
+            if *existing != val {
+                *conflict = true;
+            }
+        } else {
+            out.insert(col.to_owned(), val);
+        }
+    }
+
+    fn collect_expr(
+        expr: &Expr,
+        spec: &crate::cluster::partitioning::PartitionSpec,
+        out: &mut BTreeMap<String, Option<Value>>,
+        conflict: &mut bool,
+    ) {
+        match expr {
+            Expr::BinaryOp {
+                op: BinOp::And,
+                lhs,
+                rhs,
+                ..
+            } => {
+                collect_expr(lhs, spec, out, conflict);
+                collect_expr(rhs, spec, out, conflict);
+            }
+            Expr::BinaryOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } => match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. })
+                | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                    if let Some(col) = canonical_partition_column(spec, field) {
+                        record_eq(
+                            out,
+                            conflict,
+                            col,
+                            (!matches!(value, Value::Null)).then(|| value.clone()),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Expr::IsNull {
+                operand,
+                negated: false,
+                ..
+            } => {
+                if let Expr::Column { field, .. } = operand.as_ref() {
+                    if let Some(col) = canonical_partition_column(spec, field) {
+                        record_eq(out, conflict, col, None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_filter(
+        filter: &Filter,
+        spec: &crate::cluster::partitioning::PartitionSpec,
+        out: &mut BTreeMap<String, Option<Value>>,
+        conflict: &mut bool,
+    ) {
+        match filter {
+            Filter::And(l, r) => {
+                collect_filter(l, spec, out, conflict);
+                collect_filter(r, spec, out, conflict);
+            }
+            Filter::Compare {
+                field,
+                op: CompareOp::Eq,
+                value,
+            } => {
+                if let Some(col) = canonical_partition_column(spec, field) {
+                    record_eq(
+                        out,
+                        conflict,
+                        col,
+                        (!matches!(value, Value::Null)).then(|| value.clone()),
+                    );
+                }
+            }
+            Filter::IsNull(field) => {
+                if let Some(col) = canonical_partition_column(spec, field) {
+                    record_eq(out, conflict, col, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    let mut conflict = false;
+    if let Some(expr) = where_expr {
+        collect_expr(expr, spec, &mut out, &mut conflict);
+    }
+    if let Some(f) = filter {
+        collect_filter(f, spec, &mut out, &mut conflict);
+    }
+    if conflict {
+        return None;
+    }
+    let required_cols = spec.partition_columns();
+    if required_cols.is_empty() || !required_cols.iter().all(|col| out.contains_key(*col)) {
+        return None;
+    }
+    Some(out)
+}
+
 fn scatter_shard_field(shard: &str) -> &str {
     if shard == DOCUMENT_SHARD_COLUMN {
         "body"
@@ -20303,6 +23807,7 @@ fn evict_range_if_unowned_impl(
     wire: &WireRangeOwnership,
     shard_col: &str,
     time_bucket: Option<u64>,
+    ordered_spec: Option<&crate::cluster::partitioning::PartitionSpec>,
     counter: &AtomicU64,
 ) -> usize {
     let collection = wire.collection.as_str();
@@ -20341,7 +23846,22 @@ fn evict_range_if_unowned_impl(
     let to_delete: Vec<EntityId> = {
         let mut ids = Vec::new();
         let scan = coll.try_scan_for_each(None, usize::MAX, |entity| {
-            if let Some(ent_key) =
+            if let Some(pspec) =
+                ordered_spec.filter(|_| range.shard_key_mode() == ShardKeyMode::Ordered)
+            {
+                if let Some(ent_key) =
+                    LiveClusterCoordinator::encode_entity_partition_routing_key(pspec, entity)
+                {
+                    if range.bounds().contains(&ent_key) {
+                        let is_no_copy = cat
+                            .route_shard_key(&coll_id, &ent_key)
+                            .is_some_and(|r| r.role_of(local_identity) == RangeRole::NoCopy);
+                        if is_no_copy {
+                            ids.push(entity.id);
+                        }
+                    }
+                }
+            } else if let Some(ent_key) =
                 extract_entity_shard_key_for_collection(entity, shard_col, time_bucket)
             {
                 let slot = hash_shard_key_to_slot(&ent_key).value();
