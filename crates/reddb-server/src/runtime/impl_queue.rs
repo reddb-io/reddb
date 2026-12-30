@@ -2790,7 +2790,7 @@ pub(super) fn require_queue_group(st: &UnifiedStore, q: &str, g: &str) -> RedDBR
 }
 
 fn subj_rows(st: &Store, k: &str, q: &str, g: Option<&str>, m: Option<EId>, fb: bool) -> Res<Rows> {
-    if let Some(rows) = qsi::subject_rows_store(st, k, q, g, m.map(EId::raw))? {
+    if let Some(rows) = qsi::subject_rows_store(st, k, q, g, m.map(|id| id.raw()))? {
         return Ok(rows);
     }
     vcs_queue::metadata_rows(st, |r| {

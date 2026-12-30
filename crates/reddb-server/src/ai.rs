@@ -2138,10 +2138,10 @@ pub(crate) fn validate_custom_provider_url(url: &str) -> RedDBResult<()> {
         None => host_port.split(':').next().unwrap_or(host_port),
     };
     let lower = host.to_ascii_lowercase();
-    let ip = host.parse::<IpAddr>().ok().map(IpAddr::to_canonical);
+    let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
     let loopback = lower == "localhost"
         || lower.ends_with(".localhost")
-        || ip.is_some_and(IpAddr::is_loopback);
+        || ip.is_some_and(|addr| addr.is_loopback());
     crate::bail_if!(
         plaintext && !loopback,
         Query,
@@ -3335,12 +3335,15 @@ pub(crate) mod tests {
     #[test]
     fn inference_model_ask_specific_beats_models_block_then_global_default() {
         let (p, k) = (AiProvider::OpenAi, "ai.providers.openai.models.inference");
-        let both = kv_map(&[("ai.ask.model", "gpt-ask"), (k, "gpt-block")]);
+        let pairs = [("ai.ask.model", "gpt-ask"), (k, "gpt-block")];
+        let both = kv_map(&pairs);
         assert_eq!(resolve_default_model(&p, &both), "gpt-ask");
-        assert_eq!(resolve_default_model(&p, &kv1(k, "gpt-block")), "gpt-block");
+        let kv = kv1(k, "gpt-block");
+        assert_eq!(resolve_default_model(&p, &kv), "gpt-block");
         let g = kv1("ai.default.model", "gpt-global");
         assert_eq!(resolve_default_model(&p, &g), "gpt-global");
-        assert_eq!(resolve_default_model(&p, &kv0()), p.default_prompt_model());
+        let empty = kv0();
+        assert_eq!(resolve_default_model(&p, &empty), p.default_prompt_model());
     }
 
     #[test]

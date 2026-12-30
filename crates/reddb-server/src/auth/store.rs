@@ -3456,7 +3456,7 @@ impl AuthStore {
             id,
             mutate,
             |_| (format!("user:{id}"), fields()),
-            fields,
+            || fields(),
             rollback,
         )
     }

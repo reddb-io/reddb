@@ -2809,7 +2809,7 @@ mod receipt_tests {
         let (_dir, _, rt, base) = open_counted("waits.rdb");
         let (ans, lsn) =
             rt.with_commit_lsn(|| rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1"));
-        assert_eq!((ans.engine.as_str(), lsn), ("runtime-dml-fast", base + 1));
+        assert_eq!((ans.engine, lsn), ("runtime-dml-fast", base + 1));
         let waiter = &rt.primary_replication().unwrap().commit_waiter;
         waiter.record_replica_ack("replica", base);
         std::thread::scope(|s| {

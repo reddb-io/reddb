@@ -2131,11 +2131,11 @@ fn run_restore_command(flags: &HashMap<String, FlagValue>, json: bool) {
         std::process::exit(1);
     };
     let override_coll = flag_string(flags, "collection");
-    let input = std::fs::File::open(&input_path).unwrap_or_else(read_fail);
+    let input = std::fs::File::open(&input_path).unwrap_or_else(|e| read_fail(e));
     let mut contents = dump::Contents::default();
     let winners = std::fs::File::open(&input_path)
         .and_then(|f| restored_config_key_winners(f, &mut contents))
-        .unwrap_or_else(read_fail);
+        .unwrap_or_else(|e| read_fail(e));
     let rt = ok_or_fail(open_local_runtime(flags), "restore", json);
     let mut secrets = dump::Secrets::new(!contents.has_definitions());
     let mut odd_vectors = dump::OddVectors::default();
@@ -3402,7 +3402,9 @@ fn identify_command(args: &[String]) -> Option<String> {
 
 #[allow(clippy::type_complexity)]
 fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
-    let leaf = |s: &str| (s.to_string(), vec![]);
+    fn leaf<T>(s: &str) -> (String, Vec<T>) {
+        (s.to_string(), vec![])
+    }
     let pre = "server service replica query insert get delete tick migrate-from-redis migrate-pager-zone salvage compact recover-paged-wal repair-secrets scrub-paged-trees scrub-paged salvage-paged-indexes salvage-paged-collections health";
     let mut tree: Vec<_> = pre.split_whitespace().map(leaf).collect();
     let colls = "list show stats drop truncate"
@@ -5637,7 +5639,7 @@ mod tests {
         ] {
             let names: reddb::json::Value =
                 reddb::json::from_str(&normalize_remote_collection_names(r).expect("")).expect("");
-            assert_eq!(names.as_array().map(Vec::len), Some(2));
+            assert_eq!(names.as_array().map(|a| a.len()), Some(2));
             assert_eq!(
                 names
                     .as_array()

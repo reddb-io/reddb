@@ -2477,22 +2477,25 @@ impl GrowingSegment {
             });
             self.key_lookup = Some(rebuilt);
         }
-        let mut all = self.resident_iter();
-        self.kind_index = match all.next() {
-            None => SegmentKindIndex::Empty,
-            Some(first) => {
-                let k0 = first.kind.storage_type();
-                if all.all(|e| e.kind.storage_type() == k0) {
-                    SegmentKindIndex::Homogeneous(k0)
-                } else {
-                    let mut map: HashMap<&'static str, HashSet<EntityId>> = HashMap::new();
-                    for e in self.resident_iter() {
-                        map.entry(e.kind.storage_type()).or_default().insert(e.id);
+        let kind_index = {
+            let mut all = self.resident_iter();
+            match all.next() {
+                None => SegmentKindIndex::Empty,
+                Some(first) => {
+                    let k0 = first.kind.storage_type();
+                    if all.all(|e| e.kind.storage_type() == k0) {
+                        SegmentKindIndex::Homogeneous(k0)
+                    } else {
+                        let mut map: HashMap<&'static str, HashSet<EntityId>> = HashMap::new();
+                        for e in self.resident_iter() {
+                            map.entry(e.kind.storage_type()).or_default().insert(e.id);
+                        }
+                        SegmentKindIndex::Mixed(map)
                     }
-                    SegmentKindIndex::Mixed(map)
                 }
             }
         };
+        self.kind_index = kind_index;
         self.publish_count();
     }
 
@@ -3350,7 +3353,7 @@ mod tests {
             exclude.map(eid),
             &|_| true,
         )
-        .map(EntityId::raw)
+        .map(|id| id.raw())
     }
 
     fn pk_int(seg: &GrowingSegment, v: i64) -> Option<u64> {

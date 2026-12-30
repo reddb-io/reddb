@@ -513,9 +513,13 @@ impl VolumeDeltaCoordinator {
             return 0;
         };
         let tid = std::thread::current().id();
-        let vals = s.staging_first_pubs.values_mut();
-        vals.filter(|e| e.thread != tid && Self::drain_entry(e, FIRST_PUB_DRAIN_THRESHOLD))
-            .count() as u64
+        let mut drained = 0u64;
+        for e in s.staging_first_pubs.values_mut() {
+            if e.thread != tid && Self::drain_entry(e, FIRST_PUB_DRAIN_THRESHOLD) {
+                drained += 1;
+            }
+        }
+        drained
     }
 
     pub(super) fn drain_first_pub_staging_for(&self, id: u64, min_delta: usize) -> bool {
@@ -2205,7 +2209,7 @@ impl UnifiedStore {
             let max = mgr
                 .backing_source()
                 .and_then(|b| b.max_entity_id())
-                .map(EntityId::raw);
+                .map(|id| id.raw());
             let bad = has_def
                 || mgr.backing_removed_count() != 0
                 || changed.iter().any(|&id| {

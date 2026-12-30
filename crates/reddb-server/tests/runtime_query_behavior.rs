@@ -745,10 +745,8 @@ fn describe_table_returns_declared_columns_and_index_flags() {
         d.result.columns,
         vec!["name", "type", "nullable", "default", "indexed"]
     );
-    assert_eq!(
-        (d.nrows(), d.stexts("name")),
-        (4, vec!["age", "email", "id", "name"])
-    );
+    assert_eq!(d.nrows(), 4);
+    assert_eq!(d.stexts("name"), vec!["age", "email", "id", "name"]);
     let (id, email, name, age) = (
         d.row_named("id"),
         d.row_named("email"),
@@ -907,9 +905,10 @@ fn select_star_returns_graph_entities_inserted_into_collection() {
         &[("rescues", "prince", "cinderella")],
     );
     let all = rt.exec("SELECT * FROM tales");
+    assert_eq!(all.nrows(), 3);
     assert_eq!(
-        (all.nrows(), all.stexts("red_entity_type")),
-        (3, vec!["graph_edge", "graph_node", "graph_node"])
+        all.stexts("red_entity_type"),
+        vec!["graph_edge", "graph_node", "graph_node"]
     );
     let edge = all.result.records.iter().find(|r| matches!(r.get("red_entity_type"), Some(Value::Text(t)) if t.as_ref() == "graph_edge")).expect("");
     assert_eq!(edge.get("label"), Some(&Value::text("rescues")));

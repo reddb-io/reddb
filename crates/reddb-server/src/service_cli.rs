@@ -3,7 +3,9 @@ use crate::cluster::{BootstrapDisposition, VaultBootstrapPlan};
 use crate::runtime::config_watcher::ConfigWatcher;
 use crate::runtime::query_audit::QueryAuditConfig;
 use crate::storage::backend::AtomicHttpBackend;
-use crate::storage::backend::{HttpBackend, HttpBackendConfig, S3Backend, S3Config};
+use crate::storage::backend::{HttpBackend, HttpBackendConfig};
+#[cfg(feature = "backend-s3")]
+use crate::storage::backend::{S3Backend, S3Config};
 use crate::storage::layout::LogDestination;
 use crate::storage::{DeployProfile, StoragePackaging};
 use crate::telemetry::operator_event::OperatorEvent;

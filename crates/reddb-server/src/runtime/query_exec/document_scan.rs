@@ -227,7 +227,7 @@ enum ResidentDocBorrow<'a> {
     NeedFullDecode,
 }
 
-fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorrow<'_> {
+fn borrow_resident_document_envelope<'a>(entity: &'a UnifiedEntity) -> ResidentDocBorrow<'a> {
     use ResidentDocBorrow as R;
     let EntityKind::TableRow { row_id, .. } = &entity.kind else {
         return R::NeedFullDecode;
@@ -243,7 +243,7 @@ fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorro
         return R::NeedFullDecode;
     }
     let (mut body_slice, mut mod_hidden) = (None, false);
-    let mut inspect = |name: &str, val: &Value| match (name, val) {
+    let mut inspect = |name: &str, val: &'a Value| match (name, val) {
         ("body", Value::Json(b))
             if body_slice.is_none() && b.starts_with(document_body_codec::MAGIC) =>
         {
@@ -4048,13 +4048,15 @@ mod tests {
                             &mut off,
                         )
                         .unwrap();
-                        let int_at =
-                            |k| match decode_borrowed_value_at_offset(doc.body, off[k].unwrap())
-                                .unwrap()
-                            {
-                                BorrowedDocValue::Integer(n) => n,
-                                _ => unreachable!(),
-                            };
+                        let int_at = |k: usize| match decode_borrowed_value_at_offset(
+                            doc.body,
+                            off[k].unwrap(),
+                        )
+                        .unwrap()
+                        {
+                            BorrowedDocValue::Integer(n) => n,
+                            _ => unreachable!(),
+                        };
                         if (22..162).contains(&int_at(0)) && int_at(1) < 191 {
                             acc.0 += 1;
                             acc.1 += i128::from(int_at(2));

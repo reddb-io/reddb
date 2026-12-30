@@ -6,6 +6,7 @@ use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::mvcc::current_connection_id;
 use super::*;
 use crate::catalog::CollectionModel;
+#[cfg(all(test, not(target_family = "wasm")))]
 use crate::cluster::live_coordinator::deterministic_sim::{Decision, Point};
 use crate::replication::cdc::ChangeOperation;
 use crate::runtime::collection_contract::{CollectionContractGate, MutationKind};
@@ -1737,7 +1738,7 @@ fn fast_cancelled_err<T>() -> Option<RedDBResult<T>> {
 
 fn fast_select_result(
     query: &str,
-    engine: &str,
+    engine: &'static str,
     columns: Vec<String>,
     records: Vec<UnifiedRecord>,
     rows_scanned: u64,
@@ -2410,28 +2411,27 @@ impl RedDBRuntime {
         table: &str,
         contract: &crate::physical::CollectionContract,
     ) -> Option<TableLockReason> {
-        crate::bail_if!(!contract.subscriptions.is_empty(), TableLockReason::Events);
-        crate::bail_if!(
-            self.tenant_column(table).is_some()
-                || crate::runtime::rls_injection::rls_is_enabled(self, table),
-            TableLockReason::Policy
-        );
-        crate::bail_if!(
-            self.vcs_is_versioned(table).unwrap_or(true),
-            TableLockReason::Versioned
-        );
-        crate::bail_if!(
-            contract.declared_columns.iter().any(|c| c.check.is_some()),
-            TableLockReason::Check
-        );
-        crate::bail_if!(
-            contract.table_def.as_ref().is_some_and(|td| {
-                td.columns
-                    .iter()
-                    .any(|c| c.metadata.contains_key("identity_generation"))
-            }),
-            TableLockReason::Identity
-        );
+        if !contract.subscriptions.is_empty() {
+            return Some(TableLockReason::Events);
+        }
+        if self.tenant_column(table).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(self, table)
+        {
+            return Some(TableLockReason::Policy);
+        }
+        if self.vcs_is_versioned(table).unwrap_or(true) {
+            return Some(TableLockReason::Versioned);
+        }
+        if contract.declared_columns.iter().any(|c| c.check.is_some()) {
+            return Some(TableLockReason::Check);
+        }
+        if contract.table_def.as_ref().is_some_and(|td| {
+            td.columns
+                .iter()
+                .any(|c| c.metadata.contains_key("identity_generation"))
+        }) {
+            return Some(TableLockReason::Identity);
+        }
         (contract.declared_model != CollectionModel::TABLE
             || contract.is_ledger()
             || contract.timestamps_enabled
@@ -3342,26 +3342,36 @@ impl RedDBRuntime {
         {
             return None;
         }
-        let order_col = |o: &reddb_rql::ast::OrderByClause| -> Option<&str> {
+        fn order_col<'a>(
+            o: &'a reddb_rql::ast::OrderByClause,
+            is_plain: &impl Fn(&str, &str) -> bool,
+        ) -> Option<&'a str> {
             if o.expr.is_some() {
                 return None;
             }
             match &o.field {
-                FieldRef::TableColumn { table, column } if is_plain_col(table, column) => {
+                FieldRef::TableColumn { table, column } if is_plain(table, column) => {
                     Some(column.as_str())
                 }
                 _ => None,
             }
-        };
+        }
         let (descending, tie_break_col) = match tq.order_by.as_slice() {
             [] => (false, None),
-            [primary] if order_col(primary) == Some(range_col.as_str()) => {
+            [primary] if order_col(primary, &is_plain_col) == Some(range_col.as_str()) => {
                 (!primary.ascending, None)
             }
-            [primary, secondary] if order_col(primary) == Some(range_col.as_str()) => (
-                !primary.ascending,
-                Some((order_col(secondary)?.to_string(), secondary.ascending)),
-            ),
+            [primary, secondary]
+                if order_col(primary, &is_plain_col) == Some(range_col.as_str()) =>
+            {
+                (
+                    !primary.ascending,
+                    Some((
+                        order_col(secondary, &is_plain_col)?.to_string(),
+                        secondary.ascending,
+                    )),
+                )
+            }
             _ => return None,
         };
         let contract = self
@@ -5162,7 +5172,7 @@ mod tests {
     fn vb(n: i64) -> Value {
         Value::BigInt(n)
     }
-    fn vt(s: impl Into<String>) -> Value {
+    fn vt(s: impl Into<Arc<str>>) -> Value {
         Value::text(s)
     }
 
@@ -5217,7 +5227,7 @@ mod tests {
         o
     }
 
-    fn bounded_opts(path: &std::path::Path, budget_mb: usize) -> RedDBOptions {
+    fn bounded_opts(path: &std::path::Path, budget_mb: u64) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_memory_budget(budget_mb * 1024 * 1024)
             .with_bounded_disk_residency(true)
@@ -5234,10 +5244,7 @@ mod tests {
     }
 
     fn assert_fast(res: &RuntimeQueryResult, n: u64) {
-        assert_eq!(
-            (res.affected_rows, res.engine.as_str()),
-            (n, "runtime-dml-fast")
-        );
+        assert_eq!((res.affected_rows, res.engine), (n, "runtime-dml-fast"));
     }
 
     fn assert_col(res: &RuntimeQueryResult, col: &str, want: &Value) {
@@ -5949,10 +5956,7 @@ mod tests {
             "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3) RETURNING id",
             &[vi(4), vi(123), vt("new")],
         );
-        assert_eq!(
-            (ret.engine.as_str(), ret.result.records.len()),
-            ("runtime-dml", 1)
-        );
+        assert_eq!((ret.engine, ret.result.records.len()), ("runtime-dml", 1));
     }
 
     #[test]
@@ -6780,7 +6784,7 @@ mod tests {
             B34PointLookupOracle::check_lookup(key, res, snaps, ctx).unwrap();
         }
 
-        fn run_steps(ctrl: &mut ChannelSimController, seq: &[(usize, Point, usize, bool)]) {
+        fn run_steps(ctrl: &mut ChannelSimController, seq: &[(u8, Point, u16, bool)]) {
             for &(a, p, s, do_park) in seq {
                 if do_park {
                     ctrl.wait_for_parked(Step::new(a, p, s)).unwrap();
@@ -7107,7 +7111,9 @@ mod tests {
                 let mgr = rt.db().store().get_collection("accounts").unwrap();
                 let backing_before = mgr.has_backing();
                 let idx_store = rt.index_store_ref();
-                let pk_pocket = idx_store.unique_indexes("accounts")[0].hash_lookup_name();
+                let pk_pocket = idx_store.unique_indexes("accounts")[0]
+                    .hash_lookup_name()
+                    .to_string();
                 let pk_handle = idx_store.hash.index_handle("accounts", &pk_pocket).unwrap();
                 let disjoint_key = (999_999i64).to_le_bytes();
                 let pre_disjoint = pk_handle.precheck_published_packed(&disjoint_key, &[(0, 8)]);

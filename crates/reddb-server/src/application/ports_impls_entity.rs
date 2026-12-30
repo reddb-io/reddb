@@ -311,7 +311,7 @@ fn reject_document_patch_path_through_scalar(body: &JsonValue, path: &[String]) 
         };
         cur = next;
     }
-    bail_if!(!cur.is_object(), scalar_err(path.len() - 1));
+    bail_if!(cur.as_object().is_none(), scalar_err(path.len() - 1));
     Ok(())
 }
 
@@ -410,7 +410,7 @@ fn replace_document_row_body(
 fn apply_document_json_merge_patch(body: &mut JsonValue, patch: &JsonValue) -> RedDBResult<()> {
     match patch {
         JsonValue::Object(obj) if obj.is_empty() => {
-            if !body.is_object() {
+            if body.as_object().is_none() {
                 *body = JsonValue::Object(Default::default());
             }
             Ok(())
@@ -447,7 +447,7 @@ fn collect_document_json_merge_patch_operations(
             JsonValue::Object(o) if o.is_empty() => {
                 if !target_obj
                     .and_then(|t| t.get(k))
-                    .is_some_and(JsonValue::is_object)
+                    .is_some_and(|v| v.as_object().is_some())
                 {
                     ops.push(patch_op(
                         Op::Set,
@@ -873,7 +873,7 @@ impl RedDBRuntime {
                         let mut b = document_body_from_row(row)?;
                         if let Some(patch) = fields.get("body") {
                             bail_if!(
-                                !patch.is_object(),
+                                patch.as_object().is_none(),
                                 Query,
                                 "field 'body' of a document must be an object"
                             );
@@ -1031,23 +1031,27 @@ impl RedDBRuntime {
             edge.weight = (w * 1000.0) as u32;
         }
 
-        let meta_mut = |m: &mut AppliedEntityMutation| {
+        fn meta_mut<'a>(
+            m: &'a mut AppliedEntityMutation,
+            store: &UnifiedStore,
+            id: EntityId,
+        ) -> &'a mut Metadata {
             m.persist_metadata = true;
             let col = &m.collection;
             m.metadata
                 .get_or_insert_with(|| store.get_metadata(col, id).unwrap_or_default())
-        };
+        }
         if !meta_ops.is_empty() {
             for k in meta_ops.iter().filter_map(|o| o.path.first()) {
                 ensure_non_tree_reserved_metadata_key(k)?;
             }
-            let meta = meta_mut(&mut m);
+            let meta = meta_mut(&mut m, &store, id);
             let mut json = metadata_to_json(meta);
             apply_patch_operations_to_json(&mut json, &meta_ops).map_err(RedDBError::Query)?;
             *meta = metadata_from_json(&json)?;
         }
         if let Some(meta) = payload.get("metadata").and_then(JsonValue::as_object) {
-            let pm = meta_mut(&mut m);
+            let pm = meta_mut(&mut m, &store, id);
             for (k, v) in meta {
                 ensure_non_tree_reserved_metadata_key(k)?;
                 pm.set(k.clone(), json_to_metadata_value(v)?);
@@ -1058,7 +1062,7 @@ impl RedDBRuntime {
             None => parse_top_level_ttl_metadata_entries(&payload)?,
         };
         for (k, v) in lifetime {
-            let pm = meta_mut(&mut m);
+            let pm = meta_mut(&mut m, &store, id);
             if matches!(v, MetadataValue::Null) {
                 pm.remove(&k);
             } else {
@@ -1281,8 +1285,9 @@ impl RedDBRuntime {
             && applied[0].autocommit_update.is_some()
             && self.current_xid().is_none()
             && !UnifiedStore::deferred_store_wal_capture_active();
-        let item_meta =
-            |i: &AppliedEntityMutation| i.persist_metadata.then_some(i.metadata.as_ref()).flatten();
+        fn item_meta(i: &AppliedEntityMutation) -> Option<&Metadata> {
+            i.persist_metadata.then_some(i.metadata.as_ref()).flatten()
+        }
         for item in applied {
             let Some(old) = item.replaced_entity.as_ref() else {
                 ordinary.push(item);
@@ -1704,7 +1709,7 @@ impl RedDBRuntime {
                 .store()
                 .get(col, id)
                 .into_iter()
-                .flat_map(|n| n.cross_refs())
+                .flat_map(|n| n.cross_refs().to_vec())
                 .filter(|l| l.ref_type == RefType::RelatedTo)
                 .map(|l| l.target)
                 .collect();

@@ -146,7 +146,7 @@ impl SupervisorConfig {
 
         let mut cfg = Self::from_failover_profile(node_id, advertise_addr, peers, profile);
         let c = &mut cfg;
-        let mut opt = |sfx, min: u64, slot: &mut u64| -> Result<(), String> {
+        let opt = |sfx, min: u64, slot: &mut u64| -> Result<(), String> {
             if let Some(v) = parse_env_u64(&format!("REDDB_SUPERVISOR_{sfx}"))? {
                 *slot = v.max(min);
             }
@@ -3467,7 +3467,7 @@ mod tests {
             .map(|e| e.index)
             .collect();
         let commit = plan.request.control_plane_commit_index;
-        let r = follower.handle_heartbeat(plan.request);
+        let r = follower.handle_heartbeat(plan.request.clone());
         record_hb(leader, peer, term, &plan, &r);
         (
             plan.sent.0,

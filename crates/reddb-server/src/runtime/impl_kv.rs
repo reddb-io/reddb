@@ -1222,6 +1222,7 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime
             .db()
             .save_collection_contract(kv_collection_contract(col))
+            .map(|_| ())
             .map_err(RedDBError::internal)
     }
 
@@ -3789,7 +3790,7 @@ mod tests {
         RedDBRuntime::mem()
     }
 
-    fn txt(s: impl Into<String>) -> Value {
+    fn txt(s: impl Into<Arc<str>>) -> Value {
         Value::text(s)
     }
 

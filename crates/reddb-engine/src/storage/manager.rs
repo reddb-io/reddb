@@ -1208,7 +1208,7 @@ impl SegmentManager {
         if let Some(segment) = growing.as_ref() {
             return Arc::clone(segment);
         }
-        let (id, mut segment) = self.new_growing_segment();
+        let (id, segment) = self.new_growing_segment();
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
         let segment_arc = Arc::new(ShardedRwLock::new(segment));
         *growing = Some(Arc::clone(&segment_arc));
@@ -1929,7 +1929,7 @@ impl SegmentManager {
         };
         let mut out: Vec<Option<UnifiedEntity>> = vec![None; ids.len()];
         let mut remaining: Vec<usize> = (0..ids.len()).collect();
-        let mut fill_from = |seg: &GrowingSegment| {
+        let mut fill_from = |seg: &GrowingSegment| -> bool {
             remaining.retain(|&i| {
                 if let Some(entity) = seg.get(ids[i]) {
                     out[i] = Some(clone_row(entity));
@@ -1938,16 +1938,17 @@ impl SegmentManager {
                     true
                 }
             });
+            remaining.is_empty()
         };
+        let mut done = false;
         if let Some(growing_arc) = self.growing.read().as_ref() {
-            fill_from(&growing_arc.read_fast());
+            done = fill_from(&growing_arc.read_fast());
         }
-        if !remaining.is_empty() {
+        if !done {
             for segment in self.sealed.read().iter() {
-                if remaining.is_empty() {
+                if fill_from(&segment.read()) {
                     break;
                 }
-                fill_from(&segment.read());
             }
         }
         self.restore_owned_row_schemas(out.iter_mut().flatten());

@@ -736,7 +736,7 @@ impl SortedCompositeIndex {
         is_document: bool,
         entity_id: EntityId,
     ) -> Option<CompositeKey> {
-        let mut key_of = |col: &str| {
+        let key_of = |col: &str| {
             let v = index_field_value_for_entity(fields, col, is_document, entity_id)?;
             value_to_canonical_key(v.as_ref())
         };
@@ -1273,7 +1273,7 @@ fn bounds_empty<T: Ord>(lo: Bound<&T>, hi: Bound<&T>) -> bool {
     }
 }
 
-fn retain_postings<K>(
+fn retain_postings<K: Ord>(
     map: &mut BTreeMap<K, CompactPostings>,
     removed: &HashSet<EntityId>,
     entry_bytes: impl Fn(&K) -> usize,
@@ -1324,7 +1324,7 @@ fn push_postings(out: &mut Vec<EntityId>, ids: &CompactPostings, limit: usize) -
 }
 
 fn copy_window<'a, K>(
-    range: std::collections::btree_map::Range<'a, K, CompactPostings>,
+    mut range: std::collections::btree_map::Range<'a, K, CompactPostings>,
     descending: bool,
     skip: usize,
     dst: &mut [EntityId],

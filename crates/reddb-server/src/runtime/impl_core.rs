@@ -778,12 +778,14 @@ impl RedDBRuntime {
             } else if let Some(wm) = registry.current().map(from_wm) {
                 Some(wm)
             } else {
-                let store = self.db().store();
-                if let Some(_publication) = store.vault_publication_lock.try_lock() {
+                let db = self.db();
+                let store = db.store();
+                let wm = if let Some(_publication) = store.vault_publication_lock.try_lock() {
                     self.replica_replay_watermark()?
                 } else {
                     None
-                }
+                };
+                wm
             };
             if let Some(outcome) = eval(applied, replica) {
                 return Ok(outcome);
@@ -3438,7 +3440,7 @@ impl RedDBRuntime {
                 "actual_ms",
                 Value::Float(stats.exec_time_us as f64 / 1000.0),
             ),
-            ("metrics_scope", t("vector_pipeline")),
+            ("metrics_scope", Value::text("vector_pipeline")),
             (
                 "operators",
                 Value::Json(v.operators_json().to_string().into_bytes()),

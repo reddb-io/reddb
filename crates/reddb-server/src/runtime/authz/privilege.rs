@@ -311,7 +311,7 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
     use reddb_rql::ast::Expr;
     match expr {
         Expr::Subquery { query, .. } => {
-            if let QueryExpr::Table(t) = &query.query {
+            if let QueryExpr::Table(t) = query.query.as_ref() {
                 if t.source.is_none()
                     && !super::super::query_exec::table_query_is_storage_free(t)
                     && !t.table.starts_with("__subq_")
@@ -370,8 +370,11 @@ fn gate_reason(error: RedDBError) -> String {
         RedDBError::Query(m) => m,
         other => other.to_string(),
     };
-    msg.strip_prefix("permission denied: ")
-        .map_or(msg, str::to_string)
+    if let Some(s) = msg.strip_prefix("permission denied: ") {
+        s.to_string()
+    } else {
+        msg
+    }
 }
 
 struct ColumnGate {

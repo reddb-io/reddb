@@ -2903,10 +2903,17 @@ fn try_execute_direct_table_join_aggregate(
     let mut scalar_accs = make_accs();
     let mut groups: FastHashMap<FastGroupKey, (Vec<Value>, Vec<FastAggAcc>)> =
         FastHashMap::with_hasher(hasher);
-    let val_at = |src: ValSrc, cols: &[Value], r_base: usize| match src {
-        ValSrc::Left(idx) => &cols[idx],
-        ValSrc::Right(off) => &right_vals[r_base + off],
-    };
+    fn val_at<'a>(
+        src: ValSrc,
+        cols: &'a [Value],
+        right_vals: &'a [Value],
+        r_base: usize,
+    ) -> &'a Value {
+        match src {
+            ValSrc::Left(idx) => &cols[idx],
+            ValSrc::Right(off) => &right_vals[r_base + off],
+        }
+    }
 
     if !right_keys.is_empty()
         && !scan_direct_rows(
@@ -2927,7 +2934,7 @@ fn try_execute_direct_table_join_aggregate(
                     let r_base = pos * right_stride;
                     let accs: &mut [FastAggAcc] = if grouped {
                         let (gkey, prebuilt) = if single_group {
-                            let v = val_at(group_srcs[0], cols, r_base);
+                            let v = val_at(group_srcs[0], cols, &right_vals, r_base);
                             if matches!(v, Value::Secret(_)) {
                                 return Ok(false);
                             }
@@ -2935,7 +2942,7 @@ fn try_execute_direct_table_join_aggregate(
                         } else {
                             let mut kvals = Vec::with_capacity(group_srcs.len());
                             for &src in &group_srcs {
-                                let v = val_at(src, cols, r_base);
+                                let v = val_at(src, cols, &right_vals, r_base);
                                 if matches!(v, Value::Secret(_)) {
                                     return Ok(false);
                                 }
@@ -2953,7 +2960,7 @@ fn try_execute_direct_table_join_aggregate(
                                 group_limit,
                             )?;
                             let keys = prebuilt.unwrap_or_else(|| {
-                                vec![val_at(group_srcs[0], cols, r_base).clone()]
+                                vec![val_at(group_srcs[0], cols, &right_vals, r_base).clone()]
                             });
                             &mut groups.entry(gkey).or_insert_with(|| (keys, make_accs())).1
                         }
@@ -2968,7 +2975,7 @@ fn try_execute_direct_table_join_aggregate(
                                 }
                             }
                             Some(src) => {
-                                let v = val_at(src, cols, r_base);
+                                let v = val_at(src, cols, &right_vals, r_base);
                                 if matches!(v, Value::Secret(_)) {
                                     return Ok(false);
                                 }

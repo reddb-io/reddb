@@ -83,19 +83,19 @@ fn parse_role_or_read(payload: &JsonValue) -> Result<Role, Status> {
         .ok_or_else(|| Status::invalid_argument(format!("invalid role: {role_str}")))
 }
 
-fn insert_opt_str(map: &mut Map, key: &str, value: Option<String>) {
+fn insert_opt_str(map: &mut Map<String, JsonValue>, key: &str, value: Option<String>) {
     if let Some(v) = value {
         map.insert(key.into(), JsonValue::String(v));
     }
 }
 
-fn insert_opt_num(map: &mut Map, key: &str, value: Option<u64>) {
+fn insert_opt_num(map: &mut Map<String, JsonValue>, key: &str, value: Option<u64>) {
     if let Some(v) = value {
         map.insert(key.into(), JsonValue::Number(v as f64));
     }
 }
 
-fn insert_default_ttl(map: &mut Map, ttl_ms: Option<u64>) {
+fn insert_default_ttl(map: &mut Map<String, JsonValue>, ttl_ms: Option<u64>) {
     if let Some(ms) = ttl_ms {
         map.insert("default_ttl_ms".into(), JsonValue::Number(ms as f64));
         map.insert(
@@ -1049,7 +1049,7 @@ impl GrpcRuntime {
         Ok((caller, parse_json_payload(&req.into_inner().payload_json)?))
     }
 
-    fn auth_mutated_json(&self, mut map: Map) -> PayloadRes {
+    fn auth_mutated_json(&self, mut map: Map<String, JsonValue>) -> PayloadRes {
         crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
         ok_json(JsonValue::Object(map))
     }
@@ -1311,10 +1311,10 @@ impl RedDb for GrpcRuntime {
 
         let runtime = self.runtime.clone();
         let collection = req.collection;
-        let (key, prefix) = req
-            .key
-            .strip_suffix(".*")
-            .map_or((req.key, false), |p| (p.to_string(), true));
+        let (key, prefix) = match req.key.strip_suffix(".*") {
+            Some(p) => (p.to_string(), true),
+            None => (req.key, false),
+        };
         let mut cursor = if req.from_lsn == 0 {
             runtime.cdc_current_lsn()
         } else {
@@ -1615,7 +1615,13 @@ impl RedDb for GrpcRuntime {
                     "maintenance" => Some(n.run_maintenance().map(|()| None)),
                     "retention" => Some(n.apply_retention_policy().map(|()| None)),
                     "checkpoint" => Some(n.checkpoint().map(|()| None)),
-                    "ec_consolidate" => Some(self.runtime.db().ec_consolidate_all().map(Some)),
+                    "ec_consolidate" => Some(
+                        self.runtime
+                            .db()
+                            .ec_consolidate_all()
+                            .map(Some)
+                            .map_err(crate::RedDBError::internal),
+                    ),
                     _ => None,
                 };
                 if let Some(res) = outcome {

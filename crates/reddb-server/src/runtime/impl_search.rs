@@ -515,7 +515,8 @@ impl RedDBRuntime {
             .map_err(|error| crate::err!(Query, "permission denied: {error}"))?;
         let statement = query_expr_name(&expr);
         let snapshot = self.inner.db.snapshot();
-        let stats = Arc::new(CatalogStatsProvider::from_db(&snapshot));
+        let stats: Arc<dyn crate::query::planner::StatsProvider> =
+            Arc::new(CatalogStatsProvider::from_db(&snapshot));
         let plan = QueryPlanner::with_stats_provider(Arc::clone(&stats)).plan(expr.clone());
         let cardinality = CostEstimator::with_stats(stats).estimate_cardinality(&plan.optimized);
         let is_universal =
@@ -2132,7 +2133,7 @@ impl RedDBRuntime {
     fn run_ask_synthesis_loop(
         &self,
         params: &AskSynthesisParams<'_>,
-        mut stream_emit: Option<&mut dyn FnMut(Frame) -> RedDBResult<()>>,
+        mut stream_emit: Option<&mut (dyn FnMut(Frame) -> RedDBResult<()> + '_)>,
         mut on_give_up: impl FnMut(&SynthesizedReply, &[ValidationError]) -> RedDBResult<()>,
     ) -> RedDBResult<SynthesizedReply> {
         let crate::ai::AiConnection { api_key, api_base } =
@@ -2265,7 +2266,7 @@ impl RedDBRuntime {
         ask: &AskQuery,
         question: &str,
         credential: Option<&str>,
-        mut stream_emit: Option<&mut dyn FnMut(Frame) -> RedDBResult<()>>,
+        mut stream_emit: Option<&mut (dyn FnMut(Frame) -> RedDBResult<()> + '_)>,
         spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
         let definitions = self.ddl_epoch();
@@ -4836,7 +4837,7 @@ fn planner_observation_summary_json(output: &str) -> json::Value {
     let row_count = object
         .and_then(|o| o.get("rows"))
         .and_then(json::Value::as_array)
-        .map_or(0, Vec::len);
+        .map_or(0, |a| a.len());
     let truncated = object
         .and_then(|o| o.get("truncated"))
         .and_then(json::Value::as_bool)

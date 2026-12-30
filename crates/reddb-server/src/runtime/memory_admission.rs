@@ -1590,7 +1590,7 @@ mod tests {
         file: &str,
         budget: u64,
         bounded: bool,
-        auto_ckpt: Option<usize>,
+        auto_ckpt: Option<u32>,
         zero_window: bool,
     ) -> (TempDir, PathBuf, RedDBOptions, RedDBRuntime) {
         let dir = tempfile::tempdir().expect("");
@@ -3218,7 +3218,8 @@ mod tests {
             store.volume_delta_telemetry().trigger_dirty_bytes,
             before.trigger_dirty_bytes + 1
         );
-        drop((trigger, store));
+        drop(trigger);
+        drop(store);
         verify_pacing_reopen(
             rt,
             &path,

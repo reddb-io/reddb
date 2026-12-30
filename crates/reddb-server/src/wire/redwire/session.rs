@@ -519,7 +519,8 @@ where
 async fn redwire_pre_auth_permit(
     runtime: &RedDBRuntime,
 ) -> Result<Option<PreAuthPermit>, &'static str> {
-    let gate = runtime.execution_admission().pre_auth();
+    let admission = runtime.execution_admission();
+    let gate = admission.pre_auth();
     if !gate.is_enabled() {
         return Ok(None);
     }
@@ -544,7 +545,8 @@ async fn redwire_pre_auth_permit(
 async fn redwire_transaction_permit(
     runtime: &RedDBRuntime,
 ) -> Result<Option<TransactionPermit>, RedWireExecutionError> {
-    let gate = runtime.execution_admission().transaction_gate();
+    let admission = runtime.execution_admission();
+    let gate = admission.transaction_gate();
     if !gate.is_enabled() {
         return Ok(None);
     }
@@ -1110,7 +1112,7 @@ struct DirectWire<'a, S> {
     rt: &'a RedDBRuntime,
 }
 
-impl<S: AsyncWrite + Unpin> DirectWire<'_, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> DirectWire<'_, S> {
     async fn frame(&mut self, frame: Frame) -> io::Result<()> {
         write_frame_direct(self.stream.get_mut(), &mut self.buf, self.rt, frame).await
     }
@@ -3344,7 +3346,7 @@ mod tests {
             assert_eq!(reply.kind, MessageKind::Result);
             json_body(&reply)["result"]["records"]
                 .as_array()
-                .map_or(0, Vec::len)
+                .map_or(0, |a| a.len())
         };
 
         assert_eq!(visible_rows("acme"), 2);
@@ -3568,7 +3570,7 @@ mod tests {
         );
         let edge_body = bulk_json(&rt, 8, edge_json.as_bytes(), MessageKind::BulkOk);
         assert_eq!(edge_body["affected"].as_u64(), Some(1));
-        assert_eq!(edge_body["ids"].as_array().map(Vec::len), Some(1));
+        assert_eq!(edge_body["ids"].as_array().map(|a| a.len()), Some(1));
     }
 
     #[test]
@@ -3702,7 +3704,8 @@ mod tests {
             &qwp_frame(99, "LIST KV proj AS JSON", &[], None),
         );
         assert_eq!(reply.kind, MessageKind::Result);
-        let value = &json_body(&reply)["result"]["records"][0]["values"]["value"];
+        let body = json_body(&reply);
+        let value = &body["result"]["records"].as_array().unwrap()[0]["values"]["value"];
         assert_eq!(value["a"]["b"]["c"]["d"].as_f64(), Some(12.0));
         assert_eq!(value["a"]["b"]["e"].as_str(), Some("x"));
     }
@@ -3732,7 +3735,7 @@ mod tests {
         );
         assert_eq!(pr.kind, MessageKind::Result);
         assert_eq!(
-            json_body(&pr)["result"]["records"][0]["values"]["value"].as_f64(),
+            json_body(&pr)["result"]["records"].as_array().unwrap()[0]["values"]["value"].as_f64(),
             Some(7.0)
         );
     }

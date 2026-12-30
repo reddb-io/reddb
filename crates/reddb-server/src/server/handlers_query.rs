@@ -414,9 +414,11 @@ impl<'a, W: Write> NdjsonSink<'a, W> {
 
     fn line(&mut self, mut line: String) -> io::Result<()> {
         line.push('\n');
-        self.producer.push_line(line.as_bytes(), &mut |b| {
-            output_stream::write_chunk(self.writer, b)
-        })
+        self.producer
+            .push_line(line.as_bytes(), &mut |b| {
+                output_stream::write_chunk(self.writer, b)
+            })
+            .map(|_| ())
     }
 
     fn frame(&mut self, key: &str, payload: JsonValue) -> io::Result<()> {

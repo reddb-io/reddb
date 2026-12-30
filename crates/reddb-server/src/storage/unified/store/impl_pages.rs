@@ -57,7 +57,7 @@ fn read_u32_le(buf: &[u8], pos: &mut usize) -> usize {
     val
 }
 
-fn paged_collection(tree: &Arc<BTree>, keys: Option<Arc<BTree>>) -> PagedCollection {
+fn paged_collection(tree: &Arc<BTree>, keys: Option<Arc<BTree>>) -> PagedCollection<Pager> {
     match keys {
         Some(k) => PagedCollection::with_key_index(Arc::clone(tree), k),
         None => PagedCollection::new(Arc::clone(tree)),
@@ -4683,15 +4683,15 @@ mod checkpoint_work_tests {
         rt.exec("CREATE TABLE ddl_probe (id INTEGER)");
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()), 0);
         assert!(rt.db().store().startup_xid_high_water_mark().is_some());
-        assert_eq!(col_count(rt.db().store(), "payloads"), total);
+        assert_eq!(col_count(&rt.db().store(), "payloads"), total);
         assert!(wal_len() > 8 * 1024 * 1024);
         drop(rt);
 
         let rt = open_rt(opts);
         assert!(rt.db().store().get_collection("ddl_probe").is_some());
-        assert_eq!(col_count(rt.db().store(), "payloads"), total);
+        assert_eq!(col_count(&rt.db().store(), "payloads"), total);
         assert_eq!(
-            row_cols(rt.db().store(), "payloads", BASE + WAL),
+            row_cols(&rt.db().store(), "payloads", BASE + WAL),
             vec![Value::text("w".repeat(BYTES))]
         );
         rt.exec("INSERT INTO ddl_probe (id) VALUES (1)");

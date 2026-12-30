@@ -1449,7 +1449,7 @@ impl LogicalChangeApplier {
             let mgr = st
                 .get_collection(c)
                 .expect("prepared insert has an existing collection");
-            mgr.force_seal().map_err(err_int)
+            mgr.force_seal().map(|_| ()).map_err(err_int)
         };
         let mut cap = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| StoreWalCaptureGuard::begin(None));
@@ -2088,7 +2088,7 @@ mod tests {
         id: u64,
         lsn: u64,
         meta: Option<crate::json::Value>,
-    ) -> (usize, Vec<ChangeRecord>) {
+    ) -> (u64, Vec<ChangeRecord>) {
         let mut ms = Vec::new();
         let fv = st.format_version();
         let res = consolidation::consolidate_with(st, cfg, Some(id), |rows| {

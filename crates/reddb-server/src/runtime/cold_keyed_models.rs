@@ -31,14 +31,14 @@ fn stop_bg(rt: &RedDBRuntime) {
     rt.background_tasks.as_ref().expect("").shutdown();
 }
 
-fn cold_opts(path: impl Into<std::path::PathBuf>, mb: usize) -> RedDBOptions {
+fn cold_opts(path: impl Into<std::path::PathBuf>, mb: u64) -> RedDBOptions {
     RedDBOptions::persistent(path.into())
         .with_memory_budget(mb * 1024 * 1024)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("")
 }
 
-fn temp_opts(file: &str, mb: usize) -> (tempfile::TempDir, RedDBOptions) {
+fn temp_opts(file: &str, mb: u64) -> (tempfile::TempDir, RedDBOptions) {
     let dir = tempfile::tempdir().expect("");
     let opts = cold_opts(dir.path().join(file), mb);
     (dir, opts)

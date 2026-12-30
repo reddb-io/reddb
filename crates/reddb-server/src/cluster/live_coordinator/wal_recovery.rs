@@ -734,7 +734,9 @@ pub(crate) fn plan_sibling_tail_fetch(
     candidate_node_id: &str,
     reachable_replicas: &[SiblingReplicaState],
 ) -> Result<SiblingTailFetchPlan, SiblingErr> {
-    let bad = SiblingErr::input;
+    fn bad(reason: impl Into<String>) -> SiblingErr {
+        SiblingErr::input(reason)
+    }
     let not_reachable = || SiblingErr::CandidateNotReachable {
         candidate_node_id: candidate_node_id.to_owned(),
     };
@@ -746,7 +748,7 @@ pub(crate) fn plan_sibling_tail_fetch(
         return Err(not_reachable());
     }
 
-    let (mut seen_nodes, mut seen_hashes) = (BTreeSet::new(), BTreeMap::new());
+    let (mut seen_nodes, mut seen_hashes) = (BTreeSet::new(), BTreeMap::<_, (&str, _)>::new());
     for r in reachable_replicas {
         let id = r.node_id.as_str();
         let (t, l) = (r.applied_term, r.applied_lsn);
@@ -911,7 +913,9 @@ fn slice_straddling_sibling_batch(
 }
 
 fn validate_sibling_rdcb_envelope(wal: &[u8], expected: u64) -> Result<(), SiblingErr> {
-    let bad = SiblingErr::payload;
+    fn bad(reason: impl Into<String>) -> SiblingErr {
+        SiblingErr::payload(reason)
+    }
     let max_len = MAX_SUFFIX + 14;
     if wal.len() > max_len {
         return Err(bad(format!(
@@ -949,7 +953,9 @@ pub(crate) fn decode_and_verify_sibling_tail_delta(
     plan: &SiblingTailFetchPlan,
     d: &SiblingTailDelta,
 ) -> Result<Vec<ChangeRecord>, SiblingErr> {
-    let bad = SiblingErr::payload;
+    fn bad(reason: impl Into<String>) -> SiblingErr {
+        SiblingErr::payload(reason)
+    }
     let s = plan
         .fetch_spec()
         .ok_or_else(|| bad("unexpected sibling delta for up-to-date plan"))?;
@@ -1570,11 +1576,13 @@ impl LiveClusterCoordinator {
                 let rt = self.runtime_ref().ok()?;
                 let ver = rt.db().store().format_version();
                 let ids = owner_suffix(&mut req, rows, suffix.predecessor_lsn, ver)?;
-                (ids, digests(rt, rows, &ids)?)
+                let d = digests(rt, rows, &ids)?;
+                (ids, d)
             }
             WalBase::Verified(range, hashes) => {
                 let ids = self.prove_position_suffix(range, &mut req, suffix.predecessor_lsn)?;
-                (ids, fold_hashes(hashes, &ids)?)
+                let d = fold_hashes(hashes, &ids)?;
+                (ids, d)
             }
         };
         if ids.len() as u64 != missing || base != probe.digest {
@@ -2151,11 +2159,11 @@ mod tests {
         pub(super) static SUFFIX_DECODES: Cell<usize> = const { Cell::new(0) };
     }
 
-    fn open_rdb(p: impl AsRef<Path>) -> RedDBRuntime {
+    fn open_rdb(p: impl Into<std::path::PathBuf>) -> RedDBRuntime {
         RedDBRuntime::with_options(crate::RedDBOptions::persistent(p)).unwrap()
     }
 
-    fn open_ddl(p: impl AsRef<Path>, ddl: &str) -> RedDBRuntime {
+    fn open_ddl(p: impl Into<std::path::PathBuf>, ddl: &str) -> RedDBRuntime {
         let rt = open_rdb(p);
         rt.exec(ddl);
         rt

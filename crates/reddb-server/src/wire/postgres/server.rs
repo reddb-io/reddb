@@ -2757,9 +2757,9 @@ fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
     }
 }
 
-fn pg_query_statements(body: &str) -> Vec<&str> {
+fn pg_query_statements<'a>(body: &'a str) -> Vec<&'a str> {
     let mut statements = Vec::new();
-    let mut push = |slice: Option<&str>| {
+    let mut push = |slice: Option<&'a str>| {
         if let Some(stmt) = slice.filter(|s| !pg_query_body(s).is_ok_and(str::is_empty)) {
             statements.push(stmt);
         }
@@ -3078,7 +3078,9 @@ async fn emit_row_returning_portal_execution<S: AsyncWrite + Unpin>(
     max_rows: u32,
     result_columns: Option<&[ColumnDescriptor]>,
 ) -> Result<PortalExecution, String> {
-    let to_s = |err: PgWireError| err.to_string();
+    fn to_s(err: impl std::fmt::Display) -> String {
+        err.to_string()
+    }
     if !row_description_sent && result_columns.is_none() && result.statement_type != "insert" {
         emit_result_row_description(stream, catalog, result)
             .await
@@ -3275,7 +3277,8 @@ pub(super) async fn emit_result_data_rows_range<S: AsyncWrite + Unpin>(
             send.flush_chunk(stream).await?;
         }
     }
-    send.flush_chunk(stream).await
+    send.flush_chunk(stream).await?;
+    Ok(())
 }
 
 async fn emit_ask_row_description<S: AsyncWrite + Unpin>(
@@ -5487,7 +5490,8 @@ mod tests {
             "citations",
             "validation",
         ];
-        let mut result = UnifiedResult::with_columns(cols.into_iter().map(str::into).collect());
+        let mut result =
+            UnifiedResult::with_columns(cols.into_iter().map(str::to_string).collect());
         let mut record = UnifiedRecord::new();
         for (k, v) in [
             ("answer", Value::text("Deploy failed [^1].")),

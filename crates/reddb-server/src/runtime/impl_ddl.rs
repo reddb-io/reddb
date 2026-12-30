@@ -41,7 +41,7 @@ fn try_set_cfg_null(store: &UnifiedStore, key: &str) -> RedDBResult<()> {
     Ok(())
 }
 
-fn ok_msg(raw_query: &str, msg: &str, stmt: &str) -> RedDBResult<RuntimeQueryResult> {
+fn ok_msg(raw_query: &str, msg: &str, stmt: &'static str) -> RedDBResult<RuntimeQueryResult> {
     Ok(RuntimeQueryResult::ok_message(
         raw_query.to_string(),
         msg,
@@ -51,6 +51,7 @@ fn ok_msg(raw_query: &str, msg: &str, stmt: &str) -> RedDBResult<RuntimeQueryRes
 
 fn save_and_persist_contract(db: &RedDB, contract: CollectionContract) -> RedDBResult<()> {
     db.save_collection_contract(contract)
+        .map(|_| ())
         .map_err(RedDBError::internal)?;
     db.persist_metadata().map_err(RedDBError::internal)
 }
@@ -59,7 +60,7 @@ fn missing_collection_response(
     raw_query: &str,
     name: &str,
     label: &str,
-    stmt: &str,
+    stmt: &'static str,
     if_exists: bool,
 ) -> RedDBResult<RuntimeQueryResult> {
     if if_exists {
@@ -1025,7 +1026,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn set_rls_enabled(
+    fn apply_rls_enabled(
         &self,
         store: &UnifiedStore,
         name: &str,
@@ -1296,7 +1297,7 @@ impl RedDBRuntime {
                     format!("partition '{child}' detached from '{name}'")
                 }
                 Op::EnableRowLevelSecurity | Op::DisableRowLevelSecurity => {
-                    self.set_rls_enabled(&store, name, matches!(op, Op::EnableRowLevelSecurity))?
+                    self.apply_rls_enabled(&store, name, matches!(op, Op::EnableRowLevelSecurity))?
                 }
                 Op::EnableTenancy { column } => {
                     let col = self.tenant_column_name(name, column);
@@ -1891,14 +1892,14 @@ impl RedDBRuntime {
             .collection_contract(&query.table)
             .is_some_and(|c| c.declared_model == CollectionModel::Document);
         idx.bind_uuid_columns(&query.table, &cur_db);
-        let resolve = |e: &UnifiedEntity, col: &str| {
-            resolve_entity_index_col(e, col, &uuid_columns, is_document)
-        };
         let project_index_fields = |e: &UnifiedEntity| -> Vec<(String, Value)> {
             query
                 .columns
                 .iter()
-                .filter_map(|col| resolve(e, col).map(|v| (col.clone(), v.into_owned())))
+                .filter_map(|col| {
+                    resolve_entity_index_col(e, col, &uuid_columns, is_document)
+                        .map(|v| (col.clone(), v.into_owned()))
+                })
                 .collect()
         };
 
@@ -1922,7 +1923,10 @@ impl RedDBRuntime {
             let (mut total, mut keyed, mut growth) = (0usize, 0usize, 0u64);
             manager.for_each_entity(|e| {
                 total += 1;
-                let (v0, v1) = (resolve(e, col0), col1.and_then(|c| resolve(e, c)));
+                let (v0, v1) = (
+                    resolve_entity_index_col(e, col0, &uuid_columns, is_document),
+                    col1.and_then(|c| resolve_entity_index_col(e, c, &uuid_columns, is_document)),
+                );
                 let vals = [v0.as_deref(), v1.as_deref()];
                 if vals.into_iter().flatten().count() == query.columns.len() {
                     keyed += 1;
@@ -2018,7 +2022,12 @@ impl RedDBRuntime {
                     total_count,
                     |visit| {
                         manager.for_each_entity(|e| {
-                            let (v0, v1) = (resolve(e, col0), col1.and_then(|c| resolve(e, c)));
+                            let (v0, v1) = (
+                                resolve_entity_index_col(e, col0, &uuid_columns, is_document),
+                                col1.and_then(|c| {
+                                    resolve_entity_index_col(e, c, &uuid_columns, is_document)
+                                }),
+                            );
                             visit(e.id, v0.as_deref(), v1.as_deref());
                             true
                         });
@@ -3225,6 +3234,7 @@ fn ensure_event_target_stream(runtime: &RedDBRuntime, stream: &str) -> RedDBResu
     );
     contract.origin = ContractOrigin::Implicit;
     db.save_collection_contract(contract)
+        .map(|_| ())
         .map_err(RedDBError::internal)
 }
 
@@ -3343,7 +3353,7 @@ mod tests {
         }
     }
 
-    fn open_bounded(path: &Path, mb: usize) -> RedDBRuntime {
+    fn open_bounded(path: &Path, mb: u64) -> RedDBRuntime {
         let opts = RedDBOptions::persistent(path)
             .with_memory_budget(mb * 1024 * 1024)
             .with_bounded_disk_residency(true);

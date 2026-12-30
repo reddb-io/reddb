@@ -126,7 +126,7 @@ struct SealOut {
     columnar: usize,
 }
 
-fn ok_msg(raw: &str, msg: &str, stmt: &str) -> RuntimeQueryResult {
+fn ok_msg(raw: &str, msg: &str, stmt: &'static str) -> RuntimeQueryResult {
     RuntimeQueryResult::ok_message(raw.to_string(), msg, stmt)
 }
 
@@ -171,7 +171,7 @@ fn base_projection(mgr: &Arc<Mgr>, backing: Option<u64>, tc: String, cap: usize)
 
 fn build_ts_chunk(name: &str, points: &[(u64, f64)]) -> TimeSeriesChunk {
     let mut chunk =
-        TimeSeriesChunk::with_max_points(name.into(), HashMap::new(), points.len().max(1));
+        TimeSeriesChunk::with_max_points(name.to_string(), HashMap::new(), points.len().max(1));
     for &(ts, v) in points {
         chunk.append(ts, v);
     }
@@ -460,7 +460,9 @@ impl RedDBRuntime {
                         reg.seal_shared_block(&meta.id, page, blk);
                         out.columnar += 1;
                     }
-                    SealedChunkStorage::Row => reg.seal_chunk(&meta.id),
+                    SealedChunkStorage::Row => {
+                        reg.seal_chunk(&meta.id);
+                    }
                 }
                 out.chunks += 1;
                 changed = true;
@@ -1738,34 +1740,40 @@ fn projection_seal(
     let mut h = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
     h.update(&img.0.to_le_bytes());
     h.update(&img.1);
-    let mut u = |v: &[u64]| {
+    fn u(h: &mut blake3::Hasher, v: &[u64]) {
         v.iter().for_each(|x| {
             h.update(&x.to_le_bytes());
-        })
-    };
-    u(&[c.version, c.declared_columns.len() as u64]);
+        });
+    }
+    u(
+        &mut h,
+        &[u64::from(c.version), c.declared_columns.len() as u64],
+    );
     let cols = c
         .declared_columns
         .iter()
         .flat_map(|c| [&c.name, &c.data_type]);
     for s in [&spec.name, &spec.time_column].into_iter().chain(cols) {
-        u(&[s.len() as u64]);
+        u(&mut h, &[s.len() as u64]);
         h.update(s.as_bytes());
     }
-    u(&[spec.chunk_interval_ns, p.rows]);
+    u(&mut h, &[spec.chunk_interval_ns, p.rows]);
     h.update(&[u8::from(p.sum_exact), u8::from(p.writer_range.is_some())]);
     if let Some((lo, hi)) = p.writer_range {
-        u(&[lo, hi]);
+        u(&mut h, &[lo, hi]);
     }
-    u(&[sealed.len() as u64]);
+    u(&mut h, &[sealed.len() as u64]);
     for (c, handle) in sealed.iter().zip(&p.blocks) {
         let blk = handle.upgrade()?;
-        u(&[c.id.start_ns, c.end_ns_exclusive, blk.bytes.len() as u64]);
+        u(
+            &mut h,
+            &[c.id.start_ns, c.end_ns_exclusive, blk.bytes.len() as u64],
+        );
         h.update(&blk.bytes);
     }
-    u(&[p.unsealed_windows.len() as u64]);
+    u(&mut h, &[p.unsealed_windows.len() as u64]);
     for &(s, e) in &p.unsealed_windows {
-        u(&[s, e]);
+        u(&mut h, &[s, e]);
     }
     Some(ProjectionSeal {
         digest: *h.finalize().as_bytes(),
@@ -1785,10 +1793,11 @@ fn verified_projection(
     ph: ProjectionRefresh,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let brev = mgr.has_backing().then(|| mgr.backing_revision());
-    let pin = brev
-        .is_some()
-        .then(|| mgr.clean_backing_cut())
-        .transpose()?;
+    let pin = if brev.is_some() {
+        Some(mgr.clean_backing_cut()?)
+    } else {
+        None
+    };
     let (mut sealed, mut unsealed) = (Vec::with_capacity(chunks.len()), Vec::new());
     for ch in chunks {
         if is_sealed_col(ch) {
@@ -1892,7 +1901,7 @@ fn verified_projection(
             }
             let blk = proof.blocks.get(idx)?.upgrade()?;
             idx += 1;
-            let expected = build_ts_chunk(&spec.name, &rem[..n]);
+            let mut expected = build_ts_chunk(&spec.name, &rem[..n]);
             if !expected
                 .matches_columnar(meta.id.start_ns, 0, &blk.bytes)
                 .ok()?
@@ -2752,7 +2761,7 @@ mod hydration_tests {
         )
     }
 
-    fn bounded_disk_opts(name: &str, budget: Option<usize>) -> (tempfile::TempDir, Opts) {
+    fn bounded_disk_opts(name: &str, budget: Option<u64>) -> (tempfile::TempDir, Opts) {
         let (dir, mut opts) = temp_opts(name);
         if let Some(b) = budget {
             opts = opts.with_memory_budget(b);

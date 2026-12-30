@@ -1151,7 +1151,8 @@ impl RedDBRuntime {
             from_select = query.clone();
             if from_select.columns.is_empty() {
                 let c = self
-                    .contract(t)
+                    .db()
+                    .collection_contract_arc(t)
                     .ok_or_else(|| RedDBError::NotFound(t.clone()))?;
                 let td = c.table_def.as_ref().ok_or_else(|| {
                     RedDBError::invalid_op(
@@ -1283,7 +1284,8 @@ impl RedDBRuntime {
                 || (matches!(query.entity_type, InsertEntityType::Row)
                     && query.columns.is_empty()
                     && self
-                        .contract(&query.table)
+                        .db()
+                        .collection_contract_arc(&query.table)
                         .is_some_and(|c| c.declared_model == CollectionModel::Document)))
     }
 
@@ -1301,11 +1303,12 @@ impl RedDBRuntime {
                 .to_string()
                 .replace('-', "")
         );
-        self.execute_query_inner(if auto {
-            "BEGIN"
+        let begin_sql = if auto {
+            "BEGIN".to_string()
         } else {
-            &format!("SAVEPOINT {sp}")
-        })?;
+            format!("SAVEPOINT {sp}")
+        };
+        self.execute_query_inner(&begin_sql)?;
         let res = row_reservation::undone_on_error(|| {
             let id = self.allocate_sql_identity_ranges(query)?;
             self.with_graph_insert_for_dml(query, || {
@@ -1314,11 +1317,12 @@ impl RedDBRuntime {
         });
         match res {
             Ok(r) => {
-                self.execute_query_inner(if auto {
-                    "COMMIT"
+                let end_sql = if auto {
+                    "COMMIT".to_string()
                 } else {
-                    &format!("RELEASE SAVEPOINT {sp}")
-                })?;
+                    format!("RELEASE SAVEPOINT {sp}")
+                };
+                self.execute_query_inner(&end_sql)?;
                 Ok(r)
             }
             Err(e) => {
@@ -1341,7 +1345,8 @@ impl RedDBRuntime {
         bail_if!(self.current_xid().is_some(), TableLockReason::Transaction);
         let t = &query.table;
         let is_stream = self
-            .contract(t)
+            .db()
+            .collection_contract_arc(t)
             .is_some_and(|c| c.declared_model == CollectionModel::Stream);
         bail_if!(
             execution_context::VisitorInsert::active() || is_stream,
@@ -1701,7 +1706,7 @@ impl RedDBRuntime {
                 virtual_columns::null_if_failed,
             )?;
             let mut res = build_returning_result(items, &snaps, Some(out));
-            ctx.conflicts.put_before(&mut res);
+            std::mem::take(&mut ctx.conflicts).put_before(&mut res);
             ctx.returning = Some(res);
         }
         Ok(None)
@@ -1807,7 +1812,7 @@ impl RedDBRuntime {
         }
         if let Some(items) = q.returning.as_ref() {
             let mut res = build_returning_result(items, &ret_snaps, Some(&outputs));
-            ctx.conflicts.put_before(&mut res);
+            std::mem::take(&mut ctx.conflicts).put_before(&mut res);
             ctx.returning = Some(res);
         }
         Ok(())
@@ -3748,7 +3753,8 @@ impl RedDBRuntime {
             let bulk = ids.len() > UPDATE_APPLY_CHUNK_SIZE && self.current_xid().is_none();
             let bulk_table = bulk
                 && self
-                    .contract(t)
+                    .db()
+                    .collection_contract_arc(t)
                     .is_some_and(|c| c.declared_model == CollectionModel::TABLE);
             let batch_size = if bulk_table {
                 ids.len()

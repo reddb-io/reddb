@@ -2942,18 +2942,22 @@ fn drain_contiguous_pending(state: &mut RangeMirrorState) -> (Vec<ChangeRecord>,
     (ready, cursor_lsn)
 }
 
-fn range_slot_bounds(range: &RangeOwnership) -> (u16, u16) {
-    let slot_start = match range.bounds().lower() {
+fn bounds_slot_range(bounds: &RangeBounds) -> (u16, u16) {
+    let slot_start = match bounds.lower() {
         RangeBound::Min => 0,
         RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
         _ => 0,
     };
-    let slot_end = match range.bounds().upper() {
+    let slot_end = match bounds.upper() {
         RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
         RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
         _ => PRODUCTION_HASH_SLOT_COUNT,
     };
     (slot_start, slot_end)
+}
+
+fn range_slot_bounds(range: &RangeOwnership) -> (u16, u16) {
+    bounds_slot_range(range.bounds())
 }
 
 fn parse_scatter_agg_spec(
@@ -3846,7 +3850,8 @@ impl LiveClusterCoordinator {
     }
 
     async fn sync_known_ddl_to_peer(&self, collection: &str, grpc_addr: &str, timeout: Duration) {
-        if let Some((sql, shard_col)) = self.known_ddl_sqls.read().get(collection).cloned() {
+        let ddl = self.known_ddl_sqls.read().get(collection).cloned();
+        if let Some((sql, shard_col)) = ddl {
             let req = self.make_ddl_sync_req(collection, sql, shard_col);
             let _ = self
                 .supervisor
@@ -4504,7 +4509,7 @@ impl LiveClusterCoordinator {
                     }
                 })
                 .collect();
-            let (slot_start, slot_end) = range_slot_bounds(range);
+            let (slot_start, slot_end) = bounds_slot_range(range.bounds());
             let (slot_start, slot_end) = (u32::from(slot_start), u32::from(slot_end));
             ranges.push(ClusterTopologyRange {
                 collection: coll_name.to_string(),
@@ -4560,7 +4565,7 @@ impl LiveClusterCoordinator {
 
     pub fn topology_json(&self, filter_collection: &str) -> crate::json::Value {
         use crate::json::Value as J;
-        let json_map = |pairs: Vec<(&str, J)>| -> crate::json::Map {
+        let json_map = |pairs: Vec<(&str, J)>| -> crate::json::Map<String, J> {
             let mut m = crate::json::Map::new();
             for (k, v) in pairs {
                 m.insert(k.into(), v);
@@ -9957,7 +9962,7 @@ impl LiveClusterCoordinator {
                 );
                 range
             };
-            let (slot_start, slot_end) = range_slot_bounds(range);
+            let (slot_start, slot_end) = bounds_slot_range(range.bounds());
             let (addrs, needed) = write_state.targets(self, range, effective_policy)?;
             (addrs, needed, slot_start, slot_end)
         };
@@ -12174,7 +12179,7 @@ impl LiveClusterCoordinator {
                 bailed = true;
                 return false;
             }
-            let decode_slot_opt = |off: Option<usize>| match off {
+            let decode_slot_opt = |off: Option<u32>| match off {
                 Some(o) => match decode_borrowed_value_at_offset(body, o) {
                     Ok(BorrowedDocValue::Secret { .. }) | Err(_) => Err(()),
                     Ok(v) => Ok(Some(v)),
@@ -12680,7 +12685,7 @@ impl LiveClusterCoordinator {
         })
     }
 
-    fn mirror_readiness_ctx(&self) -> (HashMap<String, ClusterPeerInfo>, HashSet<String>) {
+    fn mirror_readiness_ctx(&self) -> (BTreeMap<String, ClusterPeerInfo>, HashSet<String>) {
         (
             self.peers.read().clone(),
             self.supervisor
@@ -12694,7 +12699,7 @@ impl LiveClusterCoordinator {
         node_id: &str,
         read_pref: ClusterReadPreference,
         reachable_peers: &HashSet<String>,
-        peers_map: &HashMap<String, ClusterPeerInfo>,
+        peers_map: &BTreeMap<String, ClusterPeerInfo>,
     ) -> bool {
         let owner_id = node_id_from_identity(range.owner());
         let owner_applied_lsn = self
@@ -12716,7 +12721,7 @@ impl LiveClusterCoordinator {
         read_pref: ClusterReadPreference,
         exclude_local: bool,
         reachable_peers: &HashSet<String>,
-        peers_map: &HashMap<String, ClusterPeerInfo>,
+        peers_map: &BTreeMap<String, ClusterPeerInfo>,
     ) -> Vec<ClusterTopologyMirror> {
         let owner_id = node_id_from_identity(range.owner());
         let owner_applied_lsn = self
@@ -13623,7 +13628,7 @@ impl LiveClusterCoordinator {
                 self.require_complete_range(&coll_name, range_id)?;
                 let range =
                     self.admit_public_write_or_moved(&catalog, coll_id, &sample_key, epoch)?;
-                let (slot_start, slot_end) = range_slot_bounds(range);
+                let (slot_start, slot_end) = bounds_slot_range(range.bounds());
                 let (replica_addrs, needed_remote_acks) =
                     state.targets(self, range, effective_policy)?;
                 admitted.push(AdmittedRange {
@@ -21906,7 +21911,9 @@ mod tests {
         reg: &PreparedRegistry,
         sql: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        QueryRequestExecutor::new(rt, reg).execute(QueryRequest::sql(sql, vec![]))
+        QueryRequestExecutor::new(rt, reg)
+            .execute(QueryRequest::sql(sql, vec![]))
+            .map(|r| (*r).clone())
     }
 
     fn test_exec_sql_ok(
@@ -27781,14 +27788,19 @@ mod tests {
         let cache = MirrorFrameShareCache::new();
         let mut enc = MirrorFrameEncoder::default();
         let peer_a = mirror_fnv1a_str("http://127.0.0.1:4101");
-        let mk_key = |total_records, fragments| MirrorFrameShareKey {
-            collection: "accounts",
-            range_id: 24,
-            term: 3,
-            ownership_epoch: 5,
-            total_records,
-            fragments,
-        };
+        fn mk_key<'a>(
+            total_records: u32,
+            fragments: &'a [Arc<Vec<u8>>],
+        ) -> MirrorFrameShareKey<'a> {
+            MirrorFrameShareKey {
+                collection: "accounts",
+                range_id: 24,
+                term: 3,
+                ownership_epoch: 5,
+                total_records,
+                fragments,
+            }
+        }
         let (c_tiny, f_tiny) = b63_make_fragments(1, 1, 256, false, true);
         let tiny_raw: usize = f_tiny.iter().map(|v| v.len()).sum();
         assert!(tiny_raw < DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD);

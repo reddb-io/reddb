@@ -720,10 +720,8 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
     c.sql(0, "CREATE METRICS telemetry").await;
     let coll = CollectionId::new("telemetry").unwrap();
     let owner = |n: &LiveClusterNode| {
-        let r = n
-            .coordinator
-            .catalog_snapshot()
-            .route_shard_key(&coll, b"any")?;
+        let snap = n.coordinator.catalog_snapshot();
+        let r = snap.route_shard_key(&coll, b"any")?;
         Some((r.owner().as_str().to_owned(), r.epoch().value()))
     };
     wait_until(5, 20, || c.nodes.iter().all(|n| owner(n).is_some())).await;
@@ -2668,7 +2666,7 @@ async fn boot_grpc_cluster(dir: &Path, count: usize) -> (Vec<GrpcOnlyNode>, Vec<
     wait_until(8, 25, || {
         nodes.iter().any(|n| {
             n.supervisor.is_control_leader()
-                && n.supervisor.handle_status().peers_reachable >= count - 1
+                && n.supervisor.handle_status().peers_reachable >= (count - 1) as u32
         })
     })
     .await;

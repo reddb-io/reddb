@@ -685,7 +685,7 @@ fn aggregate_rows(
             expression_uses_secret as e_sec, filter_uses_secret as f_sec,
             projection_uses_secret as p_sec,
         };
-        let (t, a) = (Some(&query.table), query.alias.as_deref());
+        let (t, a) = (Some(query.table.as_str()), query.alias.as_deref());
         effective_table_filter(query)
             .as_ref()
             .is_some_and(|f| f_sec(f, src, t, a))
@@ -8636,7 +8636,8 @@ mod dense_document_count_tests {
     }
 
     fn count(rt: &RedDBRuntime, sql: &str) -> i64 {
-        let Some(Value::Integer(n)) = rt.rows(sql)[0].get("n") else {
+        let rows = rt.rows(sql);
+        let Some(Value::Integer(n)) = rows[0].get("n") else {
             panic!()
         };
         *n
@@ -10985,7 +10986,8 @@ mod b74b_subtree_range_agg_tests {
                 (Some(&Value::Integer(exp_fn)), Some(&Value::Float(exp_fs)))
             );
         }
-        let Some(Value::Text(s)) = rt.rows("SELECT TS_ADAPTIVE_STATS() AS j")[0].get("j") else {
+        let rows = rt.rows("SELECT TS_ADAPTIVE_STATS() AS j");
+        let Some(Value::Text(s)) = rows[0].get("j") else {
             panic!()
         };
         let stats: serde_json::Value = serde_json::from_str(s).unwrap();
@@ -11350,8 +11352,9 @@ mod b111_single_seg_group_by_tests {
             assert_eq!(direct, run_override(&rt, sql, false).0);
         }
         let full = run_override(&rt, queries[0], true).0;
-        let find_gk =
-            |rows: &[Vec<Value>], k: i64| rows.iter().find(|r| r[0] == Value::Integer(k)).unwrap();
+        fn find_gk(rows: &[Vec<Value>], k: i64) -> &Vec<Value> {
+            rows.iter().find(|r| r[0] == Value::Integer(k)).unwrap()
+        }
         let r99 = find_gk(&full.1, 99);
         assert_eq!(
             (&r99[1], &r99[2], &r99[3]),

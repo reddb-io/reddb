@@ -322,10 +322,10 @@ async fn acknowledge_replica_cursor(
         );
         match ack_tx.try_send(frame) {
             Ok(()) => return Ok(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(frame))
-                if ack_tx.send(frame).await.is_ok() =>
-            {
-                return Ok(());
+            Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+                if ack_tx.send(frame).await.is_ok() {
+                    return Ok(());
+                }
             }
             Err(_) => {}
         }
@@ -4162,9 +4162,9 @@ impl ReplicaLoop {
 
     async fn run(mut self) {
         macro_rules! sleep_or_break {
-            ($dur:expr) => {
+            ($label:lifetime, $dur:expr) => {
                 if !self.sleep($dur).await {
-                    break 'replay;
+                    break $label;
                 }
             };
         }
@@ -4185,7 +4185,7 @@ impl ReplicaLoop {
                         None,
                         None,
                     );
-                    sleep_or_break!(self.backoff_wait());
+                    sleep_or_break!('replay, self.backoff_wait());
                     continue 'replay;
                 }
             }
@@ -4216,7 +4216,7 @@ impl ReplicaLoop {
                             None,
                             None,
                         );
-                        sleep_or_break!(self.backoff_wait());
+                        sleep_or_break!('replay, self.backoff_wait());
                         continue 'replay;
                     }
                 }
@@ -4271,7 +4271,7 @@ impl ReplicaLoop {
                         None,
                         None,
                     );
-                    sleep_or_break!(self.backoff_wait());
+                    sleep_or_break!('replay, self.backoff_wait());
                     continue 'replay;
                 }
             };
@@ -4314,7 +4314,7 @@ impl ReplicaLoop {
                         current_lsn,
                         oldest_lsn,
                     );
-                    sleep_or_break!(self.poll_wait());
+                    sleep_or_break!('replay, self.poll_wait());
                     continue;
                 }
                 self.installed_snapshot_token = None;
@@ -4343,7 +4343,7 @@ impl ReplicaLoop {
                         current_lsn,
                         oldest_lsn,
                     );
-                    sleep_or_break!(self.backoff_wait());
+                    sleep_or_break!('replay, self.backoff_wait());
                     continue;
                 }
                 if acknowledge_replica_cursor(
@@ -4365,7 +4365,7 @@ impl ReplicaLoop {
                         current_lsn,
                         oldest_lsn,
                     );
-                    sleep_or_break!(self.poll_wait());
+                    sleep_or_break!('replay, self.poll_wait());
                     continue;
                 }
                 self.pending_ack_lsn = None;
@@ -4418,14 +4418,14 @@ impl ReplicaLoop {
                     current_lsn,
                     oldest_lsn,
                 );
-                sleep_or_break!(self.poll_wait());
+                sleep_or_break!('replay, self.poll_wait());
                 continue 'replay;
             }
             let rejected = outcome.applied_relay_records.len() != chunk.records.len();
             if rejected {
                 self.stream.reset_stream();
                 if outcome.batch_applied_lsn.is_none() {
-                    sleep_or_break!(self.backoff_wait());
+                    sleep_or_break!('replay, self.backoff_wait());
                     continue 'replay;
                 }
             }
@@ -4465,7 +4465,7 @@ impl ReplicaLoop {
                         current_lsn,
                         oldest_lsn,
                     );
-                    sleep_or_break!(self.poll_wait());
+                    sleep_or_break!('replay, self.poll_wait());
                 } else {
                     self.since_lsn = applied_lsn;
                     if let Some(ref pipelined) = self.pipeline.applier {

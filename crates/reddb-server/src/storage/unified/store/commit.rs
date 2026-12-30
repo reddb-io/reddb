@@ -8084,7 +8084,7 @@ mod bounded_wal_replay_tests {
         }
     }
 
-    fn scrub_clean(path: &Path) -> crate::storage::compact::ScrubReport {
+    fn scrub_clean(path: &Path) -> crate::storage::compact::PagedScrubReport {
         let r = crate::storage::compact::scrub_paged(path).unwrap();
         assert!(r.trees.findings.is_empty());
         assert_eq!(r.unclassified_pages, 0);
@@ -8517,7 +8517,7 @@ mod bounded_wal_replay_tests {
                 vec![Value::Integer(seq as i64), Value::text(format!("v{seq}"))],
                 &["id", "body"],
             );
-            run_captured(s, None, || {
+            run_captured(&s, None, || {
                 s.insert("fast_tbl", e).unwrap();
                 s.stage_range_cursor("fast_tbl", 1, range_cursor(seq))
                     .unwrap();
@@ -8525,7 +8525,7 @@ mod bounded_wal_replay_tests {
         }
         assert!(s.wal_fsync_count().saturating_sub(base) < 4);
         let before_reset = s.wal_fsync_count();
-        run_captured(s, None, || {
+        run_captured(&s, None, || {
             s.stage_range_cursor("fast_tbl", 1, None).unwrap()
         });
         assert!(s.wal_fsync_count() > before_reset);
@@ -8538,7 +8538,7 @@ mod bounded_wal_replay_tests {
                 vec![Value::Integer(seq as i64), Value::text("strict")],
                 &["id", "body"],
             );
-            run_captured(s, None, || {
+            run_captured(&s, None, || {
                 s.insert("strict_tbl", e).unwrap();
                 s.stage_range_cursor("strict_tbl", 1, range_cursor(seq))
                     .unwrap();
@@ -8578,7 +8578,7 @@ mod bounded_wal_replay_tests {
                     result_digest_blake3: [seq as u8; 32],
                 },
             };
-            run_captured(s, (seq != 1).then_some("fast_tbl"), || {
+            run_captured(&s, (seq != 1).then_some("fast_tbl"), || {
                 s.insert("fast_tbl", e).unwrap();
                 s.stage_op_dedup_record("fast_tbl", 1, &rec).unwrap();
                 s.stage_range_cursor("fast_tbl", 1, range_cursor(seq))
