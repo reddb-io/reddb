@@ -262,6 +262,11 @@ no version override. Restore the prior value when finished. Only the GNU
 Linux x64 server and minimal client move to the organization runner. This
 trial cannot produce a `RedDB-Build` receipt.
 
+Only the trial's crates.io verification job substitutes the run ID for the
+patch number in its checkout. This lets Cargo verify changed packages on
+main when the checked-in version already exists on crates.io. The binaries
+keep their checked-in version. Publication always verifies the real version.
+
 In the trial, each native platform builds its embedded library on a separate
 hosted runner alongside the server. This keeps Cargo from enabling server
 features in library dependencies. Check both the `ffi-<platform>` and
@@ -351,8 +356,10 @@ Node.js, Bun and Deno. A local workerd test checks the precompiled module.
 Stable releases with Linux x64 enabled use the packed engine and three
 native members to verify offline conflict resolution. The stable release builds the playground and
 documentation with that same tarball before publishing. The Pages deployment
-on `main` checks the archive against `SHA256SUMS` when the release matches
-the current commit. Otherwise it rebuilds the site from main. The deployment
+on `main` checks the archive against `SHA256SUMS` when the latest tag and
+the checkout have identical Git trees. This includes a version PR merge
+that preserves every file. Any tree difference or a manual deployment
+without a tag triggers a rebuild from the checkout. The deployment
 reports its own status in Deploy Documentation.
 
 Full CI and stable releases also call the Nano action. To exercise just
