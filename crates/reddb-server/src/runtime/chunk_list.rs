@@ -75,6 +75,35 @@ impl RedDBRuntime {
 }
 
 #[cfg(test)]
+pub(super) fn run_hypertable_writer(
+    test: &str,
+    case: &str,
+    write: impl FnOnce(&std::path::Path, &str) -> RedDBRuntime,
+) -> tempfile::TempDir {
+    const CHILD: &str = "REDDB_TEST_HYPERTABLE_REPLAY_EXIT";
+    const CASE: &str = "REDDB_TEST_HYPERTABLE_CHECKPOINT";
+    if let Some(target) = std::env::var_os(CHILD) {
+        let _runtime = write(target.as_ref(), &std::env::var(CASE).unwrap());
+        std::process::exit(73);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1"])
+        .env(CHILD, dir.path())
+        .env(CASE, case)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(73),
+        "{case}: {}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::application::{CreateRowInput, CreateRowsBatchInput};
@@ -121,29 +150,13 @@ mod tests {
         runtime
     }
 
-    fn copy(from: &Path, to: &Path) {
-        std::fs::create_dir(to).expect("directory");
-        for entry in std::fs::read_dir(from).expect("files") {
-            let entry = entry.expect("entry");
-            let target = to.join(entry.file_name());
-            if entry.file_type().expect("type").is_dir() {
-                copy(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).expect("copy");
-            }
-        }
+    fn open(path: &Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::persistent(path.join("data.rdb")))
+            .expect("runtime")
     }
 
-    #[test]
-    fn a_time_range_finds_rows_that_came_after_the_last_checkpoint() {
-        let directory = tempfile::tempdir().expect("directory");
-        let live = directory.path().join("live");
-        std::fs::create_dir(&live).expect("directory");
-        let open = |path: &Path| {
-            RedDBRuntime::with_options(RedDBOptions::persistent(path.join("data.rdb")))
-                .expect("runtime")
-        };
-        let runtime = open(&live);
+    fn write_before_exit(path: &Path, _: &str) -> RedDBRuntime {
+        let runtime = open(path);
         run(
             &runtime,
             "CREATE HYPERTABLE t TIME_COLUMN ts CHUNK_INTERVAL '1h'",
@@ -166,9 +179,16 @@ mod tests {
         add(0);
         runtime.checkpoint().expect("checkpoint");
         add(3);
-        let crashed = directory.path().join("crashed");
-        copy(&live, &crashed);
-        drop(runtime);
+        runtime
+    }
+
+    #[test]
+    fn a_time_range_finds_rows_that_came_after_the_last_checkpoint() {
+        let directory = run_hypertable_writer(
+            "runtime::chunk_list::tests::a_time_range_finds_rows_that_came_after_the_last_checkpoint",
+            "replayed", write_before_exit,
+        );
+        let crashed = directory.path();
         let check = |runtime: &RedDBRuntime| {
             for day in [0, 3] {
                 let (from, to) = (START + day * DAY, START + (day + 1) * DAY);
@@ -186,11 +206,11 @@ mod tests {
                 assert!(complete(runtime, table), "{table}");
             }
         };
-        let runtime = open(&crashed);
+        let runtime = open(crashed);
         check(&runtime);
         runtime.checkpoint().expect("checkpoint");
         drop(runtime);
-        check(&open(&crashed));
+        check(&open(crashed));
     }
 
     #[test]
