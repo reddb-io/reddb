@@ -105,7 +105,7 @@ pub(super) fn execute_distinct_on(
         || !effective_table_group_by_exprs(query).is_empty()
         || query.having.is_some()
         || query.having_expr.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || projections
             .iter()
@@ -235,7 +235,7 @@ pub(super) fn execute_grouping_sets(
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
     if query.distinct
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || query.having.is_some()
         || query.having_expr.is_some()

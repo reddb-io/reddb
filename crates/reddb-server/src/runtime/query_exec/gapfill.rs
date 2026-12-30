@@ -164,7 +164,7 @@ impl Plan {
             || !query.grouping_sets.is_empty()
             || query.having.is_some()
             || query.having_expr.is_some()
-            || query.expand.is_some()
+            || query.has_expansion()
             || query.sessionize.is_some()
             || query.limit_param.is_some()
             || query.offset_param.is_some()

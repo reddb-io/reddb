@@ -327,7 +327,7 @@ impl RedDBRuntime {
             return None;
         };
         if query.as_of.is_some()
-            || query.expand.is_some()
+            || query.has_expansion()
             || query.sessionize.is_some()
             || query.having.is_some()
             || query.having_expr.is_some()

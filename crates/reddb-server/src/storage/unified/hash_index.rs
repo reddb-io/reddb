@@ -148,6 +148,8 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         _runtime: &crate::RedDBRuntime,
         _manager: &super::SegmentManager,
         _key: &[u8],
+        _projected_columns: Option<&[&str]>,
+        _row_limit: usize,
         _visit: &mut dyn FnMut(&super::UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
         Ok(None)
@@ -1312,12 +1314,21 @@ impl ShardedHashIndex {
         runtime: &crate::RedDBRuntime,
         manager: &super::SegmentManager,
         key: &[u8],
+        projected_columns: Option<&[&str]>,
+        row_limit: usize,
         mut visit: impl FnMut(&super::UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
         let Some(provider) = &self.paged else {
             return Ok(None);
         };
-        provider.try_lookup_entities_with(runtime, manager, key, &mut visit)
+        provider.try_lookup_entities_with(
+            runtime,
+            manager,
+            key,
+            projected_columns,
+            row_limit,
+            &mut visit,
+        )
     }
 
     pub(crate) fn precheck_published_packed(

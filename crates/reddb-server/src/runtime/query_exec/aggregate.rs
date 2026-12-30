@@ -325,7 +325,7 @@ fn indexed_aggregate_rows<'a>(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if !matches!(query.source, None | Some(TableSource::Name(_)))
         || query.as_of.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || !aggregate_filter_can_repeat(&filter)
         || crate::runtime::function_budget::stored_function_active()
@@ -922,7 +922,7 @@ fn aggregate_rows(
         && scalar_count
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && !crate::runtime::function_budget::stored_function_active()
     {
         crate::runtime::query_budget::charge(0)?;
@@ -952,7 +952,7 @@ fn aggregate_rows(
         && runtime_plan.hidden_aggregates.is_empty()
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && !crate::runtime::function_budget::stored_function_active()
         && crate::storage::timeseries::adaptive_regions::current_config(db).mode
             != crate::storage::timeseries::adaptive_regions::AdaptiveRegionMode::Off
@@ -977,7 +977,7 @@ fn aggregate_rows(
         && runtime_plan.hidden_aggregates.is_empty()
         && effective_table_having_filter(query).is_none()
         && query.order_by.is_empty()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && !crate::runtime::function_budget::stored_function_active()
     {
         let scan = if columnar {
@@ -4119,7 +4119,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         || query.sessionize.is_some()
         || query.having.is_some()
         || query.having_expr.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
     {
         return Ok(None);
     }
@@ -5837,7 +5837,7 @@ fn try_execute_btree_subtree_range_agg(
     if exists.is_some()
         || !matches!(query.source, None | Some(TableSource::Name(_)))
         || query.as_of.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || query.distinct
         || !query.distinct_on.is_empty()
@@ -6150,7 +6150,7 @@ fn try_execute_btree_subtree_grouped_agg(
     if exists.is_some()
         || !matches!(query.source, None | Some(TableSource::Name(_)))
         || query.as_of.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || query.distinct
         || !query.distinct_on.is_empty()

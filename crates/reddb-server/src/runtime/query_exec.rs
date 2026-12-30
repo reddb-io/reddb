@@ -208,7 +208,7 @@ fn execute_runtime_table_query_materialized_with_exists(
         && query.order_by.is_empty()
         && effective_group_by.is_empty()
         && effective_having.is_none()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && query.offset.is_none()
         && query.limit != Some(0)
         && !effective_projections.iter().any(|p| {

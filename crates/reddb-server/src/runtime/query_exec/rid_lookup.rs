@@ -236,7 +236,7 @@ fn query_eligible_for_rid_lookup(
     if super::is_universal_query_source(&query.table)
         || !matches!(query.source, None | Some(TableSource::Name(_)))
         || query.as_of.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || !effective_table_group_by_exprs(query).is_empty()
         || effective_table_having_filter(query).is_some()

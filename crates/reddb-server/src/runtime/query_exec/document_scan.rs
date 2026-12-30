@@ -355,7 +355,7 @@ pub(super) fn can_use_borrowed_document_scan(
 ) -> bool {
     if !borrowed_doc_scan_enabled()
         || query.as_of.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || is_universal_query_source(table_name)
         || crate::runtime::function_budget::stored_function_active()

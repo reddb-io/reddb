@@ -2277,7 +2277,7 @@ fn try_execute_direct_table_radix_join(
             && t.group_by_exprs.is_empty()
             && t.having.is_none()
             && t.having_expr.is_none()
-            && t.expand.is_none()
+            && !t.has_expansion()
             && t.as_of.is_none()
             && t.sessionize.is_none()
             && !t.distinct
@@ -2799,7 +2799,7 @@ fn try_execute_direct_table_join_aggregate(
             && t.group_by_exprs.is_empty()
             && t.having.is_none()
             && t.having_expr.is_none()
-            && t.expand.is_none()
+            && !t.has_expansion()
             && t.as_of.is_none()
             && t.sessionize.is_none()
             && !t.distinct

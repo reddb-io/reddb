@@ -1191,3 +1191,142 @@ fn disjoint_touched_disk_posting_and_replacement_both_count() {
     assert_eq!(page.len(), 10);
     assert_disjoint(&trace, &[24]);
 }
+
+#[test]
+fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut runtime = open(&directory);
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    run(
+        &runtime,
+        "CREATE TABLE events (\
+            id INTEGER, \
+            stream_id TEXT, \
+            stream_version INTEGER, \
+            kind TEXT, \
+            payload TEXT\
+        )",
+    );
+    // Deliberately create BOTH a HASH index on stream_id and a composite BTREE on
+    // (stream_id, stream_version) to mirror real multi-index schemas.
+    run(
+        &runtime,
+        "CREATE INDEX idx_ev_stream_hash ON events (stream_id) USING HASH",
+    );
+    run(
+        &runtime,
+        "CREATE INDEX idx_ev_stream_ver ON events (stream_id, stream_version) USING BTREE",
+    );
+
+    let mut values = Vec::new();
+    let mut id = 1_i64;
+    for stream in ["s-1", "s-2", "s-3"] {
+        for ver in 1..=200_i64 {
+            let kind = if ver % 5 == 0 { "keep" } else { "skip" };
+            values.push(format!("({id}, '{stream}', {ver}, '{kind}', 'p-{id}')"));
+            id += 1;
+        }
+    }
+    for chunk in values.chunks(200) {
+        run(
+            &runtime,
+            &format!(
+                "INSERT INTO events (id, stream_id, stream_version, kind, payload) VALUES {}",
+                chunk.join(", ")
+            ),
+        );
+    }
+
+    let check_events = |rt: &RedDBRuntime, label: &str| {
+        for sql in [
+            "SELECT id, stream_version AS at, payload FROM events WHERE stream_id = 's-2' ORDER BY stream_version DESC LIMIT 1",
+            "SELECT id, stream_version AS at, payload FROM events WHERE stream_id = 's-2' ORDER BY stream_version ASC LIMIT 5",
+            "SELECT id, stream_version AS at, payload FROM events WHERE stream_id = 's-2' AND stream_version < 150 ORDER BY stream_version DESC LIMIT 3",
+            "SELECT id, stream_version AS at, payload FROM events WHERE stream_id = 's-2' AND kind = 'keep' ORDER BY stream_version DESC LIMIT 2",
+        ] {
+            let before = READS.with(Cell::get);
+            let actual = rows(rt, sql);
+            let used = READS.with(Cell::get) != before;
+            OFF.with(|off| off.set(true));
+            let expected = rows(rt, &sql.replace("SELECT id,", "SELECT  id,"));
+            OFF.with(|off| off.set(false));
+            assert_eq!(actual, expected, "{label}: {sql}");
+            assert!(used, "{label}: expected composite OrderedEnd for {sql}");
+        }
+    };
+
+    check_events(&runtime, "in-memory");
+    runtime.flush().expect("checkpoint events");
+    check_events(&runtime, "checkpointed");
+
+    // Mutate overlay: insert higher version, update an existing version, delete the previous top.
+    run(
+        &runtime,
+        "INSERT INTO events (id, stream_id, stream_version, kind, payload) VALUES (9001, 's-2', 250, 'keep', 'new-top')",
+    );
+    run(
+        &runtime,
+        "DELETE FROM events WHERE stream_id = 's-2' AND stream_version = 200",
+    );
+    run(
+        &runtime,
+        "UPDATE events SET stream_version = 249, kind = 'keep' WHERE stream_id = 's-2' AND stream_version = 199",
+    );
+    check_events(&runtime, "overlay-mutated");
+    runtime.flush().expect("checkpoint mutated events");
+    drop(runtime);
+
+    runtime = open(&directory);
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    check_events(&runtime, "reopened");
+
+    // Multi-column IS NULL prefix: (deleted_at, archived_at, active_order_key)
+    run(
+        &runtime,
+        "CREATE TABLE threads (\
+            id INTEGER, \
+            deleted_at TEXT, \
+            archived_at TEXT, \
+            active_order_key INTEGER, \
+            title TEXT\
+        )",
+    );
+    run(
+        &runtime,
+        "CREATE INDEX idx_threads_active ON threads (deleted_at, archived_at, active_order_key) USING BTREE",
+    );
+    let mut thread_vals = Vec::new();
+    for tid in 1..=350_i64 {
+        let deleted = if tid % 10 == 0 {
+            "'2026-01-01'"
+        } else {
+            "NULL"
+        };
+        let archived = if tid % 7 == 0 { "'2026-01-02'" } else { "NULL" };
+        thread_vals.push(format!(
+            "({tid}, {deleted}, {archived}, {}, 'title-{tid}')",
+            tid * 10
+        ));
+    }
+    run(
+        &runtime,
+        &format!(
+            "INSERT INTO threads (id, deleted_at, archived_at, active_order_key, title) VALUES {}",
+            thread_vals.join(", ")
+        ),
+    );
+    runtime.flush().expect("checkpoint threads");
+
+    let active_sql = "SELECT id, active_order_key AS at, title FROM threads \
+                      WHERE deleted_at IS NULL AND archived_at IS NULL \
+                      ORDER BY active_order_key DESC LIMIT 15";
+    let before = READS.with(Cell::get);
+    let actual = rows(&runtime, active_sql);
+    let used = READS.with(Cell::get) != before;
+    OFF.with(|off| off.set(true));
+    let expected = rows(&runtime, &active_sql.replace("SELECT id,", "SELECT  id,"));
+    OFF.with(|off| off.set(false));
+    assert_eq!(actual, expected, "IS NULL composite prefix parity");
+    assert!(used, "expected composite OrderedEnd for IS NULL prefix");
+    assert_eq!(actual.len(), 15);
+}
