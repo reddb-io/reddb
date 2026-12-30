@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check root integration test registration and feature coverage in CI.
+"""Refuse a Rust test that no workflow compiles.
 
 A test behind `#[cfg(feature = "x")]`, or in a target with `required-features`,
 is left out without a word when no test command switches `x` on, and the run is
@@ -118,9 +118,7 @@ def tests_behind_features(folder, manifest):
             path = folder / target.get("path", f"tests/{target['name']}.rs")
             names = re.findall(r"\b(?:mod|fn) (\w+)", path.read_text(encoding="utf-8"))
             yield path, 1, target["name"], f"all({needed})", names
-    tops = {}
-    if manifest["package"].get("autotests", True):
-        tops = {top: top.stem for top in folder.glob("tests/*.rs")}
+    tops = {top: top.stem for top in folder.glob("tests/*.rs")}
     for target in manifest.get("test", []):
         tops[folder / target.get("path", f"tests/{target['name']}.rs")] = target["name"]
     target_of = {}
@@ -137,10 +135,6 @@ def tests_behind_features(folder, manifest):
         text = file.read_text(encoding="utf-8")
         in_src = file.is_relative_to(folder / "src")
         targets = [None] if in_src else sorted(target_of.get(file.resolve(), []))
-        if folder == ROOT and not targets and (
-            file.parent == ROOT / "tests" or file.is_relative_to(ROOT / "tests/grouped")
-        ):
-            sys.exit(f"{file.relative_to(ROOT)}: no test target loads this file. See tests/README.md")
         above = [*file.relative_to(folder).with_suffix("").parts[1:]]
         above += re.findall(r"^mod (\w+)", text, re.M)
         for found in CFG.finditer(text):
@@ -198,6 +192,6 @@ def main():
                 faults.add(f"{place}:{line}: no workflow compiles this test: cfg({condition})")
     if faults:
         sys.exit("\n".join(sorted(faults)))
-    print("Root suites are registered and a workflow compiles every test behind a feature.")
+    print("A workflow compiles every test behind a feature.")
 if __name__ == "__main__":
     main()

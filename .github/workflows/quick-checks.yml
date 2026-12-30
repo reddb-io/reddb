@@ -120,7 +120,7 @@ jobs:
           python .github/scripts/quick-check.py
           python -m unittest discover -s tests/tooling -p test_runner_policy.py -v
           python -m unittest discover -s tests/tooling -p test_test_suite_report.py -v
-      - name: Check root test registration and feature coverage
+      - name: Check that a workflow compiles every test behind a feature
         run: python -B scripts/ci/check_feature_tests.py
       - name: Dead-code ratchet
         run: |

@@ -20,7 +20,7 @@ The root [Cargo manifest](../Cargo.toml) disables automatic discovery. Grouping 
 
 1. Find the closest case under `tests/grouped/<domain>/`. Search its filename in `tests/grouped/*.rs` to find the harness.
 2. Add your case to that module, or put a new file beside it and register it with a relative `#[path = "..."] mod ...;` in the same harness. For example, [auth_iam_security.rs](grouped/auth_iam_security.rs) loads [auth_tenant_isolation.rs](grouped/auth_security/auth_tenant_isolation.rs). Reuse [support](support/) and [common](common/) for shared setup.
-3. Run the matching `--test` target with the module filter and confirm the expected tests ran. Run `python3 scripts/ci/check_feature_tests.py` to check registration and feature coverage.
+3. Run the matching `--test` target with the module filter and confirm the expected tests ran. Run `node --test tests/contracts/ci-contract.test.mjs` to check registration and `python3 scripts/ci/check_feature_tests.py` for feature coverage.
 
 Reserve a top-level `tests/*.rs` file for a separate `[[test]]` target with its own build requirements, such as [the S3 archive suite](serverless_wal_archive.rs).
 

@@ -201,3 +201,55 @@ test("a failed test does not hide the checks after it", () => {
       `${id} is skipped when a test in the suite fails`);
   }
 });
+test("curated modules exist and test files have one harness owner", () => {
+  const manifest = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
+  const targets = new Map([...manifest.matchAll(/\[\[test\]\]\s*name\s*=\s*"([^"]+)"\s*path\s*=\s*"([^"]+)"/g)]
+    .map((hit) => [hit[1], path.join(repoRoot, hit[2])]));
+  const owners = new Map();
+  const modules = new Map();
+  const visit = (file, owner, seen) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    const source = fs.readFileSync(file, "utf8");
+    if (/#\[(?:tokio::)?test(?:\s*\(|\s*\])/.test(source)) {
+      const previous = owners.get(file);
+      assert(!previous || previous === owner, `${file} included by ${previous} and ${owner}`);
+      owners.set(file, owner);
+    }
+    for (const hit of source.matchAll(/#\[path\s*=\s*"([^"]+)"\]\s*mod\s+(\w+);/g)) {
+      const child = path.resolve(path.dirname(file), hit[1]);
+      modules.get(owner).add(hit[2]);
+      visit(child, owner, seen);
+    }
+  };
+  for (const [owner, file] of targets) {
+    modules.set(owner, new Set());
+    visit(file, owner, new Set());
+  }
+  const pending = [path.join(repoRoot, "tests")];
+  while (pending.length > 0) {
+    const entry = pending.pop();
+    for (const dirent of fs.readdirSync(entry, { withFileTypes: true })) {
+      const file = path.join(entry, dirent.name);
+      if (dirent.isDirectory()) {
+        // The primitive compatibility tests have their own Cargo workspace and targets.
+        if (file !== path.join(repoRoot, "tests/primitive_compat")) pending.push(file);
+      } else if (file.endsWith(".rs")) {
+        const source = fs.readFileSync(file, "utf8");
+        if (/#\[(?:tokio::)?test(?:\s*\(|\s*\])/.test(source)) {
+          assert(owners.has(file), `${file} is not included by a declared test harness`);
+        }
+      }
+    }
+  }
+  const runner = fs.readFileSync(path.join(repoRoot, "scripts/test-fast.sh"), "utf8");
+  const curated = runner.match(/FAST_TESTS=\(([\s\S]*?)\)/)[1]
+    .replace(/#[^\n]*/g, "")
+    .trim()
+    .split(/\s+/);
+  for (const entry of curated) {
+    const [target, module] = entry.split(":");
+    assert(targets.has(target), `unknown target ${target}`);
+    assert(modules.get(target).has(module), `missing ${module} in ${target}`);
+  }
+});
