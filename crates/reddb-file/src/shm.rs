@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::layout::shm_path;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 

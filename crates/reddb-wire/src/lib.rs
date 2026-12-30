@@ -1,3 +1,4 @@
+#![doc = "Protocol authority for connection-string parser, audit-safe sanitizers, RedWire frame layout and codec, handshake payloads, topology payloads, and replication wire contracts."]
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::cast_possible_truncation)]
 

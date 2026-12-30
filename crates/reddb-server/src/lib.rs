@@ -74,6 +74,7 @@ pub mod utils;
 #[cfg(not(target_family = "wasm"))]
 pub mod wire;
 
+#[doc = "Protocol authority re-export for connection strings, audit-safe sanitizers, RedWire frames/codecs, payloads, topology, and replication wire messages."]
 pub use reddb_wire as wire_proto;
 
 pub use reddb_types::json;
