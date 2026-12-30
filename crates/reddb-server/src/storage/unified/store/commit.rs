@@ -485,6 +485,12 @@ fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
 #[derive(Debug)]
 struct CommitState {
     durable_lsn: u64,
+    /// Highest WAL LSN already written into the OS kernel page cache via
+    /// `append_bytes_to_os_cache` (or durably synced). Monotonic `>= durable_lsn`.
+    written_lsn: u64,
+    /// Highest `tx_id` written to OS page cache in `DurabilityMode::Async`,
+    /// published to `durable_commit_seq` once the background `fdatasync` lands.
+    written_max_tx_id: u64,
     pending_target_lsn: u64,
     pending_statements: usize,
     pending_wal_bytes: u64,
@@ -496,7 +502,11 @@ struct CommitState {
     linger_target_stmts: usize,
     linger_target_bytes: u64,
     flushing_min_tx_id: u64,
+    /// Number of threads currently parked waiting for `durable_lsn`
+    /// (group-commit durability or `Async` ring backpressure).
     waiters: usize,
+    async_cache_waiters: usize,
+    flusher_waiting_on_flushing: bool,
     handoff_waiters: usize,
     shutdown: bool,
     last_error: Option<String>,
@@ -506,6 +516,8 @@ impl CommitState {
     fn new(initial_durable_lsn: u64) -> Self {
         Self {
             durable_lsn: initial_durable_lsn,
+            written_lsn: initial_durable_lsn,
+            written_max_tx_id: 0,
             pending_target_lsn: initial_durable_lsn,
             pending_statements: 0,
             pending_wal_bytes: 0,
@@ -518,6 +530,8 @@ impl CommitState {
             linger_target_bytes: 1,
             flushing_min_tx_id: 0,
             waiters: 0,
+            async_cache_waiters: 0,
+            flusher_waiting_on_flushing: false,
             handoff_waiters: 0,
             shutdown: false,
             last_error: None,
@@ -534,6 +548,9 @@ pub(crate) struct WalAppendQueue {
     ping_pong_spare: parking_lot::Mutex<Vec<u8>>,
     queued_bytes: CachePaddedAtomicU64,
     marks: bool,
+    /// Non-zero sector granularity (512 B or 4 KiB) when the underlying Linux
+    /// ext4/xfs WAL supports fresh-sector `O_DIRECT | O_DSYNC` waves.
+    sector_align_bytes: usize,
 }
 
 struct DrainedWalWave {
@@ -583,9 +600,10 @@ impl WalQueueState {
 }
 
 impl WalAppendQueue {
-    fn new(initial_lsn: u64, marks: bool) -> Self {
+    fn new(initial_lsn: u64, marks: bool, sector_align_bytes: usize) -> Self {
         Self {
             marks,
+            sector_align_bytes,
             epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
@@ -728,7 +746,18 @@ impl WalAppendQueue {
         Ok((tx_id, start_lsn, end_lsn, references))
     }
 
+    /// Ping-pong O(1) swap without sector padding (`Async` / `truncate_through`).
     fn drain_ping_pong(&self) -> DrainedWalWave {
+        self.drain_ping_pong_aligned(false)
+    }
+
+    /// Ping-pong O(1) swap of the contiguous staging buffer. When
+    /// `align_to_sector && self.sector_align_bytes > 0 && self.marks`, pads the
+    /// wave tail with a CRC-protected non-zero `Padding` frame so the wave
+    /// lands on an exact `O_DIRECT` sector boundary and subsequent durable
+    /// waves execute single-syscall `O_DIRECT | O_DSYNC` writes without ever
+    /// overwriting a prior committed sector.
+    fn drain_ping_pong_aligned(&self, align_to_sector: bool) -> DrainedWalWave {
         let mut swap_buf = {
             let mut spare = self.ping_pong_spare.lock();
             if spare.capacity() > 0 {
@@ -753,6 +782,17 @@ impl WalAppendQueue {
         }
         let drained_len = state.staging_buf.len() as u64;
         let start_lsn = state.next_lsn.saturating_sub(drained_len);
+        let mut pad_total = 0usize;
+        if align_to_sector && self.sector_align_bytes > 0 && self.marks {
+            pad_total = reddb_file::wal_padding_total_for_alignment(
+                state.next_lsn,
+                self.sector_align_bytes,
+            );
+            if pad_total > 0 {
+                state.next_lsn = state.next_lsn.saturating_add(pad_total as u64);
+                state.mark_bytes = state.mark_bytes.saturating_add(pad_total as u64);
+            }
+        }
         std::mem::swap(&mut state.staging_buf, &mut swap_buf);
         let batch_count = std::mem::take(&mut state.batch_count);
         let min_tx_id = std::mem::take(&mut state.min_tx_id);
@@ -764,6 +804,14 @@ impl WalAppendQueue {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                 Some(queued.saturating_sub(drained_len))
             });
+        if pad_total > 0 {
+            reddb_file::append_wal_sector_padding_into(
+                pad_total,
+                crate::storage::wal::record::WAL_DEFAULT_TERM,
+                &mut swap_buf,
+            )
+            .expect("WAL sector padding can always be encoded");
+        }
         if self.marks {
             reddb_file::complete_wal_wave_mark(&mut swap_buf, start_lsn)
                 .expect("an empty commit can always be encoded");
@@ -1065,7 +1113,11 @@ impl StoreCommitCoordinator {
         let fs_recommended_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
         let initial_durable_lsn = wal.durable_lsn();
         let initial_current_lsn = wal.current_lsn();
-        let queue = Arc::new(WalAppendQueue::new(initial_current_lsn, wal.takes_marks()));
+        let queue = Arc::new(WalAppendQueue::new(
+            initial_current_lsn,
+            wal.takes_marks(),
+            wal.sector_align_bytes(),
+        ));
         let wal = Arc::new(WalMutex::new(wal));
         let state = Arc::new((
             CommitStateMutex::new(CommitState::new(initial_durable_lsn)),
@@ -2154,7 +2206,7 @@ impl StoreCommitCoordinator {
             state.flushing = true;
             let drained_stmts = state.pending_statements;
             let drained_bytes = state.pending_wal_bytes;
-            let wave = lane.queue.drain_ping_pong();
+            let wave = lane.queue.drain_ping_pong_aligned(true);
             state.flushing_min_tx_id = wave.min_tx_id;
             drop(state);
 
@@ -2175,6 +2227,11 @@ impl StoreCommitCoordinator {
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
+                    guard.written_lsn = guard.written_lsn.max(durable_lsn);
+                    if guard.written_max_tx_id > 0 {
+                        lane.durable_commit_seq
+                            .fetch_max(guard.written_max_tx_id, Ordering::Release);
+                    }
                     if !more_pending && guard.pending_target_lsn <= guard.durable_lsn {
                         guard.pending_statements = 0;
                         guard.pending_wal_bytes = 0;
@@ -2303,6 +2360,7 @@ impl StoreCommitCoordinator {
             let (state_lock, cond) = &*lane.state;
             let mut state = state_lock.lock();
             state.durable_lsn = state.durable_lsn.max(durable);
+            state.written_lsn = state.written_lsn.max(durable);
             state.pending_target_lsn = durable.max(state.pending_target_lsn);
             state.pending_statements = 0;
             state.pending_wal_bytes = 0;
@@ -2349,6 +2407,8 @@ impl StoreCommitCoordinator {
         let (state_lock, cond) = &*lane.state;
         let mut state = state_lock.lock();
         state.durable_lsn = durable;
+        state.written_lsn = durable;
+        state.written_max_tx_id = 0;
         state.pending_target_lsn = durable;
         state.pending_statements = 0;
         state.pending_wal_bytes = 0;
@@ -2525,6 +2585,8 @@ impl StoreCommitCoordinator {
             let (state_lock, cond) = &*primary.state;
             let mut state = state_lock.lock();
             state.durable_lsn = durable;
+            state.written_lsn = durable;
+            state.written_max_tx_id = 0;
             state.pending_target_lsn = durable;
             state.pending_statements = 0;
             state.pending_wal_bytes = 0;
@@ -2561,6 +2623,8 @@ impl StoreCommitCoordinator {
             let (state_lock, cond) = &*lane.state;
             let mut state = state_lock.lock();
             state.durable_lsn = lane_durable;
+            state.written_lsn = lane_durable;
+            state.written_max_tx_id = 0;
             state.pending_target_lsn = lane_durable;
             state.pending_statements = 0;
             state.pending_wal_bytes = 0;
@@ -3732,6 +3796,30 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    fn write_wave_to_os_cache(
+        wal_mutex: &WalMutex,
+        queue: &WalAppendQueue,
+        wave: DrainedWalWave,
+    ) -> io::Result<(u64, u64)> {
+        if wave.is_empty() {
+            let wal = wal_mutex.lock();
+            return Ok((wal.current_lsn(), 0));
+        }
+        let DrainedWalWave {
+            bytes, max_tx_id, ..
+        } = wave;
+        let result = {
+            let mut wal = wal_mutex.lock();
+            if let Err(error) = wal.append_bytes_to_os_cache(&bytes) {
+                wal.refuse_writes(&error);
+                return Err(error);
+            }
+            Ok((wal.current_lsn(), max_tx_id))
+        };
+        queue.recycle_ping_pong_buf(bytes);
+        result
+    }
+
     fn write_and_sync_wave(
         wal_mutex: &WalMutex,
         queue: &WalAppendQueue,
@@ -3852,8 +3940,12 @@ impl StoreCommitCoordinator {
                 target_lsn,
                 self.wal_generation.load(Ordering::Acquire),
             ),
+            // Opt-in delayed durability (`Async` / `everysec`): write staged WAL
+            // bytes immediately into OS page cache so committed records survive
+            // `SIGKILL`, while deferring `fdatasync` off-lock to the background flusher.
             DurabilityMode::Async => {
                 self.ensure_background_flusher(lane_id);
+                let generation = self.wal_generation.load(Ordering::Acquire);
                 let ring_limit = self
                     .config
                     .async_ring_max_bytes
@@ -3865,7 +3957,7 @@ impl StoreCommitCoordinator {
                 if let Some(error) = &state.last_error {
                     return Err(io::Error::other(error.clone()));
                 }
-                let was_idle = state.pending_statements == 0;
+                let was_idle = state.pending_target_lsn <= state.durable_lsn;
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
                 state.pending_statements = state.pending_statements.saturating_add(1);
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
@@ -3874,15 +3966,72 @@ impl StoreCommitCoordinator {
                 } else {
                     state.first_pending_at.get_or_insert_with(Instant::now);
                 }
+
+                // Flush staged wave to OS kernel page cache before ACKing caller.
+                while state.written_lsn < target_lsn
+                    && !state.shutdown
+                    && generation == self.wal_generation.load(Ordering::Acquire)
+                {
+                    if let Some(error) = &state.last_error {
+                        return Err(io::Error::other(error.clone()));
+                    }
+                    if !state.flushing {
+                        state.flushing = true;
+                        drop(state);
+
+                        // Strictly obey the `epoch -> state_lock` lock order so a
+                        // concurrent checkpoint `truncate_through` (`epoch.write()`)
+                        // can never ABBA-deadlock with `run_group_commit_loop`.
+                        let _epoch = lane.queue.epoch.read_recursive();
+                        let wave = lane.queue.drain_ping_pong();
+                        let write_res = Self::write_wave_to_os_cache(&lane.wal, &lane.queue, wave);
+
+                        state = state_lock.lock();
+                        state.flushing = false;
+                        match write_res {
+                            Ok((written_lsn, max_tx_id)) => {
+                                state.written_lsn = state.written_lsn.max(written_lsn);
+                                if max_tx_id > 0 {
+                                    state.written_max_tx_id =
+                                        state.written_max_tx_id.max(max_tx_id);
+                                }
+                                state.last_error = None;
+                                if state.handoff_waiters > 0 {
+                                    lane.next_leader_cond.notify_all();
+                                }
+                                if state.async_cache_waiters > 0
+                                    || state.waiters > 0
+                                    || state.flusher_waiting_on_flushing
+                                {
+                                    cond.notify_all();
+                                }
+                            }
+                            Err(err) => {
+                                state.last_error =
+                                    Some(format!("WAL failed; reopen required: {err}"));
+                                lane.next_leader_cond.notify_all();
+                                cond.notify_all();
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        state.async_cache_waiters = state.async_cache_waiters.saturating_add(1);
+                        cond.wait(&mut state);
+                        state.async_cache_waiters = state.async_cache_waiters.saturating_sub(1);
+                    }
+                }
+
+                let unsynced_bytes = state.written_lsn.saturating_sub(state.durable_lsn);
                 if was_idle
-                    || state.pending_wal_bytes >= flush_watermark
+                    || unsynced_bytes >= flush_watermark
                     || lane.queue.queued_bytes() >= ring_limit
                 {
                     cond.notify_all();
                 }
-                while lane.queue.queued_bytes() >= ring_limit
+                while state.written_lsn.saturating_sub(state.durable_lsn) >= ring_limit
                     && !state.shutdown
                     && state.durable_lsn < target_lsn
+                    && generation == self.wal_generation.load(Ordering::Acquire)
                 {
                     if let Some(error) = &state.last_error {
                         return Err(io::Error::other(error.clone()));
@@ -4019,14 +4168,18 @@ impl StoreCommitCoordinator {
                         }
                         let drained_stmts = state.pending_statements;
                         let drained_bytes = state.pending_wal_bytes;
+                        drop(state);
+
                         let _epoch = lane.queue.epoch.read_recursive();
                         let flush_started = Instant::now();
-                        let wave = lane.queue.drain_ping_pong();
+                        let wave = lane.queue.drain_ping_pong_aligned(true);
                         let drained_count = wave.len().max(drained_stmts).max(1);
-                        state.flushing_min_tx_id = wave.min_tx_id;
-                        state.flushing_target_lsn =
-                            wave.start_lsn.saturating_add(wave.bytes.len() as u64);
-                        drop(state);
+                        {
+                            let mut g = state_lock.lock();
+                            g.flushing_min_tx_id = wave.min_tx_id;
+                            g.flushing_target_lsn =
+                                wave.start_lsn.saturating_add(wave.bytes.len() as u64);
+                        }
 
                         let sync_result = Self::write_and_sync_wave(
                             &lane.wal,
@@ -4047,6 +4200,7 @@ impl StoreCommitCoordinator {
                         match sync_result {
                             Ok(durable_lsn) => {
                                 state.durable_lsn = state.durable_lsn.max(durable_lsn);
+                                state.written_lsn = state.written_lsn.max(durable_lsn);
                                 let remaining_pending = if !more_pending
                                     && state.pending_target_lsn <= state.durable_lsn
                                 {
@@ -4147,14 +4301,16 @@ impl StoreCommitCoordinator {
         let flush_watermark =
             (async_ring_max_bytes / 2).max(max_wal_bytes.min(async_ring_max_bytes));
         loop {
-            let (target_lsn, drained_stmts, drained_bytes) = {
+            let (target_lsn, drained_stmts, drained_bytes, is_async_cycle) = {
                 let mut guard = state_lock.lock();
 
                 while !guard.shutdown
                     && (guard.flushing || guard.pending_target_lsn <= guard.durable_lsn)
                 {
+                    guard.flusher_waiting_on_flushing = guard.flushing;
                     cond.wait(&mut guard);
                 }
+                guard.flusher_waiting_on_flushing = false;
 
                 if guard.shutdown {
                     return;
@@ -4171,7 +4327,12 @@ impl StoreCommitCoordinator {
                     } else {
                         window
                     };
+                    let unsynced_bytes = guard
+                        .pending_target_lsn
+                        .max(guard.written_lsn)
+                        .saturating_sub(guard.durable_lsn);
                     let immediate = eff_window.is_zero()
+                        || unsynced_bytes >= flush_watermark
                         || guard.pending_wal_bytes >= flush_watermark
                         || guard.waiters > 0
                         || guard.handoff_waiters > 0;
@@ -4179,7 +4340,12 @@ impl StoreCommitCoordinator {
                         let deadline = guard.first_pending_at.unwrap_or(started) + eff_window;
                         loop {
                             let now = Instant::now();
+                            let cur_unsynced = guard
+                                .pending_target_lsn
+                                .max(guard.written_lsn)
+                                .saturating_sub(guard.durable_lsn);
                             if now >= deadline
+                                || cur_unsynced >= flush_watermark
                                 || guard.pending_wal_bytes >= flush_watermark
                                 || guard.waiters > 0
                                 || guard.handoff_waiters > 0
@@ -4294,11 +4460,127 @@ impl StoreCommitCoordinator {
                 guard.flushing = true;
                 let drained_stmts = guard.pending_statements;
                 let drained_bytes = guard.pending_wal_bytes;
-                (guard.pending_target_lsn, drained_stmts, drained_bytes)
+                (
+                    guard.pending_target_lsn,
+                    drained_stmts,
+                    drained_bytes,
+                    async_active,
+                )
             };
             let _epoch = queue.epoch.read_recursive();
+            if is_async_cycle {
+                let flush_started = Instant::now();
+                let wave = queue.drain_ping_pong();
+                let drained_count = wave.len().max(drained_stmts).max(1);
+                let prep_result = (|| -> io::Result<(
+                    crate::storage::wal::writer::WalGroupSync<reddb_file::vfs::StdFile>,
+                    u64,
+                )> {
+                    let mut w = wal.lock();
+                    let mut wave_max_tx = 0u64;
+                    if !wave.is_empty() {
+                        wave_max_tx = wave.max_tx_id;
+                        if let Err(error) = w.append_bytes_to_os_cache(&wave.bytes) {
+                            w.refuse_writes(&error);
+                            return Err(error);
+                        }
+                    }
+                    let group_sync = w.drain_for_group_sync()?;
+                    Ok((group_sync, wave_max_tx))
+                })();
+                queue.recycle_ping_pong_buf(wave.bytes);
+
+                let (group_sync, sync_tx_id) = match prep_result {
+                    Ok((gs, wave_max_tx)) => {
+                        let mut g = state_lock.lock();
+                        g.written_lsn = g.written_lsn.max(gs.target_lsn());
+                        if wave_max_tx > 0 {
+                            g.written_max_tx_id = g.written_max_tx_id.max(wave_max_tx);
+                        }
+                        let tx_id = g.written_max_tx_id;
+                        g.flushing = false;
+                        g.flushing_min_tx_id = 0;
+                        g.flushing_target_lsn = 0;
+                        cond.notify_all();
+                        (gs, tx_id)
+                    }
+                    Err(err) => {
+                        predictor.reset();
+                        let mut g = state_lock.lock();
+                        g.flushing = false;
+                        g.flushing_min_tx_id = 0;
+                        g.flushing_target_lsn = 0;
+                        g.last_error = Some(format!("WAL failed; reopen required: {err}"));
+                        next_leader_cond.notify_all();
+                        cond.notify_all();
+                        return;
+                    }
+                };
+
+                let sync_res = group_sync.sync();
+                let flush_elapsed = flush_started.elapsed();
+                let durable_res = match sync_res {
+                    Ok(()) => {
+                        let mut w = wal.lock();
+                        w.mark_durable(&group_sync);
+                        fsync_count.fetch_add(1, Ordering::Relaxed);
+                        if sync_tx_id > 0 {
+                            durable_commit_seq.fetch_max(sync_tx_id, Ordering::Release);
+                        }
+                        Ok(w.durable_lsn())
+                    }
+                    Err(err) => {
+                        wal.lock().refuse_writes(&err);
+                        Err(err)
+                    }
+                };
+
+                let mut guard = state_lock.lock();
+                match durable_res {
+                    Ok(durable_lsn) => {
+                        guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
+                        guard.written_lsn = guard.written_lsn.max(durable_lsn);
+                        let now = Instant::now();
+                        let remaining_pending = if !queue.has_pending()
+                            && guard.pending_target_lsn <= guard.durable_lsn
+                        {
+                            guard.pending_statements = 0;
+                            guard.pending_wal_bytes = 0;
+                            guard.first_pending_at = None;
+                            guard.next_pending_at = None;
+                            0
+                        } else {
+                            guard.pending_statements =
+                                guard.pending_statements.saturating_sub(drained_stmts);
+                            guard.pending_wal_bytes =
+                                guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                            guard.first_pending_at = Some(now);
+                            guard.pending_statements.max(1)
+                        };
+                        predictor.record_flush(
+                            drained_count,
+                            remaining_pending,
+                            flush_elapsed,
+                            now,
+                        );
+                        guard.last_error = None;
+                        if guard.handoff_waiters > 0 {
+                            next_leader_cond.notify_all();
+                        }
+                    }
+                    Err(err) => {
+                        predictor.reset();
+                        guard.last_error = Some(format!("WAL failed; reopen required: {err}"));
+                        next_leader_cond.notify_all();
+                        cond.notify_all();
+                        return;
+                    }
+                }
+                cond.notify_all();
+                continue;
+            }
             let flush_started = Instant::now();
-            let wave = queue.drain_ping_pong();
+            let wave = queue.drain_ping_pong_aligned(true);
             let drained_count = wave.len().max(drained_stmts).max(1);
             let wave_end_lsn = wave.start_lsn.saturating_add(wave.bytes.len() as u64);
             {
@@ -4328,6 +4610,7 @@ impl StoreCommitCoordinator {
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
+                    guard.written_lsn = guard.written_lsn.max(durable_lsn);
                     let now = Instant::now();
                     let remaining_pending = if more_pending {
                         guard.pending_statements =
@@ -4376,7 +4659,14 @@ impl StoreCommitCoordinator {
 
 impl Drop for StoreCommitCoordinator {
     fn drop(&mut self) {
-        if self.lanes.iter().any(|lane| lane.queue.has_pending()) {
+        let needs_sync = self.lanes.iter().any(|lane| {
+            if lane.queue.has_pending() {
+                return true;
+            }
+            let s = lane.state.0.lock();
+            s.pending_target_lsn > s.durable_lsn || s.written_lsn > s.durable_lsn
+        });
+        if needs_sync {
             let _ = self.sync_pending();
         }
         for lane in &self.lanes {
@@ -6468,7 +6758,18 @@ mod tests {
         let first = append(1);
         let second = append(2);
         wait(first).expect("first sync");
-        assert_eq!(coordinator.primary().state.0.lock().durable_lsn, second);
+        let align = coordinator.primary().wal.lock().sector_align_bytes();
+        let expected_second_end = if align > 0 {
+            second
+                .checked_add(reddb_file::wal_padding_total_for_alignment(second, align) as u64)
+                .expect("sector-aligned durable end")
+        } else {
+            second
+        };
+        assert_eq!(
+            coordinator.primary().state.0.lock().durable_lsn,
+            expected_second_end
+        );
         wait(second).expect("already synced");
         assert_eq!(coordinator.fsync_count(), 1);
 
@@ -11035,5 +11336,71 @@ mod bounded_wal_replay_tests {
                 "updated value mismatch after reopen for {tbl}"
             );
         }
+    }
+
+    #[test]
+    fn async_everysec_writes_immediately_to_os_cache_before_window_expires() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("everysec_sigkill.rdb");
+        let mut config = UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::Async);
+        config.group_commit = GroupCommitOptions {
+            window_ms: 5_000,
+            ..GroupCommitOptions::default()
+        };
+        config.wal_lanes = Some(1);
+
+        let store = UnifiedStore::open_with_config(&db_path, config.clone()).expect("open");
+        store
+            .create_collection("events")
+            .expect("create collection");
+        let fsyncs_before = store.wal_fsync_count();
+
+        for i in 0..50i64 {
+            let row = UnifiedEntity::table_row(
+                EntityId::new(0),
+                "events",
+                0,
+                vec![Value::Integer(i), Value::text(format!("payload-{i}"))],
+            );
+            store.insert_auto("events", row).expect("insert_auto");
+        }
+
+        // Immediately after insert_auto returns — LONG before the 5,000 ms
+        // background fdatasync window fires — every committed WAL record must
+        // ALREADY be present in the OS page cache so a process SIGKILL loses
+        // zero acknowledged writes, while foreground inserts performed zero
+        // blocking fsyncs.
+        assert_eq!(
+            store.wal_fsync_count(),
+            fsyncs_before,
+            "everysec writes must not block on foreground fsync before window expires"
+        );
+        let wal_path = store.commit_wal_path().expect("commit WAL path");
+        let wal_commits: usize = WalReader::open(&wal_path)
+            .expect("open live WAL file")
+            .iter()
+            .filter_map(|item| {
+                let (_, rec) = item.expect("valid WAL frame in OS page cache");
+                match rec {
+                    WalRecord::TxCommitBatch { actions, .. } if !actions.is_empty() => Some(1),
+                    _ => None,
+                }
+            })
+            .sum();
+        assert!(
+            wal_commits >= 50,
+            "expected >= 50 committed WAL batches immediately visible in OS page cache, saw {wal_commits}"
+        );
+
+        // Clean drop syncs the written frontier and reopen recovers all 50 rows.
+        drop(store);
+        let reopened = UnifiedStore::open_with_config(&db_path, config).expect("reopen");
+        assert_eq!(
+            reopened
+                .get_collection("events")
+                .expect("events collection")
+                .count(),
+            50
+        );
     }
 }

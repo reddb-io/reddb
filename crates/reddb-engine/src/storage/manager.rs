@@ -688,6 +688,10 @@ pub struct SegmentManager {
     backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
+    /// Collections that never serve KV `key` lookups (e.g. Durable Streams)
+    /// skip per-segment `SegmentKeyLookup` maintenance and checkpoint
+    /// `native_key_index` B-Tree rebuilds.
+    skip_key_lookup: AtomicBool,
 }
 
 impl SegmentManager {
@@ -708,6 +712,7 @@ impl SegmentManager {
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
+            skip_key_lookup: AtomicBool::new(false),
             collection: collection.into(),
             config,
             next_segment_id: AtomicU64::new(1),
@@ -777,6 +782,24 @@ impl SegmentManager {
         Arc::clone(&self.row_update_gate)
     }
 
+    /// Opt this collection out of per-segment `SegmentKeyLookup` and paged
+    /// `native_key_index` construction (used for `CollectionModel::Stream`).
+    pub fn set_skip_key_lookup(&self, skip: bool) {
+        self.skip_key_lookup.store(skip, Ordering::Release);
+        if skip {
+            if let Some(segment) = self.growing.read().as_ref() {
+                segment.write().disable_key_lookup();
+            }
+            for segment in self.sealed.read().iter() {
+                segment.write().disable_key_lookup();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn skips_key_lookup(&self) -> bool {
+        self.skip_key_lookup.load(Ordering::Acquire)
+    }
     pub fn get_or_init_schema(
         &self,
         named: &HashMap<String, reddb_types::Value>,
@@ -1298,6 +1321,9 @@ impl SegmentManager {
         segment.count_walks_in(&self.rows_walked);
         if !self.config.track_checkpoint_mutations {
             segment.set_track_checkpoint_mutations(false);
+        }
+        if self.skips_key_lookup() {
+            segment.disable_key_lookup();
         }
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
         let segment_arc = Arc::new(ShardedRwLock::new(segment));
@@ -4278,6 +4304,9 @@ impl SegmentManager {
         if !self.config.track_checkpoint_mutations {
             merged.set_track_checkpoint_mutations(false);
         }
+        if self.skips_key_lookup() {
+            merged.disable_key_lookup();
+        }
 
         *self.consolidation.write() = Some(Consolidation {
             sources: sources
@@ -4983,6 +5012,28 @@ mod tests {
         entity.set_xmin(xmin);
         entity.set_xmax(xmax);
         entity
+    }
+
+    #[test]
+    fn skip_key_lookup_drops_segment_index_and_preserves_fallback_reads() {
+        let manager = SegmentManager::new("stream_like");
+        manager.set_skip_key_lookup(true);
+        assert!(manager.skips_key_lookup());
+        manager
+            .insert(lookup_version(1, "k-0", 1, 0))
+            .expect("insert 1");
+        manager.force_seal().expect("seal");
+        manager
+            .insert(lookup_version(2, "k-0", 2, 0))
+            .expect("insert 2");
+        assert_eq!(
+            manager.project_key_entity("k-0", None, true, |entity| entity.id),
+            Some(EntityId::new(2))
+        );
+        assert_eq!(
+            manager.project_key_entity("missing", None, true, |entity| entity.id),
+            None
+        );
     }
 
     #[test]

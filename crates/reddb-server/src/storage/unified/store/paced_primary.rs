@@ -528,13 +528,14 @@ impl StagedIndexCollector {
     fn new(
         secondary_specs: &BTreeMap<String, SecondaryIndexSpec>,
         index_run_budget: usize,
+        enable_key_index: bool,
     ) -> Self {
         let sec_builds = secondary_specs
             .iter()
             .map(|(name, spec)| (name.clone(), spec.clone(), StagedPostingRun::default()))
             .collect();
         Self {
-            indexed: true,
+            indexed: enable_key_index,
             key_run: StagedPostingRun::default(),
             sec_builds,
             total_budget_bytes: index_run_budget.max(256 * 1024),
@@ -1896,11 +1897,13 @@ impl UnifiedStore {
         let mut deferred_overflow = false;
         let mut read_limit_aborted = false;
         let mut staged_entity_count: u64 = 0;
-        let mut index_collector = self
-            .config
-            .resident_memory_bytes_max
-            .is_some()
-            .then(|| StagedIndexCollector::new(&candidate.secondary_specs, index_run_budget));
+        let mut index_collector = self.config.resident_memory_bytes_max.is_some().then(|| {
+            StagedIndexCollector::new(
+                &candidate.secondary_specs,
+                index_run_budget,
+                !candidate.manager.skips_key_lookup(),
+            )
+        });
 
         let encode_resident = |id: EntityId,
                                deferred_rows: &mut Vec<EntityId>,

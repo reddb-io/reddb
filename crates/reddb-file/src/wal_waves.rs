@@ -41,6 +41,10 @@ pub fn is_wal_wave_mark(frame: &MainWalRecordFrame) -> bool {
     )
 }
 
+/// Whether a record is internal 4 KiB sector-alignment padding within a wave.
+pub fn is_wal_padding(frame: &MainWalRecordFrame) -> bool {
+    matches!(frame, MainWalRecordFrame::Padding { .. })
+}
 fn zero_blocks_in(bytes: &[u8], position: u64) -> u64 {
     let skipped = position.next_multiple_of(BLOCK) - position;
     let blocks = usize::try_from(skipped)
@@ -206,7 +210,11 @@ impl<R: Read + Seek> WalFrames<R> {
             } else if is_wal_wave_mark(&frame) {
                 self.waves = Wave::at(position, by).map(Waves::after);
             }
-            if !is_wal_wave_mark(&frame) {
+            if is_wal_padding(&frame) {
+                if self.records_end == position {
+                    self.records_end = self.position;
+                }
+            } else if !is_wal_wave_mark(&frame) {
                 self.records_end = self.position;
                 return Ok(Some((position, frame)));
             }
