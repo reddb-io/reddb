@@ -675,54 +675,63 @@ impl SupervisorNode {
             && matches!(runtime.replication_role(), ReplicationRole::Standalone))
         .then(|| runtime.current_durable_logical_lsn());
         let initial_cp_commit_index = control_log.commit_index().unwrap_or(0);
-        let (initial_leader_id, initial_leader_addr, is_control_leader) =
-            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
-                let mut data_ids: Vec<&str> = config
-                    .peers
-                    .iter()
-                    .filter(|p| matches!(p.kind, MemberKind::Data))
-                    .map(|p| p.id.as_str())
-                    .collect();
-                data_ids.push(config.node_id.as_str());
-                data_ids.sort_unstable();
-                data_ids.dedup();
-                let lowest = data_ids.first().copied().unwrap_or(config.node_id.as_str());
-                if lowest == config.node_id.as_str() {
-                    (
-                        Some(config.node_id.clone()),
-                        Some(config.advertise_addr.clone()),
-                        true,
-                    )
-                } else {
-                    let seed_addr = config
-                        .peers
-                        .iter()
-                        .find(|p| p.id == lowest)
-                        .map(|p| p.addr.clone());
-                    (Some(lowest.to_string()), seed_addr, false)
-                }
-            } else {
-                match runtime.replication_role() {
-                    ReplicationRole::Primary => (
-                        Some(config.node_id.clone()),
-                        Some(config.advertise_addr.clone()),
-                        true,
-                    ),
-                    ReplicationRole::Replica { primary_addr } => (None, Some(primary_addr), false),
-                    ReplicationRole::Standalone => (None, None, false),
-                }
-            };
-        let now = Instant::now();
-        let initial_cluster_lease =
-            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
-                Some(
-                    now + Duration::from_millis(
-                        config.lease_window_ms.max(config.lease_safety_margin_ms),
-                    ),
+        let restarted_multi_node_sharded = config.mode == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && config.peers.len() > 1
+            && initial_cp_commit_index > 0;
+        let (initial_leader_id, initial_leader_addr, is_control_leader) = if config.mode
+            == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && !restarted_multi_node_sharded
+        {
+            let mut data_ids: Vec<&str> = config
+                .peers
+                .iter()
+                .filter(|p| matches!(p.kind, MemberKind::Data))
+                .map(|p| p.id.as_str())
+                .collect();
+            data_ids.push(config.node_id.as_str());
+            data_ids.sort_unstable();
+            data_ids.dedup();
+            let lowest = data_ids.first().copied().unwrap_or(config.node_id.as_str());
+            if lowest == config.node_id.as_str() {
+                (
+                    Some(config.node_id.clone()),
+                    Some(config.advertise_addr.clone()),
+                    true,
                 )
             } else {
-                None
-            };
+                let seed_addr = config
+                    .peers
+                    .iter()
+                    .find(|p| p.id == lowest)
+                    .map(|p| p.addr.clone());
+                (Some(lowest.to_string()), seed_addr, false)
+            }
+        } else {
+            match runtime.replication_role() {
+                ReplicationRole::Primary => (
+                    Some(config.node_id.clone()),
+                    Some(config.advertise_addr.clone()),
+                    true,
+                ),
+                ReplicationRole::Replica { primary_addr } => (None, Some(primary_addr), false),
+                ReplicationRole::Standalone => (None, None, false),
+            }
+        };
+        let now = Instant::now();
+        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && !restarted_multi_node_sharded
+        {
+            Some(
+                now + Duration::from_millis(
+                    config.lease_window_ms.max(config.lease_safety_margin_ms),
+                ),
+            )
+        } else {
+            None
+        };
         let mut initial_peer_seen = HashMap::new();
         for peer in &config.peers {
             if peer.id != config.node_id {
@@ -1784,7 +1793,10 @@ impl SupervisorNode {
     }
 
     fn competing_ballot(&self, previous: Option<(u64, Instant)>, term: u64) -> bool {
-        self.has_valid_cluster_lease()
+        let active_lease = !self.config.peers.is_empty()
+            && self.config.self_fence_on_quorum_loss
+            && self.has_valid_cluster_lease();
+        active_lease
             || previous.is_some_and(|(last, when)| {
                 term > last
                     && when.elapsed() < Duration::from_millis(self.config.election_timeout_base_ms)
@@ -7405,6 +7417,27 @@ mod tests {
         assert!(!competing.granted);
         assert_eq!(competing.refusal_reason, "leader_alive");
         assert!(voter.persist_self_vote_and_term(4).is_err());
+
+        // Reopening a multi-node unmanaged ShardedCluster with committed control-log
+        // entries must NOT grant an unearned leadership role or cluster lease on restart.
+        drop(voter);
+        let reopened_rt =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("a.rdb")))
+                .expect("reopen runtime");
+        let reopened_cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            ["a", "b", "c"]
+                .map(|name| SupervisorPeer::data(name, format!("http://{name}:5001")))
+                .into(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_timings(120, 1600, 300, 1100, 800);
+        let reopened = SupervisorNode::new_data(reopened_rt, reopened_cfg);
+        assert!(!reopened.is_control_leader());
+        assert!(!reopened.has_valid_cluster_lease());
+        assert!(reopened.persist_self_vote_and_term(5).is_ok());
     }
 
     #[tokio::test]
