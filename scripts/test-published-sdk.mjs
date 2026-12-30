@@ -11,8 +11,10 @@ for (const key of ['REDDB_NATIVE_ADDON', 'REDDB_BINARY_PATH', 'REDDB_BIN']) {
 
 const require = createRequire(import.meta.url)
 const platform = `@reddb-io/red-${process.platform}-${process.arch}`
+const addon = `@reddb-io/red-addon-${process.platform}-${process.arch}`
 assert.equal(require(`${platform}/package.json`).version, version)
-const { Engine } = require(`${platform}/reddb.node`)
+assert.equal(require(`${addon}/package.json`).version, version)
+const { Engine } = require(`${addon}/reddb.node`)
 const engine = Engine.open()
 try {
   const response = JSON.parse(engine.callSync(JSON.stringify({
@@ -31,4 +33,4 @@ try {
 } finally {
   await db.close()
 }
-console.log(`${platform}@${version} loaded its npm addon and ran SQL in Node`)
+console.log(`${addon}@${version} loaded its npm addon and ran SQL in Node`)

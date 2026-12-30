@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
 import { RedDBError } from './protocol.js'
-import { platformPackageNames } from './platform-binary.js'
+import { addonPackageNames, platformPackageNames } from './platform-binary.js'
 
 const require = createRequire(import.meta.url)
 
@@ -226,7 +226,7 @@ function validateJsonTree(value, depth) {
 export function resolveNativeAddon({
   resolve = (id) => require.resolve(id),
   env = process.env,
-  names = platformPackageNames(),
+  names = [...addonPackageNames(), ...platformPackageNames()],
 } = {}) {
   const override = env.REDDB_NATIVE_ADDON
   if (typeof override === 'string' && override !== '') return override

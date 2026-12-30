@@ -11,13 +11,14 @@ import {
   MAX_UNPACKED_PACKAGE_BYTES,
   PLATFORMS,
   addonAssetName,
+  addonPackageName,
   buildPackages,
   enabledPlatforms,
   injectOptionalDependencies,
   packageName,
   parseSha256Sums,
 } from './npm-platform-packages.mjs'
-import { platformPackageNames } from '../drivers/js/src/platform-binary.js'
+import { addonPackageNames, platformPackageNames } from '../drivers/js/src/platform-binary.js'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sha = (buf) => createHash('sha256').update(buf).digest('hex')
@@ -115,19 +116,28 @@ test('addonAssetName follows the release asset scheme', () => {
   assert.equal(addonAssetName(by('win32-x64')), 'reddb-node-windows-x86_64.node')
 })
 
-test('buildPackages ships a verified addon as reddb.node and lists it in files', () => {
+test('buildPackages ships a verified addon in its own @reddb-io/red-addon-* package', () => {
   const assets = stageAssets([...required, 'reddb-node-linux-x86_64.node'])
   const out = mkdtempSync(path.join(tmpdir(), 'reddb-out-'))
-  buildPackages({ version: '1.0.0', assetsDir: assets, outDir: out })
+  const dirs = buildPackages({ version: '1.0.0', assetsDir: assets, outDir: out })
+  assert.equal(dirs.length, required.length + 1)
 
-  const withAddon = JSON.parse(readFileSync(path.join(out, 'red-linux-x64', 'package.json'), 'utf8'))
-  assert.equal(withAddon.engines.node, '>=22')
-  assert.deepEqual(withAddon.files, ['bin/', 'reddb.node'])
-  assert.equal(readFileSync(path.join(out, 'red-linux-x64', 'reddb.node'), 'utf8'), 'binary:reddb-node-linux-x86_64.node')
+  const binPkg = JSON.parse(readFileSync(path.join(out, 'red-linux-x64', 'package.json'), 'utf8'))
+  assert.equal(binPkg.engines.node, '>=22')
+  assert.deepEqual(binPkg.files, ['bin/'])
+  assert.equal(existsSync(path.join(out, 'red-linux-x64', 'reddb.node')), false)
 
-  const without = JSON.parse(readFileSync(path.join(out, 'red-linux-arm64', 'package.json'), 'utf8'))
-  assert.deepEqual(without.files, ['bin/'], 'a platform with no addon asset still gets a plain package')
-  assert.equal(existsSync(path.join(out, 'red-linux-arm64', 'reddb.node')), false)
+  const addonPkg = JSON.parse(readFileSync(path.join(out, 'red-addon-linux-x64', 'package.json'), 'utf8'))
+  assert.equal(addonPkg.name, '@reddb-io/red-addon-linux-x64')
+  assert.equal(addonPkg.version, '1.0.0')
+  assert.equal(addonPkg.engines.node, '>=22')
+  assert.deepEqual([addonPkg.os, addonPkg.cpu, addonPkg.libc], [['linux'], ['x64'], ['glibc']])
+  assert.deepEqual(addonPkg.files, ['reddb.node'])
+  assert.equal(addonPkg.bin, undefined)
+  assert.equal(addonPkg.scripts, undefined, 'addon packages must carry no install scripts')
+  assert.equal(readFileSync(path.join(out, 'red-addon-linux-x64', 'reddb.node'), 'utf8'), 'binary:reddb-node-linux-x86_64.node')
+
+  assert.equal(existsSync(path.join(out, 'red-addon-linux-arm64')), false, 'platforms without an addon asset emit no addon package')
 })
 
 test('buildPackages refuses an addon that does not match SHA256SUMS or has no entry', () => {
@@ -158,23 +168,45 @@ test('buildPackages refuses an asset with no SHA256SUMS entry', () => {
   assert.throws(() => buildPackages({ version: '1.0.0', assetsDir: assets, outDir: out }), /no SHA256SUMS entry/)
 })
 
-test('injectOptionalDependencies pins every platform package to the release version', () => {
-  const file = path.join(mkdtempSync(path.join(tmpdir(), 'reddb-inject-')), 'package.json')
-  writeFileSync(file, JSON.stringify({ name: 'x', optionalDependencies: { keep: '^1.0.0' } }))
-  injectOptionalDependencies(file, '2.3.4')
-  const deps = JSON.parse(readFileSync(file, 'utf8')).optionalDependencies
-  assert.equal(deps.keep, '^1.0.0')
-  for (const p of PLATFORMS) assert.equal(deps[packageName(p)], '2.3.4')
+test('injectOptionalDependencies pins binary packages for CLI and binary + addon packages for SDK', () => {
+  const cliFile = path.join(mkdtempSync(path.join(tmpdir(), 'reddb-inject-cli-')), 'package.json')
+  writeFileSync(cliFile, JSON.stringify({ name: '@reddb-io/cli', optionalDependencies: { keep: '^1.0.0' } }))
+  injectOptionalDependencies(cliFile, '2.3.4')
+  const cliDeps = JSON.parse(readFileSync(cliFile, 'utf8')).optionalDependencies
+  assert.equal(cliDeps.keep, '^1.0.0')
+  for (const p of PLATFORMS) {
+    assert.equal(cliDeps[packageName(p)], '2.3.4')
+    assert.equal(cliDeps[addonPackageName(p)], undefined, 'CLI must not depend on native Node addons')
+  }
+
+  const sdkFile = path.join(mkdtempSync(path.join(tmpdir(), 'reddb-inject-sdk-')), 'package.json')
+  writeFileSync(sdkFile, JSON.stringify({ name: '@reddb-io/sdk', optionalDependencies: { keep: '^1.0.0' } }))
+  injectOptionalDependencies(sdkFile, '2.3.4')
+  const sdkDeps = JSON.parse(readFileSync(sdkFile, 'utf8')).optionalDependencies
+  assert.equal(sdkDeps.keep, '^1.0.0')
+  for (const p of PLATFORMS) {
+    assert.equal(sdkDeps[packageName(p)], '2.3.4')
+    assert.equal(sdkDeps[addonPackageName(p)], p.hasAddon ? '2.3.4' : undefined)
+  }
 })
 
 test('publish-side and runtime package-name tables agree', () => {
   const runtime = new Set()
+  const runtimeAddons = new Set()
   for (const p of PLATFORMS) {
     const names = platformPackageNames({ platform: p.os, arch: p.cpu, libc: p.libc ?? null })
     assert.ok(names.includes(packageName(p)), `runtime resolver never looks for ${packageName(p)}`)
     runtime.add(packageName(p))
+    const addons = addonPackageNames({ platform: p.os, arch: p.cpu, libc: p.libc ?? null })
+    if (p.hasAddon) {
+      assert.deepEqual(addons, [addonPackageName(p)], `runtime addon resolver disagrees for ${p.key}`)
+      runtimeAddons.add(addonPackageName(p))
+    } else {
+      assert.deepEqual(addons, [], `non-addon platform ${p.key} must not map to an addon package`)
+    }
   }
   assert.equal(runtime.size, PLATFORMS.length, 'duplicate platform keys')
+  assert.equal(runtimeAddons.size, PLATFORMS.filter((p) => p.hasAddon).length, 'duplicate addon keys')
 })
 
 test('every platform asset maps to the release asset naming scheme', () => {
@@ -205,16 +237,27 @@ test('platform flags omit disabled targets without weakening selected asset chec
 test('dependency injection removes disabled stale platforms and preserves other dependencies', () => {
   const file = path.join(mkdtempSync(path.join(tmpdir(), 'reddb-selected-inject-')), 'package.json')
   const disabled = PLATFORMS.find((p) => p.os === 'darwin')
-  writeFileSync(file, JSON.stringify({ name: 'x', optionalDependencies: { keep: '^1.0.0', [packageName(disabled)]: 'old' } }))
+  writeFileSync(file, JSON.stringify({
+    name: '@reddb-io/sdk',
+    optionalDependencies: {
+      keep: '^1.0.0',
+      [packageName(disabled)]: 'old',
+      [addonPackageName(disabled)]: 'old',
+    },
+  }))
   const selected = enabledPlatforms({ ENABLE_MACOS_ARM64: 'false' })
   injectOptionalDependencies(file, '2.3.4', selected)
   const deps = JSON.parse(readFileSync(file, 'utf8')).optionalDependencies
   assert.equal(deps.keep, '^1.0.0')
   assert.equal(deps[packageName(disabled)], undefined)
-  for (const p of selected) assert.equal(deps[packageName(p)], '2.3.4')
+  assert.equal(deps[addonPackageName(disabled)], undefined)
+  for (const p of selected) {
+    assert.equal(deps[packageName(p)], '2.3.4')
+    assert.equal(deps[addonPackageName(p)], p.hasAddon ? '2.3.4' : undefined)
+  }
 })
 
-test('buildPackages enforces unpacked size budget across binary, addon, and manifest', () => {
+test('buildPackages enforces unpacked size budget independently per binary and addon package', () => {
   assert.equal(MAX_UNPACKED_PACKAGE_BYTES, 95 * 1024 * 1024)
   const linux = PLATFORMS.find((p) => p.key === 'linux-x64')
   const assets = stageAssets([linux.asset, addonAssetName(linux)], {
@@ -224,26 +267,47 @@ test('buildPackages enforces unpacked size budget across binary, addon, and mani
     },
   })
 
-  const okOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-ok-'))
+  // 600B binary + ~500B manifest <= 1400B, and 500B addon + ~450B manifest <= 1400B,
+  // even though combined they exceed 1400B.
+  const splitOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-ok-'))
   const dirs = buildPackages({
     version: '9.9.9',
     assetsDir: assets,
-    outDir: okOut,
+    outDir: splitOut,
     platforms: [linux],
-    maxUnpackedBytes: 4096,
+    maxUnpackedBytes: 1400,
   })
-  assert.equal(dirs.length, 1)
+  assert.equal(dirs.length, 2)
 
-  const failOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-fail-'))
+  const failBinOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-fail-bin-'))
   assert.throws(
     () => buildPackages({
       version: '9.9.9',
       assetsDir: assets,
-      outDir: failOut,
+      outDir: failBinOut,
+      platforms: [linux],
+      maxUnpackedBytes: 800,
+    }),
+    /unpacked size budget exceeded for @reddb-io\/red-linux-x64: .*exceeds max 800 bytes/,
+  )
+  assert.equal(existsSync(path.join(failBinOut, 'red-linux-x64')), false)
+
+  const bigAddonAssets = stageAssets([linux.asset, addonAssetName(linux)], {
+    bodies: {
+      [linux.asset]: Buffer.alloc(100, 0x61),
+      [addonAssetName(linux)]: Buffer.alloc(900, 0x62),
+    },
+  })
+  const failAddonOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-fail-addon-'))
+  assert.throws(
+    () => buildPackages({
+      version: '9.9.9',
+      assetsDir: bigAddonAssets,
+      outDir: failAddonOut,
       platforms: [linux],
       maxUnpackedBytes: 1000,
     }),
-    /unpacked size budget exceeded for @reddb-io\/red-linux-x64: .*exceeds max 1000 bytes/,
+    /unpacked size budget exceeded for @reddb-io\/red-addon-linux-x64: .*exceeds max 1000 bytes/,
   )
-  assert.equal(existsSync(path.join(failOut, 'red-linux-x64')), false)
+  assert.equal(existsSync(path.join(failAddonOut, 'red-addon-linux-x64')), false)
 })

@@ -25,6 +25,19 @@ export function platformPackageNames({
   return libc === 'musl' ? [`${base}-musl`, base] : [base, `${base}-musl`]
 }
 
+export function addonPackageNames({
+  platform = process.platform,
+  arch = process.arch,
+  libc = detectLibc(platform),
+} = {}) {
+  const supported =
+    (platform === 'linux' && libc !== 'musl' && (arch === 'x64' || arch === 'arm64')) ||
+    (platform === 'darwin' && arch === 'arm64') ||
+    (platform === 'win32' && arch === 'x64')
+  if (!supported) return []
+  return [`@reddb-io/red-addon-${platform}-${arch}`]
+}
+
 export function resolvePlatformBinary({
   platform = process.platform,
   arch = process.arch,

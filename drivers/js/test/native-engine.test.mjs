@@ -81,17 +81,23 @@ test('resolveNativeAddon honours REDDB_NATIVE_ADDON before any package', () => {
   assert.equal(resolveNativeAddon({ env: { REDDB_NATIVE_ADDON: '/x/reddb.node' }, names: [] }), '/x/reddb.node')
 })
 
-test('resolveNativeAddon finds reddb.node in the platform package, else null', async () => {
+test('resolveNativeAddon prefers dedicated addon package and falls back to legacy platform package', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'reddb-addon-'))
-  const dir = path.join(root, 'red-linux-x64')
-  await mkdir(dir, { recursive: true })
-  await writeFile(path.join(dir, 'package.json'), '{}')
+  const addonDir = path.join(root, 'red-addon-linux-x64')
+  const legacyDir = path.join(root, 'red-linux-x64')
+  await mkdir(addonDir, { recursive: true })
+  await mkdir(legacyDir, { recursive: true })
+  await writeFile(path.join(addonDir, 'package.json'), '{}')
+  await writeFile(path.join(legacyDir, 'package.json'), '{}')
   const resolve = (id) => {
-    if (id === '@reddb-io/red-linux-x64/package.json') return path.join(dir, 'package.json')
+    if (id === '@reddb-io/red-addon-linux-x64/package.json') return path.join(addonDir, 'package.json')
+    if (id === '@reddb-io/red-linux-x64/package.json') return path.join(legacyDir, 'package.json')
     throw new Error('MODULE_NOT_FOUND')
   }
-  const names = ['@reddb-io/red-linux-x64']
-  assert.equal(resolveNativeAddon({ resolve, env: {}, names }), null, 'package without reddb.node')
-  await writeFile(path.join(dir, 'reddb.node'), '')
-  assert.equal(resolveNativeAddon({ resolve, env: {}, names }), path.join(dir, 'reddb.node'))
+  const names = ['@reddb-io/red-addon-linux-x64', '@reddb-io/red-linux-x64']
+  assert.equal(resolveNativeAddon({ resolve, env: {}, names }), null, 'packages without reddb.node')
+  await writeFile(path.join(legacyDir, 'reddb.node'), '')
+  assert.equal(resolveNativeAddon({ resolve, env: {}, names }), path.join(legacyDir, 'reddb.node'))
+  await writeFile(path.join(addonDir, 'reddb.node'), '')
+  assert.equal(resolveNativeAddon({ resolve, env: {}, names }), path.join(addonDir, 'reddb.node'))
 })
