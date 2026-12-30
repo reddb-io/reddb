@@ -1939,11 +1939,6 @@ impl GrowingSegment {
         *self.unique_key_lookup.get_mut() = Vec::new();
         self.unique_key_lookup_bytes.store(0, Ordering::Relaxed);
     }
-    fn key_index(&self) -> &SegmentKeyLookup {
-        self.key_lookup
-            .as_ref()
-            .expect("segment owns its key index")
-    }
     pub fn find_key_entity(
         &self,
         key: &str,
@@ -2012,15 +2007,26 @@ impl GrowingSegment {
         visible: &mut impl FnMut(&UnifiedEntity) -> bool,
     ) -> Option<&UnifiedEntity> {
         self.note_walk(index.mutated_candidates().len());
+        self.select_key_entity(
+            index
+                .candidates(key)
+                .iter()
+                .chain(index.mutated_candidates())
+                .filter_map(|id| self.get(*id)),
+            key,
+            newest,
+            visible,
+        )
+    }
+    fn select_key_entity<'a>(
+        &self,
+        entities: impl Iterator<Item = &'a UnifiedEntity>,
+        key: &str,
+        newest: bool,
+        visible: &mut impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Option<&'a UnifiedEntity> {
         let mut best: Option<&UnifiedEntity> = None;
-        for id in index
-            .candidates(key)
-            .iter()
-            .chain(index.mutated_candidates())
-        {
-            let Some(entity) = self.get(*id) else {
-                continue;
-            };
+        for entity in entities {
             if SegmentKeyLookup::key(entity) != Some(key) || !visible(entity) {
                 continue;
             }

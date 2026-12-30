@@ -5683,7 +5683,7 @@ mod tests {
     #[test]
     fn filtered_top_k_materializes_only_the_requested_window() {
         let runtime = rt();
-        exec(&runtime, "CREATE TABLE fares (id INT, city TEXT, fare INT)");
+        runtime.exec("CREATE TABLE fares (id INT, city TEXT, fare INT)");
         let rows = (1..=128)
             .map(|id| {
                 let city = if id % 2 == 0 { "Paris" } else { "Rome" };
@@ -5696,10 +5696,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(",");
-        exec(
-            &runtime,
-            &format!("INSERT INTO fares (id, city, fare) VALUES {rows}"),
-        );
+        runtime.exec(&format!("INSERT INTO fares (id, city, fare) VALUES {rows}"));
         let queries = [
             "SELECT id FROM fares WHERE city = $1 ORDER BY id DESC",
             "SELECT id FROM fares WHERE city = $1 ORDER BY fare DESC NULLS LAST",
@@ -5717,10 +5714,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let sorted = queries.map(ids);
-        exec(
-            &runtime,
-            "SET CONFIG stream.executor.max_materialized_rows = 10",
-        );
+        runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 10");
         for (sql, expected) in queries.iter().zip(sorted) {
             assert_eq!(expected.len(), 64);
             assert_eq!(ids(&format!("{sql} LIMIT 10")), expected[..10], "{sql}");
