@@ -40,6 +40,7 @@ pub mod burst_linger;
 pub mod clock;
 pub mod column_block;
 pub mod control_store;
+pub mod deployment;
 #[cfg(feature = "full")]
 pub mod dst;
 pub mod edge_journal;

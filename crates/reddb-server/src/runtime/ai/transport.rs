@@ -19,7 +19,7 @@ pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
 pub const DEFAULT_RETRY_BASE_MS: u64 = 500;
 pub const DEFAULT_RETRY_CAP_MS: u64 = 10_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiTransportConfig {
     pub pool_size: usize,
     pub timeout: Duration,
@@ -66,7 +66,7 @@ impl AiTransportConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiRetryConfig {
     pub max_attempts: u32,
     pub base_delay: Duration,
@@ -199,7 +199,16 @@ impl AiTransport {
         }
     }
     pub fn from_runtime(runtime: &RedDBRuntime) -> Self {
-        Self::new(AiTransportConfig::from_runtime(runtime))
+        let config = AiTransportConfig::from_runtime(runtime);
+        let mut cached = runtime.inner.ai_transport.lock();
+        if let Some(transport) = cached.as_deref() {
+            if transport.config == config {
+                return transport.clone();
+            }
+        }
+        let transport = Self::new(config);
+        *cached = Some(Box::new(transport.clone()));
+        transport
     }
     pub(crate) fn for_ask(mut self) -> Self {
         self.cancellation = Some(crate::runtime::query_budget::QueryCancellationHandle::capture());
@@ -479,6 +488,24 @@ fn is_retryable_io_error(err: &io::Error) -> bool {
 
 fn millis_u64(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(test)]
+#[test]
+fn startup_ai_client_tracks_runtime_config_and_keeps_cancellation_request_scoped() {
+    let runtime = RedDBRuntime::mem();
+    let first = AiTransport::from_runtime(&runtime).for_ask();
+    assert!(first.cancellation.is_some());
+    assert!(AiTransport::from_runtime(&runtime).cancellation.is_none());
+    let timeout = millis_u64(first.config.timeout) + 1;
+    runtime.db().store().set_config_tree(
+        "runtime.ai",
+        &crate::json!({ "transport_timeout_ms": timeout }),
+    );
+    let updated = AiTransport::from_runtime(&runtime);
+    assert_eq!(updated.config.timeout, Duration::from_millis(timeout));
+    assert!(updated.cancellation.is_none());
+    assert_ne!(updated.config, first.config);
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

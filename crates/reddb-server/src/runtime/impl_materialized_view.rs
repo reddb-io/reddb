@@ -10,13 +10,100 @@ use crate::catalog::CollectionModel;
 use crate::cluster::LiveClusterCoordinator;
 use crate::replication::CommitPolicy;
 use crate::runtime::retention_sweeper::SweeperState;
-use crate::storage::cache::result::MaterializedViewMetadata;
+use crate::startup::StartupMode;
+use crate::storage::cache::result::{MaterializedViewDef, MaterializedViewMetadata, RefreshPolicy};
 use crate::storage::unified::UnifiedStore;
 use crate::storage::{EntityId, EntityKind, SegmentManager, UnifiedEntity};
 use reddb_rql::ast::CreateViewQuery;
 use std::collections::{BTreeMap, HashSet};
 
+#[derive(Default)]
+pub(super) enum ViewScheduler {
+    #[default]
+    Disabled,
+    Idle,
+    Running(std::thread::JoinHandle<()>),
+}
+
 impl RedDBRuntime {
+    pub(crate) fn enable_view_scheduler(&self, mode: StartupMode) {
+        let tasks = self.background_tasks.as_ref().expect("foreground runtime");
+        if tasks.is_stopped() {
+            return;
+        }
+        let scheduler = Arc::clone(&self.inner.view_scheduler);
+        {
+            let mut state = scheduler.lock();
+            if !matches!(*state, ViewScheduler::Disabled) {
+                return;
+            }
+            *state = ViewScheduler::Idle;
+        }
+        tasks.register_shutdown_hook(move || {
+            let state = std::mem::take(&mut *scheduler.lock());
+            if let ViewScheduler::Running(worker) = state {
+                worker.thread().unpark();
+                if worker.join().is_err() {
+                    tracing::warn!("materialized view scheduler panicked during shutdown");
+                }
+            }
+        });
+        self.start_view_scheduler(matches!(mode, StartupMode::Eager));
+    }
+    pub(super) fn register_materialized_view(&self, definition: MaterializedViewDef) {
+        let scheduled = matches!(definition.refresh, RefreshPolicy::Periodic(_));
+        self.inner.materialized_views.write().register(definition);
+        if scheduled {
+            self.start_view_scheduler(false);
+        }
+    }
+    fn start_view_scheduler(&self, eager: bool) {
+        let mut state = self.inner.view_scheduler.lock();
+        match &*state {
+            ViewScheduler::Disabled => return,
+            ViewScheduler::Running(worker) => return worker.thread().unpark(),
+            ViewScheduler::Idle => {}
+        }
+        let mut scheduled = self.inner.materialized_views.read().has_periodic_views();
+        if !eager && !scheduled {
+            return;
+        }
+        let scheduler = Arc::clone(&self.inner.view_scheduler);
+        let weak = WeakRuntime(Arc::downgrade(&self.inner));
+        let worker = std::thread::Builder::new()
+            .name("reddb-mv-scheduler".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || loop {
+                if scheduled {
+                    std::thread::park_timeout(std::time::Duration::from_millis(50));
+                } else {
+                    std::thread::park();
+                }
+                let Some(runtime) = weak.upgrade() else {
+                    return;
+                };
+                {
+                    let mut state = scheduler.lock();
+                    if matches!(*state, ViewScheduler::Disabled) {
+                        return;
+                    }
+                    scheduled = runtime.inner.materialized_views.read().has_periodic_views();
+                    if !scheduled {
+                        if eager {
+                            continue;
+                        }
+                        drop(runtime);
+                        *state = ViewScheduler::Idle;
+                        return;
+                    }
+                }
+                runtime.refresh_due_materialized_views();
+            });
+        match worker {
+            Ok(worker) => *state = ViewScheduler::Running(worker),
+            Err(error) => tracing::warn!(%error, "could not start materialized view scheduler"),
+        }
+    }
     pub fn materialized_view_metadata(&self) -> Vec<MaterializedViewMetadata> {
         let store = self.inner.db.snapshot().store();
         let mut entries = self.inner.materialized_views.read().metadata();
@@ -1098,6 +1185,129 @@ fn partition_sweep_candidates_by_shard_value(
         }
     }
     (grouped, fallback)
+}
+
+#[cfg(test)]
+mod view_scheduler_tests {
+    use super::*;
+    use crate::startup::StartupPolicy;
+    use std::time::{Duration, Instant};
+
+    const SCHEDULE: &str =
+        "CREATE MATERIALIZED VIEW recent AS SELECT id FROM sales REFRESH EVERY 50 ms";
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "view scheduler did not make progress"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn running(runtime: &RedDBRuntime) -> bool {
+        matches!(
+            *runtime.inner.view_scheduler.lock(),
+            ViewScheduler::Running(_)
+        )
+    }
+
+    #[test]
+    fn adaptive_view_scheduler_follows_periodic_definitions() {
+        let runtime = RedDBRuntime::mem();
+        assert!(!running(&runtime));
+        runtime.exec("CREATE TABLE sales (id INT)");
+        runtime.exec("INSERT INTO sales (id) VALUES (1)");
+        runtime.exec("CREATE MATERIALIZED VIEW manual_view AS SELECT id FROM sales");
+        assert!(!running(&runtime));
+        for _ in 0..2 {
+            runtime.exec(SCHEDULE);
+            assert!(running(&runtime));
+            wait_until(|| {
+                runtime.materialized_view_metadata().iter().any(|entry| {
+                    entry.name == "recent"
+                        && entry.last_refresh_at_ms > 0
+                        && entry.current_row_count == 1
+                })
+            });
+            runtime.exec("DROP MATERIALIZED VIEW recent");
+            wait_until(|| !running(&runtime));
+        }
+    }
+
+    #[test]
+    fn server_startup_waits_for_auth_before_scheduling_views() {
+        let mut options = RedDBOptions::temporary();
+        options
+            .metadata
+            .insert(crate::api::SERVER_METADATA_KEY.into(), "true".into());
+        options.startup_policy.policy = StartupMode::Eager;
+        let runtime = RedDBRuntime::with_options(options).expect("open server database");
+        assert!(!running(&runtime));
+        runtime.set_auth_store(Arc::new(crate::auth::store::AuthStore::new(
+            Default::default(),
+        )));
+        runtime.enable_view_scheduler(StartupMode::Eager);
+        assert!(running(&runtime));
+    }
+
+    #[test]
+    fn eager_view_scheduler_wakes_for_new_views_and_stops_on_shutdown() {
+        let mut options = RedDBOptions::temporary();
+        options.startup_policy = StartupPolicy {
+            policy: StartupMode::Eager,
+            ..Default::default()
+        };
+        let runtime = RedDBRuntime::with_options(options).expect("eager runtime");
+        assert!(running(&runtime));
+        runtime.exec("CREATE TABLE sales (id INT)");
+        runtime.exec(SCHEDULE);
+        wait_until(|| runtime.materialized_view_metadata()[0].last_refresh_at_ms > 0);
+        runtime.graceful_shutdown(false).expect("shutdown");
+        assert!(!running(&runtime));
+    }
+
+    #[test]
+    fn lazy_view_scheduler_restores_a_schedule_and_observes_the_write_gate() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut options = RedDBOptions::persistent(directory.path().join("views.rdb"));
+        options.startup_policy = StartupPolicy {
+            policy: StartupMode::Lazy,
+            ..Default::default()
+        };
+        {
+            let runtime = RedDBRuntime::with_options(options.clone().with_background_work(false))
+                .expect("runtime without background work");
+            runtime.exec("CREATE TABLE sales (id INT)");
+            runtime.exec("INSERT INTO sales (id) VALUES (1)");
+            runtime.exec(SCHEDULE);
+            assert!(!running(&runtime));
+            runtime.checkpoint().expect("save view");
+        }
+        {
+            let runtime = RedDBRuntime::with_options(options.clone().with_read_only(true))
+                .expect("read-only scheduled view");
+            wait_until(|| {
+                !runtime
+                    .inner
+                    .materialized_views
+                    .read()
+                    .due_for_refresh()
+                    .is_empty()
+            });
+            runtime.refresh_due_materialized_views();
+            assert_eq!(
+                runtime.materialized_view_metadata()[0].last_refresh_at_ms,
+                0
+            );
+        }
+        let runtime = RedDBRuntime::with_options(options).expect("reopen scheduled view");
+        assert!(running(&runtime));
+        wait_until(|| runtime.materialized_view_metadata()[0].last_refresh_at_ms > 0);
+        assert_eq!(runtime.rows("SELECT id FROM recent").len(), 1);
+    }
 }
 
 #[cfg(test)]

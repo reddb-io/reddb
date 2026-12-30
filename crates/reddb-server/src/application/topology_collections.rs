@@ -181,14 +181,19 @@ impl TopologyGraphDoc {
 }
 
 pub fn ensure(rt: &RedDBRuntime) -> RedDBResult<()> {
-    rt.ensure_system_graph_with_analytics(CLUSTER, OUTPUTS)?;
+    lock_topology(rt).map(drop)
+}
+
+fn lock_topology(rt: &RedDBRuntime) -> RedDBResult<parking_lot::MutexGuard<'_, ()>> {
+    let guard = rt.lock_system_graph_with_analytics(CLUSTER, OUTPUTS)?;
     rt.db().store().get_or_create_collection(META);
-    Ok(())
+    Ok(guard)
 }
 
 pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<RefreshOutcome> {
     let edges = derive_edges(members);
     let fingerprint = fingerprint(members, &edges);
+    let _guard = lock_topology(rt)?;
     let prev = read_meta(rt);
     let collection_populated = rt
         .db()
@@ -312,11 +317,14 @@ pub fn build_graph_doc(
     cache_status: &str,
     include_hint: bool,
 ) -> RedDBResult<TopologyGraphDoc> {
-    let store = rt.db().store();
-    let manager = store
-        .get_collection(CLUSTER)
-        .ok_or_else(|| RedDBError::Internal(format!("{CLUSTER} collection missing")))?;
-    let entities = manager.query_all(|_| true);
+    let (entities, meta) = {
+        let _guard = lock_topology(rt)?;
+        let store = rt.db().store();
+        let manager = store
+            .get_collection(CLUSTER)
+            .ok_or_else(|| RedDBError::Internal(format!("{CLUSTER} collection missing")))?;
+        (manager.query_all(|_| true), read_meta(rt))
+    };
     let mut raw_nodes: Vec<(String, String, String, String, bool, u64)> = Vec::new();
     let mut id_to_addr: HashMap<String, String> = HashMap::new();
     let mut raw_edges: Vec<(String, String, f64, u64)> = Vec::new();
@@ -450,7 +458,6 @@ pub fn build_graph_doc(
         .map(|n| n.island_id)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let meta = read_meta(rt);
     let metadata = TopologyMetadata {
         graph_version: meta.as_ref().map(|m| m.graph_version).unwrap_or(0),
         computed_at: meta.as_ref().map(|m| m.computed_at).unwrap_or(0),
@@ -614,6 +621,64 @@ fn u64_prop(value: Option<&Value>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adaptive_topology_first_use_after_read_only_paged_reopen() {
+        let dir = tempfile::tempdir().expect("temporary database directory");
+        let mut options = crate::RedDBOptions::persistent(dir.path().join("topology.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_background_work(false);
+        options.prepare_topology = false;
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("create database");
+            assert!(rt.db().store().get_collection(CLUSTER).is_none());
+            rt.checkpoint().expect("checkpoint without topology");
+        }
+        let options = options.with_read_only(true);
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open read-only database");
+            assert!(rt.db().is_paged());
+            assert!(rt.db().collection_contract_arc(CLUSTER).is_none());
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| refresh_from_runtime(&rt).expect("refresh topology"));
+                let second = refresh_from_runtime(&rt).expect("concurrent topology refresh");
+                let first = first.join().expect("refresh thread");
+                assert_ne!(first.changed, second.changed);
+                assert_eq!(first.graph_version, second.graph_version);
+            });
+            let graph = build_graph_doc(&rt, "hit", false).expect("read topology");
+            assert_eq!(graph.nodes.len(), 1);
+            assert_eq!(graph.metadata.graph_version, 1);
+            let contract = rt
+                .db()
+                .collection_contract(CLUSTER)
+                .expect("cached contract");
+            assert_eq!(
+                contract.declared_model,
+                crate::catalog::CollectionModel::GRAPH
+            );
+            assert_eq!(contract.analytics_config.len(), OUTPUTS.len());
+        }
+        let rt = RedDBRuntime::with_options(options).expect("reopen read-only database");
+        assert!(rt.db().collection_contract_arc(CLUSTER).is_none());
+        assert!(rt.db().store().get_collection(CLUSTER).is_none());
+    }
+    #[test]
+    fn adaptive_topology_repairs_missing_contract_without_replacing_collection() {
+        let mut options = crate::RedDBOptions::in_memory();
+        options.prepare_topology = false;
+        let rt = RedDBRuntime::with_options(options).expect("local runtime");
+        let db = rt.db();
+        let original = db.store().get_or_create_collection(CLUSTER);
+        assert!(db.collection_contract_arc(CLUSTER).is_none());
+        ensure(&rt).expect("repair missing contract");
+        rt.ensure_system_graph_with_analytics(CLUSTER, &[])
+            .expect("reuse existing contract");
+        let collection = db.store().get_collection(CLUSTER).expect("existing graph");
+        assert!(std::sync::Arc::ptr_eq(&original, &collection));
+        let contract = db.collection_contract(CLUSTER).expect("repaired contract");
+        assert_eq!(contract.analytics_config.len(), OUTPUTS.len());
+    }
     fn member(addr: &str, role: MemberRole, healthy: bool, lsn: u64) -> ClusterMember {
         ClusterMember {
             addr: addr.to_string(),

@@ -391,6 +391,11 @@ impl MaterializedViewCache {
         };
         self.views.insert(view.def.name.clone(), view);
     }
+    pub(crate) fn has_periodic_views(&self) -> bool {
+        self.views
+            .values()
+            .any(|view| view.refresh_every_ms.is_some())
+    }
     pub fn claim_due_at(&mut self, now: Instant) -> Vec<String> {
         let mut due = Vec::new();
         for view in self.views.values_mut() {

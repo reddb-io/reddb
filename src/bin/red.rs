@@ -11,8 +11,8 @@ use std::time::Duration;
 use reddb::cli;
 use reddb::cli::types::FlagValue;
 use reddb::service_cli::{
-    check_health, install_systemd_service, render_systemd_unit, run_server, BootstrapConfig,
-    ServerCommandConfig, ServerTransport, SystemdServiceConfig, SERVICE_START_CHECK,
+    check_health, install_systemd_service, render_systemd_unit, BootstrapConfig,
+    ServerCommandConfig, ServerStartup, ServerTransport, SystemdServiceConfig, SERVICE_START_CHECK,
 };
 use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
@@ -1504,11 +1504,11 @@ fn emit_version(json: bool) {
 
 fn run_server_cmd(cmd: &str, flags: &HashMap<String, FlagValue>, forced_role: Option<&str>) {
     let json = wants_json(flags);
-    let config = ok_or_fail(build_server_config(flags, forced_role), cmd, json);
+    let (config, startup) = ok_or_fail(build_server_config(flags, forced_role), cmd, json);
     if json {
         eprintln!("{}", server_command_json(cmd, &config));
     }
-    if let Err(err) = run_server(config) {
+    if let Err(err) = startup.run(config) {
         if json {
             json_error(cmd, &err.to_string());
         }
@@ -3405,7 +3405,7 @@ fn bind_addr_port(addr: &str) -> Option<u16> {
 fn build_server_config(
     flags: &HashMap<String, FlagValue>,
     forced_role: Option<&str>,
-) -> Result<ServerCommandConfig, String> {
+) -> Result<(ServerCommandConfig, ServerStartup), String> {
     let (grpc_flag, http_flag) = (flag_bool(flags, "grpc"), flag_bool(flags, "http"));
     let (grpc_f, grpc_e) = (
         flag_ne(flags, "grpc-bind"),
@@ -3476,6 +3476,7 @@ fn build_server_config(
         || (legacy_explicit && http_bind_addr.is_some() && grpc_bind_addr.is_none());
     let path = resolve_server_path(flags).map(PathBuf::from);
     let op_boot = resolve_operational_bootstrap(flags, forced_role)?;
+    let startup = ServerStartup::resolve(&op_boot, flag_ne(flags, "startup-policy").as_deref())?;
     let no_auth =
         flag_bool(flags, "no-auth") || flag_bool(flags, "dev") || env_truthy("REDDB_NO_AUTH");
     validate_auth_bootstrap_env_for_cluster_shape(
@@ -3493,7 +3494,7 @@ fn build_server_config(
         .or_else(|| env_string("RED_WS_ALLOWED_ORIGINS"))
         .map(|raw| reddb::service_cli::parse_ws_allowed_origins(&raw))
         .unwrap_or_default();
-    Ok(ServerCommandConfig {
+    let config = ServerCommandConfig {
         path,
         router_bind_addr,
         router_bind_explicit: legacy_explicit,
@@ -3539,7 +3540,8 @@ fn build_server_config(
         ui: flag_bool(flags, "ui"),
         ui_dir: flag_ne(flags, "ui-dir").map(PathBuf::from),
         bootstrap: build_bootstrap_config(flags)?,
-    })
+    };
+    Ok((config, startup))
 }
 
 fn server_failure_exit_code(err: &str) -> i32 {
@@ -5137,7 +5139,9 @@ mod tests {
             .collect()
     }
     fn srv_cfg(f: &HashMap<String, FlagValue>) -> ServerCommandConfig {
-        build_server_config(f, None).unwrap()
+        build_server_config(f, None)
+            .expect("valid server configuration")
+            .0
     }
     fn srv_err(f: &HashMap<String, FlagValue>) -> String {
         build_server_config(f, None).unwrap_err()
@@ -5975,6 +5979,40 @@ mod tests {
         );
         let plan = resolve_operational_bootstrap(&empty(), None).unwrap();
         assert_eq!(plan.config_file_path, "/etc/reddb/custom.json");
+    }
+    #[test]
+    fn startup_policy_cli_flag_overrides_env_then_json() {
+        use reddb::startup::StartupMode;
+
+        let dir = tempfile::tempdir().expect("temporary configuration directory");
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"startup":{"policy":"lazy","overrides":{"graph":"lazy"}}}"#,
+        )
+        .expect("write startup configuration");
+        let _env = env_scope(
+            &[
+                BIND_ENVS,
+                STORAGE_ENVS,
+                AUTH_ENVS,
+                "REDDB_STARTUP_POLICY REDDB_STARTUP_POLICY_FILE",
+            ],
+            &[("REDDB_CONFIG_FILE", path.to_str().expect("UTF-8 path"))],
+        );
+        let policy = |args: &[&str]| {
+            let (_, startup) = build_server_config(&parsed_flags("server", args), None)
+                .expect("valid startup configuration");
+            assert_eq!(startup.policy.overrides.graph, Some(StartupMode::Lazy));
+            startup.policy.policy
+        };
+        assert_eq!(policy(&[]), StartupMode::Lazy);
+        let _override = EnvGuard::set(&[("REDDB_STARTUP_POLICY", "eager")]);
+        assert_eq!(policy(&[]), StartupMode::Eager);
+        assert_eq!(
+            policy(&["--startup-policy", "adaptive"]),
+            StartupMode::Adaptive
+        );
     }
     #[test]
     fn build_server_config_uses_node_role_env_for_primary_replica() {

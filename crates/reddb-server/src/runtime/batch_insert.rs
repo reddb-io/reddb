@@ -58,6 +58,12 @@ pub struct BatchInsertConfig {
     pub idempotency_window: Duration,
 }
 
+impl RedDBRuntime {
+    pub(crate) fn batch_insert_config(&self) -> BatchInsertConfig {
+        self.inner.batch_insert_config
+    }
+}
+
 impl BatchInsertConfig {
     pub fn from_env() -> Self {
         let max_rows = std::env::var(ENV_MAX_ROWS)
@@ -80,6 +86,12 @@ impl BatchInsertConfig {
 pub struct DurableReceipt {
     pub status: u16,
     pub body: Vec<u8>,
+}
+
+impl DurableReceipt {
+    pub(crate) fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
 }
 
 pub fn unix_time_ms() -> u64 {

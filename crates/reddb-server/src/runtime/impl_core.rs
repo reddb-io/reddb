@@ -1594,18 +1594,15 @@ impl RedDBRuntime {
         };
         if q.materialized {
             use crate::storage::cache::result::{MaterializedViewDef, RefreshPolicy};
-            self.inner
-                .materialized_views
-                .write()
-                .register(MaterializedViewDef {
-                    name: q.name.clone(),
-                    query: format!("<parsed view {}>", q.name),
-                    dependencies,
-                    refresh: q.refresh_every_ms.map_or(RefreshPolicy::Manual, |ms| {
-                        RefreshPolicy::Periodic(Duration::from_millis(ms))
-                    }),
-                    retention_duration_ms: q.retention_duration_ms,
-                });
+            self.register_materialized_view(MaterializedViewDef {
+                name: q.name.clone(),
+                query: format!("<parsed view {}>", q.name),
+                dependencies,
+                refresh: q.refresh_every_ms.map_or(RefreshPolicy::Manual, |ms| {
+                    RefreshPolicy::Periodic(Duration::from_millis(ms))
+                }),
+                retention_duration_ms: q.retention_duration_ms,
+            });
             try_early!(self.ensure_materialized_view_backing(&q.name));
             self.definition_changed(&q.name);
         }

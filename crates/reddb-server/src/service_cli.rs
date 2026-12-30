@@ -32,7 +32,9 @@ mod health_check;
 mod server_bootstrap;
 mod starting_port;
 pub use health_check::{check_health, HealthCheck};
-pub use server_bootstrap::{bootstrap_server, run_server, transport_set, BootedNode};
+pub use server_bootstrap::{
+    bootstrap_server, run_server, transport_set, BootedNode, ServerStartup,
+};
 
 pub const DEFAULT_ROUTER_BIND_ADDR: &str = "127.0.0.1:5050";
 
@@ -1679,6 +1681,7 @@ fn build_runtime_with_bootstrap(
         let authority = BrowserTokenAuthority::new(BrowserTokenConfig::new(secret.into_bytes()))?;
         runtime.set_browser_token_authority(Some(Arc::new(authority)));
     }
+    runtime.enable_view_scheduler(db_options.startup_policy.materialized_views());
     Ok((runtime, auth_store, telemetry_guard))
 }
 
@@ -2367,11 +2370,10 @@ fn build_http_server(
     )
 }
 
-fn apply_http_limits(
-    server: RedDBServer,
+fn configure_http_budget(
     config: &ServerCommandConfig,
     runtime: &RedDBRuntime,
-) -> RedDBServer {
+) -> crate::server::HttpLimitsResolved {
     let store = runtime.db().store();
     let tuning_plan = runtime.auto_tuning_plan();
     let resolved = crate::server::http_limits::resolve_http_limits_with_plan(
@@ -2393,7 +2395,14 @@ fn apply_http_limits(
         max_inflight_per_principal = resolved.max_inflight_per_principal,
         "http_limits resolved"
     );
-    server.with_http_limits(resolved)
+    runtime.configure_execution_admission(
+        resolved.execution_workers,
+        resolved
+            .max_handlers
+            .saturating_sub(resolved.execution_workers),
+        resolved.handler_timeout_ms,
+    );
+    resolved
 }
 
 pub fn parse_ws_allowed_origins(raw: &str) -> Vec<String> {

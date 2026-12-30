@@ -66,6 +66,7 @@ pub mod service_cli;
 #[cfg(not(target_family = "wasm"))]
 mod service_router;
 pub mod sqlstate;
+pub mod startup;
 pub mod storage;
 pub mod streams;
 pub mod telemetry;

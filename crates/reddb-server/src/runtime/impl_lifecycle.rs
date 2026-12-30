@@ -8,9 +8,6 @@ use crate::auth::registry::ConfigRegistry;
 use crate::auth::store::AuthStore;
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
-use crate::replication::logical::ReplicaApplyMetrics;
-use crate::replication::lsn_wait::LsnWaitRegistry;
-use crate::replication::reconnect::ReplicaLinkMetrics;
 use crate::replication::ReplicationRole;
 use crate::runtime::audit_log::AuditLogger;
 use crate::runtime::claim_telemetry::ClaimTelemetryCounters;
@@ -36,7 +33,7 @@ use crate::storage::memory_pools::MemoryAccounting;
 use crate::storage::query::planner::cache::PlanCache;
 use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::queue::presence::ConsumerPresenceRegistry;
-use crate::storage::vector::introspection::VectorIntrospectionRegistry;
+use crate::storage::unified::store::RecoveryTimings;
 use crate::storage::{DeployProfile, EntityData};
 use crate::telemetry::slow_query_logger::SlowQueryLogger;
 use crate::utils::{HardwareEnvelope, HardwareGovernor};
@@ -277,10 +274,7 @@ impl RedDBRuntime {
             .replication
             .validate_failover_profile()
             .map_err(RedDBError::InvalidConfig)?;
-        let boot_open_start_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let lifecycle = crate::runtime::lifecycle::Lifecycle::new();
         let memory_budget = crate::storage::memory_budget::resolve_for_boot(
             options.storage_profile.deploy_profile,
             options.memory_budget_bytes,
@@ -381,12 +375,21 @@ impl RedDBRuntime {
         } else {
             claim_scratch()?
         };
-        let mut raw_db = RedDB::open_with_options(&options).map_err(|err| {
+        let mut timings = RecoveryTimings::default();
+        let mut raw_db = RedDB::open_with_timings(&options, &mut timings).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
                 Ok(store_err) => RedDBError::from(*store_err),
                 Err(err) => RedDBError::Internal(err.to_string()),
             }
         })?;
+        if let Some(restore) = timings.restore_ms {
+            lifecycle.set_restore_started_at_ms(restore.start);
+            lifecycle.set_restore_ready_at_ms(restore.end);
+        }
+        if let Some(replay) = timings.wal_replay_ms {
+            lifecycle.set_wal_replay_started_at_ms(replay.start);
+            lifecycle.set_wal_replay_ready_at_ms(replay.end);
+        }
         if defer_scratch {
             scratch_dir = claim_scratch()?;
         }
@@ -456,10 +459,6 @@ impl RedDBRuntime {
                 "open single-file result Blob Cache failed: {err:?}"
             )
         })?;
-        let storage_ready_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         let no_auth_boot = options.no_auth_active();
         let replication_state = super::impl_failover::RuntimeReplicationState::new(
             &options,
@@ -493,8 +492,9 @@ impl RedDBRuntime {
             );
         }
         let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
-        let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache")
-            || result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
+        let has_answers = result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
+        let has_persisted_result_cache =
+            has_answers || result_blob_cache.namespace_exists("runtime.result_cache");
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::new(
                 options.background_work,
@@ -546,6 +546,7 @@ impl RedDBRuntime {
                     .as_millis(),
                 probabilistic: super::probabilistic_store::ProbabilisticStore::new(),
                 index_store: super::index_store::IndexStore::new(),
+                batch_insert_config: super::batch_insert::BatchInsertConfig::from_env(),
                 cdc: crate::replication::cdc::CdcBuffer::new(
                     options
                         .cdc_buffer_capacity
@@ -617,6 +618,7 @@ impl RedDBRuntime {
                 views: Default::default(),
                 altered_views: parking_lot::Mutex::new(HashSet::new()),
                 materialized_views: parking_lot::RwLock::new(MaterializedViewCache::new()),
+                view_scheduler: Default::default(),
                 retention_sweeper: parking_lot::RwLock::new(RetentionSweeperState::new()),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
                 env_config_overrides,
@@ -680,7 +682,7 @@ impl RedDBRuntime {
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
                 write_gate,
                 commit_settings: crate::replication::commit_policy::CommitSettings::from_env(),
-                lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
+                lifecycle,
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
                 audit_log: if !options.mode.is_persistent() {
@@ -724,10 +726,10 @@ impl RedDBRuntime {
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
                 #[cfg(not(target_family = "wasm"))]
                 volume_observations: Default::default(),
-                replica_apply_metrics: std::sync::Arc::new(ReplicaApplyMetrics::default()),
+                replica_apply_metrics: std::sync::LazyLock::new(Default::default),
                 replica_relay_materialization: parking_lot::ReentrantMutex::new(()),
-                replica_link_metrics: std::sync::Arc::new(ReplicaLinkMetrics::default()),
-                replica_watermark_signal: std::sync::Arc::new(LsnWaitRegistry::new()),
+                replica_link_metrics: std::sync::LazyLock::new(Default::default),
+                replica_watermark_signal: std::sync::LazyLock::new(Default::default),
                 replication_state,
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
                 schema_vocabulary: parking_lot::RwLock::new(SchemaVocabulary::new()),
@@ -787,7 +789,9 @@ impl RedDBRuntime {
                 occupancy_sampler: Arc::new(OccupancySampler::new()),
                 node_load_telemetry: Arc::new(NodeLoadTelemetry::default()),
                 queue_presence: Arc::new(ConsumerPresenceRegistry::new()),
-                vector_introspection: Arc::new(VectorIntrospectionRegistry::new()),
+                topology_init: Default::default(),
+                ai_transport: Default::default(),
+                vector_introspection: std::sync::LazyLock::new(Default::default),
                 kv_tag_index: crate::runtime::KvTagIndex::default(),
                 chain_tip_cache: parking_lot::Mutex::new(HashMap::new()),
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
@@ -810,22 +814,6 @@ impl RedDBRuntime {
             .inner
             .slow_query_logger
             .attach_store(Arc::clone(&runtime.inner.slow_query_store));
-        runtime
-            .inner
-            .lifecycle
-            .set_restore_started_at_ms(boot_open_start_ms);
-        runtime
-            .inner
-            .lifecycle
-            .set_restore_ready_at_ms(storage_ready_ms);
-        runtime
-            .inner
-            .lifecycle
-            .set_wal_replay_started_at_ms(boot_open_start_ms);
-        runtime
-            .inner
-            .lifecycle
-            .set_wal_replay_ready_at_ms(storage_ready_ms);
         if options.mode.is_persistent() {
             if let (Some(data_path), Some(fs_profile)) =
                 (options.data_path.as_deref(), probed_fs_profile.as_ref())
@@ -1222,7 +1210,36 @@ impl RedDBRuntime {
                 let _ = store.get_or_create_collection(*name);
             }
         }
-        let _ = crate::application::topology_collections::ensure(&runtime);
+        let startup = options.startup_policy;
+        if startup
+            .overrides
+            .graph
+            .unwrap_or(startup.policy)
+            .prepare(|| options.prepare_topology)
+        {
+            let _ = crate::application::topology_collections::ensure(&runtime);
+        }
+        if startup
+            .overrides
+            .ai
+            .unwrap_or(startup.policy)
+            .prepare(|| has_answers)
+        {
+            ai::transport::AiTransport::from_runtime(&runtime);
+        }
+        let vector = startup.overrides.vector.unwrap_or(startup.policy);
+        if options.has_capability(crate::api::Capability::Vector)
+            && vector.prepare(|| {
+                runtime
+                    .db()
+                    .store()
+                    .physical_file_header()
+                    .is_some_and(|h| h.vector_artifact_page != 0)
+            })
+        {
+            runtime.db().vector_sq8_cache();
+            std::sync::LazyLock::force(&runtime.inner.vector_introspection);
+        }
         runtime.prepare_paged_counts()?;
         runtime.list_chunks_of_recovered_rows();
         runtime.revalidate_sealed_projections(super::impl_timeseries::ProjectionRefresh::Reopen);
@@ -1435,31 +1452,11 @@ impl RedDBRuntime {
             runtime.start_count_projection_worker();
             runtime.start_old_index_check();
         }
+        if !options
+            .metadata
+            .contains_key(crate::api::SERVER_METADATA_KEY)
         {
-            let weak_inner = Arc::downgrade(&runtime.inner);
-            runtime
-                .background_tasks
-                .as_ref()
-                .expect("foreground runtime")
-                .spawn(
-                    std::thread::Builder::new()
-                        .name("reddb-mv-scheduler".into())
-                        .stack_size(8 * 1024 * 1024),
-                    move |stopped| loop {
-                        std::thread::park_timeout(std::time::Duration::from_millis(50));
-                        if stopped.load(AtomicOrdering::Acquire) {
-                            break;
-                        }
-                        let Some(inner) = weak_inner.upgrade() else {
-                            break;
-                        };
-                        let rt = RedDBRuntime {
-                            background_tasks: None,
-                            inner,
-                        };
-                        rt.refresh_due_materialized_views();
-                    },
-                );
+            runtime.enable_view_scheduler(options.startup_policy.materialized_views());
         }
         {
             let weak_inner = Arc::downgrade(&runtime.inner);
@@ -1785,6 +1782,60 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     pub fn browser_token_authority(&self) -> Option<Arc<BrowserTokenAuthority>> {
         self.inner.browser_token_authority.read().clone()
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::application::topology_collections as topology;
+    use crate::startup::StartupMode;
+
+    #[test]
+    fn local_startup_defers_optional_resources_until_first_use() {
+        let mut options = RedDBOptions::in_memory();
+        options.prepare_topology = false;
+        let runtime = RedDBRuntime::with_options(options).expect("local runtime");
+        let store = runtime.db().store();
+        assert!(store.get_collection(topology::CLUSTER).is_none());
+        assert!(runtime.db().vector_sq8_cache.get().is_none());
+        assert!(runtime.inner.ai_transport.lock().is_none());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| topology::ensure(&runtime).expect("concurrent first use"));
+            }
+        });
+        let refreshed = topology::refresh_from_runtime(&runtime).expect("populate topology");
+        let graph = topology::build_graph_doc(&runtime, refreshed.cache_status(), false)
+            .expect("read topology");
+        assert_eq!(graph.nodes.len(), 1);
+        assert!(store.get_collection(topology::META).is_some());
+        runtime.db().vector_sq8_cache();
+        assert!(runtime.db().vector_sq8_cache.get().is_some());
+        ai::transport::AiTransport::from_runtime(&runtime);
+        assert!(runtime.inner.ai_transport.lock().is_some());
+    }
+
+    #[test]
+    fn startup_overrides_prepare_only_selected_resources() {
+        let mut options = RedDBOptions::in_memory();
+        options.startup_policy.policy = StartupMode::Lazy;
+        options.startup_policy.overrides.vector = Some(StartupMode::Eager);
+        options.startup_policy.overrides.ai = Some(StartupMode::Eager);
+        let runtime = RedDBRuntime::with_options(options).expect("lazy runtime");
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection(topology::CLUSTER)
+            .is_none());
+        assert!(runtime.db().vector_sq8_cache.get().is_some());
+        assert!(runtime.inner.ai_transport.lock().is_some());
+        topology::refresh_from_runtime(&runtime).expect("first topology request");
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection(topology::CLUSTER)
+            .is_some());
     }
 }
 

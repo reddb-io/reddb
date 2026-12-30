@@ -2820,18 +2820,14 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         let Some(items) = payloads.as_deref() else {
             return build_error_frame_lossy(cid, "BatchInsert: missing 'payloads' array");
         };
-        let outcome = crate::server::handlers_entity::process_batch_insert(
-            runtime,
-            collection,
-            items,
-            idempotency_key,
-        );
-        let kind = if (200..300).contains(&outcome.status) {
-            MessageKind::BulkOk
-        } else {
-            MessageKind::Error
+        use crate::application::batch_insert::{self, BatchOutcome};
+        let outcome = batch_insert::execute(runtime, collection, items, idempotency_key);
+        let kind = match &outcome {
+            BatchOutcome::Inserted { .. } => MessageKind::BulkOk,
+            BatchOutcome::Replayed(receipt) if receipt.is_success() => MessageKind::BulkOk,
+            _ => MessageKind::Error,
         };
-        return build_dispatch_reply_frame(cid, kind, outcome.body);
+        return build_dispatch_reply_frame(cid, kind, outcome.into_json());
     }
     if let Some(rows) = payloads.as_ref() {
         let mut objects = Vec::with_capacity(rows.len());
