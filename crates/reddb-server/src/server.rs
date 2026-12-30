@@ -293,6 +293,13 @@ struct ParsedQueryRequest {
     capabilities: Option<Vec<String>>,
     commit_policy: Option<crate::replication::CommitPolicy>,
     params: Option<Vec<crate::runtime::query_request::ParamValue>>,
+    pub operation_id: Option<String>,
+    pub operation_created_at_ms: Option<u64>,
+    pub allow_partial_regions: bool,
+    pub range_trace: bool,
+    pub min_bookmark: Option<String>,
+    pub bookmark_wait_timeout_ms: Option<u64>,
+    pub causal_fallback: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
