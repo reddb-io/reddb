@@ -74,6 +74,13 @@ async fn wait_until(secs: u64, poll_ms: u64, mut cond: impl FnMut() -> bool) {
     }
 }
 
+async fn wait_for(secs: u64, poll_ms: u64, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline && !cond() {
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+    }
+}
+
 fn physical_rows(rt: &RedDBRuntime, table: &str) -> usize {
     rt.db()
         .store()
@@ -2861,7 +2868,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     );
     let ratio = m.total_erasure_bytes as f64 / m.compressed_bytes_len.max(1) as f64;
     assert!(ratio <= 1.55 && m.total_erasure_bytes < m.compressed_bytes_len * 3);
-    wait_until(3, 25, || {
+    wait_for(3, 25, || {
         c.nodes.iter().all(|n| {
             n.coordinator
                 .list_range_archives(Some("telemetry_cold"))
@@ -2938,7 +2945,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let kill_id = fresh.shard_nodes[0].clone();
     let kill_pos = c.nodes.iter().position(|n| n.node_id == kill_id).unwrap();
     c.kill(kill_pos);
-    wait_until(6, 30, || {
+    wait_for(6, 30, || {
         c.nodes.iter().any(|n| {
             n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 1
         })
@@ -2982,7 +2989,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     );
     assert_eq!(dr.ownership_promoted_to.as_deref(), Some(sid.as_str()));
     assert!(dr.new_ownership_epoch > prev_epoch && dr.is_zero_rpo);
-    wait_until(10, 30, || {
+    wait_for(10, 30, || {
         c.nodes.iter().all(|n| {
             let t = n.coordinator.build_topology_reply("telemetry_cold");
             t.ranges.len() == 6 && t.ranges.iter().all(|r| r.owner_id != kill_id)

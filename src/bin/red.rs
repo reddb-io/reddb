@@ -1066,6 +1066,8 @@ fn json_value_to_client(value: reddb::json::Value) -> reddb_client::JsonValue {
     }
 }
 
+// DATA COMMANDS BEGIN (issue #2124)
+
 fn run_data_command(
     command: &str,
     flags: &HashMap<String, FlagValue>,
@@ -1343,6 +1345,8 @@ fn emit_data_result(
         .write_all(&format_query_result(result, format))
         .expect("write stdout");
 }
+
+// DATA COMMANDS END (issue #2124)
 
 fn restore_identifier_is_safe(name: &str) -> bool {
     name.split('.').all(|part| {
