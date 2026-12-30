@@ -15,7 +15,6 @@
 //!   [`RelayEnvelope`] (`RelayStatus::ForwardedOnly`), buffers and forwards
 //!   them upstream, and structurally carries NO [`CustodyAuthority`].
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +34,14 @@ use crate::edge_sync::receiver::{
     EdgeReceiver, EdgeReceiverError, EdgeStreamStore, InMemoryEdgeStore, IngestOutcome,
 };
 
+/// Maximum number of mesh peer relay hops permitted before an incoming
+/// [`RelayEnvelope`] is rejected to prevent forwarding loops.
+pub const EDGE_RELAY_MAX_HOPS: u8 = 8;
+
+const _: () = {
+    assert!(EDGE_RELAY_MAX_HOPS >= 1);
+};
+
 /// Errors produced by [`EdgeUploader`], [`RedundantGatewayCluster`], and
 /// [`MeshPeerRelay`].
 #[derive(Debug)]
@@ -49,6 +56,10 @@ pub enum EdgeUploadError {
     GatewayQuorumUnavailable {
         acked_replicas: usize,
         required_replicas: usize,
+    },
+    RelayHopLimitExceeded {
+        hop_count: u8,
+        max_hops: u8,
     },
     InvalidConfig {
         reason: &'static str,
@@ -70,6 +81,13 @@ impl fmt::Display for EdgeUploadError {
                 f,
                 "redundant gateway quorum unavailable: {acked_replicas}/{required_replicas} \
                  durable replicas confirmed"
+            ),
+            Self::RelayHopLimitExceeded {
+                hop_count,
+                max_hops,
+            } => write!(
+                f,
+                "mesh peer relay hop limit exceeded: hop_count {hop_count} >= max {max_hops}"
             ),
             Self::InvalidConfig { reason } => {
                 write!(f, "invalid edge sync configuration: {reason}")
@@ -518,7 +536,7 @@ impl RedundantGatewayCluster {
             });
         }
 
-        statuses.sort_by_key(|status| Reverse(status.last_contiguous_seq));
+        statuses.sort_by(|a, b| b.last_contiguous_seq.cmp(&a.last_contiguous_seq));
         let quorum_status = &statuses[self.min_quorum_replicas - 1];
         let last_contact_ms = statuses
             .iter()
@@ -576,7 +594,7 @@ impl RedundantGatewayCluster {
             });
         }
 
-        acked.sort_by_key(|outcome| Reverse(outcome.contiguous_seq));
+        acked.sort_by(|a, b| b.contiguous_seq.cmp(&a.contiguous_seq));
         let quorum_outcome = &acked[self.min_quorum_replicas - 1];
         let quorum_contiguous_seq = quorum_outcome.contiguous_seq;
         let known_gaps = quorum_outcome.known_gaps.clone();
@@ -835,6 +853,49 @@ impl MeshPeerRelay {
     /// [`RelayStatus::ForwardedOnly`] (never a [`CustodyReceipt`]).
     pub fn accept_batch(&self, batch: SyncBatch) -> Result<RelayAcceptOutcome, EdgeUploadError> {
         let envelope = RelayEnvelope::new(self.relay_peer_id.clone(), self.hop_count, batch)?;
+        self.buffer_envelope(envelope)
+    }
+
+    /// Accept and buffer a peer-forwarded [`RelayEnvelope`], rejecting any
+    /// eviction-authorizing status or hop count at or above
+    /// [`EDGE_RELAY_MAX_HOPS`], and re-wrapping it with `self.relay_peer_id`
+    /// and `hop_count = envelope.hop_count + 1`.
+    pub fn accept_relayed_envelope(
+        &self,
+        envelope: &RelayEnvelope,
+    ) -> Result<RelayAcceptOutcome, EdgeUploadError> {
+        envelope.validate()?;
+        if envelope.authorizes_eviction() {
+            return Err(EdgeUploadError::Wire(EdgeSyncError::InvalidRelayStatus {
+                raw: envelope.status.as_wire_str().to_string(),
+            }));
+        }
+        if envelope.hop_count >= EDGE_RELAY_MAX_HOPS {
+            return Err(EdgeUploadError::RelayHopLimitExceeded {
+                hop_count: envelope.hop_count,
+                max_hops: EDGE_RELAY_MAX_HOPS,
+            });
+        }
+        let next_hop_count =
+            envelope
+                .hop_count
+                .checked_add(1)
+                .ok_or(EdgeUploadError::RelayHopLimitExceeded {
+                    hop_count: envelope.hop_count,
+                    max_hops: EDGE_RELAY_MAX_HOPS,
+                })?;
+        let rewrapped = RelayEnvelope::new(
+            self.relay_peer_id.clone(),
+            next_hop_count,
+            envelope.batch.clone(),
+        )?;
+        self.buffer_envelope(rewrapped)
+    }
+
+    fn buffer_envelope(
+        &self,
+        envelope: RelayEnvelope,
+    ) -> Result<RelayAcceptOutcome, EdgeUploadError> {
         assert!(
             !envelope.authorizes_eviction(),
             "invariant: mesh peer relay envelopes never authorize eviction"
@@ -855,6 +916,56 @@ impl MeshPeerRelay {
             status,
             buffered_batches: guard.len(),
         })
+    }
+
+    /// Forward buffered [`RelayEnvelope`]s matching `stream_filter` (or all
+    /// buffered envelopes when `None`) by invoking `forward_fn`, popping each
+    /// matching envelope ONLY after `forward_fn(&envelope)` succeeds.
+    pub fn forward_matching_with<F>(
+        &self,
+        stream_filter: Option<&StreamIdentity>,
+        mut forward_fn: F,
+    ) -> Result<usize, EdgeUploadError>
+    where
+        F: FnMut(&RelayEnvelope) -> Result<(), EdgeUploadError>,
+    {
+        if let Some(target) = stream_filter {
+            target.validate()?;
+        }
+        let mut forwarded = 0usize;
+        loop {
+            let next_envelope = {
+                let guard = self
+                    .buffered
+                    .lock()
+                    .expect("invariant: mesh peer relay mutex not poisoned");
+                guard
+                    .iter()
+                    .find(|env| stream_filter.is_none_or(|target| &env.batch.stream == target))
+                    .cloned()
+            };
+            let Some(envelope) = next_envelope else {
+                return Ok(forwarded);
+            };
+            envelope.validate()?;
+            assert!(
+                !envelope.authorizes_eviction(),
+                "invariant: relay envelope never authorizes eviction"
+            );
+            forward_fn(&envelope)?;
+            let mut guard = self
+                .buffered
+                .lock()
+                .expect("invariant: mesh peer relay mutex not poisoned");
+            if let Some(pos) = guard.iter().position(|item| item == &envelope) {
+                let removed = guard.remove(pos);
+                assert!(
+                    removed.is_some(),
+                    "invariant: matched buffered envelope still present after delivery"
+                );
+            }
+            forwarded = forwarded.saturating_add(1);
+        }
     }
 
     /// Forward buffered [`RelayEnvelope`]s upstream to a cloud [`EdgeReceiver`],

@@ -408,6 +408,46 @@ impl RedDBServer {
         self.serve_edge(listener, transport).await
     }
 
+    /// Serve the clear-text HTTP edge on a std listener until `shutdown`
+    /// fires, then drop the listener immediately so tests can restart a new
+    /// server on the exact same port and database file.
+    pub(crate) async fn serve_edge_until_shutdown_on_std(
+        self,
+        listener: std::net::TcpListener,
+        transport: HttpTransport,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let router = self.build_edge_router(transport);
+        let telemetry = self.runtime.node_load_telemetry();
+        telemetry.listen(ConnectionTransport::Http);
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                result = listener.accept() => result,
+            };
+            let (stream, peer) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(target: "reddb::http", error = %err, "accept failed");
+                    continue;
+                }
+            };
+            Self::configure_edge_tcp_stream(&stream);
+            let service =
+                TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
+            let connection = telemetry.accept(ConnectionTransport::Http);
+            tokio::spawn(async move {
+                let _connection = connection;
+                let io = TokioIo::new(stream);
+                if let Err(err) = connection_builder().serve_connection(io, service).await {
+                    tracing::debug!(target: "reddb::http", error = %err, "connection closed with error");
+                }
+            });
+        }
+    }
+
     /// Adapt a std listener and serve the TLS edge.
     pub(crate) async fn serve_edge_tls_on_std(
         self,

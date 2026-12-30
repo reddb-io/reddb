@@ -389,13 +389,46 @@ pub struct RedDBServer {
     /// Bounded, DDL-epoch-checked parsed-statement cache shared across HTTP
     /// `/query` requests to avoid re-parsing repeated parameterized SQL.
     pub(crate) http_prepared_cache: Arc<handlers_query::HttpPreparedPlanCache>,
-    /// Lazily loaded durable Ed25519 cloud custody receiver backing
-    /// `/v1/edge/...` (ADR 0089).
-    edge_custody_authority: Arc<
-        std::sync::Mutex<
-            Option<Arc<crate::edge_sync::EdgeReceiver<crate::edge_sync::RedDbEdgeStore>>>,
-        >,
-    >,
+    /// Configuration for the server's ADR 0089 edge synchronization role
+    /// (`Cloud`, `RedundantGateway`, or `PeerRelay`). Defaults to `Cloud`.
+    edge_sync_config: crate::edge_sync::EdgeSyncServerConfig,
+    /// Lazily initialized ADR 0089 edge synchronization service backing
+    /// `/v1/edge/...`.
+    edge_sync_service: Arc<std::sync::Mutex<Option<crate::edge_sync::EdgeSyncService>>>,
+}
+
+/// Handle to a stoppable background HTTP server started by
+/// [`RedDBServer::serve_in_background_stoppable_on`].
+#[doc(hidden)]
+pub struct StoppableHttpServer {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl StoppableHttpServer {
+    pub fn stop(mut self) -> io::Result<()> {
+        self.stop_inner()
+    }
+
+    fn stop_inner(&mut self) -> io::Result<()> {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            match join.join() {
+                Ok(result) => result,
+                Err(_) => Err(io::Error::other("stoppable HTTP server thread panicked")),
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for StoppableHttpServer {
+    fn drop(&mut self) {
+        let _ = self.stop_inner();
+    }
 }
 
 /// Default per-handler total-time budget (issue #571 slice 2).
@@ -496,7 +529,8 @@ impl RedDBServer {
             lease_registry: output_stream::LeaseRegistry::new(),
             cursor_registry: output_stream::CursorRegistry::new(),
             http_prepared_cache: handlers_query::HttpPreparedPlanCache::new(),
-            edge_custody_authority: Arc::new(std::sync::Mutex::new(None)),
+            edge_sync_config: crate::edge_sync::EdgeSyncServerConfig::default(),
+            edge_sync_service: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -754,26 +788,35 @@ impl RedDBServer {
         self.auth_store.as_ref()
     }
 
-    pub(crate) fn edge_custody_authority(
+    /// Configure the server's ADR 0089 edge synchronization role and
+    /// peer/upstream topology (`Cloud`, `RedundantGateway`, or `PeerRelay`).
+    pub fn with_edge_sync_config(mut self, config: crate::edge_sync::EdgeSyncServerConfig) -> Self {
+        self.set_edge_sync_config(config);
+        self
+    }
+
+    pub(crate) fn set_edge_sync_config(&mut self, config: crate::edge_sync::EdgeSyncServerConfig) {
+        self.edge_sync_config = config;
+        self.edge_sync_service = Arc::new(std::sync::Mutex::new(None));
+    }
+
+    pub(crate) fn edge_sync_service(
         &self,
-    ) -> Result<
-        Arc<crate::edge_sync::EdgeReceiver<crate::edge_sync::RedDbEdgeStore>>,
-        crate::edge_sync::EdgeReceiverError,
-    > {
-        let mut guard = self.edge_custody_authority.lock().map_err(|_| {
-            crate::edge_sync::EdgeReceiverError::StoreUnavailable {
-                reason: "edge custody authority mutex poisoned".to_string(),
-            }
+    ) -> Result<crate::edge_sync::EdgeSyncService, crate::edge_sync::EdgeCoordinatorError> {
+        let mut guard = self.edge_sync_service.lock().map_err(|_| {
+            crate::edge_sync::EdgeCoordinatorError::Receiver(
+                crate::edge_sync::EdgeReceiverError::StoreUnavailable {
+                    reason: "edge sync service mutex poisoned".to_string(),
+                },
+            )
         })?;
-        if let Some(receiver) = guard.as_ref() {
-            return Ok(Arc::clone(receiver));
+        if let Some(service) = guard.as_ref() {
+            return Ok(service.clone());
         }
-        let authority =
-            crate::edge_sync::RedDbEdgeStore::load_or_init_cloud_authority(&self.runtime)?;
-        let store = crate::edge_sync::RedDbEdgeStore::new(Arc::new(self.runtime.clone()));
-        let receiver = Arc::new(crate::edge_sync::EdgeReceiver::new(store, authority, 1)?);
-        *guard = Some(Arc::clone(&receiver));
-        Ok(receiver)
+        let service =
+            crate::edge_sync::EdgeSyncService::init(&self.runtime, &self.edge_sync_config)?;
+        *guard = Some(service.clone());
+        Ok(service)
     }
 
     fn admin_use_cases(&self) -> AdminUseCases<'_, RedDBRuntime> {
@@ -1128,6 +1171,28 @@ impl RedDBServer {
             let runtime = axum_edge::build_background_edge_runtime()?;
             runtime.block_on(server.serve_edge_on_std(listener, HttpTransport::Http))
         })
+    }
+
+    /// Spawn a background HTTP server on `listener` that shuts down cleanly
+    /// and releases all runtime file handles when stopped or dropped.
+    #[doc(hidden)]
+    pub fn serve_in_background_stoppable_on(&self, listener: TcpListener) -> StoppableHttpServer {
+        let server = self.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let join = thread::spawn(move || {
+            let runtime = axum_edge::build_background_edge_runtime()?;
+            let result = runtime.block_on(server.serve_edge_until_shutdown_on_std(
+                listener,
+                HttpTransport::Http,
+                shutdown_rx,
+            ));
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            result
+        });
+        StoppableHttpServer {
+            shutdown: Some(shutdown_tx),
+            join: Some(join),
+        }
     }
 
     /// Serve TLS-wrapped HTTPS on the configured `bind_addr`. The
