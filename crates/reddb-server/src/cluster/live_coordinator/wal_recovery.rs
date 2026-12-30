@@ -304,6 +304,1089 @@ impl RecoveryWal {
         }
         None
     }
+
+    /// Extract the exact contiguous WAL batches `(record_count, fragments)` and
+    /// final record BLAKE3 position hash for `(collection, range_id)` in
+    /// `(from_lsn..=target_lsn]` for pre-promotion sibling tail-fetch (ADR 0089
+    /// Step 5).
+    ///
+    /// Reuses the bounded contiguous-batch walk of [`Self::delta_after`], while
+    /// accepting replica-retained batches (`from_replica == true`) from a
+    /// surviving mirror sibling and slicing a coalesced boundary batch that
+    /// straddles `from_lsn`. Fails closed on any gap, epoch mismatch, term
+    /// regression, missing range, or size/record-count overflow.
+    pub(super) fn sibling_delta_after(
+        &self,
+        donor_node_id: &str,
+        candidate_node_id: &str,
+        collection: &str,
+        range_id: u64,
+        epoch: u64,
+        min_term: u64,
+        max_term: u64,
+        from_lsn: u64,
+        target_lsn: u64,
+    ) -> Result<(Vec<(u32, Arc<Vec<u8>>)>, Option<[u8; 32]>), SiblingTailFetchError> {
+        if max_term < min_term || max_term == 0 {
+            return Err(SiblingTailFetchError::TermRegression {
+                donor_node_id: donor_node_id.to_owned(),
+                donor_term: max_term,
+                candidate_node_id: candidate_node_id.to_owned(),
+                candidate_term: min_term,
+            });
+        }
+        if target_lsn == from_lsn {
+            return Ok((Vec::new(), None));
+        }
+        let unavailable = || SiblingTailFetchError::DonorDeltaUnavailable {
+            donor_node_id: donor_node_id.to_owned(),
+            collection: collection.to_owned(),
+            range_id,
+            from_lsn,
+            target_lsn,
+        };
+        let Some(missing) = target_lsn.checked_sub(from_lsn) else {
+            return Err(unavailable());
+        };
+        if missing > MAX_RECORDS {
+            return Err(SiblingTailFetchError::TailDeltaExceedsLimit {
+                missing_records: missing,
+                max_records: MAX_RECORDS,
+            });
+        }
+        let Some(queue) = self.ranges.get(&(collection.to_owned(), range_id)) else {
+            return Err(unavailable());
+        };
+
+        let mut out: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+        let mut bytes = 0usize;
+        let mut next = target_lsn;
+        let mut ceiling_term = max_term;
+        let mut final_tail: Option<[u8; 32]> = None;
+
+        for b in queue.iter().rev() {
+            if b.last > target_lsn {
+                continue;
+            }
+            if b.last != next {
+                return Err(unavailable());
+            }
+            if b.epoch == 0 || b.epoch != epoch {
+                return Err(SiblingTailFetchError::EpochMismatch {
+                    candidate_node_id: candidate_node_id.to_owned(),
+                    candidate_epoch: epoch,
+                    donor_node_id: donor_node_id.to_owned(),
+                    donor_epoch: b.epoch,
+                });
+            }
+            let is_tip = final_tail.is_none();
+            if b.term == 0
+                || b.term < min_term
+                || b.term > ceiling_term
+                || (is_tip && b.term != max_term)
+            {
+                return Err(SiblingTailFetchError::TermRegression {
+                    donor_node_id: donor_node_id.to_owned(),
+                    donor_term: b.term,
+                    candidate_node_id: candidate_node_id.to_owned(),
+                    candidate_term: if is_tip { max_term } else { min_term },
+                });
+            }
+            if is_tip {
+                final_tail = Some(b.tail);
+            }
+            ceiling_term = b.term;
+
+            let Ok(count) = u32::try_from(b.records) else {
+                return Err(unavailable());
+            };
+            if count == 0 {
+                return Err(unavailable());
+            }
+            let Some(batch_start_prev) = b.last.checked_sub(b.records) else {
+                return Err(unavailable());
+            };
+
+            if batch_start_prev < from_lsn {
+                let (sliced_count, sliced_frags) = slice_straddling_sibling_batch(
+                    b,
+                    donor_node_id,
+                    candidate_node_id,
+                    collection,
+                    range_id,
+                    epoch,
+                    min_term,
+                    b.term,
+                    from_lsn,
+                )?;
+                bytes = bytes.saturating_add(sliced_frags.len());
+                if bytes > MAX_SUFFIX {
+                    return Err(unavailable());
+                }
+                out.push((sliced_count, Arc::new(sliced_frags)));
+                out.reverse();
+                return Ok((out, final_tail));
+            }
+
+            bytes = bytes.saturating_add(b.fragments.len());
+            if bytes > MAX_SUFFIX {
+                return Err(unavailable());
+            }
+            out.push((count, Arc::clone(&b.fragments)));
+            next = batch_start_prev;
+            if next == from_lsn {
+                out.reverse();
+                return Ok((out, final_tail));
+            }
+        }
+        Err(unavailable())
+    }
+
+    /// Frame a [`SiblingTailDelta`] for `plan` using the existing `RDCB`
+    /// binary batch framing and BLAKE3 checksum verification.
+    pub(super) fn frame_sibling_tail_delta(
+        &self,
+        plan: &SiblingTailFetchPlan,
+    ) -> Result<Option<SiblingTailDelta>, SiblingTailFetchError> {
+        let SiblingTailFetchPlan::FetchRequired {
+            collection,
+            range_id,
+            candidate_node_id,
+            donor_node_id,
+            ownership_epoch,
+            candidate_term,
+            donor_term,
+            from_lsn,
+            through_lsn,
+            expected_tail_hash_blake3,
+        } = plan
+        else {
+            return Ok(None);
+        };
+
+        let (batches, tail_opt) = self.sibling_delta_after(
+            donor_node_id,
+            candidate_node_id,
+            collection,
+            *range_id,
+            *ownership_epoch,
+            *candidate_term,
+            *donor_term,
+            *from_lsn,
+            *through_lsn,
+        )?;
+        let Some(tail_hash_blake3) = tail_opt else {
+            return Err(SiblingTailFetchError::DonorDeltaUnavailable {
+                donor_node_id: donor_node_id.clone(),
+                collection: collection.clone(),
+                range_id: *range_id,
+                from_lsn: *from_lsn,
+                target_lsn: *through_lsn,
+            });
+        };
+        if let Some(expected) = expected_tail_hash_blake3 {
+            if tail_hash_blake3 != *expected {
+                return Err(SiblingTailFetchError::ChecksumMismatch {
+                    donor_node_id: donor_node_id.clone(),
+                    expected: *expected,
+                    actual: tail_hash_blake3,
+                });
+            }
+        }
+        let total_records: u64 = batches.iter().map(|(c, _)| u64::from(*c)).sum();
+        let expected_records = through_lsn.saturating_sub(*from_lsn);
+        if total_records == 0 || total_records != expected_records {
+            return Err(SiblingTailFetchError::DonorDeltaUnavailable {
+                donor_node_id: donor_node_id.clone(),
+                collection: collection.clone(),
+                range_id: *range_id,
+                from_lsn: *from_lsn,
+                target_lsn: *through_lsn,
+            });
+        }
+        let record_count = u32::try_from(total_records).map_err(|_| {
+            SiblingTailFetchError::TailDeltaExceedsLimit {
+                missing_records: total_records,
+                max_records: MAX_RECORDS,
+            }
+        })?;
+        let parts: Vec<&[u8]> = batches.iter().map(|(_, frag)| frag.as_slice()).collect();
+        let framed_wal = frame_change_record_fragments(
+            record_count,
+            &parts,
+            DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+        );
+        let payload_checksum_blake3 = *blake3::hash(&framed_wal).as_bytes();
+        Ok(Some(SiblingTailDelta {
+            collection: collection.clone(),
+            range_id: *range_id,
+            donor_node_id: donor_node_id.clone(),
+            ownership_epoch: *ownership_epoch,
+            from_lsn: *from_lsn,
+            through_lsn: *through_lsn,
+            record_count,
+            framed_wal,
+            payload_checksum_blake3,
+            tail_hash_blake3,
+        }))
+    }
+}
+
+/// Observed applied cursor state of one reachable surviving replica for a
+/// `(collection, range_id)` during pre-promotion sibling tail-fetch planning
+/// (ADR 0089 Step 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingReplicaState {
+    pub node_id: String,
+    pub ownership_epoch: u64,
+    pub applied_term: u64,
+    pub applied_lsn: u64,
+    pub gap_free: bool,
+    pub tail_hash_blake3: Option<[u8; 32]>,
+}
+
+/// Pure pre-promotion sibling tail-fetch plan for one `(collection, range_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SiblingTailFetchPlan {
+    /// Candidate already matches the highest reachable gap-free sibling
+    /// `(applied_term, applied_lsn)` — zero-op fast path before promotion.
+    UpToDate {
+        collection: String,
+        range_id: u64,
+        candidate_node_id: String,
+        ownership_epoch: u64,
+        applied_term: u64,
+        applied_lsn: u64,
+    },
+    /// Candidate trails a gap-free surviving sibling and MUST fetch and
+    /// atomically apply `(from_lsn + 1)..=through_lsn` from `donor_node_id`
+    /// before promotion activates.
+    FetchRequired {
+        collection: String,
+        range_id: u64,
+        candidate_node_id: String,
+        donor_node_id: String,
+        ownership_epoch: u64,
+        candidate_term: u64,
+        donor_term: u64,
+        from_lsn: u64,
+        through_lsn: u64,
+        expected_tail_hash_blake3: Option<[u8; 32]>,
+    },
+}
+
+/// Framed, BLAKE3-verified WAL tail transfer bundle extracted from a surviving
+/// sibling's [`RecoveryWal`] for `(from_lsn + 1)..=through_lsn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingTailDelta {
+    pub collection: String,
+    pub range_id: u64,
+    pub donor_node_id: String,
+    pub ownership_epoch: u64,
+    pub from_lsn: u64,
+    pub through_lsn: u64,
+    pub record_count: u32,
+    pub framed_wal: Vec<u8>,
+    pub payload_checksum_blake3: [u8; 32],
+    pub tail_hash_blake3: [u8; 32],
+}
+
+/// Verified outcome of executing a [`SiblingTailFetchPlan`] against a
+/// promotion candidate's storage and logical applier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingTailFetchOutcome {
+    pub candidate_node_id: String,
+    pub donor_node_id: Option<String>,
+    pub records_applied: usize,
+    pub converged_term: u64,
+    pub converged_lsn: u64,
+    pub tail_hash_blake3: Option<[u8; 32]>,
+}
+
+/// Fail-closed reason why pre-promotion sibling tail-fetch planning or
+/// execution refused to advance the promotion candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SiblingTailFetchError {
+    InvalidInput {
+        reason: String,
+    },
+    CandidateNotReachable {
+        candidate_node_id: String,
+    },
+    ReplicaHasGap {
+        node_id: String,
+        applied_lsn: u64,
+    },
+    TermRegression {
+        donor_node_id: String,
+        donor_term: u64,
+        candidate_node_id: String,
+        candidate_term: u64,
+    },
+    EpochMismatch {
+        candidate_node_id: String,
+        candidate_epoch: u64,
+        donor_node_id: String,
+        donor_epoch: u64,
+    },
+    ConflictingTailHash {
+        term: u64,
+        lsn: u64,
+        node_a: String,
+        node_b: String,
+    },
+    TailDeltaExceedsLimit {
+        missing_records: u64,
+        max_records: u64,
+    },
+    DonorDeltaUnavailable {
+        donor_node_id: String,
+        collection: String,
+        range_id: u64,
+        from_lsn: u64,
+        target_lsn: u64,
+    },
+    ChecksumMismatch {
+        donor_node_id: String,
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
+    InvalidDeltaPayload {
+        reason: String,
+    },
+    ApplyFailed {
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for SiblingTailFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput { reason } => {
+                write!(f, "invalid sibling tail-fetch input: {reason}")
+            }
+            Self::CandidateNotReachable { candidate_node_id } => {
+                write!(
+                    f,
+                    "promotion candidate {candidate_node_id:?} not in reachable replicas"
+                )
+            }
+            Self::ReplicaHasGap {
+                node_id,
+                applied_lsn,
+            } => write!(
+                f,
+                "surviving replica {node_id:?} reported non-gap-free WAL at LSN {applied_lsn}"
+            ),
+            Self::TermRegression {
+                donor_node_id,
+                donor_term,
+                candidate_node_id,
+                candidate_term,
+            } => write!(
+                f,
+                "term regression between donor {donor_node_id:?} (term {donor_term}) \
+                 and candidate {candidate_node_id:?} (term {candidate_term})"
+            ),
+            Self::EpochMismatch {
+                candidate_node_id,
+                candidate_epoch,
+                donor_node_id,
+                donor_epoch,
+            } => write!(
+                f,
+                "ownership epoch mismatch: candidate {candidate_node_id:?} at epoch \
+                 {candidate_epoch}, donor {donor_node_id:?} at epoch {donor_epoch}"
+            ),
+            Self::ConflictingTailHash {
+                term,
+                lsn,
+                node_a,
+                node_b,
+            } => write!(
+                f,
+                "conflicting BLAKE3 tail hash at (term {term}, LSN {lsn}) between \
+                 {node_a:?} and {node_b:?}"
+            ),
+            Self::TailDeltaExceedsLimit {
+                missing_records,
+                max_records,
+            } => write!(
+                f,
+                "missing sibling tail {missing_records} records exceeds limit {max_records}"
+            ),
+            Self::DonorDeltaUnavailable {
+                donor_node_id,
+                collection,
+                range_id,
+                from_lsn,
+                target_lsn,
+            } => write!(
+                f,
+                "donor {donor_node_id:?} cannot supply contiguous WAL delta \
+                 ({from_lsn}..={target_lsn}] for {collection:?} range {range_id}"
+            ),
+            Self::ChecksumMismatch { donor_node_id, .. } => write!(
+                f,
+                "BLAKE3 checksum mismatch on sibling WAL delta from {donor_node_id:?}"
+            ),
+            Self::InvalidDeltaPayload { reason } => {
+                write!(f, "invalid sibling WAL delta payload: {reason}")
+            }
+            Self::ApplyFailed { reason } => {
+                write!(f, "failed to apply sibling WAL tail delta: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SiblingTailFetchError {}
+
+/// Pure pre-promotion sibling tail-fetch planner (ADR 0089 Step 5).
+///
+/// Inspects `(node_id, applied_term, applied_lsn, gap_free)` across all
+/// reachable surviving replicas for `(collection, range_id)`, selects the
+/// highest `(applied_term, applied_lsn)` gap-free donor sibling, and either
+/// returns [`SiblingTailFetchPlan::UpToDate`] (zero-op fast path) or emits
+/// [`SiblingTailFetchPlan::FetchRequired`] for `(candidate_lsn + 1)..=donor_lsn`.
+///
+/// Fails closed if any reachable replica reports `!gap_free`, conflicting
+/// BLAKE3 tail hashes at the same `(term, lsn)`, epoch mismatch, term
+/// regression, or a delta exceeding [`MAX_RECORDS`].
+pub(crate) fn plan_sibling_tail_fetch(
+    collection: &str,
+    range_id: u64,
+    candidate_node_id: &str,
+    reachable_replicas: &[SiblingReplicaState],
+) -> Result<SiblingTailFetchPlan, SiblingTailFetchError> {
+    if collection.trim().is_empty() {
+        return Err(SiblingTailFetchError::InvalidInput {
+            reason: "collection must not be empty".to_owned(),
+        });
+    }
+    if candidate_node_id.trim().is_empty() {
+        return Err(SiblingTailFetchError::InvalidInput {
+            reason: "candidate_node_id must not be empty".to_owned(),
+        });
+    }
+    if reachable_replicas.is_empty() {
+        return Err(SiblingTailFetchError::CandidateNotReachable {
+            candidate_node_id: candidate_node_id.to_owned(),
+        });
+    }
+
+    let mut seen_nodes: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_hashes: BTreeMap<(u64, u64), (&str, [u8; 32])> = BTreeMap::new();
+    for replica in reachable_replicas {
+        if replica.node_id.trim().is_empty() {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: "reachable replica node_id must not be empty".to_owned(),
+            });
+        }
+        if !seen_nodes.insert(replica.node_id.as_str()) {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: format!("duplicate reachable replica {:?}", replica.node_id),
+            });
+        }
+        if replica.ownership_epoch == 0 {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: format!(
+                    "replica {:?} reported zero ownership_epoch",
+                    replica.node_id
+                ),
+            });
+        }
+        if replica.applied_lsn > 0 && replica.applied_term == 0 {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: format!(
+                    "replica {:?} reported applied_lsn {} with zero applied_term",
+                    replica.node_id, replica.applied_lsn
+                ),
+            });
+        }
+        if !replica.gap_free {
+            return Err(SiblingTailFetchError::ReplicaHasGap {
+                node_id: replica.node_id.clone(),
+                applied_lsn: replica.applied_lsn,
+            });
+        }
+        if let Some(hash) = replica.tail_hash_blake3 {
+            let key = (replica.applied_term, replica.applied_lsn);
+            if let Some(&(first_node, first_hash)) = seen_hashes.get(&key) {
+                if first_hash != hash {
+                    return Err(SiblingTailFetchError::ConflictingTailHash {
+                        term: replica.applied_term,
+                        lsn: replica.applied_lsn,
+                        node_a: first_node.to_owned(),
+                        node_b: replica.node_id.clone(),
+                    });
+                }
+            } else {
+                seen_hashes.insert(key, (replica.node_id.as_str(), hash));
+            }
+        }
+    }
+
+    let candidate = reachable_replicas
+        .iter()
+        .find(|r| r.node_id == candidate_node_id)
+        .ok_or_else(|| SiblingTailFetchError::CandidateNotReachable {
+            candidate_node_id: candidate_node_id.to_owned(),
+        })?;
+
+    let donor = reachable_replicas
+        .iter()
+        .max_by(|left, right| {
+            left.applied_term
+                .cmp(&right.applied_term)
+                .then_with(|| left.applied_lsn.cmp(&right.applied_lsn))
+                .then_with(|| {
+                    (left.node_id == candidate_node_id).cmp(&(right.node_id == candidate_node_id))
+                })
+                .then_with(|| right.node_id.cmp(&left.node_id))
+        })
+        .expect("invariant: reachable_replicas is non-empty");
+
+    if donor.ownership_epoch != candidate.ownership_epoch {
+        return Err(SiblingTailFetchError::EpochMismatch {
+            candidate_node_id: candidate.node_id.clone(),
+            candidate_epoch: candidate.ownership_epoch,
+            donor_node_id: donor.node_id.clone(),
+            donor_epoch: donor.ownership_epoch,
+        });
+    }
+
+    if donor.node_id == candidate.node_id
+        || (candidate.applied_term == donor.applied_term
+            && candidate.applied_lsn == donor.applied_lsn)
+    {
+        assert_eq!(
+            (candidate.applied_term, candidate.applied_lsn),
+            (donor.applied_term, donor.applied_lsn),
+            "invariant: UpToDate candidate matches highest surviving sibling"
+        );
+        return Ok(SiblingTailFetchPlan::UpToDate {
+            collection: collection.to_owned(),
+            range_id,
+            candidate_node_id: candidate.node_id.clone(),
+            ownership_epoch: candidate.ownership_epoch,
+            applied_term: candidate.applied_term,
+            applied_lsn: candidate.applied_lsn,
+        });
+    }
+
+    if donor.applied_term < candidate.applied_term || candidate.applied_lsn >= donor.applied_lsn {
+        return Err(SiblingTailFetchError::TermRegression {
+            donor_node_id: donor.node_id.clone(),
+            donor_term: donor.applied_term,
+            candidate_node_id: candidate.node_id.clone(),
+            candidate_term: candidate.applied_term,
+        });
+    }
+
+    let missing_records = donor.applied_lsn - candidate.applied_lsn;
+    if missing_records > MAX_RECORDS {
+        return Err(SiblingTailFetchError::TailDeltaExceedsLimit {
+            missing_records,
+            max_records: MAX_RECORDS,
+        });
+    }
+
+    Ok(SiblingTailFetchPlan::FetchRequired {
+        collection: collection.to_owned(),
+        range_id,
+        candidate_node_id: candidate.node_id.clone(),
+        donor_node_id: donor.node_id.clone(),
+        ownership_epoch: candidate.ownership_epoch,
+        candidate_term: candidate.applied_term,
+        donor_term: donor.applied_term,
+        from_lsn: candidate.applied_lsn,
+        through_lsn: donor.applied_lsn,
+        expected_tail_hash_blake3: donor.tail_hash_blake3,
+    })
+}
+
+fn record_matches_range_collection(rec: &ChangeRecord, collection: &str, range_id: u64) -> bool {
+    if rec.range_id != Some(range_id) {
+        return false;
+    }
+    if rec.collection == collection {
+        return true;
+    }
+    rec.op_dedup_payload()
+        .is_some_and(|(target, rid, _)| target == collection && rid == range_id)
+}
+
+fn validate_sibling_record_shape(rec: &ChangeRecord) -> Result<(), SiblingTailFetchError> {
+    if rec.old_key.is_some() || rec.publication.is_some() || rec.entity_kind == RANGE_METRICS_KIND {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "unsupported sibling delta record metadata at LSN {}",
+                rec.lsn
+            ),
+        });
+    }
+    let shape_ok = match rec.operation {
+        ChangeOperation::Insert | ChangeOperation::Update => {
+            rec.entity_bytes.is_some() && rec.refresh_records.is_none()
+        }
+        ChangeOperation::Delete => rec.entity_bytes.is_none() && rec.refresh_records.is_none(),
+        ChangeOperation::Transaction => rec.refresh_records.is_some(),
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "invalid sibling delta operation {:?} payload at LSN {}",
+                rec.operation, rec.lsn
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn slice_straddling_sibling_batch(
+    batch: &Batch,
+    donor_node_id: &str,
+    candidate_node_id: &str,
+    collection: &str,
+    range_id: u64,
+    epoch: u64,
+    min_term: u64,
+    expected_term: u64,
+    from_lsn: u64,
+) -> Result<(u32, Vec<u8>), SiblingTailFetchError> {
+    let unavailable = || SiblingTailFetchError::DonorDeltaUnavailable {
+        donor_node_id: donor_node_id.to_owned(),
+        collection: collection.to_owned(),
+        range_id,
+        from_lsn,
+        target_lsn: batch.last,
+    };
+    if batch.fragments.len() > MAX_SUFFIX {
+        return Err(unavailable());
+    }
+    let Ok(count) = u32::try_from(batch.records) else {
+        return Err(unavailable());
+    };
+    let Some(batch_start_prev) = batch.last.checked_sub(batch.records) else {
+        return Err(unavailable());
+    };
+    let framed = frame_change_record_fragments(count, &[batch.fragments.as_slice()], usize::MAX);
+    let records = decode_change_batch_binary(&framed).map_err(|reason| {
+        SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("failed to decode straddling sibling batch: {reason}"),
+        }
+    })?;
+    if u64::try_from(records.len()).ok() != Some(batch.records) {
+        return Err(unavailable());
+    }
+    for (offset, rec) in records.iter().enumerate() {
+        let Ok(offset_u64) = u64::try_from(offset) else {
+            return Err(unavailable());
+        };
+        let Some(expected_lsn) = batch_start_prev
+            .checked_add(offset_u64)
+            .and_then(|v| v.checked_add(1))
+        else {
+            return Err(unavailable());
+        };
+        if rec.lsn != expected_lsn || !record_matches_range_collection(rec, collection, range_id) {
+            return Err(unavailable());
+        }
+        if rec.ownership_epoch != Some(epoch) {
+            return Err(SiblingTailFetchError::EpochMismatch {
+                candidate_node_id: candidate_node_id.to_owned(),
+                candidate_epoch: epoch,
+                donor_node_id: donor_node_id.to_owned(),
+                donor_epoch: rec.ownership_epoch.unwrap_or(0),
+            });
+        }
+        if rec.term == 0 || rec.term < min_term || rec.term > expected_term {
+            return Err(SiblingTailFetchError::TermRegression {
+                donor_node_id: donor_node_id.to_owned(),
+                donor_term: rec.term,
+                candidate_node_id: candidate_node_id.to_owned(),
+                candidate_term: min_term,
+            });
+        }
+    }
+    let Some(skip_u64) = from_lsn.checked_sub(batch_start_prev) else {
+        return Err(unavailable());
+    };
+    let Ok(skip) = usize::try_from(skip_u64) else {
+        return Err(unavailable());
+    };
+    if skip == 0 || skip >= records.len() {
+        return Err(unavailable());
+    }
+    let suffix = &records[skip..];
+    let Ok(suffix_count) = u32::try_from(suffix.len()) else {
+        return Err(unavailable());
+    };
+    let suffix_frags = encode_change_record_fragments(suffix);
+    Ok((suffix_count, suffix_frags))
+}
+
+fn validate_sibling_rdcb_envelope(
+    framed_wal: &[u8],
+    expected_count: u64,
+) -> Result<(), SiblingTailFetchError> {
+    if framed_wal.len() > MAX_SUFFIX + 14 {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "framed sibling delta size {} exceeds limit {}",
+                framed_wal.len(),
+                MAX_SUFFIX + 14
+            ),
+        });
+    }
+    let header_count = framed_wal
+        .get(6..10)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .map(|bytes| u64::from(u32::from_le_bytes(bytes)))
+        .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+            reason: "framed sibling delta shorter than 10-byte RDCB header".to_owned(),
+        })?;
+    if header_count != expected_count {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("RDCB header record count {header_count} != expected {expected_count}"),
+        });
+    }
+    if framed_wal[5] != 0 {
+        let uncompressed = framed_wal
+            .get(10..14)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            .map(|bytes| usize::try_from(u32::from_le_bytes(bytes)).unwrap_or(usize::MAX))
+            .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+                reason: "compressed sibling delta missing uncompressed length".to_owned(),
+            })?;
+        if uncompressed > MAX_SUFFIX {
+            return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                reason: format!(
+                    "compressed sibling delta claims {uncompressed} bytes (> {MAX_SUFFIX})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate framing bounds, BLAKE3 payload checksum, RDCB decode, exact range
+/// authority, monotonic terms, contiguous LSNs `(from_lsn + 1)..=through_lsn`,
+/// and final-record BLAKE3 position hash before mutating candidate storage.
+pub(crate) fn decode_and_verify_sibling_tail_delta(
+    plan: &SiblingTailFetchPlan,
+    delta: &SiblingTailDelta,
+) -> Result<Vec<ChangeRecord>, SiblingTailFetchError> {
+    let SiblingTailFetchPlan::FetchRequired {
+        collection,
+        range_id,
+        candidate_node_id,
+        donor_node_id,
+        ownership_epoch,
+        candidate_term,
+        donor_term,
+        from_lsn,
+        through_lsn,
+        expected_tail_hash_blake3,
+    } = plan
+    else {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: "unexpected sibling delta for up-to-date plan".to_owned(),
+        });
+    };
+
+    if *donor_term < *candidate_term || *donor_term == 0 {
+        return Err(SiblingTailFetchError::TermRegression {
+            donor_node_id: donor_node_id.clone(),
+            donor_term: *donor_term,
+            candidate_node_id: candidate_node_id.clone(),
+            candidate_term: *candidate_term,
+        });
+    }
+    if delta.donor_node_id != *donor_node_id
+        || delta.collection != *collection
+        || delta.range_id != *range_id
+        || delta.from_lsn != *from_lsn
+        || delta.through_lsn != *through_lsn
+    {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: "sibling delta envelope does not match planned range or LSN window".to_owned(),
+        });
+    }
+    if delta.ownership_epoch != *ownership_epoch {
+        return Err(SiblingTailFetchError::EpochMismatch {
+            candidate_node_id: candidate_node_id.clone(),
+            candidate_epoch: *ownership_epoch,
+            donor_node_id: donor_node_id.clone(),
+            donor_epoch: delta.ownership_epoch,
+        });
+    }
+    let expected_count = through_lsn
+        .checked_sub(*from_lsn)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("invalid sibling delta LSN span ({from_lsn}..={through_lsn}]"),
+        })?;
+    if expected_count > MAX_RECORDS {
+        return Err(SiblingTailFetchError::TailDeltaExceedsLimit {
+            missing_records: expected_count,
+            max_records: MAX_RECORDS,
+        });
+    }
+    if u64::from(delta.record_count) != expected_count {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "sibling delta record_count {} != expected {expected_count}",
+                delta.record_count
+            ),
+        });
+    }
+
+    let actual_payload_checksum = *blake3::hash(&delta.framed_wal).as_bytes();
+    if actual_payload_checksum != delta.payload_checksum_blake3 {
+        return Err(SiblingTailFetchError::ChecksumMismatch {
+            donor_node_id: donor_node_id.clone(),
+            expected: delta.payload_checksum_blake3,
+            actual: actual_payload_checksum,
+        });
+    }
+    validate_sibling_rdcb_envelope(&delta.framed_wal, expected_count)?;
+
+    let records = decode_change_batch_binary(&delta.framed_wal).map_err(|reason| {
+        SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("RDCB decode failed: {reason}"),
+        }
+    })?;
+    if u64::try_from(records.len()).ok() != Some(expected_count) {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "decoded {} sibling delta records, expected {expected_count}",
+                records.len()
+            ),
+        });
+    }
+
+    let mut prev_term = *candidate_term;
+    for (offset, rec) in records.iter().enumerate() {
+        let offset_u64 =
+            u64::try_from(offset).map_err(|_| SiblingTailFetchError::InvalidDeltaPayload {
+                reason: "record offset overflow".to_owned(),
+            })?;
+        let expected_lsn = from_lsn
+            .checked_add(offset_u64)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+                reason: "expected LSN overflow".to_owned(),
+            })?;
+        if rec.lsn != expected_lsn {
+            return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                reason: format!(
+                    "non-contiguous sibling delta LSN: expected {expected_lsn}, got {}",
+                    rec.lsn
+                ),
+            });
+        }
+        if !record_matches_range_collection(rec, collection, *range_id) {
+            return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                reason: format!(
+                    "sibling delta record at LSN {} targeted collection {:?} range {:?}",
+                    rec.lsn, rec.collection, rec.range_id
+                ),
+            });
+        }
+        if rec.ownership_epoch != Some(*ownership_epoch) {
+            return Err(SiblingTailFetchError::EpochMismatch {
+                candidate_node_id: candidate_node_id.clone(),
+                candidate_epoch: *ownership_epoch,
+                donor_node_id: donor_node_id.clone(),
+                donor_epoch: rec.ownership_epoch.unwrap_or(0),
+            });
+        }
+        if rec.term == 0 || rec.term < prev_term || rec.term > *donor_term {
+            return Err(SiblingTailFetchError::TermRegression {
+                donor_node_id: donor_node_id.clone(),
+                donor_term: rec.term,
+                candidate_node_id: candidate_node_id.clone(),
+                candidate_term: prev_term,
+            });
+        }
+        prev_term = rec.term;
+        validate_sibling_record_shape(rec)?;
+    }
+
+    let last_rec = records
+        .last()
+        .expect("invariant: expected_count > 0 guarantees non-empty records");
+    if last_rec.term != *donor_term {
+        return Err(SiblingTailFetchError::TermRegression {
+            donor_node_id: donor_node_id.clone(),
+            donor_term: last_rec.term,
+            candidate_node_id: candidate_node_id.clone(),
+            candidate_term: *donor_term,
+        });
+    }
+    let actual_tail = crate::replication::logical::range_position_hash(last_rec);
+    if actual_tail != delta.tail_hash_blake3 {
+        return Err(SiblingTailFetchError::ChecksumMismatch {
+            donor_node_id: donor_node_id.clone(),
+            expected: delta.tail_hash_blake3,
+            actual: actual_tail,
+        });
+    }
+    if let Some(expected_tail) = expected_tail_hash_blake3 {
+        if actual_tail != *expected_tail {
+            return Err(SiblingTailFetchError::ChecksumMismatch {
+                donor_node_id: donor_node_id.clone(),
+                expected: *expected_tail,
+                actual: actual_tail,
+            });
+        }
+    }
+    Ok(records)
+}
+
+fn apply_sibling_tail_delta_with_records(
+    plan: &SiblingTailFetchPlan,
+    delta: Option<&SiblingTailDelta>,
+    candidate_db: &crate::storage::RedDB,
+    candidate_applier: &LogicalChangeApplier,
+) -> Result<(SiblingTailFetchOutcome, Vec<ChangeRecord>), SiblingTailFetchError> {
+    match plan {
+        SiblingTailFetchPlan::UpToDate {
+            candidate_node_id,
+            applied_term,
+            applied_lsn,
+            ..
+        } => {
+            if delta.is_some() {
+                return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                    reason: "up-to-date sibling tail plan does not accept a delta".to_owned(),
+                });
+            }
+            let current_lsn = candidate_applier.last_applied_lsn();
+            if current_lsn != *applied_lsn {
+                return Err(SiblingTailFetchError::InvalidInput {
+                    reason: format!(
+                        "candidate applier LSN {current_lsn} != planned LSN {applied_lsn}"
+                    ),
+                });
+            }
+            Ok((
+                SiblingTailFetchOutcome {
+                    candidate_node_id: candidate_node_id.clone(),
+                    donor_node_id: None,
+                    records_applied: 0,
+                    converged_term: *applied_term,
+                    converged_lsn: *applied_lsn,
+                    tail_hash_blake3: None,
+                },
+                Vec::new(),
+            ))
+        }
+        SiblingTailFetchPlan::FetchRequired {
+            collection,
+            range_id,
+            candidate_node_id,
+            donor_node_id,
+            ownership_epoch,
+            candidate_term,
+            donor_term,
+            from_lsn,
+            through_lsn,
+            ..
+        } => {
+            let Some(delta) = delta else {
+                return Err(SiblingTailFetchError::DonorDeltaUnavailable {
+                    donor_node_id: donor_node_id.clone(),
+                    collection: collection.clone(),
+                    range_id: *range_id,
+                    from_lsn: *from_lsn,
+                    target_lsn: *through_lsn,
+                });
+            };
+            let current_lsn = candidate_applier.last_applied_lsn();
+            if current_lsn != *from_lsn {
+                return Err(SiblingTailFetchError::InvalidInput {
+                    reason: format!(
+                        "candidate applier LSN {current_lsn} != planned from_lsn {from_lsn}"
+                    ),
+                });
+            }
+            let current_term = candidate_applier.last_applied_term();
+            if current_term > *donor_term {
+                return Err(SiblingTailFetchError::TermRegression {
+                    donor_node_id: donor_node_id.clone(),
+                    donor_term: *donor_term,
+                    candidate_node_id: candidate_node_id.clone(),
+                    candidate_term: current_term,
+                });
+            }
+
+            let records = decode_and_verify_sibling_tail_delta(plan, delta)?;
+            let authority = RangeAuthority {
+                range_id: *range_id,
+                min_term: (*candidate_term).max(current_term),
+                min_ownership_epoch: *ownership_epoch,
+            };
+            let applied = candidate_applier
+                .apply_range_batch(candidate_db, &records, &authority)
+                .map_err(|err| SiblingTailFetchError::ApplyFailed {
+                    reason: err.to_string(),
+                })?;
+
+            assert_eq!(
+                candidate_applier.last_applied_lsn(),
+                *through_lsn,
+                "invariant: candidate applier must reach donor LSN before promotion"
+            );
+            assert_eq!(
+                candidate_applier.last_applied_term(),
+                *donor_term,
+                "invariant: candidate applier must reach donor term before promotion"
+            );
+
+            Ok((
+                SiblingTailFetchOutcome {
+                    candidate_node_id: candidate_node_id.clone(),
+                    donor_node_id: Some(donor_node_id.clone()),
+                    records_applied: applied,
+                    converged_term: *donor_term,
+                    converged_lsn: *through_lsn,
+                    tail_hash_blake3: Some(delta.tail_hash_blake3),
+                },
+                records,
+            ))
+        }
+    }
+}
+
+/// Atomically verify and apply a pre-framed [`SiblingTailDelta`] onto a
+/// promotion candidate's storage and logical applier before promotion activates.
+pub(crate) fn apply_sibling_tail_delta(
+    plan: &SiblingTailFetchPlan,
+    delta: Option<&SiblingTailDelta>,
+    candidate_db: &crate::storage::RedDB,
+    candidate_applier: &LogicalChangeApplier,
+) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
+    let (outcome, _) =
+        apply_sibling_tail_delta_with_records(plan, delta, candidate_db, candidate_applier)?;
+    Ok(outcome)
+}
+
+/// Bounded end-to-end pre-promotion sibling tail-fetch (ADR 0089 Step 5):
+/// extracts the contiguous missing tail `(from_lsn + 1)..=through_lsn` from
+/// `donor_wal` via the `RecoveryWal::delta_after` framing & BLAKE3 checksum
+/// path and applies it atomically to `candidate_db` / `candidate_applier`.
+pub(super) fn fetch_and_apply_sibling_tail(
+    plan: &SiblingTailFetchPlan,
+    donor_wal: &RecoveryWal,
+    candidate_db: &crate::storage::RedDB,
+    candidate_applier: &LogicalChangeApplier,
+) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
+    let delta = donor_wal.frame_sibling_tail_delta(plan)?;
+    apply_sibling_tail_delta(plan, delta.as_ref(), candidate_db, candidate_applier)
 }
 
 fn entity_kind_matches_data(entity: &crate::storage::UnifiedEntity) -> bool {
@@ -1501,6 +2584,77 @@ impl LiveClusterCoordinator {
             applied: true,
             ..Default::default()
         })
+    }
+
+    /// Extract the framed, BLAKE3-verified pre-promotion sibling WAL delta for
+    /// `plan` from this node's retained [`RecoveryWal`].
+    pub(super) fn extract_sibling_tail_delta(
+        &self,
+        plan: &SiblingTailFetchPlan,
+    ) -> Result<Option<SiblingTailDelta>, SiblingTailFetchError> {
+        self.recovery_wal.lock().frame_sibling_tail_delta(plan)
+    }
+
+    /// Atomically verify and apply a pre-promotion sibling WAL tail delta onto
+    /// this candidate replica BEFORE promotion activates, updating its local
+    /// mirror applier, retained WAL, and range watermark.
+    pub(super) fn apply_sibling_tail_before_promotion(
+        &self,
+        plan: &SiblingTailFetchPlan,
+        delta: Option<&SiblingTailDelta>,
+    ) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
+        let (collection, range_id, ownership_epoch) = match plan {
+            SiblingTailFetchPlan::UpToDate {
+                collection,
+                range_id,
+                ownership_epoch,
+                ..
+            }
+            | SiblingTailFetchPlan::FetchRequired {
+                collection,
+                range_id,
+                ownership_epoch,
+                ..
+            } => (collection.as_str(), *range_id, *ownership_epoch),
+        };
+        let runtime = self
+            .runtime_ref()
+            .map_err(|err| SiblingTailFetchError::ApplyFailed {
+                reason: err.to_string(),
+            })?;
+        let db = runtime.db();
+        let lock = self.range_write_lock(collection, range_id);
+        let _guard = position_guard(&lock);
+        let mirror = self.range_mirror_state(collection, range_id);
+        let mut state = mirror.state.lock();
+        let _local = LocalExecGuard::enter();
+
+        let (outcome, applied_records) =
+            apply_sibling_tail_delta_with_records(plan, delta, &db, &state.applier)?;
+        if !applied_records.is_empty() {
+            for rec in &applied_records {
+                if needs_replicated_aux_sync(&rec.entity_kind) {
+                    runtime.sync_replicated_aux_state(
+                        &rec.collection,
+                        rec.entity_id,
+                        &rec.entity_kind,
+                        rec.operation,
+                    );
+                }
+            }
+            self.retain_applied_wal(&applied_records);
+            state.last_term = outcome.converged_term;
+            state.last_epoch = ownership_epoch;
+            self.record_local_range_watermark(
+                collection,
+                range_id,
+                outcome.converged_term,
+                outcome.converged_lsn,
+                ownership_epoch,
+            );
+            mirror.applied_cv.notify_all();
+        }
+        Ok(outcome)
     }
 }
 
@@ -3123,5 +4277,425 @@ mod tests {
             .map(|(count, _)| u64::from(*count))
             .sum();
         assert_eq!(total_replayed, 6_000);
+    }
+
+    #[test]
+    fn sibling_tail_fetch_b42_to_c41_converges_before_promotion_without_loss() {
+        use crate::replication::logical::range_position_hash;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let epoch = 3u64;
+        let term = 7u64;
+        let records: Vec<ChangeRecord> = (1u64..=42u64)
+            .map(|lsn| mirror_row(lsn, epoch).with_term(term))
+            .collect();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: term,
+            min_ownership_epoch: epoch,
+        };
+
+        // Surviving sibling B applied and retained through LSN 42 (including a
+        // coalesced boundary batch [41, 42] in one run and an aligned [42] batch
+        // in another).
+        for coalesced_tail in [false, true] {
+            let candidate_path = dir
+                .path()
+                .join(format!("sibling-c-converge-{coalesced_tail}.rdb"));
+            let candidate_rt =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&candidate_path))
+                    .expect("candidate runtime");
+            candidate_rt
+                .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .expect("create kv");
+
+            // Candidate C only received 1..=41 before primary A disappeared.
+            let candidate_applier = LogicalChangeApplier::new(0);
+            candidate_applier
+                .apply_range_batch(&candidate_rt.db(), &records[..41], &authority)
+                .expect("apply prefix 1..=41 to C");
+            assert_eq!(candidate_applier.last_applied_lsn(), 41);
+            assert!(candidate_rt
+                .db()
+                .store()
+                .get("kv", EntityId::new(42))
+                .is_none());
+
+            let mut donor_wal = RecoveryWal::default();
+            if coalesced_tail {
+                let batch = &records[40..42];
+                donor_wal.retain(batch, Arc::new(encode_change_record_fragments(batch)), true);
+            } else {
+                for rec in &records[40..42] {
+                    donor_wal.retain(
+                        std::slice::from_ref(rec),
+                        Arc::new(encode_change_record_fragments(std::slice::from_ref(rec))),
+                        true,
+                    );
+                }
+            }
+
+            let hash_41 = range_position_hash(&records[40]);
+            let hash_42 = range_position_hash(&records[41]);
+            let reachable = vec![
+                SiblingReplicaState {
+                    node_id: "node-b".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: term,
+                    applied_lsn: 42,
+                    gap_free: true,
+                    tail_hash_blake3: Some(hash_42),
+                },
+                SiblingReplicaState {
+                    node_id: "node-c".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: term,
+                    applied_lsn: 41,
+                    gap_free: true,
+                    tail_hash_blake3: Some(hash_41),
+                },
+            ];
+
+            let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable)
+                .expect("plan B=42 -> C=41 tail fetch");
+            assert_eq!(
+                plan,
+                SiblingTailFetchPlan::FetchRequired {
+                    collection: "kv".to_owned(),
+                    range_id: 0,
+                    candidate_node_id: "node-c".to_owned(),
+                    donor_node_id: "node-b".to_owned(),
+                    ownership_epoch: epoch,
+                    candidate_term: term,
+                    donor_term: term,
+                    from_lsn: 41,
+                    through_lsn: 42,
+                    expected_tail_hash_blake3: Some(hash_42),
+                }
+            );
+
+            let outcome = fetch_and_apply_sibling_tail(
+                &plan,
+                &donor_wal,
+                &candidate_rt.db(),
+                &candidate_applier,
+            )
+            .expect("apply LSN 42 from B to C before promotion");
+            assert_eq!(
+                outcome,
+                SiblingTailFetchOutcome {
+                    candidate_node_id: "node-c".to_owned(),
+                    donor_node_id: Some("node-b".to_owned()),
+                    records_applied: 1,
+                    converged_term: term,
+                    converged_lsn: 42,
+                    tail_hash_blake3: Some(hash_42),
+                }
+            );
+            assert_eq!(candidate_applier.last_applied_lsn(), 42);
+            assert_eq!(candidate_applier.last_applied_term(), term);
+            assert!(candidate_rt
+                .db()
+                .store()
+                .get("kv", EntityId::new(42))
+                .is_some());
+
+            let cursor = candidate_rt
+                .db()
+                .store()
+                .range_cursor("kv", 0)
+                .expect("read cursor")
+                .expect("cursor persisted");
+            assert_eq!(cursor.epoch, epoch);
+            assert_eq!(cursor.term, term);
+            assert_eq!(cursor.lsn, 42);
+            assert_eq!(cursor.tail, Some(hash_42));
+
+            let query = candidate_rt
+                .execute_query(r#"SELECT id FROM "kv" WHERE id = 42"#)
+                .expect("query row 42");
+            assert_eq!(query.result.records.len(), 1);
+            assert_eq!(query.result.records[0].get("id"), Some(&Value::Integer(42)));
+        }
+    }
+
+    #[test]
+    fn sibling_tail_fetch_already_equal_is_zero_op_fast_path() {
+        use crate::replication::logical::range_position_hash;
+
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .expect("create kv");
+        let rec42 = mirror_row(42, 2).with_term(5);
+        let hash_42 = range_position_hash(&rec42);
+
+        let reachable = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: 2,
+                applied_term: 5,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: Some(hash_42),
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: 2,
+                applied_term: 5,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: Some(hash_42),
+            },
+        ];
+
+        let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable)
+            .expect("equal replicas produce UpToDate plan");
+        assert_eq!(
+            plan,
+            SiblingTailFetchPlan::UpToDate {
+                collection: "kv".to_owned(),
+                range_id: 0,
+                candidate_node_id: "node-c".to_owned(),
+                ownership_epoch: 2,
+                applied_term: 5,
+                applied_lsn: 42,
+            }
+        );
+
+        let empty_donor_wal = RecoveryWal::default();
+        let applier = LogicalChangeApplier::new(42);
+        let outcome = fetch_and_apply_sibling_tail(&plan, &empty_donor_wal, &rt.db(), &applier)
+            .expect("zero-op fast path succeeds without WAL read");
+        assert_eq!(
+            outcome,
+            SiblingTailFetchOutcome {
+                candidate_node_id: "node-c".to_owned(),
+                donor_node_id: None,
+                records_applied: 0,
+                converged_term: 5,
+                converged_lsn: 42,
+                tail_hash_blake3: None,
+            }
+        );
+        assert_eq!(applier.last_applied_lsn(), 42);
+    }
+
+    #[test]
+    fn sibling_tail_fetch_donor_gap_or_truncated_wal_fails_closed_without_corrupting_candidate() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .expect("create kv");
+        let epoch = 1u64;
+        let term = 1u64;
+        let records: Vec<ChangeRecord> = (1u64..=42u64)
+            .map(|lsn| mirror_row(lsn, epoch).with_term(term))
+            .collect();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: term,
+            min_ownership_epoch: epoch,
+        };
+        let applier = LogicalChangeApplier::new(0);
+        applier
+            .apply_range_batch(&rt.db(), &records[..40], &authority)
+            .expect("apply 1..=40");
+
+        // 1. Donor reports `!gap_free` -> planner fails closed immediately.
+        let gapped_replicas = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 42,
+                gap_free: false,
+                tail_hash_blake3: None,
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 40,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+        ];
+        assert_eq!(
+            plan_sibling_tail_fetch("kv", 0, "node-c", &gapped_replicas),
+            Err(SiblingTailFetchError::ReplicaHasGap {
+                node_id: "node-b".to_owned(),
+                applied_lsn: 42,
+            })
+        );
+
+        // 2. Donor WAL is truncated (retains only LSN 42, missing LSN 41) ->
+        //    execution fails closed without mutating C (still at 40 rows).
+        let healthy_replicas = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 40,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+        ];
+        let plan =
+            plan_sibling_tail_fetch("kv", 0, "node-c", &healthy_replicas).expect("plan 40 -> 42");
+        let mut truncated_wal = RecoveryWal::default();
+        let only_42 = std::slice::from_ref(&records[41]);
+        truncated_wal.retain(
+            only_42,
+            Arc::new(encode_change_record_fragments(only_42)),
+            true,
+        );
+        let err = fetch_and_apply_sibling_tail(&plan, &truncated_wal, &rt.db(), &applier)
+            .expect_err("truncated donor WAL must fail closed");
+        assert_eq!(
+            err,
+            SiblingTailFetchError::DonorDeltaUnavailable {
+                donor_node_id: "node-b".to_owned(),
+                collection: "kv".to_owned(),
+                range_id: 0,
+                from_lsn: 40,
+                target_lsn: 42,
+            }
+        );
+        assert_eq!(applier.last_applied_lsn(), 40);
+        assert_eq!(
+            rt.db()
+                .store()
+                .get_collection("kv")
+                .expect("kv collection")
+                .count(),
+            40
+        );
+        assert!(rt.db().store().get("kv", EntityId::new(42)).is_none());
+    }
+
+    #[test]
+    fn sibling_tail_fetch_term_regression_and_checksum_corruption_fail_closed() {
+        use crate::replication::logical::range_position_hash;
+
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .expect("create kv");
+        let epoch = 2u64;
+        let rec41 = mirror_row(41, epoch).with_term(3);
+        let rec42_term3 = mirror_row(42, epoch).with_term(3);
+        let rec42_term4 = mirror_row(42, epoch).with_term(4);
+
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 3,
+            min_ownership_epoch: epoch,
+        };
+        let applier = LogicalChangeApplier::new(40);
+        applier
+            .apply_range_batch(&rt.db(), std::slice::from_ref(&rec41), &authority)
+            .expect("apply LSN 41");
+        assert_eq!(applier.last_applied_lsn(), 41);
+
+        // 1. Lower-term candidate ahead in LSN (uncommitted stale tail) -> TermRegression.
+        let diverged_replicas = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: 4,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: 3,
+                applied_lsn: 45,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+        ];
+        assert!(matches!(
+            plan_sibling_tail_fetch("kv", 0, "node-c", &diverged_replicas),
+            Err(SiblingTailFetchError::TermRegression { .. })
+        ));
+
+        // 2. Donor WAL holds term 3 while plan expects donor_term 4 -> TermRegression.
+        let plan_term4 = plan_sibling_tail_fetch(
+            "kv",
+            0,
+            "node-c",
+            &[
+                SiblingReplicaState {
+                    node_id: "node-b".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: 4,
+                    applied_lsn: 42,
+                    gap_free: true,
+                    tail_hash_blake3: Some(range_position_hash(&rec42_term4)),
+                },
+                SiblingReplicaState {
+                    node_id: "node-c".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: 3,
+                    applied_lsn: 41,
+                    gap_free: true,
+                    tail_hash_blake3: Some(range_position_hash(&rec41)),
+                },
+            ],
+        )
+        .expect("plan 41 (term 3) -> 42 (term 4)");
+        let mut stale_term_wal = RecoveryWal::default();
+        stale_term_wal.retain(
+            std::slice::from_ref(&rec42_term3),
+            Arc::new(encode_change_record_fragments(std::slice::from_ref(
+                &rec42_term3,
+            ))),
+            true,
+        );
+        assert!(matches!(
+            fetch_and_apply_sibling_tail(&plan_term4, &stale_term_wal, &rt.db(), &applier),
+            Err(SiblingTailFetchError::TermRegression { .. })
+        ));
+        assert_eq!(applier.last_applied_lsn(), 41);
+
+        // 3. Framed delta payload checksum corruption and tail-hash corruption ->
+        //    ChecksumMismatch, leaving C completely untouched at LSN 41.
+        let mut good_wal = RecoveryWal::default();
+        good_wal.retain(
+            std::slice::from_ref(&rec42_term4),
+            Arc::new(encode_change_record_fragments(std::slice::from_ref(
+                &rec42_term4,
+            ))),
+            true,
+        );
+        let valid_delta = good_wal
+            .frame_sibling_tail_delta(&plan_term4)
+            .expect("frame valid delta")
+            .expect("delta present");
+
+        let mut corrupt_payload = valid_delta.clone();
+        corrupt_payload.framed_wal[0] ^= 0xff;
+        assert!(matches!(
+            apply_sibling_tail_delta(&plan_term4, Some(&corrupt_payload), &rt.db(), &applier),
+            Err(SiblingTailFetchError::ChecksumMismatch { .. })
+        ));
+
+        let mut corrupt_tail = valid_delta;
+        corrupt_tail.tail_hash_blake3[0] ^= 0x01;
+        assert!(matches!(
+            apply_sibling_tail_delta(&plan_term4, Some(&corrupt_tail), &rt.db(), &applier),
+            Err(SiblingTailFetchError::ChecksumMismatch { .. })
+        ));
+
+        assert_eq!(applier.last_applied_lsn(), 41);
+        assert!(rt.db().store().get("kv", EntityId::new(42)).is_none());
     }
 }
