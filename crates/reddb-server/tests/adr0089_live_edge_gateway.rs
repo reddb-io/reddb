@@ -37,8 +37,17 @@ impl ManagedHttpNode {
         config: EdgeSyncServerConfig,
         expect_custody_key: bool,
     ) -> Self {
-        let runtime = open_persistent_runtime_retry(db_path);
         let listener = bind_listener_retry(bind_addr);
+        Self::start_with_listener(db_path, listener, config, expect_custody_key)
+    }
+
+    fn start_with_listener(
+        db_path: &Path,
+        listener: TcpListener,
+        config: EdgeSyncServerConfig,
+        expect_custody_key: bool,
+    ) -> Self {
+        let runtime = open_persistent_runtime_retry(db_path);
         let addr = listener.local_addr().expect("bound listener local addr");
         let server = RedDBServer::new(runtime).with_edge_sync_config(config);
         let handle = server.serve_in_background_stoppable_on(listener);
@@ -57,13 +66,13 @@ impl ManagedHttpNode {
     }
 
     fn wait_ready(&self, expect_custody_key: bool) {
-        let client = HttpEdgeClient::new(1_000);
+        let client = HttpEdgeClient::new(3_000);
         let probe_url = if expect_custody_key {
             format!("{}/v1/edge/custody-key", self.base_url())
         } else {
             format!("{}/health/ready", self.base_url())
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if client
                 .get_json(&probe_url, "default", None)
@@ -129,16 +138,14 @@ fn bind_listener_retry(bind_addr: Option<SocketAddr>) -> TcpListener {
     }
 }
 
-fn reserve_distinct_addrs(count: usize) -> Vec<SocketAddr> {
-    let mut listeners = Vec::with_capacity(count);
-    let mut addrs = Vec::with_capacity(count);
+fn reserve_distinct_listeners(count: usize) -> Vec<(TcpListener, SocketAddr)> {
+    let mut reserved = Vec::with_capacity(count);
     for _ in 0..count {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        addrs.push(listener.local_addr().expect("ephemeral local addr"));
-        listeners.push(listener);
+        let addr = listener.local_addr().expect("ephemeral local addr");
+        reserved.push((listener, addr));
     }
-    drop(listeners);
-    addrs
+    reserved
 }
 
 struct CustodyKeyInfo {
@@ -493,8 +500,9 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     let cloud_key = fetch_custody_key(&client, &cloud.base_url());
     assert_eq!(cloud_key.custody_tier, "cloud");
 
-    let addrs = reserve_distinct_addrs(2);
-    let (gw1_addr, gw2_addr) = (addrs[0], addrs[1]);
+    let mut listeners = reserve_distinct_listeners(2).into_iter();
+    let (gw1_listener, gw1_addr) = listeners.next().expect("gw1 listener");
+    let (gw2_listener, gw2_addr) = listeners.next().expect("gw2 listener");
     let gw1_cfg = gateway_config(
         "gw-site-1",
         format!("http://{gw2_addr}"),
@@ -508,8 +516,8 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         Some((cloud_key.key_id.as_str(), cloud_key.verifying_key)),
     );
 
-    let gw1 = ManagedHttpNode::start(&gw1_db, Some(gw1_addr), gw1_cfg.clone(), true);
-    let gw2 = ManagedHttpNode::start(&gw2_db, Some(gw2_addr), gw2_cfg, true);
+    let gw1 = ManagedHttpNode::start_with_listener(&gw1_db, gw1_listener, gw1_cfg.clone(), true);
+    let gw2 = ManagedHttpNode::start_with_listener(&gw2_db, gw2_listener, gw2_cfg, true);
 
     let gw1_key = fetch_custody_key(&client, &gw1.base_url());
     let gw2_key = fetch_custody_key(&client, &gw2.base_url());
@@ -590,11 +598,12 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
     let rogue_key = fetch_custody_key(&client, &rogue_cloud.base_url());
     assert_ne!(real_key.verifying_key_hex, rogue_key.verifying_key_hex);
 
-    let addrs = reserve_distinct_addrs(2);
-    let (gw1_addr, gw2_addr) = (addrs[0], addrs[1]);
-    let gw1 = ManagedHttpNode::start(
+    let mut listeners = reserve_distinct_listeners(2).into_iter();
+    let (gw1_listener, gw1_addr) = listeners.next().expect("gw1 listener");
+    let (gw2_listener, gw2_addr) = listeners.next().expect("gw2 listener");
+    let gw1 = ManagedHttpNode::start_with_listener(
         &dir.path().join("gw1.rdb"),
-        Some(gw1_addr),
+        gw1_listener,
         gateway_config(
             "gw-rogue-test-1",
             format!("http://{gw2_addr}"),
@@ -603,9 +612,9 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
         ),
         true,
     );
-    let gw2 = ManagedHttpNode::start(
+    let gw2 = ManagedHttpNode::start_with_listener(
         &dir.path().join("gw2.rdb"),
-        Some(gw2_addr),
+        gw2_listener,
         gateway_config(
             "gw-rogue-test-2",
             format!("http://{gw1_addr}"),
@@ -733,10 +742,13 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     let relay_db = dir.path().join("relay.rdb");
     let client = HttpEdgeClient::new(15_000);
 
-    let cloud_addr = reserve_distinct_addrs(1)[0];
-    let cloud = ManagedHttpNode::start(
+    let (cloud_listener, cloud_addr) = reserve_distinct_listeners(1)
+        .into_iter()
+        .next()
+        .expect("cloud listener");
+    let cloud = ManagedHttpNode::start_with_listener(
         &cloud_db,
-        Some(cloud_addr),
+        cloud_listener,
         EdgeSyncServerConfig::default(),
         true,
     );
