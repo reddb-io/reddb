@@ -35,7 +35,6 @@ from .params import normalize_json_value, normalize_params
 
 DEFAULT_TIMEOUT_SECS: float = 30.0
 
-
 class HttpClient:
     """Thin async HTTP client matching the RedWire surface.
 
@@ -80,8 +79,6 @@ class HttpClient:
     async def topology(self, protocol: str) -> dict[str, Any]:
         return await self._request("GET", "/v1/topology", params={"transport": protocol})
 
-    # ------------------------------------------------------------------ auth
-
     async def login(self, username: str, password: str) -> dict[str, Any]:
         """POST /auth/login → returns the parsed response. Stores the token
         on the client so subsequent calls carry it automatically.
@@ -91,8 +88,6 @@ class HttpClient:
         if isinstance(token, str):
             self.set_token(token)
         return body if isinstance(body, dict) else {"raw": body}
-
-    # ------------------------------------------------------------------ ops
 
     async def query(
         self,
@@ -175,8 +170,6 @@ class HttpClient:
     async def health(self) -> dict[str, Any]:  # alias
         return await self.ping()
 
-    # ----------------------------------------------------------------- low-
-
     def _headers(self) -> dict[str, str]:
         h: dict[str, str] = {}
         if self._token:
@@ -231,7 +224,6 @@ class HttpClient:
             raise HttpError(str(exc), status=0, body="") from exc
         return _parse_response(response)
 
-
 def _parse_response(response: httpx.Response) -> Any:
     text = response.text
     parsed: Any = None
@@ -283,6 +275,5 @@ def _parse_response(response: httpx.Response) -> Any:
             )
         return normalize_json_value(parsed.get("result", parsed))
     return normalize_json_value(parsed)
-
 
 __all__ = ["HttpClient", "DEFAULT_TIMEOUT_SECS"]

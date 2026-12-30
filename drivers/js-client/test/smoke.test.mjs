@@ -1,13 +1,3 @@
-/**
- * Smoke test for the thin client.
- *
- * Stands up a mock HTTP RedDB endpoint (just `health` + `query`),
- * connects through `connect('http://...')`, and exercises the public
- * `RedDB` surface end-to-end. Verifies the JSON-RPC envelope shape
- * the driver emits without needing a compiled `red`/`red_client`
- * binary.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -15,10 +5,6 @@ import { once } from 'node:events'
 
 import { connect, RedDB, RedDBError } from '../src/index.js'
 
-/**
- * Spin up a tiny in-process HTTP RPC stub that mimics the relevant
- * RedDB endpoints. Returns `{ baseUrl, close }`.
- */
 async function startMockServer(handlers) {
   const defaultHandlers = {
     'POST /query': () => readinessOk(),

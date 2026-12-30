@@ -1,10 +1,3 @@
-/**
- * Unit tests for the transport-agnostic core's pure functions, exercised in
- * isolation — no transport, no `connect()`, no `node:stream`. These guard the
- * extraction seam (#875): the wire-shaping logic must behave identically when
- * imported straight from the core barrel.
- */
-
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -24,10 +17,6 @@ import {
   splitLines,
   RedDBError,
 } from '../src/core/index.js'
-
-// ---------------------------------------------------------------------------
-// serialization
-// ---------------------------------------------------------------------------
 
 test('serializeParam: primitives pass through untouched', () => {
   assert.equal(serializeParam(42), 42)
@@ -91,12 +80,10 @@ test('serializeParam: NaN / +Inf / -Inf → $float sentinels', () => {
 })
 
 test('serializeParam: UUID strings → $uuid envelope (case-insensitive)', () => {
-  // The driver's UUID pattern is 8-4-4-12 hex groups (case-insensitive).
   const uuid = '123e4567-e89b-12d3-426614174000'
   assert.deepEqual(serializeParam(uuid), { $uuid: uuid })
   assert.equal(isUuidString('123E4567-E89B-12D3-426614174000'), true)
   assert.equal(isUuidString('not-a-uuid'), false)
-  // A non-matching string is left as-is.
   assert.equal(serializeParam('123e4567'), '123e4567')
 })
 
@@ -107,7 +94,6 @@ test('assertSupportedParam: rejects invalid Date, mixed arrays, and exotic types
     e instanceof RedDBError && e.code === 'UNSUPPORTED_PARAM')
   assert.throws(() => assertSupportedParam(() => {}), (e) =>
     e instanceof RedDBError && e.code === 'UNSUPPORTED_PARAM')
-  // Plain objects and all-number arrays are accepted.
   assert.doesNotThrow(() => assertSupportedParam({ a: 1 }))
   assert.doesNotThrow(() => assertSupportedParam([1, 2, 3]))
 })
@@ -116,14 +102,9 @@ test('normalizeQueryParams: empty → null, single-array spreads, varargs map', 
   assert.equal(normalizeQueryParams([]), null)
   assert.deepEqual(normalizeQueryParams([[1, 2, 3]]), [1, 2, 3])
   assert.deepEqual(normalizeQueryParams([1, 'a', true]), [1, 'a', true])
-  // Each element still flows through serializeParam.
   const d = new Date(0)
   assert.deepEqual(normalizeQueryParams([d]), [{ $ts: '0' }])
 })
-
-// ---------------------------------------------------------------------------
-// auth-merge
-// ---------------------------------------------------------------------------
 
 test('mergeAuthFromUri: URI-derived credentials with no options', () => {
   const parsed = { token: 'tok', username: 'u', password: 'p', loginUrl: 'http://x/login' }
@@ -142,7 +123,6 @@ test('mergeAuthFromUri: options.auth overrides each field it sets', () => {
   assert.equal(merged.token, 'uri-tok')   // untouched by options
   assert.equal(merged.username, 'opt-u')  // overridden
   assert.equal(merged.password, 'opt-p')
-  // options.auth.apiKey wins the token slot.
   assert.equal(mergeAuthFromUri(parsed, { apiKey: 'opt-ak' }).token, 'opt-ak')
 })
 
@@ -157,10 +137,6 @@ test('login: validates inputs before any network call', async () => {
   await assert.rejects(() => login('http://x', { username: '', password: 'p' }), TypeError)
   await assert.rejects(() => login('http://x', { username: 'u', password: '' }), TypeError)
 })
-
-// ---------------------------------------------------------------------------
-// insert-id normalization
-// ---------------------------------------------------------------------------
 
 test('requireInsertId: mirrors rid ↔ id both ways', () => {
   assert.deepEqual(requireInsertId({ rid: 7, affected: 1 }, 'insert'), { rid: 7, id: 7, affected: 1 })
@@ -180,10 +156,6 @@ test('requireInsertIds: mirrors rids ↔ ids and enforces expected length', () =
     e instanceof RedDBError && e.code === 'INVALID_RESPONSE')
   assert.throws(() => requireInsertIds({}, 1), (e) => e.code === 'ENGINE_TOO_OLD')
 })
-
-// ---------------------------------------------------------------------------
-// NDJSON frame classification + line splitting
-// ---------------------------------------------------------------------------
 
 test('classifyNdjsonFrame: typed frames + blank-line null', () => {
   assert.equal(classifyNdjsonFrame('   '), null)

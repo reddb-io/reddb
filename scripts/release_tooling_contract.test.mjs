@@ -8,7 +8,6 @@ import { test } from "node:test";
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
 function read(relativePath) {
-  // Compare text against Git's LF representation on Windows checkouts with autocrlf.
   const text = fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
   return process.platform === "win32" ? text.replaceAll("\r\n", "\n") : text;
 }
@@ -85,14 +84,6 @@ test("Nano ESP32 firmware ships the canonical version from the locked project", 
   assert.match(workflow, /if-no-files-found: error/);
 });
 
-/**
- * Regex source matching `uses: <repo>@<tag>` in either of the forms the
- * workflows may use: the bare tag, or a commit SHA pinned with the tag kept in
- * a trailing comment (`@<sha> # <tag>`). Actions are SHA-pinned so a
- * retagged release cannot swap the code a workflow runs; Dependabot keeps the
- * SHA and the comment in step. The assertions below care about *which*
- * release is used, not how it is spelled.
- */
 function actionRef(repo, tag) {
   const r = repo.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const t = tag.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
@@ -445,8 +436,6 @@ test("on-demand parser fuzz runs as one bounded smoke check", () => {
   assert.match(fuzzParsers, /name: Fuzz Parsers/);
   assert.match(fuzzParsers, /needs:\s*\n\s*- gate\s*\n\s*- platforms\b/);
   assert.match(fuzzParsers, /needs\.platforms\.outputs\.linux_x64 == 'true'/);
-  // The job also sits behind the `run_heavy` gate; the contract this test
-  // pins is that it stays dispatch-only and opt-in, not the exact prefix.
   assert.match(
     fuzzParsers,
     /if:[^\n]*github\.event_name == 'workflow_dispatch' && inputs\.full_ci/,
@@ -474,11 +463,6 @@ test("local fuzzing seeds and bounds all parser targets", () => {
 });
 
 test("vendored asset-fetcher copies match the source package byte for byte", () => {
-  // `packages/internal-asset-fetcher` is workspace-private, so each
-  // publishable package carries its own copy. Nothing enforced that they
-  // stayed in sync, and this is the code that downloads a binary which
-  // postinstall then executes — a copy missing a hardening change is a copy
-  // that installs an unverified binary. Compare rather than trust.
   const sourceDir = "packages/internal-asset-fetcher/src";
   const vendored = [
     "drivers/js/src/internal/asset-fetcher",
@@ -499,13 +483,7 @@ test("vendored asset-fetcher copies match the source package byte for byte", () 
   }
 });
 
-
 test("the Helm chart's appVersion is synced, not hand-maintained", () => {
-  // `appVersion` is the image tag `helm install` pulls. It was absent from
-  // sync-version.js and had drifted to 0.1.2 — a tag that does not exist on
-  // ghcr — so a fresh install pulled a missing image or silently fell back to
-  // `latest`. Bumping it once only resets the clock; being a sync target is
-  // what stops it drifting again.
   const sync = read("scripts/sync-version.js");
   assert.match(sync, /charts\/reddb\/Chart\.yaml/, "the chart must be a sync target");
   assert.match(sync, /type: 'helm-chart'/, "the chart needs its own target type");
@@ -528,9 +506,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
   const workflow = read(".github/workflows/release.yml");
   const verifyJob = workflowJob(workflow, "verify-published-sdk");
 
-  // Regression guard for v1.55.0 release run 48960562965 where npm CDN took
-  // slightly over 2 minutes to propagate freshly published packages and the
-  // old 12x10s (110s) budget timed out on client-bun and verify-published-sdk.
   const defaultAttempts = Number(script.match(/WAIT_NPM_MAX_ATTEMPTS:-(\d+)/)?.[1] ?? "0");
   assert.ok(
     defaultAttempts >= 30,
@@ -540,8 +515,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
   assert.match(verifyJob, /timeout-minutes:\s*12/, "verify-published-sdk needs headroom for CDN propagation");
   assert.match(verifyJob, /SECONDS >= 600/, "metadata and tarball retries must fit the verification job");
 
-  // Behavioral test: execute the script with a fake `npm` binary in PATH.
-  // Skip only if bash is unavailable on the host.
   const bashCheck = spawnSync("bash", ["--version"], { encoding: "utf8" });
   if (bashCheck.status !== 0) {
     return;
@@ -577,7 +550,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
       WAIT_NPM_SLEEP_SECS: "0",
     };
 
-    // Case 1: package appears on attempt 3 -> must succeed.
     fs.rmSync(counterFile, { force: true });
     const okRes = spawnSync(
       "bash",
@@ -590,7 +562,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
     assert.equal(okRes.status, 0, `expected wait-for-npm-package.sh to succeed on attempt 3: ${okRes.stderr}`);
     assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "3");
 
-    // Case 2: registry keeps serving stale version -> must fail cleanly after max attempts.
     fs.rmSync(counterFile, { force: true });
     const failRes = spawnSync(
       "bash",

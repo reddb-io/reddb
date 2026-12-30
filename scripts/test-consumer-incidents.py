@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 
-
 def main():
     root = Path(__file__).resolve().parents[1]
     cargo = shutil.which("cargo")
@@ -34,7 +33,6 @@ def main():
     ]
     failed = []
     for command in commands:
-        # Resolve Windows .cmd toolchain shims as well as native executables.
         command[0] = cargo
         print("\nRunning: " + " ".join(command), flush=True)
         try:
@@ -47,7 +45,6 @@ def main():
         print(f"FAILED ({code}): {' '.join(command)}", flush=True)
     print(f"{len(commands) - len(failed)}/{len(commands)} lanes passed", flush=True)
     return 1 if failed else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -1,8 +1,3 @@
-/// Pure-Dart driver for RedDB.
-///
-/// Speaks the RedWire binary protocol (TCP / TLS) and the REST/HTTP
-/// transport. No FFI on the wire path — runs on Flutter mobile, desktop,
-/// and (HTTP only) on the web.
 library;
 
 export 'src/conn.dart' show Conn;

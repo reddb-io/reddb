@@ -17,7 +17,6 @@ test('the static documentation uses the pinned design system release', async () 
   }
 });
 
-// Remove a driver from this list when its package is published.
 test('install commands name no package that is not published yet', async () => {
   const root = new URL('../', import.meta.url);
   const files = execFileSync('git', ['ls-files', '-z', '*.md', 'docs/pages/*.html'], { cwd: root, encoding: 'utf8' });

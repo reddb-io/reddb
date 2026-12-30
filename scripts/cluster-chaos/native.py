@@ -12,7 +12,6 @@ POINTS = ", ".join(
     f"""('venda_ms',{20+i},{{"rota":"pedidos","loja":"sul"}},{START+i*STEP})"""
     for i in range(12)
 )
-# Aggregate, full and narrow projections must agree on all three nodes.
 TABLES = {
     "anexos": (
         "KV anexos",
@@ -44,10 +43,8 @@ TABLES = {
 }
 MORE_NODES = "INSERT INTO vinculos NODE (label,node_type,codigo) VALUES ('pet2','pet',2),('pet3','pet',3)"
 
-
 def bag(records, fields):
     return Counter(json.dumps({key: row[key] for key in fields}, sort_keys=True) for row in records)
-
 
 def check(query, event, node, phase):
     for name, (_, _, projection, expected) in TABLES.items():

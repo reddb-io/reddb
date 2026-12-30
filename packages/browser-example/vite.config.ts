@@ -24,7 +24,6 @@ export default defineConfig({
       preserveEntrySignatures: 'strict',
       output: {
         entryFileNames: chunk => ['docs-engine', 'docs-ui', 'docs-reader', 'fare-db-worker'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js',
-        // Give both offline installers a stable way to recognise optional syntax chunks.
         chunkFileNames: chunk => chunk.moduleIds.some(id => id.replaceAll('\\', '/').includes('/highlight.js/'))
           ? 'assets/syntax/[name]-[hash].js' : 'assets/[name]-[hash].js',
       },

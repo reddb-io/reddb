@@ -12,9 +12,7 @@ from typing import Any
 
 from .errors import RedDBError
 
-
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
 
 def sql_identifier(value: Any) -> str:
     ident = str(value)
@@ -22,24 +20,17 @@ def sql_identifier(value: Any) -> str:
         raise RedDBError(f'invalid SQL identifier "{ident}"', code="INVALID_ARGUMENT")
     return ident
 
-
 def sql_identifier_path(value: Any) -> str:
     return ".".join(sql_identifier(part) for part in str(value).split("."))
-
 
 def sql_string(value: Any) -> str:
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
 
-
 def sql_json_literal(value: Any) -> str:
     return sql_string(_json.dumps(value, separators=(",", ":")))
 
-
 def sql_json_inline_literal(value: Any) -> str:
-    # ADR 0067 (#1709): a document body is written as an inline strict-JSON
-    # literal (no surrounding quotes) — the quoted-string coercion is removed.
     return _json.dumps(value, separators=(",", ":"))
-
 
 def sql_value_literal(value: Any) -> str:
     if value is None:
@@ -51,7 +42,6 @@ def sql_value_literal(value: Any) -> str:
     if isinstance(value, (dict, list, tuple)):
         return sql_json_literal(value)
     return sql_string(value)
-
 
 __all__ = [
     "sql_identifier",

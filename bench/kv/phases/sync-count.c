@@ -8,8 +8,6 @@
 #include <time.h>
 #include <unistd.h>
 
-// Linux x86-64 benchmark shim. The real sync is always issued, including
-// before initialization. Sample the shared counters while the client is idle.
 static uint64_t *counters;
 __attribute__((constructor)) static void init_counters(void) {
     const char *path = getenv("KV_BENCH_SYNC_COUNTER");

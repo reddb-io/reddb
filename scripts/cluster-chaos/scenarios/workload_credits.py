@@ -21,16 +21,13 @@ from oracles.credits_oracle import (
     VersionedAccountDirectory,
 )
 
-
 CREDITS_TABLE = "credit_allocations"
 ORG_ID = "org-saopaulo-01"
 BILLING_WINDOW = "2026-12"
 HOME_REGION = "sa-east-1"
 
-
 def _sql_escape(value: str) -> str:
     return value.replace("'", "''")
-
 
 class ClusterAllocationStore:
     """Persists serialized AllocationRecord rows via single-key conditional SQL CAS."""
@@ -160,7 +157,6 @@ class ClusterAllocationStore:
         )
         return record
 
-
 def _commit_transition(store, oracle, node, account_key, op_id, transition_fn):
     """Apply transition speculatively, CAS-commit to RedDB, then advance oracle."""
     expected_version = oracle.account().version
@@ -176,7 +172,6 @@ def _commit_transition(store, oracle, node, account_key, op_id, transition_fn):
     store.cas_update(node, account_key, expected_version, next_record, op_id=op_id)
     transition_fn(oracle)
     return oracle.account()
-
 
 def _verify_nodes_parity(
     store,
@@ -207,7 +202,6 @@ def _verify_nodes_parity(
                 free_pool=persisted.free_pool,
             )
 
-
 def credits_escrow_workload(cluster):
     """Execute the full ADR 0089 AI Credits qualification workload on an RF=3 cluster."""
     for node in NODES:
@@ -228,7 +222,6 @@ def credits_escrow_workload(cluster):
     account_key = keys(span, 1)[0]
     control_key = keys(by_owner[NODES[1]], 1)[0]
 
-    # Step 0: Versioned directory freshness check + initial serialized allocation record (cap=100).
     t0 = 1_000_000
     directory = VersionedAccountDirectory(max_freshness_ms=5_000)
     directory.register_account(ORG_ID, HOME_REGION, version=1)
@@ -242,7 +235,6 @@ def credits_escrow_workload(cluster):
     )
     store.insert_initial(owner, account_key, oracle.account(), op_id="credits-init")
 
-    # Also seed an unrelated control allocation on a separate range.
     control_oracle = CreditsEscrowOracle(
         org_id="org-control-02",
         billing_window=BILLING_WINDOW,
@@ -251,7 +243,6 @@ def credits_escrow_workload(cluster):
     store.insert_initial(NODES[1], control_key, control_oracle.account(), op_id="control-init")
     cluster.converge()
 
-    # Verify stale directory cache cannot authorize new grants.
     try:
         oracle.issue_grant(
             "grant-stale-dir",
@@ -266,7 +257,6 @@ def credits_escrow_workload(cluster):
     else:
         raise AssertionError("stale directory read unexpectedly authorized a grant")
 
-    # Step 1: Cap 100, issue grants 60 & 25, verify free pool 15, reject grant of 16.
     _commit_transition(
         store,
         oracle,
@@ -309,7 +299,6 @@ def credits_escrow_workload(cluster):
         stage="after_grants",
     )
 
-    # Reject over-cap grant of 16.
     try:
         oracle.issue_grant(
             "grant-3-overcap",
@@ -324,7 +313,6 @@ def credits_escrow_workload(cluster):
     else:
         raise AssertionError("over-cap grant of 16 was unexpectedly accepted")
 
-    # Prove conditional CAS rejects stale expected_version=0 on live cluster.
     stale_dummy = oracle.clone().account()
     stale_dummy.version = 1
     stale_dummy.free_pool = 99
@@ -337,7 +325,6 @@ def credits_escrow_workload(cluster):
         expect_conflict=True,
     )
 
-    # Step 2: Reserve & settle 40 on grant-1 -> duplicate settle -> 20 left, free pool still 15.
     _commit_transition(
         store,
         oracle,
@@ -362,7 +349,6 @@ def credits_escrow_workload(cluster):
         lambda o: o.settle("grant-1", "holder-sp-a", 1, "req-001", 40),
     )
 
-    # Duplicate settlement of same request_id must be idempotent (zero double charge).
     ver_before_dup = oracle.account().version
     oracle.settle("grant-1", "holder-sp-a", 1, "req-001", 40)
     require(oracle.account().version == ver_before_dup, "duplicate settle mutated version")
@@ -370,7 +356,6 @@ def credits_escrow_workload(cluster):
     require(oracle.grant("grant-1").remaining_spendable() == 20, "expected 20 remaining")
     require(oracle.free_pool() == 15, "free pool must still be 15 after settlement")
 
-    # Conflicting duplicate settlement must fail loudly.
     try:
         oracle.settle("grant-1", "holder-sp-a", 1, "req-001", 41)
     except ConflictingSettlementError:
@@ -389,7 +374,6 @@ def credits_escrow_workload(cluster):
         stage="after_settle",
     )
 
-    # Step 3: Interrupt grant return halfway + kill range owner + failover.
     _commit_transition(
         store,
         oracle,
@@ -430,7 +414,6 @@ def credits_escrow_workload(cluster):
         recovery_ms=round(recovery_ms, 3),
     )
 
-    # Verify surviving nodes see pending_return=20 and free_pool=15 before return completes.
     _verify_nodes_parity(
         store,
         oracle,
@@ -446,7 +429,6 @@ def credits_escrow_workload(cluster):
     require(post_failover_record.grants["grant-1"].state == "returning")
     require(post_failover_record.grants["grant-1"].pending_return == 20)
 
-    # Stale former holder (epoch 1) cannot spend returned rights after failover.
     try:
         oracle.reserve("grant-1", "holder-sp-a", 1, "req-stale-after-return", 5, now_ms=t0 + 500)
     except StaleHolderError:
@@ -454,7 +436,6 @@ def credits_escrow_workload(cluster):
     else:
         raise AssertionError("stale former holder spent returned rights")
 
-    # Complete verified return of 20 -> free pool rises to 35!
     _commit_transition(
         store,
         oracle,
@@ -476,7 +457,6 @@ def credits_escrow_workload(cluster):
         stage="after_verified_return",
     )
 
-    # Step 4: Expire grant-2 while final report is missing -> uncertain 25 stays unavailable.
     t_expire = t0 + 30_000
     try:
         oracle.reserve("grant-2", "holder-us-b", 1, "req-expired", 1, now_ms=t_expire)
@@ -497,7 +477,6 @@ def credits_escrow_workload(cluster):
     require(oracle.grant("grant-2").uncertain_amount == 25)
     require(oracle.free_pool() == 35, "expiry must not release uncertain 25 into free_pool")
 
-    # Refresh directory at t_expire and confirm a grant of 36 is still rejected (uncertain 25 locked).
     directory.fetch(ORG_ID, now_ms=t_expire)
     try:
         oracle.issue_grant(
@@ -524,7 +503,6 @@ def credits_escrow_workload(cluster):
         stage="after_expiry",
     )
 
-    # Step 5: Rejoin former owner, verify cluster-wide parity, restart + standalone disk audit.
     cluster.start(owner)
     cluster.converge()
     _verify_nodes_parity(
@@ -587,7 +565,6 @@ def credits_escrow_workload(cluster):
         },
     }
 
-
 def run_workload_credits(binary, root, *, seed=None, commit=None):
     scenario_name = "workload_credits.escrow"
     with ExitStack() as stack:
@@ -628,7 +605,6 @@ def run_workload_credits(binary, root, *, seed=None, commit=None):
         bundle.write(root / "evidence.json")
         return bundle
 
-
 SCENARIOS = (
     Scenario(
         name="workload_credits.escrow",
@@ -642,7 +618,6 @@ SCENARIOS = (
         ci=False,
     ),
 )
-
 
 def register_scenarios():
     return SCENARIOS

@@ -1,4 +1,3 @@
-// Package routing translates the canonical reddb-wire topology and SQL policy.
 package routing
 
 import (

@@ -20,8 +20,6 @@ export const sections = [
     description: 'Change flight routes and fares, then inspect the results in your browser.', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
 
-// Collection navigation is editorial. A heading within an article never becomes a model.
-// The first old fragment opens the article, the others still point to sections in it.
 export const collectionGroups = {
   'Choose a model': [
     { slug: 'tables', title: 'Tables', summary: 'Model shared fields, keys and joins.', moved: ['records'] },
@@ -47,7 +45,6 @@ export const collectionGroups = {
   ],
 }
 
-// Only the reader-facing reference families below are published from the archive.
 export const typeGroups = {
   'Choosing a type': ['overview', 'validation'],
   'Values and units': ['primitives', 'temporal', 'temperature'],
@@ -115,7 +112,6 @@ for (const [id, label] of Object.entries(graphActions)) {
   if (id !== 'bfs') examples[id] = [label, examples.bfs[1]]
 }
 
-// The six original outbound legs form a DAG within the bidirectional flight network.
 examples.topology = ['Sort outbound flight legs', 'SELECT origin, destination FROM flight_network\nWHERE route_id >= 1 AND route_id <= 6 ORDER BY route_id']
 
 export function exampleFor(family, slug) {

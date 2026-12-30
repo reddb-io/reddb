@@ -1,5 +1,3 @@
-// Exercise the shipped JavaScript remote client against a real RedDB server.
-// RED_BIN is mandatory: never report a mock or skipped fixture as live coverage.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'

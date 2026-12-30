@@ -1,7 +1,6 @@
 import { connectMemory } from '@reddb-io/browser/portable'
 import engine from '@reddb-io/browser/engine.wasm'
 
-// Only compiled code is shared between requests.
 const worker = {
   async fetch(request) {
     const seats = Number(new URL(request.url).searchParams.get('seats'))

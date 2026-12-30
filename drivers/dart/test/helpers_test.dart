@@ -375,8 +375,6 @@ void main() {
     });
   });
 
-  // --- SDK Helper Spec v1.0 ---------------------------------------------
-
   group('spec v1.0', () {
     test('exposes HELPER_SPEC_VERSION = "1.0"', () {
       expect(Helpers.helperSpecVersion, '1.0');
@@ -430,16 +428,13 @@ void main() {
 
     test('documents.bulkInsert preserves per-row rid order', () async {
       final q = _FakeQuerier(replies: [
-        // _ensureCollection
         <String, Object?>{},
-        // first insert
         {
           'rows': [
             {'rid': 'r-1'},
           ],
           'affected': 1,
         },
-        // second insert
         {
           'rows': [
             {'rid': 'r-2'},
@@ -487,9 +482,9 @@ void main() {
 
     test('tx.run commits on success', () async {
       final q = _FakeQuerier(replies: [
-        <String, Object?>{}, // BEGIN
-        <String, Object?>{}, // body insert
-        <String, Object?>{}, // COMMIT
+        <String, Object?>{},
+        <String, Object?>{},
+        <String, Object?>{},
       ]);
       final tx = Helpers(q).tx();
       await tx.run((t) async {

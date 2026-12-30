@@ -14,13 +14,11 @@ from pathlib import Path
 
 from local_matrix import Resources, inspect
 
-
 def command(*args, timeout=180):
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{args[:5]}: {result.stdout[-1000:]} {result.stderr[-1000:]}")
     return result.stdout
-
 
 def wait_ready(client, server, port):
     deadline = time.monotonic() + 60
@@ -34,7 +32,6 @@ def wait_ready(client, server, port):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(.5)
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -102,7 +99,6 @@ def main():
             if other != "client" and other != key:
                 command("docker", "stop", name)
         command("docker", "start", names[key])
-        # Adapter warmup additionally checks the full protocol and coordinator.
         wait_ready(names["client"], names[key], {"redis": 6379, "rabbit": 5672, "kafka": 9092}.get(key, 5000))
     def restart(key):
         command("docker", "kill", "--signal=KILL", names[key])
@@ -150,7 +146,6 @@ def main():
         save(label, result)
         if result["status"] != "valid-diagnostic":
             raise RuntimeError(f"invalid queue result: {label}")
-    # Full captures compare queue lifecycle performance before and after too.
     for key in [key for key in ("native-before", "native-after", "rabbit", "kafka") if key in names]:
         if args.resume_queues:
             expected = [f"queue-{key}-b{batch}-r{repeat}" for batch in (1, 16) for repeat in range(3)]
@@ -182,7 +177,6 @@ def main():
         finally:
             resources.close()
     save("complete", {"status": "passed", "finished_unix_ms": int(time.time() * 1000)})
-
 
 if __name__ == "__main__":
     main()

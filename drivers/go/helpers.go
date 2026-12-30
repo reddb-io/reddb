@@ -14,36 +14,20 @@ import (
 	"time"
 )
 
-// SDK Helper Spec v1.0 — rich helper surface on top of the transport-agnostic
-// Conn. Helpers compile SQL strings against the engine; the same wire request
-// works across RedWire, gRPC, and HTTP. See `docs/spec/sdk-helpers.md`.
-
-// HelperSpecVersion is the SDK Helper Spec revision this driver satisfies.
-// CI in cross-driver dashboards asserts against this constant per spec §14.
 const HelperSpecVersion = "1.0"
 
-// Querier is the minimal contract helpers need. Conn satisfies it; tests pass
-// fakes that record SQL.
 type Querier interface {
 	Query(ctx context.Context, sql string, params ...any) ([]byte, error)
 }
 
-// Helpers groups the rich namespaces (`Documents`, `KV`, `Queue`) bound to a
-// single transport. Helpers are stateless — safe to construct per call.
 type Helpers struct{ q Querier }
 
-// NewHelpers wraps any Querier (typically a Conn) with the rich helper surface.
 func NewHelpers(q Querier) *Helpers { return &Helpers{q: q} }
 
-// Documents returns the document namespace client.
 func (h *Helpers) Documents() *DocumentClient { return &DocumentClient{q: h.q} }
 
-// KV returns the KV namespace client bound to the default collection
-// (“kv_default“).
 func (h *Helpers) KV() *KVClient { return &KVClient{q: h.q, Collection: "kv_default"} }
 
-// KVScope binds the KV helper to one explicit collection. KV() remains for
-// compatibility with applications that use the historical kv_default scope.
 func (h *Helpers) KVScope(collection string) (*KVClient, error) {
 	if err := assertIdentifier(collection, "KV collection"); err != nil {
 		return nil, err
@@ -51,20 +35,14 @@ func (h *Helpers) KVScope(collection string) (*KVClient, error) {
 	return &KVClient{q: h.q, Collection: collection}, nil
 }
 
-// Queue returns the queue namespace client.
 func (h *Helpers) Queue() *QueueClient { return &QueueClient{q: h.q} }
 
-// Queues is an alias for Queue() that matches the spec namespace name
-// (`queues.*`). Both forms call into the same client.
 func (h *Helpers) Queues() *QueueClient { return h.Queue() }
 
-// QueueScope binds one queue name so application code cannot accidentally
-// read from one queue and ACK on another.
 func (h *Helpers) QueueScope(name string) (*ScopedQueueClient, error) {
 	return h.Queue().Scope(name)
 }
 
-// Secrets binds the Vault helper to one explicit collection.
 func (h *Helpers) Secrets(collection string) (*SecretsClient, error) {
 	if !vaultIdentifierPattern.MatchString(collection) {
 		return nil, NewError(CodeInvalidArgument, "invalid vault collection")
@@ -72,52 +50,37 @@ func (h *Helpers) Secrets(collection string) (*SecretsClient, error) {
 	return &SecretsClient{q: h.q, Collection: collection}, nil
 }
 
-// Vault is an alias for Secrets.
 func (h *Helpers) Vault(collection string) (*SecretsClient, error) {
 	return h.Secrets(collection)
 }
 
-// Tx returns the transaction namespace client implementing `tx.begin`,
-// `tx.commit`, `tx.rollback`.
 func (h *Helpers) Tx() *TxClient { return &TxClient{q: h.q} }
 
-// --- Envelopes -------------------------------------------------------
-
-// InsertResult is the spec envelope for single-item inserts.
 type InsertResult struct {
 	Affected uint64         `json:"affected"`
 	RID      string         `json:"rid"`
 	Item     map[string]any `json:"item,omitempty"`
 }
 
-// DeleteResult is the spec envelope for delete helpers.
-//
-// `Deleted` reports whether anything was actually removed (`Affected > 0`).
-// A delete of a missing item returns `{Affected: 0, Deleted: false}` rather
-// than a `NOT_FOUND` error, per SDK Helper Spec v1.0 §4.5 / §5.4.
 type DeleteResult struct {
 	Affected uint64 `json:"affected"`
 	Deleted  bool   `json:"deleted"`
 }
 
-// ExistsResult is the spec envelope for existence checks.
 type ExistsResult struct {
 	Exists bool `json:"exists"`
 }
 
-// ListResult is the spec envelope for list helpers.
 type ListResult struct {
 	Items      []map[string]any `json:"items"`
 	NextCursor string           `json:"next_cursor,omitempty"`
 }
 
-// QueuePushResult is the spec envelope for queue push helpers.
 type QueuePushResult struct {
 	Affected uint64 `json:"affected"`
 	RID      string `json:"rid,omitempty"`
 }
 
-// QueueMessage preserves the server-issued delivery handle required by ACK/NACK.
 type QueueMessage struct {
 	MessageID     string
 	DeliveryID    string
@@ -127,7 +90,6 @@ type QueueMessage struct {
 	Raw           map[string]any
 }
 
-// SecretsClient exposes metadata reads separately from explicit plaintext reveal.
 type SecretsClient struct {
 	q          Querier
 	Collection string
@@ -182,12 +144,8 @@ func (v *SecretsClient) path(key string) (string, error) {
 	return v.Collection + "." + key, nil
 }
 
-// --- Documents -------------------------------------------------------
-
-// DocumentClient implements `documents.*` from the SDK Helper Spec.
 type DocumentClient struct{ q Querier }
 
-// Insert creates one document item and returns the spec InsertResult.
 func (d *DocumentClient) Insert(ctx context.Context, collection string, document map[string]any) (*InsertResult, error) {
 	if document == nil {
 		return nil, NewError(CodeInvalidArgument, "documents.insert document must be an object")
@@ -219,7 +177,6 @@ func (d *DocumentClient) Insert(ctx context.Context, collection string, document
 	return &InsertResult{Affected: affected, RID: rid, Item: row}, nil
 }
 
-// Get fetches one document by rid. Returns CodeNotFound when missing.
 func (d *DocumentClient) Get(ctx context.Context, collection, rid string) (map[string]any, error) {
 	sql := fmt.Sprintf("SELECT * FROM %s WHERE rid = $1 LIMIT 1", sqlIdentifierPath(collection))
 	body, err := d.q.Query(ctx, sql, rid)
@@ -236,14 +193,12 @@ func (d *DocumentClient) Get(ctx context.Context, collection, rid string) (map[s
 	return row, nil
 }
 
-// ListOptions tweaks list result ordering and bounds.
 type ListOptions struct {
 	Limit   int
 	OrderBy string
 	Filter  string
 }
 
-// List returns up to Limit rows ordered by OrderBy (default "rid ASC").
 func (d *DocumentClient) List(ctx context.Context, collection string, opts ListOptions) (*ListResult, error) {
 	limit, err := normalizeLimit(opts.Limit)
 	if err != nil {
@@ -270,7 +225,6 @@ func (d *DocumentClient) List(ctx context.Context, collection string, opts ListO
 	return &ListResult{Items: rows}, nil
 }
 
-// Patch applies a top-level patch to one document.
 func (d *DocumentClient) Patch(ctx context.Context, collection, rid string, patch map[string]any) (map[string]any, error) {
 	if patch == nil {
 		return nil, NewError(CodeInvalidArgument, "documents.patch patch must be an object")
@@ -306,11 +260,6 @@ func (d *DocumentClient) Patch(ctx context.Context, collection, rid string, patc
 	return row, nil
 }
 
-// Delete removes a document by rid.
-//
-// Per SDK Helper Spec §4.5, deleting a missing rid is NOT an error: the
-// helper returns `{Affected: 0, Deleted: false}` so callers can keep an
-// idempotent shape.
 func (d *DocumentClient) Delete(ctx context.Context, collection, rid string) (*DeleteResult, error) {
 	sql := fmt.Sprintf("DELETE FROM %s WHERE rid = $1", sqlIdentifierPath(collection))
 	body, err := d.q.Query(ctx, sql, rid)
@@ -336,27 +285,21 @@ func (d *DocumentClient) ensureCollection(ctx context.Context, collection string
 	return err
 }
 
-// --- KV --------------------------------------------------------------
-
-// KVClient implements `kv.*` from the SDK Helper Spec.
 type KVClient struct {
 	q          Querier
 	Collection string
 }
 
-// SetOptions controls KV Set/Put behaviour.
 type SetOptions struct {
 	Collection string
 	Tags       []string
 	ExpireMs   int64
 }
 
-// Set stores an exact key/value pair (alias for Put).
 func (k *KVClient) Set(ctx context.Context, key string, value any, opts ...SetOptions) error {
 	return k.Put(ctx, key, value, opts...)
 }
 
-// Put stores an exact key/value pair, optionally with tags and TTL.
 func (k *KVClient) Put(ctx context.Context, key string, value any, opts ...SetOptions) error {
 	opt := SetOptions{}
 	if len(opts) > 0 {
@@ -391,7 +334,6 @@ func (k *KVClient) Put(ctx context.Context, key string, value any, opts ...SetOp
 	return err
 }
 
-// Get returns the stored value or `nil` when missing.
 func (k *KVClient) Get(ctx context.Context, key string, collection ...string) (any, error) {
 	coll := k.Collection
 	if len(collection) > 0 && collection[0] != "" {
@@ -415,7 +357,6 @@ func (k *KVClient) Get(ctx context.Context, key string, collection ...string) (a
 	return row["value"], nil
 }
 
-// Exists reports whether a key is present.
 func (k *KVClient) Exists(ctx context.Context, key string, collection ...string) (*ExistsResult, error) {
 	val, err := k.Get(ctx, key, collection...)
 	if err != nil {
@@ -424,7 +365,6 @@ func (k *KVClient) Exists(ctx context.Context, key string, collection ...string)
 	return &ExistsResult{Exists: val != nil}, nil
 }
 
-// Delete removes one exact key.
 func (k *KVClient) Delete(ctx context.Context, key string, collection ...string) (*DeleteResult, error) {
 	coll := k.Collection
 	if len(collection) > 0 && collection[0] != "" {
@@ -445,15 +385,12 @@ func (k *KVClient) Delete(ctx context.Context, key string, collection ...string)
 	return &DeleteResult{Affected: n, Deleted: n > 0}, nil
 }
 
-// KVListOptions controls KV List output.
 type KVListOptions struct {
 	Collection string
 	Limit      int
 	Prefix     string
 }
 
-// List returns up to Limit rows (default 100), optionally filtered by prefix
-// after the server replies (keys are never rewritten by the helper).
 func (k *KVClient) List(ctx context.Context, opts KVListOptions) (*ListResult, error) {
 	coll := opts.Collection
 	if coll == "" {
@@ -486,18 +423,13 @@ func (k *KVClient) List(ctx context.Context, opts KVListOptions) (*ListResult, e
 	return &ListResult{Items: rows}, nil
 }
 
-// --- Queue -----------------------------------------------------------
-
-// QueueClient implements `queue.*` from the SDK Helper Spec.
 type QueueClient struct{ q Querier }
 
-// ScopedQueueClient binds all operations to one explicit queue name.
 type ScopedQueueClient struct {
 	queue *QueueClient
 	Name  string
 }
 
-// Scope binds this helper to one queue.
 func (qc *QueueClient) Scope(name string) (*ScopedQueueClient, error) {
 	if err := assertIdentifier(name, "queue name"); err != nil {
 		return nil, err
@@ -505,12 +437,10 @@ func (qc *QueueClient) Scope(name string) (*ScopedQueueClient, error) {
 	return &ScopedQueueClient{queue: qc, Name: name}, nil
 }
 
-// PushOptions controls queue push behaviour.
 type PushOptions struct {
 	Priority *int
 }
 
-// Push enqueues one payload.
 func (qc *QueueClient) Push(ctx context.Context, queue string, value any, opts ...PushOptions) (*QueuePushResult, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return nil, err
@@ -550,12 +480,10 @@ func (qc *QueueClient) Push(ctx context.Context, queue string, value any, opts .
 	return res, nil
 }
 
-// Pop removes and returns the next `count` payloads (default 1).
 func (qc *QueueClient) Pop(ctx context.Context, queue string, count ...int) ([]any, error) {
 	return qc.fetch(ctx, "POP", queue, count)
 }
 
-// Peek returns the next `count` payloads without removing them.
 func (qc *QueueClient) Peek(ctx context.Context, queue string, count ...int) ([]any, error) {
 	return qc.fetch(ctx, "PEEK", queue, count)
 }
@@ -587,7 +515,6 @@ func (qc *QueueClient) fetch(ctx context.Context, verb, queue string, count []in
 	return out, nil
 }
 
-// Len returns the queue length.
 func (qc *QueueClient) Len(ctx context.Context, queue string) (uint64, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return 0, err
@@ -617,7 +544,6 @@ func (qc *QueueClient) Len(ctx context.Context, queue string) (uint64, error) {
 	return 0, nil
 }
 
-// Purge removes every item in a queue.
 func (qc *QueueClient) Purge(ctx context.Context, queue string) (*DeleteResult, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return nil, err
@@ -633,22 +559,11 @@ func (qc *QueueClient) Purge(ctx context.Context, queue string) (*DeleteResult, 
 	return &DeleteResult{Affected: n, Deleted: n > 0}, nil
 }
 
-// ReadWaitOptions tunes a [QueueClient.ReadWait] call.
 type ReadWaitOptions struct {
-	// Group scopes the read to a consumer group. Zero value = no group clause.
 	Group string
-	// Count is the maximum number of messages to deliver. Zero = server default (1).
 	Count int
 }
 
-// ReadWait issues `QUEUE READ … WAIT <duration>` and blocks until a
-// message is available for `consumer` on `queue`, the wait budget
-// elapses, or the server cancels (PRD #718 / #725).
-//
-// Timeout returns an empty slice (same shape as an empty Pop) — never
-// an error. `wait` must be specified; this helper does not poll. The
-// caller's `ctx` may also cancel the underlying RPC; cancellation,
-// cap rejection, and shutdown surface as errors via the transport.
 func (qc *QueueClient) ReadWait(
 	ctx context.Context,
 	queue, consumer string,
@@ -666,7 +581,6 @@ func (qc *QueueClient) ReadWait(
 	return out, nil
 }
 
-// ReadWaitEntries is ReadWait without discarding delivery metadata.
 func (qc *QueueClient) ReadWaitEntries(
 	ctx context.Context,
 	queue, consumer string,
@@ -759,8 +673,6 @@ func uintValue(value any) uint64 {
 	return 0
 }
 
-// Create makes the queue if it does not exist (idempotent). Wraps
-// `CREATE QUEUE IF NOT EXISTS`.
 func (qc *QueueClient) Create(ctx context.Context, queue string) error {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return err
@@ -775,7 +687,6 @@ func (qc *QueueClient) Create(ctx context.Context, queue string) error {
 	return err
 }
 
-// Push adds one message to the bound queue.
 func (q *ScopedQueueClient) Push(ctx context.Context, value any, opts ...PushOptions) (*QueuePushResult, error) {
 	return q.queue.Push(ctx, q.Name, value, opts...)
 }
@@ -833,7 +744,6 @@ func (q *ScopedQueueClient) Nack(ctx context.Context, deliveryID, delay string) 
 	return err
 }
 
-// Extend refreshes a delivery's visibility deadline from the queue policy.
 func (q *ScopedQueueClient) Extend(ctx context.Context, deliveryID string) error {
 	if deliveryID == "" {
 		return NewError(CodeInvalidArgument, "queue delivery_id must be non-empty")
@@ -844,7 +754,6 @@ func (q *ScopedQueueClient) Extend(ctx context.Context, deliveryID string) error
 	return err
 }
 
-// QueueReceiveBackoffOptions controls bounded receive-error backoff.
 type QueueReceiveBackoffOptions struct {
 	Initial    time.Duration
 	Max        time.Duration
@@ -852,8 +761,6 @@ type QueueReceiveBackoffOptions struct {
 	Jitter     bool
 }
 
-// QueueConsumerOptions configures an at-least-once worker. Concurrency defaults
-// to one; multiple application pods already provide horizontal parallelism.
 type QueueConsumerOptions struct {
 	Consumer       string
 	Group          string
@@ -886,7 +793,6 @@ type QueueConsumerStatus struct {
 	Concurrency int
 }
 
-// QueueConsumer owns the read/handle/ACK loop for a scoped queue.
 type QueueConsumer struct {
 	queue    *ScopedQueueClient
 	options  QueueConsumerOptions
@@ -1012,7 +918,6 @@ func (c *QueueConsumer) Resume() {
 	c.signal()
 }
 
-// Abort cancels the in-flight wait and handler context immediately.
 func (c *QueueConsumer) Abort() {
 	c.Stop()
 	c.mu.Lock()
@@ -1227,49 +1132,26 @@ func (c *QueueConsumer) reportError(
 	return c.options.HandleError(ctx, err, message)
 }
 
-// --- Transactions -----------------------------------------------------
-
-// txClient internal flag — `inTx` marks a child TxClient handed to a Run
-// callback so that nested Run calls can be rejected cheaply.
-
-// TxClient implements `tx.*` from the SDK Helper Spec — imperative form.
-// The Go driver does not (yet) expose a callback form; nest `Begin` /
-// `Commit` / `Rollback` around your SQL.
-//
-// The connection is session-stateful: a `Begin` opens a transaction that
-// the next `Commit` or `Rollback` closes. Concurrent calls on the same
-// client during an open transaction MUST serialise (the underlying
-// transport already serialises one in-flight statement at a time).
 type TxClient struct {
 	q    Querier
 	inTx bool
 }
 
-// Begin starts a transaction.
 func (t *TxClient) Begin(ctx context.Context) error {
 	_, err := t.q.Query(ctx, "BEGIN")
 	return err
 }
 
-// Commit commits the open transaction.
 func (t *TxClient) Commit(ctx context.Context) error {
 	_, err := t.q.Query(ctx, "COMMIT")
 	return err
 }
 
-// Rollback discards the open transaction.
 func (t *TxClient) Rollback(ctx context.Context) error {
 	_, err := t.q.Query(ctx, "ROLLBACK")
 	return err
 }
 
-// Run is the optional callback form (spec §7.2). The callback receives the
-// same TxClient so nested calls go through the same wire session. A
-// returned error rolls back and re-surfaces; success commits.
-//
-// Nested `Run` calls are rejected with `INVALID_ARGUMENT` — the Go driver
-// does NOT use savepoints. Callers wanting nested semantics should issue
-// `SAVEPOINT` statements directly via `Conn.Query`.
 func (t *TxClient) Run(ctx context.Context, fn func(*TxClient) error) error {
 	if t.inTx {
 		return NewError(CodeInvalidArgument, "tx.run does not support nested transactions; use SAVEPOINT explicitly")
@@ -1285,10 +1167,6 @@ func (t *TxClient) Run(ctx context.Context, fn func(*TxClient) error) error {
 	return t.Commit(ctx)
 }
 
-// --- pure SQL helpers (unit-testable) --------------------------------
-
-// KVPath builds a fully qualified “collection.key“ reference, quoting the
-// key segment when it contains anything but `[A-Za-z0-9_]`.
 func KVPath(collection, key string) (string, error) {
 	ident, err := kvIdentifier(collection)
 	if err != nil {
@@ -1370,14 +1248,9 @@ func queueValueLiteral(value any) (string, error) {
 }
 
 func valueLiteral(value any) (string, error) {
-	// SQL value literal for arbitrary patch payloads — JSON-encoded objects
-	// land as single-quoted JSON, primitives stay literal.
 	return kvValueLiteral(value)
 }
 
-// jsonInlineLiteral returns the raw JSON encoding of value with no
-// surrounding quotes and no SQL escaping, for use where the RQL lexer
-// parses an inline JSON literal directly (e.g. DOCUMENT VALUES (...)).
 func jsonInlineLiteral(value any) (string, error) {
 	bs, err := json.Marshal(value)
 	if err != nil {
@@ -1435,8 +1308,6 @@ func allIdentChars(s string) bool {
 	}
 	return true
 }
-
-// --- response parsing -------------------------------------------------
 
 func decodeBody(body []byte) (map[string]any, error) {
 	if len(body) == 0 {
@@ -1533,8 +1404,6 @@ func allRows(body []byte) ([]map[string]any, error) {
 	return resultRows(obj), nil
 }
 
-// Canonical envelopes separate projected values from system metadata.
-// Legacy rows remain opaque: user fields named values/meta are not wrappers.
 func resultRows(obj map[string]any) []map[string]any {
 	raw, legacy := obj["rows"].([]any)
 	if !legacy {

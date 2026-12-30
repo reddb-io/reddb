@@ -1,9 +1,3 @@
-/**
- * Tests for @reddb-io/internal-bin-resolver.
- *
- * Run: node test/resolve.test.mjs
- */
-
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -147,8 +141,6 @@ test('rejects missing required arg', () => {
 
 test('PATH is never consulted', () => {
   withTempPkg((root) => {
-    // Put a fake "red" on PATH; resolver must still throw because local missing
-    // and env unset.
     const pathDir = mkdtempSync(join(tmpdir(), 'binres-path-'))
     try {
       writeFileSync(join(pathDir, 'red'), '')

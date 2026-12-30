@@ -1,6 +1,5 @@
 import { writeFileSync } from 'node:fs'
 
-// This is a public Pages asset. Never echo configuration values into build logs.
 function publicSettings(raw) {
   const config = JSON.parse(raw)
   const { issuer, clientId, scope, resource, credentialUrl, credentialBody, baseUrl, model } = config

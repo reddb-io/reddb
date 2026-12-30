@@ -1,17 +1,3 @@
-/**
- * End-to-end smoke for the JS driver's RedWire transport.
- *
- * Skipped automatically when the engine binary isn't running on
- * REDWIRE_TEST_HOST:REDWIRE_TEST_PORT (default 127.0.0.1:5050).
- * In CI, spin up the binary via:
- *
- *   cargo run --release --bin red --
- *     server --bind 127.0.0.1:5050
- *
- * The 0xFE magic byte routes this driver's connection through the
- * RedWire session via the service-router detector.
- */
-
 import assert from 'node:assert/strict'
 import { connectRedwire } from '../src/redwire.js'
 

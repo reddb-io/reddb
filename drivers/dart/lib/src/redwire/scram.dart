@@ -1,8 +1,3 @@
-/// SCRAM-SHA-256 client primitives (RFC 5802 / RFC 7677).
-///
-/// Pure functions, no I/O. Mirrors `drivers/rust/src/redwire/scram.rs`
-/// and the Python driver so all three are bit-for-bit interoperable
-/// with the engine's `src/auth/scram.rs`.
 library;
 
 import 'dart:convert';
@@ -23,10 +18,6 @@ Uint8List sha256Of(List<int> data) {
   return Uint8List.fromList(sha256.convert(data).bytes);
 }
 
-/// PBKDF2-HMAC-SHA256 with a fixed 32-byte derived key.
-///
-/// Hand-rolled because we don't want to drag in `package:cryptography`
-/// just for this. Loop count `iterations` matches RFC 8018 / 6070.
 Uint8List pbkdf2Sha256(
   List<int> password,
   List<int> salt,
@@ -36,7 +27,6 @@ Uint8List pbkdf2Sha256(
   if (iterations < 1) {
     throw ArgumentError.value(iterations, 'iterations', 'must be >= 1');
   }
-  // For dkLen <= 32 we only need block index 1.
   final blockCount = (dkLen + 31) ~/ 32;
   final out = BytesBuilder(copy: false);
   for (var i = 1; i <= blockCount; i++) {
@@ -71,20 +61,13 @@ Uint8List xorBytes(List<int> a, List<int> b) {
   return out;
 }
 
-/// Standard-alphabet base64 with padding — matches the server's
-/// `base64_std`.
 String b64encode(List<int> data) => base64.encode(data);
 
-/// Standard-alphabet base64 decode. Tolerant of missing padding.
 Uint8List b64decode(String text) {
   final pad = (-text.length) % 4;
   return Uint8List.fromList(base64.decode(text + ('=' * pad)));
 }
 
-/// 24-character base64 nonce produced from 18 random bytes.
-///
-/// Uses [Random.secure] when available; falls back to [Random] only if
-/// the platform refuses (very unusual).
 String makeClientNonce({int numBytes = 18, Random? random}) {
   final rng = random ?? Random.secure();
   final raw = Uint8List(numBytes);
@@ -94,16 +77,11 @@ String makeClientNonce({int numBytes = 18, Random? random}) {
   return b64encode(raw);
 }
 
-/// Build the client-first message and its bare form.
-///
-/// Returns `(client_first_message, client_first_bare)`. The bare form
-/// is needed for the auth message later.
 ({String full, String bare}) buildClientFirst(String username, String clientNonce) {
   final bare = 'n=$username,r=$clientNonce';
   return (full: 'n,,$bare', bare: bare);
 }
 
-/// Parsed server-first message.
 class ServerFirst {
   ServerFirst({
     required this.combinedNonce,
@@ -153,7 +131,6 @@ ServerFirst parseServerFirst(String serverFirst, String clientNonce) {
   );
 }
 
-/// Concatenate `client_first_bare,server_first,client_final_no_proof`.
 Uint8List authMessage(
   String clientFirstBare,
   String serverFirst,
@@ -164,7 +141,6 @@ Uint8List authMessage(
   );
 }
 
-/// Compute `ClientKey XOR HMAC(StoredKey, AuthMessage)` (32 bytes).
 Uint8List clientProof(
   List<int> password,
   List<int> salt,
@@ -178,7 +154,6 @@ Uint8List clientProof(
   return xorBytes(clientKey, sig);
 }
 
-/// Build the client-final message and the no-proof prefix.
 ({String full, String noProof}) buildClientFinal(
   String combinedNonce,
   Uint8List proof,

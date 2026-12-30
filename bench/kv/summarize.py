@@ -7,7 +7,6 @@ import json
 import statistics
 from pathlib import Path
 
-
 def byte_count(value):
     value = value.strip()
     for unit, multiplier in [("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10),
@@ -15,7 +14,6 @@ def byte_count(value):
         if value.endswith(unit):
             return float(value[:-len(unit)]) * multiplier
     raise ValueError(f"unknown byte unit: {value}")
-
 
 def summarize_case(case, events, server, client):
     result = {"engine": case["engine"], "operation": case["operation"], "status": case["status"],
@@ -37,8 +35,6 @@ def summarize_case(case, events, server, client):
         observations = [event for event in relevant if event["Name"] == container]
         result[f"{name}_resource_samples"] = len(observations)
         cpus = [float(event["CPUPerc"].rstrip("%")) for event in observations]
-        # Windows Docker stats can expose zero-only samples just after restart.
-        # Preserve raw samples, but do not present a busy request stream as 0% CPU.
         zero_only = bool(cpus) and not any(cpus) and sum(sample["operations"] for sample in samples) >= 100
         result[f"{name}_cpu_zero_only_samples"] = zero_only
         result[f"{name}_median_cpu_percent"] = statistics.median(cpus) if cpus and not zero_only else None
@@ -49,7 +45,6 @@ def summarize_case(case, events, server, client):
                                  for event in observations]
     return result
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -58,8 +53,6 @@ def main():
     manifest = json.loads((directory / "manifest.json").read_text())
     if manifest["status"] == "running":
         raise ValueError("wait for the matrix to finish")
-    # A supplementary sampler repaired the initial Windows CLI ANSI parsing
-    # issue in the first capture. Prefer its one consistent sample stream.
     paths = list(directory.glob("resources-*.jsonl"))
     events = [json.loads(line) for path in paths for line in path.read_text().splitlines() if line]
     measurements = []
@@ -120,7 +113,6 @@ def main():
               "See [the experiment contract](../../kv/COMPARE.md), `manifest.json`, `summary.json`, "
               "the raw cell JSON and resource JSONL files for setup, unsupported cells, failures and recovery checks.", ""]
     (directory / "SUMMARY.md").write_bytes("\n".join(lines).encode())
-
 
 if __name__ == "__main__":
     main()

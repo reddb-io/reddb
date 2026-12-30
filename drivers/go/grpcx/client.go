@@ -105,7 +105,6 @@ func (c *Client) Ping(ctx context.Context) error {
 
 func (c *Client) Topology(ctx context.Context, protocol string) ([]byte, error) {
 	ctx = metadata.AppendToOutgoingContext(c.authContext(ctx), contract.MetadataKey, protocol)
-	// Canonical TopologyReply is one bytes field (1), identical to BytesValue.
 	reply := new(wrapperspb.BytesValue)
 	err := c.conn.Invoke(ctx, "/reddb.v1.RedDb/Topology", &pb.Empty{}, reply)
 	return reply.Value, err

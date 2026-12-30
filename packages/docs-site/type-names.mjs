@@ -1,5 +1,3 @@
-// Other names that CREATE TABLE and CAST accept, by the name used on the type pages.
-// scripts/docs-coverage.test.mjs fails when the parser accepts a name that is missing here.
 export const typeNames = {
   Integer: ['INT', 'INT4', 'INT2', 'SMALLINT', 'SERIAL', 'SERIAL4', 'SMALLSERIAL', 'SERIAL2'],
   BigInt: ['INT8', 'BIGINT_SIGNED', 'BIGSERIAL', 'SERIAL8'],

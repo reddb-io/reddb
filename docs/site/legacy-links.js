@@ -1,4 +1,3 @@
-// Docsify stored the page and optional heading in the URL fragment.
 const route = location.hash.match(/^#\/([^?#]+)(?:(?:\?id=|#)([^?#]*))?$/);
 if (route) {
   const segments = route[1].replace(/\.md$/, '').split('/');

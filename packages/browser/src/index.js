@@ -1,4 +1,3 @@
-/** Shared Rust/WASM runtime and artifact storage. */
 import { BrowserError, RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS, MAX_DATABASE_BACKUP_BYTES } from './protocol.js'
 export { BrowserError } from './protocol.js'
 
@@ -91,14 +90,12 @@ function runtimeMethods(client) {
   }
 }
 
-/** Storage-independent Rust/WASM operations; does not open an OPFS file. */
 export async function createRuntime({ worker } = {}) {
   const client = createClient(worker)
   await client.ready
   return { ...runtimeMethods(client), close() { client.shutdown(); return Promise.resolve() } }
 }
 
-/** JSON-safe boundary for Dart, .NET and other JS-interop hosts. */
 export function createInteropRuntime({ worker } = {}) {
   let client
   let ready
@@ -141,7 +138,6 @@ function requireStorage() {
   }
 }
 
-/** Check the actual engine and worker storage without opening an application database. */
 export async function probeBrowser({ worker } = {}) {
   if (!globalThis.Worker || !globalThis.WebAssembly?.instantiateStreaming) {
     worker?.terminate()
@@ -191,7 +187,6 @@ async function openFile({ name, worker, create = false, backup } = {}, method = 
   return client
 }
 
-/** Open an exclusively owned, canonical .rdb artifact in an OPFS worker. */
 export async function openArtifact(options) {
   const client = await openFile(options)
   const { call } = client
@@ -206,12 +201,10 @@ export async function openArtifact(options) {
   }
 }
 
-/** Local table SQL and single-owner transactions over a canonical OPFS .rdb. */
 export async function openDatabase(options) {
   return databaseMethods(await openFile(options, 'openDatabase'))
 }
 
-/** Open the same embedded RPC session as native drivers, in memory or a named OPFS file. */
 export async function openEmbedded({ name, create = false, worker, backup, initialSql = [], memoryBudgetBytes, allowProviderRequests = false } = {}) {
   if (name !== undefined) validateFileOptions(name, create)
   if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
@@ -240,7 +233,6 @@ function loadEmbeddedDriver() {
   return import(/* @vite-ignore */ moduleUrl.href)
 }
 
-/** Native JavaScript SDK helpers over the embedded WebAssembly transport. */
 export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProviderRequests = false } = {}) {
   const { RedDB, RedDBError, parseUri } = await loadEmbeddedDriver()
   const parsed = parseUri(uri)
@@ -262,7 +254,6 @@ export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProvi
   }, { transport: 'embedded' })
 }
 
-/** Reuse one initialized Worker across sequential, independently owned database handles. */
 export async function createDatabaseSession({ worker } = {}) {
   requireStorage()
   const client = createClient(worker)
@@ -291,7 +282,6 @@ export async function createDatabaseSession({ worker } = {}) {
           if (!fileClosing) {
             released = true
             fileClosing = closed ? closing : client.call('close').then(() => { active = false }).catch(error => {
-              // A failed release cannot lend this Worker to another file owner.
               closed = true
               client.shutdown(error)
               throw error
@@ -311,7 +301,6 @@ export async function createDatabaseSession({ worker } = {}) {
   }
 }
 
-/** JSON-safe session boundary for Dart and other JS-interop hosts. */
 export function createInteropDatabaseSession(options = {}) {
   let ready
   try { ready = createDatabaseSession(options) }
@@ -344,7 +333,6 @@ export function createInteropDatabaseSession(options = {}) {
             result = ++handle
             break
           case 'closeDatabase':
-            // A repeated close of an old handle cannot release the current owner.
             if (params.handle === handle) {
               if (database) {
                 const releasing = database
@@ -378,7 +366,6 @@ function validateBackup(backup) {
   }
 }
 
-/** Restore a native .rdb backup to a new, exclusively owned OPFS filename. */
 export async function restoreDatabase(options) {
   validateBackup(options?.backup)
   return databaseMethods(await openFile(options, 'restoreDatabase'))

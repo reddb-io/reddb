@@ -1,9 +1,3 @@
-/**
- * B-118d unified smart routing, strict read-only mode, 16,384-slot BLAKE3
- * parity, sharded `/cluster/topology` + `hot_mirror_replicas`, `0x31`
- * `MovedRedirect`, and `auto` -> `single-endpoint` degradation tests.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
@@ -195,10 +189,6 @@ async function startMockHttpServer(handler) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Canonical 16,384-slot BLAKE3 golden vector parity
-// ---------------------------------------------------------------------------
-
 test('b118d: BLAKE3 hashShardKeyToSlot matches all 9 canonical golden vectors', () => {
   assert.equal(HASH_SLOT_COUNT, 16384)
   assert.equal(HASH_SLOT_GOLDEN_VECTORS.length, 9)
@@ -209,14 +199,9 @@ test('b118d: BLAKE3 hashShardKeyToSlot matches all 9 canonical golden vectors', 
     assert.equal(rangeKey.length, 2)
     assert.equal((rangeKey[0] << 8) | rangeKey[1], expectedSlot)
   }
-  // String inputs match UTF-8 bytes
   assert.equal(hashShardKeyToSlot('tenant-1'), 14328)
   assert.equal(hashShardKeyToSlot('café'), 6232)
 })
-
-// ---------------------------------------------------------------------------
-// 2. URI & option validation fails closed
-// ---------------------------------------------------------------------------
 
 test('b118d: invalid mode, routing, maxLagMs, allowPrimaryFallback, and TLS downgrade fail closed', () => {
   assert.throws(
@@ -251,11 +236,6 @@ test('b118d: invalid mode, routing, maxLagMs, allowPrimaryFallback, and TLS down
   assert.equal(rwDefault.allowPrimaryFallback, true)
 })
 
-// ---------------------------------------------------------------------------
-// 3. RedWire strict ReadOnly: Hello.read_only + FEATURE_READ_ONLY + zero
-//    silent primary fallback by default + explicit allowPrimaryFallback=true
-// ---------------------------------------------------------------------------
-
 test('b118d: RedWire mode=read-only sends Hello.read_only, routes reads to replica, and never falls back to primary unless opted in', async () => {
   let replicaHealthy = true
   let primaryAddr = ''
@@ -275,7 +255,6 @@ test('b118d: RedWire mode=read-only sends Hello.read_only, routes reads to repli
   replicaAddr = replica.redAddr
 
   try {
-    // (a) Healthy replica: read routes to replica, Hello.read_only=true sent on wire, write rejected with READ_ONLY.
     const db = await connect(`${primaryAddr}?mode=read-only&maxLagMs=50`)
     try {
       assert.equal(db.connectionMode, 'read-only')
@@ -300,7 +279,6 @@ test('b118d: RedWire mode=read-only sends Hello.read_only, routes reads to repli
       await db.close()
     }
 
-    // (b) No eligible replica (unhealthy) + default allowPrimaryFallback=false -> fails closed with READ_ONLY!
     replicaHealthy = false
     const dbStrict = await connect(`${primaryAddr}?mode=read-only`)
     try {
@@ -313,7 +291,6 @@ test('b118d: RedWire mode=read-only sends Hello.read_only, routes reads to repli
       await dbStrict.close()
     }
 
-    // (c) Explicit allowPrimaryFallback=true -> allows read on primary (still with Hello.read_only=true!).
     const dbFallback = await connect(`${primaryAddr}?mode=read-only&allowPrimaryFallback=true`)
     try {
       const res = await dbFallback.query('SELECT 1')
@@ -326,10 +303,6 @@ test('b118d: RedWire mode=read-only sends Hello.read_only, routes reads to repli
     await Promise.all([primary.close(), replica.close()])
   }
 })
-
-// ---------------------------------------------------------------------------
-// 4. HTTP mode=read-only sends X-RedDB-Read-Only: true + single-endpoint zero peer dials
-// ---------------------------------------------------------------------------
 
 test('b118d: HTTP mode=read-only + routing=single-endpoint sends X-RedDB-Read-Only and makes zero peer dials', async () => {
   const peer = await startMockHttpServer(() => ({
@@ -377,13 +350,7 @@ test('b118d: HTTP mode=read-only + routing=single-endpoint sends X-RedDB-Read-On
   }
 })
 
-// ---------------------------------------------------------------------------
-// 5. Sharded direct routing: /cluster/topology + hot_mirror_replicas + 0x31
-//    MovedRedirect + NEVER auto-retrying ambiguous writes on transport drop
-// ---------------------------------------------------------------------------
-
 test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_replicas, handles 0x31 MOVED, and never retries dropped writes', async () => {
-  // tenant-1 -> slot 14328 (range 2: [8192, 16384)), orders:1001 -> slot 5554 (range 1: [0, 8192))
   let movedOnce = false
   let owner2Ref = null
   const owner1 = await startMockRedWirePeer('owner1', {
@@ -465,7 +432,6 @@ test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_rep
   })
 
   try {
-    // (a) Read-write direct routing: range 1 -> owner1, range 2 -> owner2, 0x31 MOVED redirects to owner2, dropped write NOT retried.
     const rw = await connect(owner1.redAddr, {
       routing: 'direct',
       clusterHttpSeed: clusterSeed.baseUrl,
@@ -478,7 +444,6 @@ test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_rep
       assert.deepEqual(moved.rows, [{ peer: 'owner2' }])
       assert.equal(movedOnce, true)
 
-      // Subsequent query for range 1 now hits owner2 directly from updated RoutingCache!
       const owner1Before = owner1.queries.length
       const cached = await rw.queryForKey('orders', 'orders:1001', 'SELECT * FROM orders')
       assert.deepEqual(cached.rows, [{ peer: 'owner2' }])
@@ -487,7 +452,6 @@ test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_rep
       await rw.close()
     }
 
-    // (b) Dropped write must NEVER be auto-retried!
     const rwDrop = await connect(owner1.redAddr, {
       routing: 'direct',
       clusterHttpSeed: clusterSeed.baseUrl,
@@ -499,7 +463,6 @@ test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_rep
       )
       assert.equal(owner1.queries.length, owner1Before + 1, 'ambiguous dropped write must NEVER be retried')
 
-      // MOVED with reason="transaction" must be terminal (NEVER auto-retried on another node!).
       const owner2BeforeTx = owner2.queries.length
       await assert.rejects(
         rwDrop.queryForKey('orders', 'orders:1001', "SELECT 'TRIGGER_TX_MOVED'"),
@@ -510,7 +473,6 @@ test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_rep
       await rwDrop.close()
     }
 
-    // (c) Read-only direct routing: range 2 routes to hot_mirror_replicas (`mirror2`), range 1 (no mirrors) fails closed with READ_ONLY!
     const ro = await connect(owner1.redAddr, {
       mode: 'read-only',
       routing: 'direct',
@@ -534,13 +496,7 @@ test('b118d: sharded direct routing routes by BLAKE3 slot, honors hot_mirror_rep
   }
 })
 
-// ---------------------------------------------------------------------------
-// 6. Auto mode degrades cleanly to single-endpoint when advertised peers are
-//    unreachable or TLS-downgraded (zero dial storms!)
-// ---------------------------------------------------------------------------
-
 test('b118d: routing=auto degrades cleanly to single-endpoint when topology advertises unreachable peer', async () => {
-  // Reserve and immediately close a port so it is guaranteed unreachable (ECONNREFUSED).
   const deadServer = createTcpServer()
   deadServer.listen(0, '127.0.0.1')
   await once(deadServer, 'listening')

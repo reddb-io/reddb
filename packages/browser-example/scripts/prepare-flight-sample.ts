@@ -20,7 +20,6 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
   const temporary = await mkdtemp(join(tmpdir(), 'reddb-flight-sample-'))
   const path = join(temporary, 'sample.rdb'), fd = openSync(path, 'wx+')
   try {
-    // The pinned browser Wasm writes its native artifact through the same synchronous I/O interface as OPFS.
     const handle = {
       readAt: (buffer: Uint8Array, at: number) => readSync(fd, buffer, 0, buffer.length, at),
       writeAt: (buffer: Uint8Array, at: number) => writeSync(fd, buffer, 0, buffer.length, at),
@@ -33,8 +32,6 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
       db.checkHealthy()
     } finally { db.free() }
     if (upgrade) {
-      // Ship a native checkpoint. Replaying the bulk-import WAL at first open
-      // otherwise reads several gigabytes through the browser's OPFS handle.
       const { openEmbeddedRuntime } = await import(new URL('embedded-host.js', wasm).href)
       const bytes = await readFile(new URL('reddb_ffi.wasm', wasm))
       const binary = URL.createObjectURL(new Blob([bytes], { type: 'application/wasm' }))
@@ -51,8 +48,6 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
         } finally { native.close() }
       } finally { URL.revokeObjectURL(binary) }
 
-      // The build file still contains older import checkpoints. Repack only the
-      // published snapshot, and never discard committed WAL entries.
       const source = BrowserArtifact.open(handle, 'flight-sample')
       let snapshot: Uint8Array | undefined
       try {

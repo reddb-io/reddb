@@ -48,7 +48,6 @@ type RoutedMetadataConn interface {
 	EffectiveRoutingMode() RoutingMode
 }
 
-// QueryWithOptions explicitly opts a SQL read into replica routing.
 func QueryWithOptions(ctx context.Context, client Conn, sql string, options ReadOptions, params ...any) ([]byte, error) {
 	if reader, ok := client.(ReadConn); ok {
 		return reader.QueryWithOptions(ctx, sql, options, params...)
@@ -56,8 +55,6 @@ func QueryWithOptions(ctx context.Context, client Conn, sql string, options Read
 	return nil, NewError("CONSISTENCY_UNSUPPORTED", "this connection cannot enforce read consistency")
 }
 
-// QueryForKey executes a single-key sharded query routed by 16,384-slot BLAKE3
-// hash of (collection, shardKey).
 func QueryForKey(ctx context.Context, client Conn, collection string, shardKey []byte, sql string, params ...any) ([]byte, error) {
 	if keyed, ok := client.(KeyRoutedConn); ok {
 		return keyed.QueryForKey(ctx, collection, shardKey, sql, params...)
@@ -65,7 +62,6 @@ func QueryForKey(ctx context.Context, client Conn, collection string, shardKey [
 	return client.Query(ctx, sql, params...)
 }
 
-// ConnectionModeOf returns the active ConnectionMode for client.
 func ConnectionModeOf(client Conn) ConnectionMode {
 	if meta, ok := client.(RoutedMetadataConn); ok {
 		return meta.ConnectionMode()
@@ -73,7 +69,6 @@ func ConnectionModeOf(client Conn) ConnectionMode {
 	return ModeReadWrite
 }
 
-// EffectiveRoutingModeOf returns the effective RoutingMode for client.
 func EffectiveRoutingModeOf(client Conn) RoutingMode {
 	if meta, ok := client.(RoutedMetadataConn); ok {
 		return meta.EffectiveRoutingMode()
@@ -1063,9 +1058,6 @@ func (r *routedConn) QueryForKey(ctx context.Context, collection string, shardKe
 		}
 		var moved *redwire.MovedRedirectError
 		if errors.As(err, &moved) && attempt < maxMovedRetries {
-			// NEVER auto-retry a MOVED redirect whose reason is "transaction":
-			// replaying a transactional query outside its transaction on another
-			// node would violate atomicity. Treat as terminal!
 			if strings.EqualFold(strings.TrimSpace(moved.Reason), "transaction") {
 				return nil, err
 			}
@@ -1093,7 +1085,6 @@ func (r *routedConn) QueryForKey(ctx context.Context, collection string, shardKe
 			_ = failed.Close()
 			delete(r.clients, addr)
 		}
-		// NEVER auto-retry ambiguous writes after transport drop!
 		if !isRead || attempt >= 1 || ctx.Err() != nil {
 			return nil, err
 		}

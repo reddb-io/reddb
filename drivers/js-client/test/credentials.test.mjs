@@ -60,7 +60,6 @@ test('login() turns HTTP 429 into AUTH_LOGIN_RATE_LIMITED with retryAfterMs', as
   await assert.rejects(login('http://db/auth/login', credentials, { fetch: fetch429(null) }), { retryAfterMs: 5000 })
   await assert.rejects(login('http://db/auth/login', credentials, { fetch: fetch429('86400') }), { retryAfterMs: 300_000 })
   await assert.rejects(login('http://db/auth/login', credentials, { fetch: fetch429('garbage') }), { retryAfterMs: 5000 })
-  // The server's own error code stays available on `data`.
   await assert.rejects(
     login('http://db/auth/login', credentials, { fetch: fetch429('2', { ok: false, error_code: 'RATE_LIMITED', error: 'x' }) }),
     (error) => error.code === 'AUTH_LOGIN_RATE_LIMITED' && error.data.error_code === 'RATE_LIMITED' && error.retryAfterMs === 2000,
@@ -84,7 +83,6 @@ test('(a) a session token is reused for its whole lifetime', async () => {
   const fake = fakeLogin({ now: () => clock.now })
   const credentials = holder({ clock, login: fake.login })
   const first = await credentials.token()
-  // 100 cycles 30 s apart = 50 minutes, well inside the 54-minute refresh point.
   for (let cycle = 0; cycle < 100; cycle++) {
     clock.now += 30_000
     assert.equal(await credentials.token(), first)
@@ -104,7 +102,6 @@ test('(c) the token is refreshed before it expires: max(60 s, 10% of TTL) early'
   assert.equal(await credentials.token(), 'svc-token-2')
   assert.equal(fake.calls, 2)
 
-  // Short TTLs use the 60 s floor, but never refresh sooner than half the TTL.
   const shortClock = { now: 0 }
   const short = fakeLogin({ now: () => shortClock.now, ttlMs: 300_000 })
   const shortCredentials = holder({ clock: shortClock, login: short.login })
@@ -164,7 +161,6 @@ test('(d) an auth failure renews once, shared by concurrent failures of the same
   const renewed = await Promise.all(Array.from({ length: 5 }, () => credentials.renew(stale)))
   assert.deepEqual(new Set(renewed), new Set(['svc-token-2']))
   assert.equal(fake.calls, 2)
-  // A late failure report for the already-replaced token does not log in again.
   assert.equal(await credentials.renew(stale), 'svc-token-2')
   assert.equal(fake.calls, 2)
 })
@@ -200,7 +196,6 @@ test('(e) after a 429 no login is attempted before Retry-After plus jitter', asy
   const credentials = holder({ clock, login: fake.login, random: () => 0.5 })
   await assert.rejects(credentials.token(), (error) => error === limited)
   assert.equal(fake.calls, 1)
-  // random 0.5 -> 10 s + 50% of the 20% jitter band = 11 s.
   for (const at of [1, 5_000, 10_999]) {
     clock.now = at
     await assert.rejects(credentials.token(), (error) => error === limited)
@@ -297,7 +292,6 @@ test('(g) tokens rejected right after login back off instead of one login per op
   }
   assert.equal(fake.calls, 2, '50 operations, 2 logins: one immediate retry, then backoff')
 
-  // Each window allows one login; the streak survives successful logins.
   const windows = []
   for (let round = 0; round < 6; round++) {
     clock.now = credentials.blockedUntil
@@ -322,7 +316,6 @@ test('(g) a token that outlives the fresh window resets the rejection streak', a
   clock.now += 31_000
   assert.equal(await credentials.token(), third)
   assert.equal(credentials.freshRejections, 0)
-  // An old token rejected (e.g. revoked) is renewed at once.
   assert.notEqual(await credentials.renew(third), third)
   assert.equal(fake.calls, 4)
 })
@@ -338,7 +331,6 @@ test('(h) the session TTL is measured on the server clock when the Date header i
   const session = await login('http://db/auth/login', { username: 'svc', password: 'pw' }, { fetch: fetchOk })
   assert.equal(session.serverDateMs, serverNow)
 
-  // Client clock one hour ahead of the server: the token still lives an hour.
   const clock = { now: serverNow + HOUR }
   const credentials = holder({ clock, login: async () => session })
   await credentials.token()

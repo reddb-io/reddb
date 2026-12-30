@@ -1,5 +1,3 @@
-// Test host's application cache. The SDK never registers a service worker or
-// takes ownership of the embedding application's cache/update policy.
 const cacheName = 'reddb-browser-offline-test-v1'
 const assets = [
   './harness.html',

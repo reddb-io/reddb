@@ -1,8 +1,4 @@
 #!/usr/bin/env bun
-/**
- * RedDB Bun Wire Protocol Benchmark
- * Usage: bun run bench.ts [host:port]
- */
 import { connect } from './index'
 
 const ADDR = process.argv[2] || '127.0.0.1:5050'
@@ -20,7 +16,6 @@ const rand = rng(42)
 const conn = await connect(ADDR)
 console.log(`Connected to ${ADDR}`)
 
-// Insert
 const records: string[] = []
 const cities = ['NYC', 'London', 'Tokyo', 'Paris', 'Berlin']
 for (let i = 0; i < N; i++) {
@@ -34,7 +29,6 @@ const count = await conn.bulkInsert('users', records)
 let ms = performance.now() - t0
 console.log(`  insert_bulk:     ${(N / ms * 1000).toFixed(0).padStart(8)} ops/sec (${ms.toFixed(0)}ms) [${count} rows]`)
 
-// Point lookups
 const lids = Array.from({ length: POINT_LOOKUPS }, () => 1 + (rand() % N))
 t0 = performance.now()
 for (const rid of lids) {
@@ -43,7 +37,6 @@ for (const rid of lids) {
 ms = performance.now() - t0
 console.log(`  select_point:    ${(POINT_LOOKUPS / ms * 1000).toFixed(0).padStart(8)} ops/sec (${ms.toFixed(0)}ms)`)
 
-// Range queries
 const rqs = Array.from({ length: RANGE_QUERIES }, () => {
   const l = 18 + (rand() % 53); return [l, l + 10] as const
 })
@@ -54,7 +47,6 @@ for (const [l, h] of rqs) {
 ms = performance.now() - t0
 console.log(`  select_range:    ${(RANGE_QUERIES / ms * 1000).toFixed(0).padStart(8)} ops/sec (${ms.toFixed(0)}ms)`)
 
-// Filtered queries
 const fqs = Array.from({ length: FILTER_QUERIES }, () => [cities[rand() % 5], 18 + (rand() % 43)] as const)
 t0 = performance.now()
 for (const [c, a] of fqs) {

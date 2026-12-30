@@ -15,11 +15,9 @@ import pytest_asyncio
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
-
 def _maybe_skip_smoke():
     if os.environ.get("RED_SKIP_SMOKE") == "1":
         pytest.skip("RED_SKIP_SMOKE=1 set", allow_module_level=False)
-
 
 def _free_port() -> int:
     import socket as _s
@@ -27,7 +25,6 @@ def _free_port() -> int:
     with _s.socket(_s.AF_INET, _s.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 
 def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
     """Start ``red server --bind 127.0.0.1:<port> --path <db>`` when a
@@ -37,7 +34,6 @@ def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
     """
     bin_path = os.environ.get("RED_BIN")
     if not bin_path:
-        # Try the most common debug + release locations.
         for cand in (
             REPO_ROOT / "target" / "release" / "red",
             REPO_ROOT / "target" / "debug" / "red",
@@ -56,7 +52,6 @@ def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
         stderr=subprocess.PIPE,
         cwd=str(REPO_ROOT),
     )
-    # Wait for the listener to come up.
     deadline = time.time() + 10
     import socket as _s
 
@@ -74,7 +69,6 @@ def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
     proc.kill()
     pytest.skip("red server did not bind in time")
 
-
 @pytest_asyncio.fixture(scope="module")
 async def running_server() -> AsyncIterator[dict]:
     """Module-level fixture that brings up a `red` server on a free
@@ -83,7 +77,6 @@ async def running_server() -> AsyncIterator[dict]:
     """
 
     _maybe_skip_smoke()
-    # Honour pre-existing instance via env vars.
     pre_host = os.environ.get("REDWIRE_TEST_HOST")
     pre_port = os.environ.get("REDWIRE_TEST_PORT")
     pre_http = os.environ.get("REDDB_HTTP_URL")

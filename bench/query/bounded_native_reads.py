@@ -9,9 +9,7 @@ import tempfile
 
 from native_join_reopen import run
 
-
 def dictionary_leaves(path, page_bytes):
-    # Match the persisted B-tree leaf header used by compact_native_storage_benchmark.
     count = 0
     with path.open("rb") as db:
         for page_id, page in enumerate(iter(lambda: db.read(page_bytes), b"")):
@@ -19,7 +17,6 @@ def dictionary_leaves(path, page_bytes):
                     and int.from_bytes(page[8:12], "little") == page_id and any(page[16:20])):
                 count += 1
     return count
-
 
 def main():
     cases = list(itertools.product(("bounded",), ("ROWREF", "DOCREF", "VECTORREF"), ("small", "large")))
@@ -73,7 +70,6 @@ def main():
                                       writer=writer, dictionary_leaves=leaves, files=sizes, **result)
                         print(json.dumps(record, separators=(",", ":")), file=out, flush=True)
             print(f"Finished round {trial}/{rounds}", flush=True)
-
 
 if __name__ == "__main__":
     main()

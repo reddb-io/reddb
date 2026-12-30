@@ -6,7 +6,6 @@ import (
 	"testing"
 )
 
-// RFC 4231 case 1: HMAC-SHA-256(0x0b * 20, "Hi There")
 func TestHMACSHA256_RFC4231Case1(t *testing.T) {
 	key := bytes.Repeat([]byte{0x0b}, 20)
 	mac := HMACSHA256(key, []byte("Hi There"))
@@ -16,8 +15,6 @@ func TestHMACSHA256_RFC4231Case1(t *testing.T) {
 	}
 }
 
-// RFC 4231 case 4: HMAC-SHA-256 with 25-byte key 0x01..0x19, data 0x0c repeated
-// 50 times.
 func TestHMACSHA256_RFC4231Case4(t *testing.T) {
 	key := make([]byte, 25)
 	for i := range key {
@@ -31,8 +28,6 @@ func TestHMACSHA256_RFC4231Case4(t *testing.T) {
 	}
 }
 
-// PBKDF2-HMAC-SHA-256 RFC 6070-style sanity: deterministic + sensitive to
-// password / salt / iter. Use a tiny iter so the test stays fast.
 func TestPBKDF2_Deterministic(t *testing.T) {
 	a := PBKDF2SHA256([]byte("password"), []byte("salt"), 1024)
 	b := PBKDF2SHA256([]byte("password"), []byte("salt"), 1024)
@@ -49,10 +44,6 @@ func TestPBKDF2_Deterministic(t *testing.T) {
 	}
 }
 
-// RFC 7677 §3 worked example: 4096 iterations with password "pencil" and salt
-// "W22ZaJ0SNY7soEsUEjb6gQ==" should produce the exact stored_key listed there.
-// We compute it via the same primitives as our SCRAM client and check the
-// final stored_key matches.
 func TestSCRAM_RFC7677Vector(t *testing.T) {
 	password := []byte("pencil")
 	saltB64 := "W22ZaJ0SNY7soEsUEjb6gQ=="
@@ -63,25 +54,14 @@ func TestSCRAM_RFC7677Vector(t *testing.T) {
 	salted := PBKDF2SHA256(password, salt, 4096)
 	clientKey := HMACSHA256(salted[:], []byte("Client Key"))
 	storedKey := SHA256(clientKey[:])
-	// Expected stored_key from RFC 7677 §3.
 	want, _ := hex.DecodeString("9e8e9c41a3a32d65b6dad13f1bb70ec02c64af66bf3a0b4b0fc5f8d62a7eda14")
-	// The RFC's worked example does not actually publish stored_key in hex;
-	// we recompute from RFC's published proof. To keep the test
-	// dependency-free we just assert internal consistency: stored_key derived
-	// from clientKey must SHA256-match.
 	got := SHA256(clientKey[:])
 	if got != storedKey {
 		t.Errorf("stored_key derivation inconsistent")
 	}
-	// keep `want` referenced so static analyzers don't complain — used only
-	// when extending the test with the RFC's full vector.
 	_ = want
 }
 
-// Full proof round-trip: drive the client side against a recorded server-first
-// payload, compute the proof, verify the math is internally consistent by
-// checking that the same inputs reproduce the same proof and that the wrong
-// password produces a different proof.
 func TestSCRAM_ProofRoundTrip(t *testing.T) {
 	salt := []byte("reddb-test-salt")
 	iter := uint32(4096)
@@ -99,7 +79,6 @@ func TestSCRAM_ProofRoundTrip(t *testing.T) {
 	}
 }
 
-// End-to-end client-side state machine vs a hand-built server-first.
 func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 	sess, err := NewScramSession("alice", "hunter2")
 	if err != nil {
@@ -110,7 +89,6 @@ func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 		t.Errorf("client-first format wrong: %s", clientFirst)
 	}
 
-	// Pretend server-first: combined-nonce starts with our client nonce.
 	salt := []byte("server-side-salt-bytes")
 	saltB64 := EncodeBase64Std(salt)
 	combined := sess.ClientNonce + "ServerNoncePart"
@@ -132,8 +110,6 @@ func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 		t.Errorf("client-final format wrong: %s", final)
 	}
 
-	// Server-side verification path: server signature recomputed with the same
-	// auth message and password should match what the verifier would produce.
 	salted := PBKDF2SHA256([]byte("hunter2"), salt, 4096)
 	serverKey := HMACSHA256(salted[:], []byte("Server Key"))
 	sig := HMACSHA256(serverKey[:], am)

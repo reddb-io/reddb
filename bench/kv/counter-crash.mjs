@@ -1,5 +1,3 @@
-// The parent kills the disposable RedDB process on the READY line, waits for
-// this client to finish and invokes "read" against the reopened file.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'

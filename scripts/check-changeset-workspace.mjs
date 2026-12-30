@@ -34,7 +34,6 @@ for (const directory of patterns.flatMap(workspaceDirectories)) {
 const errors = []
 for (const filename of readdirSync(join(root, '.changeset')).filter(name => name.endsWith('.md') && name !== 'README.md')) {
   const source = readFileSync(join(root, '.changeset', filename), 'utf8')
-  // `pnpm changeset --empty` writes one without entries.
   const frontmatter = source.match(/^---\s*\n([\s\S]*?\n)??---(?:\s*\n|$)/)
   if (!frontmatter) {
     errors.push(`.changeset/${filename}: missing frontmatter`)

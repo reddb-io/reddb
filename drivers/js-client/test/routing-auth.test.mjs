@@ -10,11 +10,6 @@ class FakeDB {
   async close() { await this.client.close() }
 }
 
-/**
- * A fake cluster driven through the real `connectRouted`. `connectDirect`
- * mirrors the shipped entry points: take a session token from the pool,
- * open a transport with it, bind the credentials, retry auth once.
- */
 function cluster({ protocol = 'http', primary = `${protocol}://db:5050`, replicas = [], loginUrl, rejectToken = () => false } = {}) {
   const clock = { now: 1_000_000 }
   const stats = { logins: 0, dials: 0, topology: 0, loginUrls: [] }
@@ -69,7 +64,6 @@ test('(a) a long-lived connection logs in once per token lifetime, not once per 
   assert.equal(stats.logins, 1, '50 minutes of refreshes reuse the first token')
   assert.equal(stats.dials, 0, 'discovery reuses the seed connection')
 
-  // Three hours of refreshes: about one login per hour, never per refresh.
   for (let cycle = 0; cycle < 360; cycle++) {
     clock.now += 30_001
     const result = await db.client.call('query', { sql: 'SELECT 1' })
@@ -97,7 +91,6 @@ test('(a) red:// endpoints and replicas are dialed with the session token, not t
 })
 
 test('(b) concurrent endpoint dials after expiry share one login', async () => {
-  // red:// discovery does not need a token, so only the endpoint dials log in.
   const replicas = Array.from({ length: 6 }, (_, index) => `red://replica-${index}:5050`)
   const { clock, stats, connect } = cluster({ protocol: 'red', loginUrl: 'http://login:5055/auth/login' })
   const db = await connect()
@@ -105,7 +98,6 @@ test('(b) concurrent endpoint dials after expiry share one login', async () => {
   clock.now += HOUR // the shared token is expired when the replicas appear
   const router = db.client
   router.refreshAt = 0
-  // Grow the membership: every new replica is dialed concurrently.
   const topology = router.clients.get(router.seed).resolved
   const call = topology.call.bind(topology)
   topology.call = async (method, params) => {
@@ -190,7 +182,6 @@ test('(f) failed refreshes back off exponentially with full jitter and reset on 
   for (let attempt = 0; attempt < 7; attempt++) {
     const until = client.refreshAt
     windows.push(until - now)
-    // Operations inside the window do not refresh, even after an I/O error.
     now = until - 1
     await client.call('get', {})
     resetNext = true
@@ -274,8 +265,6 @@ test('(g) tokens rejected right after login do not turn every operation into a l
   for (let op = 0; op < 50; op++) {
     await assert.rejects(db.client.call('query', { sql: 'SELECT 1' }), { code: 'HTTP_401' })
   }
-  // token-1 was accepted before: one renewal. token-2 was rejected fresh:
-  // one immediate retry. token-3 rejected fresh again: back off.
   assert.equal(stats.logins, 3, `50 operations must not cost ${stats.logins} logins`)
   await db.close()
 })

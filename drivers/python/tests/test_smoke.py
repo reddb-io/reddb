@@ -14,7 +14,6 @@ from pathlib import Path
 
 import reddb
 
-
 def test_version_reports_module_version():
     db = reddb.connect("memory://")
     try:
@@ -25,13 +24,11 @@ def test_version_reports_module_version():
     finally:
         db.close()
 
-
 def test_health_returns_ok_true():
     with reddb.connect("memory://") as db:
         h = db.health()
         assert h["ok"] is True
         assert "version" in h
-
 
 def test_insert_then_query_round_trip():
     with reddb.connect("memory://") as db:
@@ -51,7 +48,6 @@ def test_insert_then_query_round_trip():
         names = sorted(row["name"] for row in result["rows"])
         assert names == ["Alice", "Bob"]
 
-
 def test_parameterized_query_round_trip():
     with reddb.connect("memory://") as db:
         db.query("CREATE TABLE params (id INTEGER, name TEXT)")
@@ -59,7 +55,6 @@ def test_parameterized_query_round_trip():
         rows = db.query("SELECT name FROM params WHERE id = $1", 7)["rows"]
         assert len(rows) == 1
         assert rows[0]["name"] == "Ada"
-
 
 def test_single_file_reopens_with_committed_data():
     with tempfile.TemporaryDirectory(prefix="reddb-python-") as directory:
@@ -77,7 +72,6 @@ def test_single_file_reopens_with_committed_data():
 
         assert list(Path(directory).iterdir()) == [path]
 
-
 def test_bulk_insert_returns_total_affected():
     with reddb.connect("memory://") as db:
         n = db.bulk_insert(
@@ -88,7 +82,6 @@ def test_bulk_insert_returns_total_affected():
         rows = db.query("SELECT * FROM items")["rows"]
         assert len(rows) == 3
 
-
 def test_query_error_raises_value_error():
     with reddb.connect("memory://") as db:
         try:
@@ -98,7 +91,6 @@ def test_query_error_raises_value_error():
         else:
             raise AssertionError("expected ValueError")
 
-
 def test_unsupported_scheme_raises():
     try:
         reddb.connect("mongodb://localhost")
@@ -107,18 +99,13 @@ def test_unsupported_scheme_raises():
     else:
         raise AssertionError("expected ValueError")
 
-
 def test_grpc_uri_fails_when_no_server_is_running():
-    # grpc:// is now supported by the high-level Python driver (Phase 1.5),
-    # but we don't have a running gRPC server in the smoke test suite.
-    # Connecting to an unreachable port should raise ValueError with IO_ERROR.
     try:
         reddb.connect("grpc://127.0.0.1:1")
     except ValueError as e:
         assert "IO_ERROR" in str(e) or "grpc connect failed" in str(e)
     else:
         raise AssertionError("expected ValueError")
-
 
 def test_calls_after_close_raise_client_closed():
     db = reddb.connect("memory://")
@@ -130,7 +117,6 @@ def test_calls_after_close_raise_client_closed():
     else:
         raise AssertionError("expected ValueError")
 
-
 def test_field_value_types_are_validated():
     with reddb.connect("memory://") as db:
         try:
@@ -140,19 +126,12 @@ def test_field_value_types_are_validated():
         else:
             raise AssertionError("expected ValueError")
 
-
 def test_legacy_classes_are_still_exported():
-    # We don't try to connect them here (would need a real server) but the
-    # symbols should be importable so existing code keeps working.
     assert hasattr(reddb, "legacy_grpc_connect")
     assert hasattr(reddb, "wire_connect")
     assert hasattr(reddb, "Connection")
     assert hasattr(reddb, "WireConnection")
 
-
-# -----------------------------------------------------------------------
-# Plain-stdlib runner so the file can be executed without pytest.
-# -----------------------------------------------------------------------
 if __name__ == "__main__":
     tests = [
         ("version_reports_module_version", test_version_reports_module_version),

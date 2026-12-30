@@ -25,11 +25,9 @@ spec = importlib.util.spec_from_file_location(
 qualification = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qualification)
 
-
 def percentile(values, fraction):
     ordered = sorted(values)
     return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
-
 
 def counters(engine):
     cpu = {key: int(value) for key, value in
@@ -43,7 +41,6 @@ def counters(engine):
             key, value = field.split('=')
             io[key] = io.get(key, 0) + int(value)
     return {'cpu': cpu, 'io': io}
-
 
 def run_case(args, enabled, ordinal):
     case_args = argparse.Namespace(**vars(args))
@@ -73,8 +70,6 @@ def run_case(args, enabled, ordinal):
                 due = start + (step - 1) / args.steps_per_second
                 time.sleep(max(0, due - time.monotonic()))
                 lag = max(0, time.monotonic() - due)
-                # Independent writers: every read verifies its acknowledged
-                # version and exact overflow payload despite concurrent GC.
                 before = time.monotonic()
                 engine.query('UPDATE cost_rows SET revision=$1 WHERE id=$2', [step, identity])
                 write_done = time.monotonic()
@@ -132,7 +127,6 @@ def run_case(args, enabled, ordinal):
     print(json.dumps(result), flush=True)
     return result
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
@@ -171,7 +165,6 @@ def main():
     (args.output / 'summary.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report['comparison']), flush=True)
     return 0
-
 
 if __name__ == '__main__':
     raise SystemExit(main())

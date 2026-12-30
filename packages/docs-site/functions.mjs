@@ -1,7 +1,3 @@
-// Every call in these tables runs against the packaged engine in docs.test.mjs, and
-// scripts/docs-coverage.test.mjs fails when the engine gains a function that is missing here.
-// Entry: [call, what it does, result, other names]. Leave the result out when it changes per run.
-// `from` replaces the table that the test reads.
 export const demoFlights = `CREATE TABLE demo_flights (
   id INTEGER, origin TEXT, carrier TEXT,
   minutes INTEGER, delay FLOAT
@@ -246,7 +242,6 @@ FROM demo_flights;`,
   },
 ]
 
-// The statements that prove the tables above, for the browser test and for a server.
 export const functionSetup = [
   ...demoFlights.split(';').filter(part => part.trim()),
   'CREATE TABLE demo_logins (pw PASSWORD)',

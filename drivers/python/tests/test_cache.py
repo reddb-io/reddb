@@ -10,24 +10,13 @@ import sys
 
 import reddb
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 def _db():
     return reddb.connect("memory://")
-
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
 
 def test_cache_attribute_exists():
     with _db() as db:
         c = db.cache
         assert c is not None
-
 
 def test_put_and_get_round_trip():
     with _db() as db:
@@ -35,12 +24,10 @@ def test_put_and_get_round_trip():
         result = db.cache.get("ns", "k1")
         assert result == b"hello"
 
-
 def test_get_miss_returns_none():
     with _db() as db:
         result = db.cache.get("ns", "no-such-key")
         assert result is None
-
 
 def test_put_string_value_is_rejected():
     """put() requires bytes, not str — type error expected."""
@@ -52,13 +39,11 @@ def test_put_string_value_is_rejected():
         else:
             raise AssertionError("expected TypeError or ValueError for str value")
 
-
 def test_put_with_ttl_ms():
     with _db() as db:
         db.cache.put("ns", "k-ttl", b"data", ttl_ms=60_000)
         result = db.cache.get("ns", "k-ttl")
         assert result == b"data"
-
 
 def test_put_with_tags():
     with _db() as db:
@@ -66,19 +51,16 @@ def test_put_with_tags():
         result = db.cache.get("ns", "tagged")
         assert result == b"payload"
 
-
 def test_exists_present():
     with _db() as db:
         db.cache.put("ns", "e1", b"v")
         status = db.cache.exists("ns", "e1")
         assert status == "present"
 
-
 def test_exists_absent():
     with _db() as db:
         status = db.cache.exists("ns", "ghost")
         assert status == "absent"
-
 
 def test_exists_returns_valid_literal():
     with _db() as db:
@@ -86,14 +68,12 @@ def test_exists_returns_valid_literal():
         status = db.cache.exists("ns", "x")
         assert status in ("present", "absent", "maybe")
 
-
 def test_invalidate_removes_entry():
     with _db() as db:
         db.cache.put("ns", "del", b"gone")
         count = db.cache.invalidate("ns", "del")
         assert count >= 0
         assert db.cache.get("ns", "del") is None
-
 
 def test_invalidate_prefix():
     with _db() as db:
@@ -106,7 +86,6 @@ def test_invalidate_prefix():
         assert db.cache.get("ns", "prefix/b") is None
         assert db.cache.get("ns", "other/c") == b"3"
 
-
 def test_invalidate_tags():
     with _db() as db:
         db.cache.put("ns", "t1", b"a", tags=["shared"])
@@ -118,7 +97,6 @@ def test_invalidate_tags():
         assert db.cache.get("ns", "t2") is None
         assert db.cache.get("ns", "t3") == b"c"
 
-
 def test_flush_namespace():
     with _db() as db:
         db.cache.put("ns", "a", b"1")
@@ -126,7 +104,6 @@ def test_flush_namespace():
         db.cache.flush_namespace("ns")
         assert db.cache.get("ns", "a") is None
         assert db.cache.get("ns", "b") is None
-
 
 def test_different_namespaces_are_isolated():
     with _db() as db:
@@ -138,21 +115,15 @@ def test_different_namespaces_are_isolated():
         assert db.cache.get("ns1", "k") is None
         assert db.cache.get("ns2", "k") == b"from-ns2"
 
-
 def test_overwrite_key():
     with _db() as db:
         db.cache.put("ns", "rw", b"v1")
         db.cache.put("ns", "rw", b"v2")
         assert db.cache.get("ns", "rw") == b"v2"
 
-
 def test_cache_client_is_exported():
     assert hasattr(reddb, "CacheClient")
 
-
-# ---------------------------------------------------------------------------
-# Plain-stdlib runner
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     tests = [
         ("cache_attribute_exists", test_cache_attribute_exists),

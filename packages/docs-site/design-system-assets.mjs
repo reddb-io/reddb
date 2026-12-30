@@ -1,4 +1,3 @@
-// Keep the static and offline URLs stable. All bytes come from the same Sync receipt as the UI.
 export const designSystemAssets = {
   'tokens.css': 'tokens/tokens.css',
   'density-comfortable.css': 'tokens/density-comfortable.css',

@@ -1,16 +1,3 @@
-/**
- * Resolve the GitHub release asset filename for a given Node
- * `process.platform` / `process.arch` pair and binary base name.
- *
- * Mapping is the existing scheme from `drivers/js/postinstall.js`:
- *   linux  + x64       → <bin>-linux-x86_64
- *   linux  + arm64     → <bin>-linux-aarch64
- *   darwin + arm64     → <bin>-macos-aarch64
- *   win32  + x64       → <bin>-windows-x86_64.exe
- *
- * Throws `UnsupportedPlatformError` for any other combination.
- */
-
 export class UnsupportedPlatformError extends Error {
   constructor(platform, arch) {
     super(`unsupported platform/arch combination: ${platform}/${arch}`)

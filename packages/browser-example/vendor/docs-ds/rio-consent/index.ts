@@ -1,15 +1,3 @@
-/**
- * Consent Mode v2 state owner (deep module).
- *
- * Public API: getConsent, setConsent, onChange, pushToDataLayer,
- * bindConsentDefaults, bindConsentTransport, configureConsentDefaults. The package owns
- * the `__rdb_consent` cookie format, application defaults, and `gtag('consent', ...)`
- * payloads. No DOM dep beyond `document.cookie` and `window.dataLayer`.
- *
- * Same package consumed by apps/app-landing (banner + initial defaults) and
- * apps/app-clients (signed-in users — slice #8).
- */
-
 const COOKIE_NAME = '__rdb_consent'
 const COOKIE_MAX_AGE_S = 60 * 60 * 24 * 365 // 1 year
 
@@ -25,14 +13,12 @@ export interface ConsentState {
 }
 
 export interface ConsentSnapshot extends ConsentState {
-  /** True until setConsent is called for the first time (no cookie yet). */
   is_default: boolean
 }
 
 type ConsentTransport = (command: 'default' | 'update', state: ConsentState & { wait_for_update?: number }) => void
 let consentTransport: ConsentTransport | null = null
 
-/** Use a native CMP/GTM transport instead of queued gtag consent commands. */
 export function bindConsentTransport(transport: ConsentTransport): () => void {
   consentTransport = transport
   return () => { if (consentTransport === transport) consentTransport = null }
@@ -49,7 +35,6 @@ export const DEFAULT_CONSENT: ConsentState = {
 
 let configuredDefaults: ConsentState = { ...DEFAULT_CONSENT }
 
-/** Configure this application's defaults before initializing measurement. Saved choices take precedence. */
 export function configureConsentDefaults(state: ConsentState): void {
   configuredDefaults = { ...state }
 }
@@ -96,7 +81,6 @@ let env: ConsentEnv = browserEnv()
 
 export function setEnvForTesting(custom: Partial<ConsentEnv> | null): void {
   env = custom ? { ...browserEnv(), ...custom } : browserEnv()
-  // Reset listener state so test isolation holds.
   listeners.length = 0
   lastEmittedHash = ''
   consentTransport = null
@@ -177,13 +161,11 @@ export function onChange(cb: (s: ConsentSnapshot) => void): () => void {
   }
 }
 
-/** Send an update through the native transport or gtag. Called before onChange. */
 export function pushToDataLayer(state: ConsentState): void {
   if (consentTransport) consentTransport('update', { ...state })
   else env.callGtag('consent', 'update', { ...state })
 }
 
-/** Set application defaults before measurement through the native transport or gtag. */
 export function bindConsentDefaults(): void {
   const state = { ...configuredDefaults, wait_for_update: 500 }
   if (consentTransport) consentTransport('default', state)
