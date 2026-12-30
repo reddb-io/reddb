@@ -235,6 +235,9 @@ reported the same 17,017 unique test IDs. Runner load and cache hits vary.
 The unit build and integration shards restore the same Rust dependencies.
 Only the first integration shard saves that cache outside pull requests.
 The separate MCU, doctest and persistence job uses its own cache.
+PR builds also read compiler outputs from the shared sccache. They skip
+writes because only that PR could restore them. A retry may recompile
+more code. Nightly and manual runs still populate the compiler cache.
 
 The report requires all ten partition results and the separate MCU,
 doctest and persistence checks. Windows, ARM, WebAssembly and release
