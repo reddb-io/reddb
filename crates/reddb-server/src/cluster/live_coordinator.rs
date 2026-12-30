@@ -84,6 +84,7 @@ pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skip
 mod confirmed_writes;
 #[cfg(test)]
 pub(crate) mod deterministic_sim;
+pub mod dist_telemetry_agg;
 mod drain_member;
 pub use drain_member::LiveDrainReport;
 pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
@@ -91,15 +92,18 @@ mod failure_domains;
 mod identity_binding;
 mod managed;
 mod mirror_rebalance;
+pub mod placement_advice_live;
 mod read_coalescer;
 pub use read_coalescer::ReadCoalescerTelemetry;
 #[cfg(test)]
 mod caller_rights_tests;
 mod repair_slots;
+pub mod single_range_txn;
 mod snapshot_batches;
 mod snapshot_installs;
 mod voter_ops;
 pub use voter_ops::VoterStatusReport;
+pub mod strict_write;
 mod wal_recovery;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;

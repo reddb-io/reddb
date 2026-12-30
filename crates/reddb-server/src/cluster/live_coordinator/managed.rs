@@ -60,23 +60,34 @@ impl ClusterConfig {
             .map_or(FAILURE_DOMAIN_KEY_HOST, SpreadLevel::as_key);
         let mut inventory = BTreeMap::new();
         let mut layout_views = Vec::with_capacity(self.peers.len());
+        let mut data_voter_count = 0usize;
+        let mut data_peer_count = 0usize;
         for peer in &self.peers {
             let id = peer.node_id.as_str();
             let fd = domains
                 .get(id)
                 .ok_or_else(|| format!("missing failure domain for {id}"))?;
+            let is_voter = voters.contains(id);
             if id.is_empty()
                 || id.starts_with("CN=")
-                || peer.is_witness
                 || peer.grpc_addr.is_empty()
                 || inventory.insert(id, (peer, fd.as_map())).is_some()
             {
-                return Err(format!("invalid or duplicate data peer {id}"));
+                return Err(format!("invalid or duplicate peer {id}"));
+            }
+            if peer.is_witness && !is_voter {
+                return Err(format!("witness peer {id} must be a control voter"));
+            }
+            if !peer.is_witness {
+                data_peer_count += 1;
+                if is_voter {
+                    data_voter_count += 1;
+                }
             }
             layout_views.push(MemberLayoutView {
                 node_id: peer.node_id.clone(),
                 is_witness: peer.is_witness,
-                is_voter: voters.contains(id),
+                is_voter,
                 is_active: true,
                 is_draining: false,
                 grpc_addr: peer.grpc_addr.clone(),
@@ -88,9 +99,17 @@ impl ClusterConfig {
         {
             return Err("local member and all voters must be in the cluster inventory".into());
         }
-        if self.replication_factor > voters.len() {
+        assert!(
+            data_voter_count <= data_peer_count,
+            "invariant: non-witness data voters cannot exceed total data peers"
+        );
+        if data_voter_count == 0 {
+            return Err("control voters must include at least one non-witness data member".into());
+        }
+        if self.replication_factor > data_voter_count {
             return Err(
-                "bootstrap voters must be able to satisfy the default replication factor".into(),
+                "bootstrap data voters must be able to satisfy the default replication factor"
+                    .into(),
             );
         }
         let constraint = LayoutConstraint {
@@ -174,10 +193,50 @@ impl LiveClusterCoordinator {
     }
 
     pub(super) fn check_inventory_peer(&self, peer: &ClusterPeerInfo) -> Result<(), String> {
+        if peer.is_witness {
+            return Err(
+                "witness peers are static voters and are not authorized data-only members".into(),
+            );
+        }
         if self.supervisor.is_voter(&peer.node_id) || !self.config.peers.contains(peer) {
             return Err("peer is not an authorized data-only member".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn auto_failback_allowed_for_cluster(&self) -> bool {
+        use crate::cluster::failure_domain::FAILURE_DOMAIN_KEY_REGION;
+        use crate::cluster::regional_failover::RegionalFailoverController;
+
+        let spread_is_region = self
+            .config
+            .spread_key
+            .as_ref()
+            .is_some_and(|level| level.as_key() == FAILURE_DOMAIN_KEY_REGION);
+        let mut distinct_regions = BTreeSet::new();
+        {
+            let peers = self.peers.read();
+            let domains = self.failure_domains.read();
+            for peer in peers.values().chain(self.config.peers.iter()) {
+                if let Some(region) = domains
+                    .domain_value(&peer.node_id, FAILURE_DOMAIN_KEY_REGION)
+                    .or_else(|| {
+                        peer.failure_domains
+                            .get(FAILURE_DOMAIN_KEY_REGION)
+                            .map(String::as_str)
+                    })
+                {
+                    distinct_regions.insert(region.to_owned());
+                }
+            }
+        }
+        for fd in self.config.failure_domains.values() {
+            if let Some(region) = fd.region() {
+                distinct_regions.insert(region.to_owned());
+            }
+        }
+        let is_regional_policy = spread_is_region || distinct_regions.len() >= 2;
+        RegionalFailoverController::default().should_allow_auto_failback(is_regional_policy)
     }
 
     pub(super) fn describe_placement(&self, id: &str, object: &mut Object) {
@@ -210,7 +269,7 @@ impl LiveClusterCoordinator {
             .config
             .peers
             .iter()
-            .filter(|p| !peers.contains_key(&p.node_id))
+            .filter(|p| !p.is_witness && !peers.contains_key(&p.node_id))
             .map(|p| Value::String(p.node_id.clone()))
             .collect();
         object.insert("pending_members".into(), Value::Array(pending));
@@ -237,7 +296,7 @@ impl LiveClusterCoordinator {
                 self.config
                     .peers
                     .iter()
-                    .filter(|p| !peers.contains_key(&p.node_id))
+                    .filter(|p| !p.is_witness && !peers.contains_key(&p.node_id))
                     .collect::<Vec<_>>()
             };
             if !pending.is_empty() {
@@ -254,8 +313,12 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        if live.len() != self.peers.read().len() {
+        let admitted_data_peers = self.peers.read().values().filter(|p| !p.is_witness).count();
+        if live.len() != admitted_data_peers {
             state.reset_stability();
+            return;
+        }
+        if !self.auto_failback_allowed_for_cluster() {
             return;
         }
         if !state.balance_due(
@@ -272,6 +335,9 @@ impl LiveClusterCoordinator {
     }
 
     pub(super) async fn reconcile_return(self: &Arc<Self>, peers: &[String], term: u64) {
+        if !self.auto_failback_allowed_for_cluster() {
+            return;
+        }
         let state = &self.managed;
         if state.displaced.lock().is_empty() {
             return;
@@ -441,5 +507,278 @@ mod tests {
         assert!(cfg
             .validate_inventory(&mut sup, "a,b,c", &placement)
             .is_err());
+    }
+
+    fn supervisor_for(local_id: &str, peers: &[ClusterPeerInfo]) -> SupervisorConfig {
+        let local_addr = peers
+            .iter()
+            .find(|peer| peer.node_id == local_id)
+            .map(|peer| peer.grpc_addr.clone())
+            .expect("invariant: local peer present in test fixture");
+        SupervisorConfig::from_failover_profile(
+            local_id,
+            local_addr,
+            peers
+                .iter()
+                .map(ClusterPeerInfo::to_supervisor_peer)
+                .collect(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_timings(120, 1600, 300, 1100, 800)
+        .with_shared_secret("test")
+    }
+
+    fn coordinator_with_domains(
+        spread_key: Option<crate::cluster::failure_domain::SpreadLevel>,
+        domains_spec: Option<&str>,
+    ) -> Arc<LiveClusterCoordinator> {
+        use crate::cluster::failure_domain::FailureDomainMap;
+
+        let peers = vec![
+            ClusterPeerInfo::data("a", "http://a:55055", "http://a:8080", ""),
+            ClusterPeerInfo::data("b", "http://b:55055", "http://b:8080", ""),
+            ClusterPeerInfo::data("c", "http://c:55055", "http://c:8080", ""),
+        ];
+        let sup_peers: Vec<_> = peers
+            .iter()
+            .map(ClusterPeerInfo::to_supervisor_peer)
+            .collect();
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let sup = SupervisorNode::new_data_with_inventory(
+            runtime,
+            SupervisorConfig::from_failover_profile(
+                "a",
+                "http://a:55055",
+                sup_peers,
+                FailoverProfile::AGGRESSIVE,
+            ),
+            Some("inv-gate-test".into()),
+        );
+        let mut cfg =
+            ClusterConfig::new("cluster", "a", "http://a:55055", "http://a:8080", "", peers);
+        if let Some(level) = spread_key {
+            cfg = cfg.with_spread_key(level);
+        }
+        if let Some(spec) = domains_spec {
+            let parsed =
+                FailureDomainMap::parse_cluster_env(spec).expect("valid test failure domains");
+            cfg = cfg.with_failure_domains(parsed);
+        }
+        LiveClusterCoordinator::new(cfg, sup)
+    }
+
+    #[test]
+    fn witness_voter_inventory_passes_for_rf2_and_rejects_invalid_witness_layouts() {
+        use crate::cluster::failure_domain::SpreadLevel;
+
+        let peers = vec![
+            ClusterPeerInfo::data("a", "http://a:55055", "", ""),
+            ClusterPeerInfo::data("b", "http://b:55055", "", ""),
+            ClusterPeerInfo::witness("w", "http://w:55055"),
+        ];
+        let mut sup = supervisor_for("a", &peers);
+        let mut cfg = ClusterConfig::new("cluster", "a", "http://a:55055", "", "", peers.clone())
+            .with_replication_factor(2);
+        cfg.failover_unreachable_ms = 2000;
+        let placement = FailureDomains::parse("a=h1/d1,b=h2/d2,w=h3").expect("valid placement");
+        let digest = cfg
+            .validate_inventory(&mut sup, "a,b,w", &placement)
+            .expect("2 data voters + 1 witness voter with RF=2 must pass");
+        assert_eq!(sup.peers.len(), 3);
+
+        let mut reordered_sup = supervisor_for("b", &peers);
+        let mut reordered_cfg = cfg.clone();
+        reordered_cfg.node_id = "b".into();
+        reordered_cfg.peers.reverse();
+        assert_eq!(
+            digest,
+            reordered_cfg
+                .validate_inventory(&mut reordered_sup, "w,b,a", &placement)
+                .expect("digest must be deterministic independent of peer/voter order")
+        );
+
+        let mut regional_sup = supervisor_for("a", &peers);
+        let mut regional_cfg = cfg.clone().with_spread_key(SpreadLevel::Region);
+        let regional_domains = FailureDomains::parse(
+            "a=region=us-east-1,host=h1,disk=d1;\
+             b=region=eu-west-1,host=h2,disk=d2;\
+             w=region=ap-south-1,host=h3",
+        )
+        .expect("valid regional placement");
+        let regional_digest = regional_cfg
+            .validate_inventory(&mut regional_sup, "a,b,w", &regional_domains)
+            .expect("2 data regions + 1 witness region with RF=2 must pass");
+        assert_ne!(digest, regional_digest);
+
+        regional_cfg.replication_factor = 3;
+        let mut rf3_sup = supervisor_for("a", &peers);
+        assert!(
+            regional_cfg
+                .validate_inventory(&mut rf3_sup, "a,b,w", &regional_domains)
+                .is_err(),
+            "RF=3 with only 2 data voters + 1 witness must be rejected"
+        );
+        cfg.replication_factor = 3;
+        let mut host_rf3_sup = supervisor_for("a", &peers);
+        assert!(
+            cfg.validate_inventory(&mut host_rf3_sup, "a,b,w", &placement)
+                .is_err(),
+            "RF=3 with only 2 data voters + 1 witness must be rejected"
+        );
+
+        let non_voter_witness_peers = vec![
+            ClusterPeerInfo::data("a", "http://a:55055", "", ""),
+            ClusterPeerInfo::data("b", "http://b:55055", "", ""),
+            ClusterPeerInfo::data("c", "http://c:55055", "", ""),
+            ClusterPeerInfo::witness("w", "http://w:55055"),
+        ];
+        let mut non_voter_sup = supervisor_for("a", &non_voter_witness_peers);
+        let mut non_voter_cfg = ClusterConfig::new(
+            "cluster",
+            "a",
+            "http://a:55055",
+            "",
+            "",
+            non_voter_witness_peers,
+        )
+        .with_replication_factor(3);
+        non_voter_cfg.failover_unreachable_ms = 2000;
+        let non_voter_domains =
+            FailureDomains::parse("a=h1/d1,b=h2/d2,c=h3/d3,w=h4").expect("valid domains");
+        assert!(
+            non_voter_cfg
+                .validate_inventory(&mut non_voter_sup, "a,b,c", &non_voter_domains)
+                .is_err(),
+            "non-voting witness must be rejected"
+        );
+
+        let all_witness_peers = vec![
+            ClusterPeerInfo::witness("w1", "http://w1:55055"),
+            ClusterPeerInfo::witness("w2", "http://w2:55055"),
+            ClusterPeerInfo::witness("w3", "http://w3:55055"),
+            ClusterPeerInfo::data("d1", "http://d1:55055", "", ""),
+        ];
+        let mut all_witness_sup = supervisor_for("w1", &all_witness_peers);
+        let mut all_witness_cfg = ClusterConfig::new(
+            "cluster",
+            "w1",
+            "http://w1:55055",
+            "",
+            "",
+            all_witness_peers,
+        )
+        .with_replication_factor(1);
+        all_witness_cfg.failover_unreachable_ms = 2000;
+        let all_witness_domains =
+            FailureDomains::parse("w1=h1,w2=h2,w3=h3,d1=h4/d4").expect("valid domains");
+        assert!(
+            all_witness_cfg
+                .validate_inventory(&mut all_witness_sup, "w1,w2,w3", &all_witness_domains)
+                .is_err(),
+            "all-witness voter set must be rejected"
+        );
+    }
+
+    #[test]
+    fn check_inventory_peer_rejects_witness_and_allows_non_voter_data_peer() {
+        let voter_peers = vec![
+            ClusterPeerInfo::data("a", "http://a:55055", "", ""),
+            ClusterPeerInfo::data("b", "http://b:55055", "", ""),
+            ClusterPeerInfo::witness("w", "http://w:55055"),
+        ];
+        let standby = ClusterPeerInfo::data("d", "http://d:55055", "", "");
+        let mut all_peers = voter_peers.clone();
+        all_peers.push(standby.clone());
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let sup = SupervisorNode::new_data_with_inventory(
+            runtime,
+            SupervisorConfig::from_failover_profile(
+                "a",
+                "http://a:55055",
+                voter_peers
+                    .iter()
+                    .map(ClusterPeerInfo::to_supervisor_peer)
+                    .collect(),
+                FailoverProfile::AGGRESSIVE,
+            ),
+            Some("inv-witness-peer".into()),
+        );
+        let cfg = ClusterConfig::new("cluster", "a", "http://a:55055", "", "", all_peers)
+            .with_replication_factor(2);
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+        assert!(coord
+            .check_inventory_peer(&ClusterPeerInfo::witness("w", "http://w:55055"))
+            .is_err());
+        assert!(coord
+            .check_inventory_peer(&ClusterPeerInfo::witness("w-extra", "http://wx:55055"))
+            .is_err());
+        assert!(coord.check_inventory_peer(&standby).is_ok());
+    }
+
+    #[test]
+    fn auto_failback_gate_blocks_multi_region_and_allows_single_region_or_non_regional() {
+        use crate::cluster::failure_domain::SpreadLevel;
+
+        let multi_region_spread = coordinator_with_domains(
+            Some(SpreadLevel::Region),
+            Some(
+                "a=region=us-east-1,host=h1,disk=d1;\
+                 b=region=eu-west-1,host=h2,disk=d2;\
+                 c=region=ap-south-1,host=h3,disk=d3",
+            ),
+        );
+        assert!(!multi_region_spread.auto_failback_allowed_for_cluster());
+
+        let multi_region_labels_only = coordinator_with_domains(
+            None,
+            Some(
+                "a=region=us-east-1,zone=z1,host=h1,disk=d1;\
+                 b=region=eu-west-1,zone=z2,host=h2,disk=d2;\
+                 c=region=us-east-1,zone=z3,host=h3,disk=d3",
+            ),
+        );
+        assert!(!multi_region_labels_only.auto_failback_allowed_for_cluster());
+
+        let single_region_zone_spread = coordinator_with_domains(
+            Some(SpreadLevel::Zone),
+            Some(
+                "a=region=us-east-1,zone=z1,host=h1,disk=d1;\
+                 b=region=us-east-1,zone=z2,host=h2,disk=d2;\
+                 c=region=us-east-1,zone=z3,host=h3,disk=d3",
+            ),
+        );
+        assert!(single_region_zone_spread.auto_failback_allowed_for_cluster());
+
+        let zone_only = coordinator_with_domains(
+            Some(SpreadLevel::Zone),
+            Some(
+                "a=zone=z1,host=h1,disk=d1;\
+                 b=zone=z2,host=h2,disk=d2;\
+                 c=zone=z3,host=h3,disk=d3",
+            ),
+        );
+        assert!(zone_only.auto_failback_allowed_for_cluster());
+
+        let no_regions = coordinator_with_domains(None, None);
+        assert!(no_regions.auto_failback_allowed_for_cluster());
+    }
+
+    #[tokio::test]
+    async fn reconcile_return_skips_auto_failback_in_multi_region_cluster() {
+        use crate::cluster::failure_domain::SpreadLevel;
+
+        let coord = coordinator_with_domains(
+            Some(SpreadLevel::Region),
+            Some(
+                "a=region=us-east-1,host=h1,disk=d1;\
+                 b=region=eu-west-1,host=h2,disk=d2;\
+                 c=region=ap-south-1,host=h3,disk=d3",
+            ),
+        );
+        coord.managed.note_displacement("kv");
+        let peers = vec!["a".into(), "b".into(), "c".into()];
+        coord.reconcile_return(&peers, 1).await;
+        assert!(coord.managed.displaced.lock().contains("kv"));
+        assert_eq!(coord.managed.stable_since.load(Ordering::Relaxed), 0);
     }
 }
