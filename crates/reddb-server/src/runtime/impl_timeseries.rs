@@ -2160,8 +2160,23 @@ fn verified_projection(
     phase: ProjectionRefresh,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let backing_revision = manager.has_backing().then(|| manager.backing_revision());
-    let pin = if backing_revision.is_some() {
-        Some(manager.clean_backing_cut()?)
+    let pin = if let Some(revision) = backing_revision {
+        let Some(cut) = manager.clean_backing_cut() else {
+            if matches!(phase, ProjectionRefresh::Reopen) && manager.backing_removed_count() == 0 {
+                let (rows, image) = manager
+                    .try_with_pinned_backing(|view| {
+                        Ok((view.total_entities(), view.source().sealed_primary_image()))
+                    })
+                    .ok()??;
+                if rows < manager.count() as u64 {
+                    hypertable_block_cache::recover_time_bounds(
+                        runtime, spec, manager, rows, revision, image?,
+                    );
+                }
+            }
+            return None;
+        };
+        Some(cut)
     } else {
         None
     };
@@ -2225,7 +2240,14 @@ fn verified_projection(
     let Some(_scratch) = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))
     else {
         if let (ProjectionRefresh::Reopen, Some(image)) = (phase, image) {
-            hypertable_block_cache::recover_time_bounds(runtime, spec, manager, &proof, image);
+            hypertable_block_cache::recover_time_bounds(
+                runtime,
+                spec,
+                manager,
+                proof.rows,
+                backing_revision?,
+                image,
+            );
         }
         return None;
     };
@@ -3155,10 +3177,11 @@ pub(crate) mod hypertable_block_cache {
         runtime: &crate::RedDBRuntime,
         spec: &HypertableSpec,
         manager: &crate::storage::unified::SegmentManager,
-        proof: &super::SqlProjection,
+        expected_rows: u64,
+        revision: u64,
         image: (u32, [u8; 32]),
     ) {
-        let Ok(rows) = usize::try_from(proof.rows) else {
+        let Ok(rows) = usize::try_from(expected_rows) else {
             return;
         };
         let blocks = rows.div_ceil(TS_BLOCK_ROWS);
@@ -3167,8 +3190,8 @@ pub(crate) mod hypertable_block_cache {
             return;
         };
         let _ = manager.try_with_pinned_backing(|view| {
-            if Some(view.backing_revision()) != proof.backing_revision
-                || view.total_entities() != proof.rows
+            if view.backing_revision() != revision
+                || view.total_entities() != expected_rows
                 || view.source().sealed_primary_image() != Some(image)
                 || lookup_cached_fence(&spec.name, &spec.time_column, view).is_some()
             {
@@ -4561,6 +4584,85 @@ mod hydration_tests {
         assert_eq!(ids[2], 4091);
         assert!(ids[..2].contains(&1) && ids[..2].contains(&4093));
         assert!(Arc::ptr_eq(&fence, &cached().expect("still cached")));
+    }
+
+    #[test]
+    fn reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible() {
+        use hypertable_block_cache::lookup_cached_fence;
+
+        const CHILD: &str = "REDDB_TEST_HYPERTABLE_REPLAY_EXIT";
+        let options = |path: &std::path::Path| {
+            RedDBOptions::persistent(path)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0)
+        };
+        let name = "replayed_history";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let rt = RedDBRuntime::with_options(options(path.as_ref())).unwrap();
+            rt.execute_query(
+                "CREATE HYPERTABLE replayed_history TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+            )
+            .unwrap();
+            for start in (0..1024).step_by(256) {
+                let values = (start..start + 256)
+                    .map(|id| format!("({id}, {}, {id})", id % 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO replayed_history (ts, park, value) VALUES {values}"
+                ))
+                .unwrap();
+            }
+            rt.seal_hypertable_chunks(name).unwrap();
+            rt.checkpoint().unwrap();
+            rt.execute_query(
+                "INSERT INTO replayed_history (ts, park, value) VALUES (3600000000010, 1, 1024), (3600000000020, 0, 1025)",
+            )
+            .unwrap();
+            std::process::exit(73);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.rdb");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::impl_timeseries::hydration_tests::reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(73),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        let rt = RedDBRuntime::with_options(options(&path)).unwrap();
+        let db = rt.db();
+        let manager = db.store().get_collection(name).unwrap();
+        assert_eq!(manager.count(), 1026);
+        assert!(manager.clean_backing_cut().is_none());
+        assert!(db.hypertables().sql_projection(name).is_none());
+        let cached = || {
+            manager
+                .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
+                .unwrap()
+                .unwrap()
+                .expect("base bounds cached before the first query")
+        };
+        let fence = cached();
+        assert_eq!(fence.total_rows, 1024);
+        assert_eq!(fence.blocks.len(), 4);
+        let rows = rt.execute_query(
+            "SELECT * FROM replayed_history WHERE ts >= 1020 AND park = 1 AND ts < 3600000000030 ORDER BY ts DESC LIMIT 2",
+        ).unwrap().result.records;
+        let ids = rows
+            .iter()
+            .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1024, 1023]);
+        assert!(Arc::ptr_eq(&fence, &cached()));
     }
 
     #[test]
