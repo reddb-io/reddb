@@ -2019,10 +2019,12 @@ mod tests {
             assert!(status.success(), "writer child failed: {status}");
             if torn {
                 let wal = reddb_file::layout::unified_wal_path(&path);
-                let end = crate::storage::wal::WalReader::open(&wal)
-                    .unwrap()
-                    .append_offset_for_test()
-                    .unwrap();
+                let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
+                let mut end = 0u64;
+                while let Some(item) = records.next() {
+                    item.unwrap();
+                    end = records.next_record_lsn();
+                }
                 let file = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
                 file.set_len(end - 7).unwrap();
             }

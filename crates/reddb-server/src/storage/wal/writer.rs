@@ -27,12 +27,7 @@ impl AlignedWalBuf {
         }
     }
 
-    fn copy_aligned(&mut self, bytes: &[u8]) -> io::Result<&[u8]> {
-        let len = bytes.len();
-        debug_assert_eq!(len % reddb_file::WAL_DIRECT_SECTOR_BYTES, 0);
-        if len == 0 {
-            return Ok(&[]);
-        }
+    fn ensure_cap(&mut self, len: usize) -> io::Result<()> {
         if self.cap < len {
             self.free();
             let new_cap = len
@@ -42,13 +37,32 @@ impl AlignedWalBuf {
                 std::alloc::Layout::from_size_align(new_cap, reddb_file::WAL_DIRECT_SECTOR_BYTES)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             // SAFETY: `new_cap > 0` and alignment is a power of two (4096).
-            let ptr = unsafe { std::alloc::alloc(layout) };
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
             if ptr.is_null() {
                 std::alloc::handle_alloc_error(layout);
             }
             self.ptr = ptr;
             self.cap = new_cap;
         }
+        Ok(())
+    }
+
+    fn as_aligned_mut(&mut self, len: usize) -> io::Result<&mut [u8]> {
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        self.ensure_cap(len)?;
+        // SAFETY: `self.ptr` is zero-initialized and valid for `self.cap >= len` bytes.
+        unsafe { Ok(std::slice::from_raw_parts_mut(self.ptr, len)) }
+    }
+
+    fn copy_aligned(&mut self, bytes: &[u8]) -> io::Result<&[u8]> {
+        let len = bytes.len();
+        debug_assert_eq!(len % reddb_file::WAL_DIRECT_MIN_SECTOR_BYTES, 0);
+        if len == 0 {
+            return Ok(&[]);
+        }
+        self.ensure_cap(len)?;
         // SAFETY: `self.ptr` is valid for `self.cap >= len` bytes and does not
         // alias `bytes`.
         unsafe {
@@ -98,8 +112,12 @@ fn o_direct_env_disabled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn try_open_direct_dsync(path: &Path, fs_profile: &reddb_file::FsProfile) -> Option<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn try_open_direct_dsync(
+    path: &Path,
+    fs_profile: &reddb_file::FsProfile,
+    file_len: u64,
+) -> Option<(std::fs::File, usize)> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     if o_direct_env_disabled()
         || fs_profile.is_volatile
         || !matches!(
@@ -109,12 +127,29 @@ fn try_open_direct_dsync(path: &Path, fs_profile: &reddb_file::FsProfile) -> Opt
     {
         return None;
     }
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_DIRECT | libc::O_DSYNC)
         .open(path)
-        .ok()
+        .ok()?;
+    let mut probe_buf = AlignedWalBuf::new();
+    for align in [
+        reddb_file::WAL_DIRECT_MIN_SECTOR_BYTES,
+        reddb_file::WAL_DIRECT_SECTOR_BYTES,
+    ] {
+        let min_len = (align as u64).saturating_mul(2);
+        if file_len < min_len {
+            continue;
+        }
+        let Ok(slice) = probe_buf.as_aligned_mut(align) else {
+            continue;
+        };
+        if matches!(file.read_at(slice, align as u64), Ok(n) if n == align) {
+            return Some((file, align));
+        }
+    }
+    None
 }
 pub const WAL_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -319,6 +354,8 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     has_unsynced_buffered_writes: bool,
     #[cfg(target_os = "linux")]
     direct_dsync: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    direct_sector_bytes: usize,
     #[cfg(target_os = "linux")]
     aligned_buf: AlignedWalBuf,
     cursor_desynced: bool,
@@ -531,11 +568,15 @@ impl<V: Vfs> WalWriter<V> {
             None
         };
         #[cfg(target_os = "linux")]
-        let direct_dsync = if preallocated_v4 && fua_effective && raw.raw_fd().is_some() {
-            try_open_direct_dsync(path, &fs_profile)
-        } else {
-            None
-        };
+        let (direct_dsync, direct_sector_bytes) =
+            if preallocated_v4 && fua_effective && raw.raw_fd().is_some() {
+                match try_open_direct_dsync(path, &fs_profile, synced_vdl_len) {
+                    Some((file, align)) => (Some(file), align),
+                    None => (None, 0),
+                }
+            } else {
+                (None, 0)
+            };
         let file = VfsBufWriter::with_capacity(WAL_BUFFER_BYTES, raw);
 
         let mut writer = Self {
@@ -564,6 +605,8 @@ impl<V: Vfs> WalWriter<V> {
             has_unsynced_buffered_writes: false,
             #[cfg(target_os = "linux")]
             direct_dsync,
+            #[cfg(target_os = "linux")]
+            direct_sector_bytes,
             #[cfg(target_os = "linux")]
             aligned_buf: AlignedWalBuf::new(),
             cursor_desynced: false,
@@ -634,14 +677,18 @@ impl<V: Vfs> WalWriter<V> {
         self.preallocated_v4
     }
 
-    pub(crate) fn sector_align_waves(&self) -> bool {
+    pub(crate) fn sector_align_bytes(&self) -> usize {
         #[cfg(target_os = "linux")]
         {
-            self.preallocated_v4 && self.direct_dsync.is_some()
+            if self.preallocated_v4 && self.direct_dsync.is_some() {
+                self.direct_sector_bytes
+            } else {
+                0
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            0
         }
     }
     pub fn fs_profile(&self) -> &reddb_file::FsProfile {
@@ -886,13 +933,15 @@ impl<V: Vfs> WalWriter<V> {
             #[cfg(not(test))]
             let fault_armed = false;
 
+            let direct_align = self.direct_sector_bytes;
             if self.direct_dsync.is_some()
+                && direct_align > 0
                 && !self.has_unsynced_buffered_writes
                 && !use_large_v4_shortcut
                 && !fault_armed
                 && self.file.is_buf_empty()
-                && record_lsn % (reddb_file::WAL_DIRECT_SECTOR_BYTES as u64) == 0
-                && bytes.len() % reddb_file::WAL_DIRECT_SECTOR_BYTES == 0
+                && record_lsn % (direct_align as u64) == 0
+                && bytes.len() % direct_align == 0
             {
                 self.ensure_v4_capacity(needed_end)?;
                 self.ensure_preallocated_for(needed_end)?;
@@ -918,6 +967,7 @@ impl<V: Vfs> WalWriter<V> {
                         ) =>
                     {
                         self.direct_dsync = None;
+                        self.direct_sector_bytes = 0;
                     }
                     Err(err) => {
                         self.file.record_write_result(Err(err))?;

@@ -3,7 +3,9 @@ use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
-/// Hardware sector granularity for `O_DIRECT | O_DSYNC` fresh-sector V4 WAL waves.
+/// Minimum logical sector granularity for `O_DIRECT | O_DSYNC` fresh-sector V4 WAL waves.
+pub const WAL_DIRECT_MIN_SECTOR_BYTES: usize = 512;
+/// Page/4Kn sector granularity and buffer alignment for `O_DIRECT | O_DSYNC` V4 WAL waves.
 pub const WAL_DIRECT_SECTOR_BYTES: usize = 4096;
 /// Encoded byte overhead of a [`MainWalRecordType::Padding`] frame:
 /// 1 (tag) + 8 (term) + 8 (ownership_epoch) + 4 (pad_len) + 4 (crc32).
@@ -529,22 +531,34 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
 }
 
 /// Compute the exact number of bytes to append after `end_offset` so the
+/// resulting WAL offset lands on a `sector_bytes` boundary using either zero
+/// bytes (already aligned) or a valid [`MainWalRecordType::Padding`] frame
+/// (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
+#[inline]
+pub fn wal_padding_total_for_alignment(end_offset: u64, sector_bytes: usize) -> usize {
+    if sector_bytes <= WAL_PADDING_FRAME_OVERHEAD_BYTES {
+        return 0;
+    }
+    let sector = sector_bytes as u64;
+    let rem = (end_offset % sector) as usize;
+    if rem == 0 {
+        return 0;
+    }
+    let gap = sector_bytes - rem;
+    if gap >= WAL_PADDING_FRAME_OVERHEAD_BYTES {
+        gap
+    } else {
+        gap + sector_bytes
+    }
+}
+
+/// Compute the exact number of bytes to append after `end_offset` so the
 /// resulting WAL offset lands on a [`WAL_DIRECT_SECTOR_BYTES`] (4 KiB)
 /// boundary using either zero bytes (already aligned) or a valid
 /// [`MainWalRecordType::Padding`] frame (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
 #[inline]
 pub fn wal_padding_total_for_sector_alignment(end_offset: u64) -> usize {
-    let sector = WAL_DIRECT_SECTOR_BYTES as u64;
-    let rem = (end_offset % sector) as usize;
-    if rem == 0 {
-        return 0;
-    }
-    let gap = WAL_DIRECT_SECTOR_BYTES - rem;
-    if gap >= WAL_PADDING_FRAME_OVERHEAD_BYTES {
-        gap
-    } else {
-        gap + WAL_DIRECT_SECTOR_BYTES
-    }
+    wal_padding_total_for_alignment(end_offset, WAL_DIRECT_SECTOR_BYTES)
 }
 
 /// Append a CRC-protected non-zero [`MainWalRecordType::Padding`] frame whose
@@ -1534,8 +1548,38 @@ mod tests {
             let (_lsn, frame) = item.expect("read frame");
             decoded.push(frame);
         }
-        assert_eq!(decoded, vec![rec1, rec2, rec3]);
+        assert_eq!(decoded, vec![rec1.clone(), rec2.clone(), rec3]);
         assert_eq!(frames.position(), logical_end);
-        assert!(frames.records_end() < logical_end);
+        assert_eq!(frames.records_end(), logical_end);
+
+        // A torn wave appended at `records_end()` after a sector-padded wave must
+        // report `UnexpectedEof` (recoverable torn tail) and preserve the padded
+        // wave's end as `records_end()` so truncation cuts before Wave 2's mark.
+        let mut torn = crate::encode_marked_wal_file_header().to_vec();
+        let w0 = torn.len() as u64;
+        torn.resize(torn.len() + crate::WAL_WAVE_MARK_BYTES, 0);
+        torn.extend_from_slice(&encode_main_wal_record_frame(&rec1, 1).unwrap());
+        let p0 = wal_padding_total_for_alignment(torn.len() as u64, WAL_DIRECT_MIN_SECTOR_BYTES);
+        append_wal_sector_padding_into(p0, 1, &mut torn).unwrap();
+        crate::complete_wal_wave_mark(&mut torn[w0 as usize..], w0).unwrap();
+        let w1 = torn.len() as u64;
+        assert_eq!(w1 % WAL_DIRECT_MIN_SECTOR_BYTES as u64, 0);
+        let mut partial_wave = vec![0u8; crate::WAL_WAVE_MARK_BYTES];
+        partial_wave.extend_from_slice(&encode_main_wal_record_frame(&rec2, 1).unwrap());
+        crate::complete_wal_wave_mark(&mut partial_wave, w1).unwrap();
+        torn.extend_from_slice(&partial_wave[..crate::WAL_WAVE_MARK_BYTES + 8]);
+        torn.resize(torn.len() + 4096, 0);
+
+        let mut cursor = Cursor::new(torn);
+        cursor.set_position(crate::WAL_FILE_HEADER_BYTES as u64);
+        let mut torn_frames = crate::WalFrames::new(cursor, header, 0);
+        let first = torn_frames.next().expect("wave 0 record").expect("ok");
+        assert_eq!(first.1, rec1);
+        let err = torn_frames
+            .next()
+            .expect("torn wave 1 error")
+            .expect_err("must report torn tail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(torn_frames.records_end(), w1);
     }
 }

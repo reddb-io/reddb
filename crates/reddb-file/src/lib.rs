@@ -519,10 +519,10 @@ pub use wal_record::{
     encode_main_wal_record_frame, encode_main_wal_record_frame_into,
     encode_main_wal_record_frame_with_authority, encode_main_wal_record_frame_with_authority_into,
     encode_preframed_tx_commit_batch_into, visit_main_wal_commit_batch_actions,
-    wal_padding_total_for_sector_alignment, MainWalCompression, MainWalRecordAuthority,
-    MainWalRecordFrame, MainWalRecordFrameRef, MainWalRecordType, PreframedCommitAction,
-    MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD, WAL_DIRECT_SECTOR_BYTES, WAL_PADDING_FILL_BYTE,
-    WAL_PADDING_FRAME_OVERHEAD_BYTES,
+    wal_padding_total_for_alignment, wal_padding_total_for_sector_alignment, MainWalCompression,
+    MainWalRecordAuthority, MainWalRecordFrame, MainWalRecordFrameRef, MainWalRecordType,
+    PreframedCommitAction, MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD, WAL_DIRECT_MIN_SECTOR_BYTES,
+    WAL_DIRECT_SECTOR_BYTES, WAL_PADDING_FILL_BYTE, WAL_PADDING_FRAME_OVERHEAD_BYTES,
 };
 pub use wal_waves::{
     complete_wal_wave_mark, is_wal_padding, is_wal_wave_mark, WalFrames, WAL_WAVE_MARK_BYTES,

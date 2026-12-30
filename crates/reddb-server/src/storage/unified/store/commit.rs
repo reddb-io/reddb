@@ -548,9 +548,9 @@ pub(crate) struct WalAppendQueue {
     ping_pong_spare: parking_lot::Mutex<Vec<u8>>,
     queued_bytes: CachePaddedAtomicU64,
     marks: bool,
-    /// True when the underlying Linux ext4/xfs WAL supports 4 KiB fresh-sector
-    /// `O_DIRECT | O_DSYNC` waves.
-    sector_align_waves: bool,
+    /// Non-zero sector granularity (512 B or 4 KiB) when the underlying Linux
+    /// ext4/xfs WAL supports fresh-sector `O_DIRECT | O_DSYNC` waves.
+    sector_align_bytes: usize,
 }
 
 struct DrainedWalWave {
@@ -600,10 +600,10 @@ impl WalQueueState {
 }
 
 impl WalAppendQueue {
-    fn new(initial_lsn: u64, marks: bool, sector_align_waves: bool) -> Self {
+    fn new(initial_lsn: u64, marks: bool, sector_align_bytes: usize) -> Self {
         Self {
             marks,
-            sector_align_waves,
+            sector_align_bytes,
             epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
@@ -752,10 +752,10 @@ impl WalAppendQueue {
     }
 
     /// Ping-pong O(1) swap of the contiguous staging buffer. When
-    /// `align_to_sector && self.sector_align_waves && self.marks`, pads the
+    /// `align_to_sector && self.sector_align_bytes > 0 && self.marks`, pads the
     /// wave tail with a CRC-protected non-zero `Padding` frame so the wave
-    /// lands on an exact 4 KiB sector boundary and subsequent durable waves
-    /// execute single-syscall `O_DIRECT | O_DSYNC` writes without ever
+    /// lands on an exact `O_DIRECT` sector boundary and subsequent durable
+    /// waves execute single-syscall `O_DIRECT | O_DSYNC` writes without ever
     /// overwriting a prior committed sector.
     fn drain_ping_pong_aligned(&self, align_to_sector: bool) -> DrainedWalWave {
         let mut swap_buf = {
@@ -783,8 +783,11 @@ impl WalAppendQueue {
         let drained_len = state.staging_buf.len() as u64;
         let start_lsn = state.next_lsn.saturating_sub(drained_len);
         let mut pad_total = 0usize;
-        if align_to_sector && self.sector_align_waves && self.marks {
-            pad_total = reddb_file::wal_padding_total_for_sector_alignment(state.next_lsn);
+        if align_to_sector && self.sector_align_bytes > 0 && self.marks {
+            pad_total = reddb_file::wal_padding_total_for_alignment(
+                state.next_lsn,
+                self.sector_align_bytes,
+            );
             if pad_total > 0 {
                 state.next_lsn = state.next_lsn.saturating_add(pad_total as u64);
                 state.mark_bytes = state.mark_bytes.saturating_add(pad_total as u64);
@@ -1113,7 +1116,7 @@ impl StoreCommitCoordinator {
         let queue = Arc::new(WalAppendQueue::new(
             initial_current_lsn,
             wal.takes_marks(),
-            wal.sector_align_waves(),
+            wal.sector_align_bytes(),
         ));
         let wal = Arc::new(WalMutex::new(wal));
         let state = Arc::new((
@@ -6755,7 +6758,18 @@ mod tests {
         let first = append(1);
         let second = append(2);
         wait(first).expect("first sync");
-        assert_eq!(coordinator.primary().state.0.lock().durable_lsn, second);
+        let align = coordinator.primary().wal.lock().sector_align_bytes();
+        let expected_second_end = if align > 0 {
+            second
+                .checked_add(reddb_file::wal_padding_total_for_alignment(second, align) as u64)
+                .expect("sector-aligned durable end")
+        } else {
+            second
+        };
+        assert_eq!(
+            coordinator.primary().state.0.lock().durable_lsn,
+            expected_second_end
+        );
         wait(second).expect("already synced");
         assert_eq!(coordinator.fsync_count(), 1);
 

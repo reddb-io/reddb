@@ -210,7 +210,11 @@ impl<R: Read + Seek> WalFrames<R> {
             } else if is_wal_wave_mark(&frame) {
                 self.waves = Wave::at(position, by).map(Waves::after);
             }
-            if !is_wal_wave_mark(&frame) && !is_wal_padding(&frame) {
+            if is_wal_padding(&frame) {
+                if self.records_end == position {
+                    self.records_end = self.position;
+                }
+            } else if !is_wal_wave_mark(&frame) {
                 self.records_end = self.position;
                 return Ok(Some((position, frame)));
             }
