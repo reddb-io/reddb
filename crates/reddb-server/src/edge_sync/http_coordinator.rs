@@ -438,16 +438,18 @@ impl HttpEdgeClient {
         tenant: &str,
         auth_header: Option<&str>,
     ) -> Result<EdgeHttpReply, String> {
-        let mut request = self
-            .agent
-            .get(url)
-            .header("X-RedDB-Tenant", tenant)
-            .header("Connection", "close");
-        if let Some(auth) = auth_header {
-            request = request.header("Authorization", auth);
-        }
-        let mut response = request.call().map_err(|err| err.to_string())?;
-        read_bounded_reply(&mut response)
+        retry_on_eintr(|| {
+            let mut request = self
+                .agent
+                .get(url)
+                .header("X-RedDB-Tenant", tenant)
+                .header("Connection", "close");
+            if let Some(auth) = auth_header {
+                request = request.header("Authorization", auth);
+            }
+            let mut response = request.call()?;
+            read_bounded_reply_raw(&mut response)
+        })
     }
 
     /// Perform a bounded `POST` request with a JSON payload forwarding
@@ -459,18 +461,52 @@ impl HttpEdgeClient {
         auth_header: Option<&str>,
         body: &[u8],
     ) -> Result<EdgeHttpReply, String> {
-        let mut request = self
-            .agent
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("X-RedDB-Tenant", tenant)
-            .header("Connection", "close");
-        if let Some(auth) = auth_header {
-            request = request.header("Authorization", auth);
-        }
-        let mut response = request.send(body).map_err(|err| err.to_string())?;
-        read_bounded_reply(&mut response)
+        retry_on_eintr(|| {
+            let mut request = self
+                .agent
+                .post(url)
+                .header("Content-Type", "application/json")
+                .header("X-RedDB-Tenant", tenant)
+                .header("Connection", "close");
+            if let Some(auth) = auth_header {
+                request = request.header("Authorization", auth);
+            }
+            let mut response = request.send(body)?;
+            read_bounded_reply_raw(&mut response)
+        })
     }
+}
+
+fn retry_on_eintr<F>(mut attempt: F) -> Result<EdgeHttpReply, String>
+where
+    F: FnMut() -> Result<EdgeHttpReply, ureq::Error>,
+{
+    const MAX_EINTR_RETRIES: u8 = 4;
+    for tries in 0..MAX_EINTR_RETRIES {
+        match attempt() {
+            Ok(reply) => return Ok(reply),
+            Err(ureq::Error::Io(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::Interrupted
+                    && tries + 1 < MAX_EINTR_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err("HTTP request interrupted repeatedly (EINTR)".to_string())
+}
+
+fn read_bounded_reply_raw(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<EdgeHttpReply, ureq::Error> {
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(EDGE_HTTP_RESPONSE_BYTES_MAX)
+        .read_to_vec()?;
+    Ok(EdgeHttpReply { status, body })
 }
 
 /// Outcome of a quorum-durable [`LiveGatewayCoordinator::ingest_batch`] call.
@@ -1242,19 +1278,6 @@ fn ensure_tenant_matches(
         ));
     }
     Ok(())
-}
-
-fn read_bounded_reply(
-    response: &mut ureq::http::Response<ureq::Body>,
-) -> Result<EdgeHttpReply, String> {
-    let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(EDGE_HTTP_RESPONSE_BYTES_MAX)
-        .read_to_vec()
-        .map_err(|err| format!("failed to read bounded HTTP response body: {err}"))?;
-    Ok(EdgeHttpReply { status, body })
 }
 
 fn percent_encode_path_segment(segment: &str) -> String {
