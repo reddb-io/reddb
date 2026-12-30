@@ -109,6 +109,9 @@ pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skip
 mod confirmed_writes;
 #[cfg(test)]
 pub(crate) mod deterministic_sim;
+mod drain_member;
+pub use drain_member::LiveDrainReport;
+pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
 mod failure_domains;
 mod identity_binding;
 mod managed;
@@ -1799,6 +1802,19 @@ pub enum ClusterCatalogEvent {
     DropDdl {
         collection: String,
     },
+    BeginDrainMember {
+        node_id: String,
+    },
+    RemoveMember {
+        node_id: String,
+    },
+    ForceRemoveMember {
+        node_id: String,
+        operator: String,
+        reason: String,
+        promoted_ranges: Vec<WireRangeOwnership>,
+        replica_drops: Vec<WireRangeOwnership>,
+    },
 }
 
 // A displaced owner may be the sole candidate to fill its former range.
@@ -2963,6 +2979,7 @@ pub struct LiveClusterCoordinator {
     /// receive schema definitions before backfill.
     known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
+    draining_peers: RwLock<BTreeSet<String>>,
     failure_domains: RwLock<FailureDomains>,
     pinned_entity_id_node_tag: AtomicU16,
     bound_identity: OnceLock<reddb_file::ClusterNodeIdentityRecord>,
@@ -3156,6 +3173,7 @@ impl LiveClusterCoordinator {
             hypertable_time_buckets: RwLock::new(BTreeMap::new()),
             known_ddl_sqls: RwLock::new(BTreeMap::new()),
             peers: RwLock::new(peer_map),
+            draining_peers: RwLock::new(BTreeSet::new()),
             failure_domains: RwLock::new(failure_domains),
             pinned_entity_id_node_tag: AtomicU16::new(0),
             bound_identity: OnceLock::new(),
@@ -3391,13 +3409,58 @@ impl LiveClusterCoordinator {
         self.catalog.read().clone()
     }
 
+    pub fn is_member_draining(&self, node_id: &str) -> bool {
+        self.draining_peers.read().contains(node_id)
+    }
+
+    pub fn draining_peer_ids(&self) -> BTreeSet<String> {
+        self.draining_peers.read().clone()
+    }
+
+    fn remove_failure_domain(&self, node_id: &str) {
+        let normalized = node_id.strip_prefix("CN=").unwrap_or(node_id);
+        let remaining_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|peer| peer.node_id.strip_prefix("CN=").unwrap_or(&peer.node_id) != normalized)
+            .cloned()
+            .collect();
+        let mut domains = self.failure_domains.write();
+        let mut rebuilt = BTreeMap::new();
+        for peer in &remaining_peers {
+            let peer_norm = peer.node_id.strip_prefix("CN=").unwrap_or(&peer.node_id);
+            if let Some(existing) = domains.get(&peer.node_id) {
+                rebuilt.insert(peer_norm.to_owned(), existing.clone());
+            } else if !peer.failure_domains.is_empty() {
+                if let Ok(fd) = crate::cluster::failure_domain::FailureDomainMap::from_map(
+                    peer.failure_domains.clone(),
+                ) {
+                    rebuilt.insert(peer_norm.to_owned(), fd);
+                }
+            }
+        }
+        for id in self.config.failure_domains.keys() {
+            let id_norm = id.strip_prefix("CN=").unwrap_or(id);
+            if id_norm != normalized {
+                if let Some(existing) = domains.get(id) {
+                    rebuilt
+                        .entry(id_norm.to_owned())
+                        .or_insert_with(|| existing.clone());
+                }
+            }
+        }
+        *domains = FailureDomains::from_map(rebuilt);
+    }
+
     /// Build pure [`crate::cluster::failure_domain::MemberLayoutView`] entries
     /// for every currently known cluster member for layout admission,
-    /// collection placement, and strict spread selection.
+    /// collection placement, drain feasibility, and strict spread selection.
     pub fn member_layout_views(&self) -> Vec<crate::cluster::failure_domain::MemberLayoutView> {
         use crate::cluster::failure_domain::{FailureDomainMap, MemberLayoutView};
 
         let peers = self.peers.read();
+        let draining = self.draining_peers.read();
         let domains = self.failure_domains.read();
         peers
             .values()
@@ -3412,7 +3475,7 @@ impl LiveClusterCoordinator {
                     is_witness: peer.is_witness,
                     is_voter: self.supervisor.is_voter(&peer.node_id),
                     is_active: true,
-                    is_draining: false,
+                    is_draining: draining.contains(&peer.node_id),
                     grpc_addr: peer.grpc_addr.clone(),
                     failure_domains,
                 }
@@ -4003,11 +4066,15 @@ impl LiveClusterCoordinator {
                     tracing::error!(node = %peer.node_id, "ignoring unconfigured cluster peer");
                     return;
                 }
+                let node_id = peer.node_id.clone();
                 self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
                 self.failure_domains
                     .write()
-                    .upsert_labels(&peer.node_id, &peer.failure_domains);
-                self.peers.write().insert(peer.node_id.clone(), peer);
+                    .upsert_labels(&node_id, &peer.failure_domains);
+                let was_present = self.peers.write().insert(node_id.clone(), peer).is_some();
+                if !was_present {
+                    self.draining_peers.write().remove(&node_id);
+                }
             }
             ClusterCatalogEvent::SplitRange { retained, moved } => {
                 let mut catalog = self.catalog.write();
@@ -4053,6 +4120,53 @@ impl LiveClusterCoordinator {
             ClusterCatalogEvent::DropDdl { collection } => {
                 if !collection.is_empty() {
                     self.known_ddl_sqls.write().remove(&collection);
+                }
+            }
+            ClusterCatalogEvent::BeginDrainMember { node_id } => {
+                if !node_id.is_empty() {
+                    self.draining_peers.write().insert(node_id);
+                }
+            }
+            ClusterCatalogEvent::RemoveMember { node_id } => {
+                if !node_id.is_empty() {
+                    self.draining_peers.write().remove(&node_id);
+                    let removed = self.peers.write().remove(&node_id);
+                    if let Some(peer) = removed {
+                        self.mirror_shippers.write().remove(&peer.grpc_addr);
+                    }
+                    self.remove_failure_domain(&node_id);
+                    self.supervisor.remove_dynamic_peer(&node_id);
+                }
+            }
+            ClusterCatalogEvent::ForceRemoveMember {
+                node_id,
+                operator,
+                reason,
+                promoted_ranges,
+                replica_drops,
+            } => {
+                if !promoted_ranges.is_empty() {
+                    self.apply_range_updates_batch(promoted_ranges, true, evictions);
+                    self.repair_cursor.store(0, Ordering::Relaxed);
+                }
+                if !replica_drops.is_empty() {
+                    self.apply_range_updates_batch(replica_drops, false, evictions);
+                }
+                if !node_id.is_empty() {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        node_id = %node_id,
+                        operator = %operator,
+                        reason = %reason,
+                        "applied ForceRemoveMember control-plane event"
+                    );
+                    self.draining_peers.write().remove(&node_id);
+                    let removed = self.peers.write().remove(&node_id);
+                    if let Some(peer) = removed {
+                        self.mirror_shippers.write().remove(&peer.grpc_addr);
+                    }
+                    self.remove_failure_domain(&node_id);
+                    self.supervisor.remove_dynamic_peer(&node_id);
                 }
             }
         }
@@ -4481,6 +4595,7 @@ impl LiveClusterCoordinator {
     /// `GET /cluster/topology` and smart clients.
     pub fn topology_json(&self, filter_collection: &str) -> crate::json::Value {
         let reply = self.build_topology_reply(filter_collection);
+        let draining = self.draining_peers.read().clone();
         let peers_json: Vec<crate::json::Value> = reply
             .peers
             .iter()
@@ -4503,6 +4618,12 @@ impl LiveClusterCoordinator {
                     crate::json::Value::String(p.redwire_addr.clone()),
                 );
                 m.insert("is_witness".into(), crate::json::Value::Bool(p.is_witness));
+                let state = if draining.contains(&p.node_id) {
+                    "draining"
+                } else {
+                    "active"
+                };
+                m.insert("state".into(), crate::json::Value::String(state.into()));
                 if self.supervisor.inventory_id().is_some() {
                     self.describe_placement(&p.node_id, &mut m);
                 } else {
@@ -4746,7 +4867,8 @@ impl LiveClusterCoordinator {
         payload: &[u8],
     ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
         use ClusterCatalogEvent::{
-            EstablishCollection, FailoverRanges, SetTieringPolicy, UpdateRange,
+            BeginDrainMember, EstablishCollection, FailoverRanges, ForceRemoveMember, RemoveMember,
+            SetTieringPolicy, UpdateRange,
         };
         let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
             Ok(ClusterCatalogEvent::RegisterPeers { .. })
@@ -4754,10 +4876,16 @@ impl LiveClusterCoordinator {
             {
                 return Err("managed clusters require individual admission".into());
             }
-            Ok(ClusterCatalogEvent::JoinMember { peer })
-                if self.supervisor.inventory_id().is_some() =>
-            {
-                self.check_inventory_peer(&peer)?;
+            Ok(ClusterCatalogEvent::JoinMember { peer }) => {
+                if self.supervisor.inventory_id().is_some() {
+                    self.check_inventory_peer(&peer)?;
+                }
+                if !peer.failure_domains.is_empty() {
+                    crate::cluster::failure_domain::FailureDomainMap::from_map(
+                        peer.failure_domains,
+                    )
+                    .map_err(|err| err.to_string())?;
+                }
                 return Ok(None);
             }
             Ok(UpdateRange { range }) => FailoverRanges {
@@ -4766,23 +4894,27 @@ impl LiveClusterCoordinator {
             Ok(
                 event @ (SetTieringPolicy { .. }
                 | EstablishCollection { .. }
-                | FailoverRanges { .. }),
+                | FailoverRanges { .. }
+                | BeginDrainMember { .. }
+                | RemoveMember { .. }
+                | ForceRemoveMember { .. }),
             ) => event,
             _ => return Ok(None),
         };
         let guard = self.placement_proposal.lock().await;
         self.sync_from_supervisor_log();
+        let spread_key = self
+            .config
+            .spread_key
+            .as_ref()
+            .map(crate::cluster::failure_domain::SpreadLevel::as_key);
         // A rebalance can arrive from a former leader while this leader
         // is replacing the target's rows. Keep the guard through commit.
         if let FailoverRanges { ranges } = proposal {
             let active = self.active_backfills.lock();
             let catalog = self.catalog.read();
-            let spread_key = self
-                .config
-                .spread_key
-                .as_ref()
-                .map(crate::cluster::failure_domain::SpreadLevel::as_key);
             let domains = self.failure_domains.read();
+            let draining = self.draining_peers.read();
             for range in ranges {
                 let id = CollectionId::new(&range.collection).map_err(|e| e.to_string())?;
                 let current = catalog
@@ -4797,6 +4929,23 @@ impl LiveClusterCoordinator {
                     range.range_id,
                 )) {
                     return Err("cannot transfer ownership to an active backfill target".into());
+                }
+                let prev_owner = node_id_from_identity(current.owner());
+                if range.owner_id != prev_owner && draining.contains(&range.owner_id) {
+                    return Err(format!(
+                        "cannot transfer ownership of `{}` range {} to draining member `{}`",
+                        range.collection, range.range_id, range.owner_id
+                    ));
+                }
+                for mirror_id in &range.hot_mirror_replicas {
+                    if draining.contains(mirror_id)
+                        && current.role_of(&node_identity_for_id(mirror_id)) == RangeRole::NoCopy
+                    {
+                        return Err(format!(
+                            "cannot add draining member `{mirror_id}` as mirror for `{}` range {}",
+                            range.collection, range.range_id
+                        ));
+                    }
                 }
                 if let Some(key) = spread_key {
                     if range.hot_mirror_replicas.len() >= current.hot_mirror_replicas().len() {
@@ -4822,13 +4971,65 @@ impl LiveClusterCoordinator {
             }
             return Ok(Some(guard));
         }
-        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
-        let spread_key = self
-            .config
-            .spread_key
-            .as_ref()
-            .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+        let draining = self.draining_peers.read().clone();
+        let members = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
+            .count();
         match proposal {
+            BeginDrainMember { node_id } => {
+                if node_id.trim().is_empty() || !self.peers.read().contains_key(&node_id) {
+                    return Err(format!("member `{node_id}` is not a cluster member"));
+                }
+                let views = self.member_layout_views();
+                let max_placed_rf = self.max_placed_replication_factor();
+                crate::cluster::failure_domain::validate_drain_feasibility(
+                    &views,
+                    &node_id,
+                    max_placed_rf,
+                    spread_key,
+                )
+                .map_err(|err| err.to_string())?;
+            }
+            RemoveMember { node_id } => {
+                let mut membership = self.membership_catalog_snapshot();
+                let catalog = self.catalog.read();
+                crate::cluster::drain::commit_drain_removal(
+                    &node_identity_for_id(&node_id),
+                    &mut membership,
+                    &catalog,
+                )
+                .map_err(|err| err.to_string())?;
+            }
+            ForceRemoveMember {
+                node_id,
+                operator,
+                reason,
+                promoted_ranges,
+                replica_drops,
+            } => {
+                crate::cluster::drain::ForceRemoveOrder::new(
+                    crate::cluster::drain::ForceCapability::granted(operator),
+                    node_identity_for_id(&node_id),
+                    reason,
+                )
+                .map_err(|err| err.to_string())?;
+                if !self.peers.read().contains_key(&node_id) {
+                    return Err(format!("member `{node_id}` is not a cluster member"));
+                }
+                let catalog = self.catalog.read();
+                for range in promoted_ranges.iter().chain(replica_drops.iter()) {
+                    let id = CollectionId::new(&range.collection).map_err(|e| e.to_string())?;
+                    let current = catalog
+                        .range(&id, RangeId::new(range.range_id))
+                        .ok_or("missing predecessor for force-remove range update")?;
+                    if current.version().value().checked_add(1) != Some(range.catalog_version) {
+                        return Err("stale placement proposal".into());
+                    }
+                }
+            }
             SetTieringPolicy { policy } => {
                 policy.validate()?;
                 if let Some(rf) = policy.replication_factor.map(usize::from) {
@@ -4881,6 +5082,18 @@ impl LiveClusterCoordinator {
                     return Err(format!(
                         "placement for `{collection}` must match replication_factor {rf} on the leader"
                     ));
+                }
+                for r in &ranges {
+                    for holder in std::iter::once(r.owner_id.as_str())
+                        .chain(r.hot_mirror_replicas.iter().map(String::as_str))
+                    {
+                        if draining.contains(holder) {
+                            return Err(format!(
+                                "placement for `{collection}` range {} targets draining member `{holder}`",
+                                r.range_id
+                            ));
+                        }
+                    }
                 }
                 if let Some(key) = spread_key {
                     crate::cluster::failure_domain::validate_collection_placement(
@@ -5000,16 +5213,17 @@ impl LiveClusterCoordinator {
             return Ok(());
         }
 
+        let draining = self.draining_peers.read().clone();
         let data_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
             .values()
-            .filter(|p| !p.is_witness)
+            .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
             .cloned()
             .collect();
         if data_peers.is_empty() {
             return Err(RedDBError::InvalidConfig(
-                "cluster has no data members configured".into(),
+                "cluster has no active non-draining data members configured".into(),
             ));
         }
 
@@ -5226,6 +5440,7 @@ impl LiveClusterCoordinator {
         // sequential proposals and waiting for the next heartbeat tick).
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs = Vec::with_capacity(owned_ranges.len());
+        let draining = self.draining_peers.read().clone();
 
         for range in owned_ranges {
             let coll_name = range.collection().as_str().to_string();
@@ -5290,13 +5505,16 @@ impl LiveClusterCoordinator {
                     continue;
                 }
             };
-            // Only equally caught-up mirrors may compete on load. Include
-            // promotions already planned for other collections in this batch.
-            let Some(chosen) = plan
-                .eligible_candidates()
-                .iter()
-                .min_by_key(|id| (owner_load.get(*id).copied().unwrap_or(0), *id))
-            else {
+            // Only equally caught-up mirrors may compete on load. Strictly
+            // deprioritize draining candidates so active members take ownership
+            // whenever available.
+            let Some(chosen) = plan.eligible_candidates().iter().min_by_key(|id| {
+                (
+                    draining.contains(&node_id_from_identity(id)),
+                    owner_load.get(*id).copied().unwrap_or(0),
+                    *id,
+                )
+            }) else {
                 continue;
             };
             match execute_hot_mirror_failover(&mut scratch, &plan, chosen) {
@@ -6292,6 +6510,7 @@ impl LiveClusterCoordinator {
         let live_remote = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+        let draining = self.draining_peers.read().clone();
         let all_data_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -6426,7 +6645,7 @@ impl LiveClusterCoordinator {
                 let domains = self.failure_domains.read();
                 let candidate = live_data_ids
                     .iter()
-                    .filter(|id| !current_holders.contains(*id))
+                    .filter(|id| !draining.contains(*id) && !current_holders.contains(*id))
                     .filter(|id| match spread_key {
                         Some(key) => {
                             domains.domain_value(id, key).is_some()
@@ -8273,6 +8492,13 @@ impl LiveClusterCoordinator {
 
         // An untargeted split inherits exactly the parent's copies. A later
         // owner transfer backfills its own target before changing placement.
+        if let Some(target_id) = target_replica_id.filter(|s| !s.is_empty()) {
+            if self.is_member_draining(target_id) {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "cannot split range onto draining member `{target_id}`"
+                )));
+            }
+        }
         let target_identity = target_replica_id
             .filter(|s| !s.is_empty())
             .map(node_identity_for_id)
@@ -8363,6 +8589,11 @@ impl LiveClusterCoordinator {
         if target_peer.is_witness {
             return Err(RedDBError::InvalidOperation(format!(
                 "cannot transfer data range to witness node `{new_owner_id}`"
+            )));
+        }
+        if self.is_member_draining(new_owner_id) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "cannot transfer data range to draining node `{new_owner_id}`"
             )));
         }
 
@@ -8487,11 +8718,14 @@ impl LiveClusterCoordinator {
             }
         }
         if new_replicas.len() < target_replica_count {
+            let draining = self.draining_peers.read().clone();
             let data_peers: Vec<NodeIdentity> = self
                 .peers
                 .read()
                 .values()
-                .filter(|p| !p.is_witness && p.node_id != new_owner_id)
+                .filter(|p| {
+                    !p.is_witness && p.node_id != new_owner_id && !draining.contains(&p.node_id)
+                })
                 .map(ClusterPeerInfo::identity)
                 .collect();
             for cand in data_peers {
@@ -8586,11 +8820,12 @@ impl LiveClusterCoordinator {
         // joins must plan against the final catalog of the preceding pass.
         let _pass = self.rebalance_pass.lock().await;
         self.sync_from_supervisor_log();
+        let draining = self.draining_peers.read().clone();
         let data_peers: Vec<String> = self
             .peers
             .read()
             .values()
-            .filter(|p| !p.is_witness)
+            .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
             .map(|p| p.node_id.clone())
             .collect();
         if data_peers.len() < 2 {
