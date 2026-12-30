@@ -84,6 +84,7 @@ pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skip
 mod confirmed_writes;
 #[cfg(test)]
 pub(crate) mod deterministic_sim;
+pub mod dist_telemetry_agg;
 mod drain_member;
 pub use drain_member::LiveDrainReport;
 pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
