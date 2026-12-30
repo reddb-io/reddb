@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -417,11 +418,14 @@ pub struct HttpEdgeClient {
 
 impl HttpEdgeClient {
     /// Build a bounded [`HttpEdgeClient`] with `max_redirects(0)`,
-    /// `http_status_as_error(false)`, and global timeout `timeout_ms`.
+    /// `http_status_as_error(false)`, and per-phase timeout `timeout_ms`.
     pub fn new(timeout_ms: u64) -> Self {
         let clamped = timeout_ms.clamp(EDGE_HTTP_TIMEOUT_MS_MIN, EDGE_HTTP_TIMEOUT_MS_MAX);
+        let timeout = Duration::from_millis(clamped);
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_millis(clamped)))
+            .timeout_connect(Some(timeout))
+            .timeout_send_request(Some(timeout))
+            .timeout_recv_response(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(0)
@@ -438,7 +442,7 @@ impl HttpEdgeClient {
         tenant: &str,
         auth_header: Option<&str>,
     ) -> Result<EdgeHttpReply, String> {
-        retry_on_eintr(|| {
+        let mut response = retry_send_on_eintr(|| {
             let mut request = self
                 .agent
                 .get(url)
@@ -447,9 +451,9 @@ impl HttpEdgeClient {
             if let Some(auth) = auth_header {
                 request = request.header("Authorization", auth);
             }
-            let mut response = request.call()?;
-            read_bounded_reply_raw(&mut response)
-        })
+            request.call()
+        })?;
+        read_bounded_reply_raw(&mut response)
     }
 
     /// Perform a bounded `POST` request with a JSON payload forwarding
@@ -461,7 +465,7 @@ impl HttpEdgeClient {
         auth_header: Option<&str>,
         body: &[u8],
     ) -> Result<EdgeHttpReply, String> {
-        retry_on_eintr(|| {
+        let mut response = retry_send_on_eintr(|| {
             let mut request = self
                 .agent
                 .post(url)
@@ -471,20 +475,20 @@ impl HttpEdgeClient {
             if let Some(auth) = auth_header {
                 request = request.header("Authorization", auth);
             }
-            let mut response = request.send(body)?;
-            read_bounded_reply_raw(&mut response)
-        })
+            request.send(body)
+        })?;
+        read_bounded_reply_raw(&mut response)
     }
 }
 
-fn retry_on_eintr<F>(mut attempt: F) -> Result<EdgeHttpReply, String>
+fn retry_send_on_eintr<F>(mut attempt: F) -> Result<ureq::http::Response<ureq::Body>, String>
 where
-    F: FnMut() -> Result<EdgeHttpReply, ureq::Error>,
+    F: FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 {
-    const MAX_EINTR_RETRIES: u8 = 4;
+    const MAX_EINTR_RETRIES: u8 = 16;
     for tries in 0..MAX_EINTR_RETRIES {
         match attempt() {
-            Ok(reply) => return Ok(reply),
+            Ok(response) => return Ok(response),
             Err(ureq::Error::Io(ref io_err))
                 if io_err.kind() == std::io::ErrorKind::Interrupted
                     && tries + 1 < MAX_EINTR_RETRIES =>
@@ -499,14 +503,35 @@ where
 
 fn read_bounded_reply_raw(
     response: &mut ureq::http::Response<ureq::Body>,
-) -> Result<EdgeHttpReply, ureq::Error> {
+) -> Result<EdgeHttpReply, String> {
     let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(EDGE_HTTP_RESPONSE_BYTES_MAX)
-        .read_to_vec()?;
+    let max_bytes = usize::try_from(EDGE_HTTP_RESPONSE_BYTES_MAX)
+        .map_err(|_| "edge HTTP response limit overflow".to_string())?;
+    let mut reader = response.body_mut().as_reader();
+    let body = read_bounded_body_retry_eintr(&mut reader, max_bytes)?;
     Ok(EdgeHttpReply { status, body })
+}
+
+fn read_bounded_body_retry_eintr<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(body),
+            Ok(n) => {
+                let next_len = body.len().saturating_add(n);
+                if next_len > max_bytes {
+                    return Err(format!("HTTP response exceeded {max_bytes}-byte limit"));
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 /// Outcome of a quorum-durable [`LiveGatewayCoordinator::ingest_batch`] call.
@@ -1611,5 +1636,54 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         let mut server = crate::server::RedDBServer::new(runtime);
         apply_edge_sync_config_from_env(&mut server).expect("apply default env edge config");
+    }
+
+    #[test]
+    fn read_bounded_body_retries_eintr_in_place_and_enforces_byte_limit() {
+        struct InterruptedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            next_is_eintr: bool,
+        }
+
+        impl Read for InterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                if self.next_is_eintr {
+                    self.next_is_eintr = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                self.next_is_eintr = true;
+                let take = buf.len().min(3).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let payload = br#"{"forwarded_records":4,"reclaimed_records":4}"#;
+        let mut reader = InterruptedReader {
+            data: payload,
+            pos: 0,
+            next_is_eintr: true,
+        };
+        let out = read_bounded_body_retry_eintr(&mut reader, 128)
+            .expect("EINTR during body read must continue without failing");
+        assert_eq!(out, payload);
+
+        let mut capped = InterruptedReader {
+            data: payload,
+            pos: 0,
+            next_is_eintr: true,
+        };
+        assert!(
+            read_bounded_body_retry_eintr(&mut capped, 8).is_err(),
+            "body exceeding max_bytes must fail closed"
+        );
     }
 }
