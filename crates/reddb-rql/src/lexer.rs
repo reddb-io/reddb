@@ -1,24 +1,9 @@
-//! RQL Lexer
-//!
-//! Tokenizes RQL (RedDB Query Language) strings for parsing.
-//! Supports both SQL-like table queries and Cypher-like graph patterns.
-//!
-//! # Token Types
-//!
-//! - Keywords: SELECT, FROM, WHERE, MATCH, RETURN, JOIN, GRAPH, PATH, etc.
-//! - Literals: strings, integers, floats, booleans
-//! - Identifiers: table names, column names, aliases
-//! - Operators: comparison, arithmetic, logical
-//! - Graph syntax: arrows (->), edge brackets ([-])
-
 use std::fmt;
 use std::iter::Peekable;
 use std::str::Chars;
 
-/// Token types for RQL
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
-    // Keywords
     Select,
     From,
     Where,
@@ -68,8 +53,6 @@ pub enum Token {
     Min,
     Max,
     Distinct,
-
-    // Vector query keywords
     Vector,
     Search,
     Similar,
@@ -92,8 +75,6 @@ pub enum Token {
     Include,
     Metadata,
     Vectors,
-
-    // DML/DDL keywords
     Insert,
     Into,
     Values,
@@ -108,7 +89,6 @@ pub enum Token {
     Add,
     Column,
     Primary,
-    // EXPLAIN ALTER FOR — schema diff command
     Explain,
     For,
     Format,
@@ -124,14 +104,10 @@ pub enum Token {
     Cascade,
     Rename,
     Using,
-
-    // Entity type keywords
     Node,
     Edge,
     Document,
     Kv,
-
-    // Time-series & Queue keywords
     Timeseries,
     Retention,
     Queue,
@@ -143,8 +119,6 @@ pub enum Token {
     Ack,
     Nack,
     Priority,
-
-    // Graph command keywords
     Neighborhood,
     ShortestPath,
     Centrality,
@@ -165,8 +139,6 @@ pub enum Token {
     Text,
     Fuzzy,
     MinScore,
-
-    // Transaction control keywords (Phase 1.1 PG parity)
     Begin,
     Commit,
     Rollback,
@@ -175,27 +147,17 @@ pub enum Token {
     Start,
     Transaction,
     Work,
-
-    // Maintenance keywords (Phase 1.2 PG parity)
     Vacuum,
     Analyze,
-
-    // Schema + sequence keywords (Phase 1.3 PG parity)
     Schema,
     Sequence,
     Increment,
-
-    // COPY command keywords (Phase 1.5 PG parity)
     Copy,
     Header,
     Delimiter,
-
-    // View keywords (Phase 2.1 PG parity)
     View,
     Materialized,
     Refresh,
-
-    // Partitioning keywords (Phase 2.2 PG parity)
     Partition,
     Range,
     List,
@@ -203,98 +165,68 @@ pub enum Token {
     Attach,
     Detach,
     Of,
-
-    // Row Level Security keywords (Phase 2.5 PG parity)
     Policy,
     Enable,
     Disable,
     Security,
     Row,
     Level,
-
-    // Foreign Data Wrapper keywords (Phase 3.2 PG parity)
     Foreign,
     Server,
     Wrapper,
     Options,
     Data,
-
-    // SESSIONIZE operator (issue #585 slice 8).
     Sessionize,
     Gap,
-
-    // Window OVER-clause keywords (issue #589 slice 7a).
-    // Note: PARTITION, RANGE, BETWEEN, ROW already exist for DDL/predicate
-    // contexts; reused here in window context.
     Over,
     Rows,
     Preceding,
     Following,
     Unbounded,
     Current,
-
-    // Literals
     String(String),
     Integer(i64),
     Float(f64),
-    /// Raw JSON object literal text — produced when the lexer enters JSON
-    /// sub-mode at a `{` whose first non-whitespace inner char is `"`,
-    /// signalling a standard JSON object. The String holds the verbatim
-    /// `{...}` text, including the enclosing braces. The parser hands it
-    /// to `parse_json` to materialise a `Value::Json`. See issue #86.
     JsonLiteral(String),
-
-    // Identifiers
     Ident(String),
-    /// SQL double-quoted identifier; kept distinct from contextual keywords.
     QuotedIdent(String),
-
-    // Operators
-    Eq,      // =
-    Ne,      // <> or !=
-    Lt,      // <
-    Le,      // <=
-    Gt,      // >
-    Ge,      // >=
-    Plus,    // +
-    Minus,   // -
-    Star,    // *
-    Slash,   // /
-    Percent, // %
-    Tilde,   // ~
-
-    // Delimiters
-    LParen,      // (
-    RParen,      // )
-    LBracket,    // [
-    RBracket,    // ]
-    LBrace,      // {
-    RBrace,      // }
-    Comma,       // ,
-    Dot,         // .
-    Colon,       // :
-    DoubleColon, // ::
-    Semi,        // ;
-    Dollar,      // $
-    Question,    // ?
-
-    // Named-argument syntax (e.g. `louvain(g, resolution => 0.5)`)
-    FatArrow, // =>
-
-    // Graph syntax
-    Arrow,        // ->
-    ArrowText,    // ->>
-    JsonContains, // @>
-    ContainedBy,  // <@
-    ArrayOverlap, // &&
-    JsonTextPath, // #>>
-    ArrowLeft,    // <-
-    Dash,         // -
-    DotDot,       // ..
-    Pipe,         // |
-    DoublePipe,   // ||
-
-    // End of input
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Tilde,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Dot,
+    Colon,
+    DoubleColon,
+    Semi,
+    Dollar,
+    Question,
+    FatArrow,
+    Arrow,
+    ArrowText,
+    JsonContains,
+    ContainedBy,
+    ArrayOverlap,
+    JsonTextPath,
+    ArrowLeft,
+    Dash,
+    DotDot,
+    Pipe,
+    DoublePipe,
     Eof,
 }
 
@@ -529,19 +461,14 @@ impl fmt::Display for Token {
     }
 }
 
-/// Position in source code
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Position {
-    /// Line number (1-indexed)
     pub line: u32,
-    /// Column number (1-indexed)
     pub column: u32,
-    /// Byte offset from start
     pub offset: u32,
 }
 
 impl Position {
-    /// Create a new position
     pub fn new(line: u32, column: u32, offset: u32) -> Self {
         Self {
             line,
@@ -557,26 +484,19 @@ impl fmt::Display for Position {
     }
 }
 
-/// A token with its position in source
 #[derive(Debug, Clone)]
 pub struct Spanned {
-    /// The token
     pub token: Token,
-    /// Start position
     pub start: Position,
-    /// End position
     pub end: Position,
 }
 
 impl Spanned {
-    /// Create a new spanned token
     pub fn new(token: Token, start: Position, end: Position) -> Self {
         Self { token, start, end }
     }
 }
 
-/// A token that can point directly into the SQL input. Escaped text and
-/// tokens already materialized by `peek_token` use the owned variant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenRef<'a> {
     Ident(&'a str),
@@ -599,7 +519,6 @@ impl TokenRef<'_> {
     }
 }
 
-/// A borrowed token with the same source positions as `Spanned`.
 #[derive(Debug, Clone)]
 pub struct SpannedRef<'a> {
     pub token: TokenRef<'a>,
@@ -614,23 +533,15 @@ impl SpannedRef<'_> {
     }
 }
 
-/// Lexer error
 #[derive(Debug, Clone)]
 pub struct LexerError {
-    /// Error message
     pub message: String,
-    /// Position where error occurred
     pub position: Position,
-    /// Optional structured DoS-limit annotation. When set, the
-    /// `From<LexerError> for ParseError` conversion preserves this
-    /// kind so callers can pattern-match on the limit programmatically.
     pub limit_hit: Option<LexerLimitHit>,
 }
 
-/// A specific DoS limit that the lexer refused to cross.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LexerLimitHit {
-    /// Identifier length cap.
     IdentifierTooLong {
         limit_name: &'static str,
         value: usize,
@@ -638,7 +549,6 @@ pub enum LexerLimitHit {
 }
 
 impl LexerError {
-    /// Create a new lexer error
     pub fn new(message: impl Into<String>, position: Position) -> Self {
         Self {
             message: message.into(),
@@ -647,7 +557,6 @@ impl LexerError {
         }
     }
 
-    /// Create a lexer error tagged with a structured limit-hit kind.
     pub(crate) fn with_limit(
         message: impl Into<String>,
         position: Position,
@@ -669,30 +578,17 @@ impl fmt::Display for LexerError {
 
 impl std::error::Error for LexerError {}
 
-/// Maximum byte size of a raw JSON object literal. Mirrors the redwire
-/// frame ceiling (`MAX_FRAME_SIZE` = 16 MiB) so a single SQL statement
-/// can never embed a JSON literal larger than the wire payload limit.
-/// Wire-side limit lives in `reddb_wire::redwire::MAX_FRAME_SIZE`;
-/// duplicated here as a parser-side guard so the lexer can fail fast
-/// without depending on the wire crate.
 pub const JSON_LITERAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// RQL Lexer
 #[derive(Clone)]
 pub struct Lexer<'a> {
-    /// Original text for slicing literals and identifiers by byte offset.
     input: &'a str,
-    /// Input characters
     chars: Peekable<Chars<'a>>,
-    /// Current position
     line: u32,
     column: u32,
     offset: u32,
-    /// Peeked token
     peeked: Option<Spanned>,
-    /// Put-back buffer for characters we need to "unconsume"
     putback: Option<(char, Position)>,
-    /// Maximum identifier characters (DoS limit, issue #87).
     max_identifier_chars: usize,
     fold_identifiers: bool,
 }
@@ -702,19 +598,14 @@ impl<'a> Lexer<'a> {
         self.fold_identifiers = true;
     }
 
-    /// Raw source text. Lets parsers recover a keyword-colliding
-    /// identifier's typed spelling from its token span (keywords are
-    /// matched case-insensitively, so the token alone has lost it).
     pub(crate) fn source(&self) -> &'a str {
         self.input
     }
 
-    /// Create a new lexer for the given input
     pub fn new(input: &'a str) -> Self {
         Self::with_limits(input, crate::limits::ParserLimits::default())
     }
 
-    /// Create a new lexer with explicit DoS limits.
     pub fn with_limits(input: &'a str, limits: crate::limits::ParserLimits) -> Self {
         Self {
             input,
@@ -728,35 +619,21 @@ impl<'a> Lexer<'a> {
             fold_identifiers: false,
         }
     }
-
-    /// Maximum identifier-length cap; queried by `scan_identifier`
-    /// to bail with a structured `LexerError` when an identifier
-    /// would exceed the configured cap.
-    ///
-    /// Exercised only by the embedded unit tests (production code reads the
-    /// `max_identifier_chars` field directly); kept verbatim from the
-    /// pre-extraction server module, where a crate-level `allow(dead_code)`
-    /// masked it. Move-only per #1102.
     #[allow(dead_code)]
     pub(crate) fn max_identifier_chars(&self) -> usize {
         self.max_identifier_chars
     }
 
-    /// Get current position
     fn position(&self) -> Position {
         Position::new(self.line, self.column, self.offset)
     }
 
-    /// Put a character back into the stream
     fn unget(&mut self, ch: char, pos: Position) {
         self.putback = Some((ch, pos));
     }
 
-    /// Advance and get next character
     fn advance(&mut self) -> Option<char> {
-        // Check putback buffer first
         if let Some((ch, pos)) = self.putback.take() {
-            // When we re-consume from putback, update position to after the char
             self.line = pos.line;
             self.column = pos.column + 1;
             self.offset = pos.offset + ch.len_utf8() as u32;
@@ -774,31 +651,21 @@ impl<'a> Lexer<'a> {
         Some(ch)
     }
 
-    /// Peek at next character
     fn peek(&mut self) -> Option<char> {
-        // Check putback buffer first
         if let Some((ch, _)) = &self.putback {
             return Some(*ch);
         }
         self.chars.peek().copied()
     }
-
-    /// Skip whitespace and comments
-    ///
-    /// Superseded by `skip_whitespace_simple`; retained verbatim from the
-    /// pre-extraction server module (where a crate-level `allow(dead_code)`
-    /// masked it). Kept untouched per the move-only contract of #1102.
     #[allow(dead_code)]
     fn skip_whitespace(&mut self) {
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {
                 self.advance();
             } else if ch == '-' {
-                // Could be comment (--) or operator
                 let pos = self.position();
                 self.advance();
                 if self.peek() == Some('-') {
-                    // Line comment
                     self.advance();
                     while let Some(c) = self.peek() {
                         if c == '\n' {
@@ -807,13 +674,9 @@ impl<'a> Lexer<'a> {
                         self.advance();
                     }
                 } else {
-                    // Not a comment, put back - by restoring state
-                    // Since we can't put back, we'll handle this in next_token
                     self.line = pos.line;
                     self.column = pos.column;
                     self.offset = pos.offset;
-                    // Need to reset chars iterator - this is tricky
-                    // Instead, we'll handle -- in scan_operator
                     break;
                 }
             } else {
@@ -822,7 +685,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Peek at the next token without consuming it
     pub fn peek_token(&mut self) -> Result<&Spanned, LexerError> {
         if self.peeked.is_none() {
             self.peeked = Some(self.next_token()?);
@@ -830,7 +692,6 @@ impl<'a> Lexer<'a> {
         Ok(self.peeked.as_ref().unwrap())
     }
 
-    /// Get the next token
     pub fn next_token(&mut self) -> Result<Spanned, LexerError> {
         if let Some(tok) = self.peeked.take() {
             return Ok(tok);
@@ -838,8 +699,6 @@ impl<'a> Lexer<'a> {
         Ok(self.next_token_internal()?.into_owned())
     }
 
-    /// Borrow unescaped text for the lifetime of the input, independent
-    /// of the lexer cursor. Can be mixed with `next_token` and `peek_token`.
     pub fn next_token_ref(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         if let Some(Spanned { token, start, end }) = self.peeked.take() {
             return Ok(SpannedRef {
@@ -850,8 +709,6 @@ impl<'a> Lexer<'a> {
         }
         self.next_token_internal()
     }
-
-    // Let each entry point write directly to its own result layout.
     #[inline(always)]
     fn next_token_internal(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         self.skip_whitespace_simple()?;
@@ -861,8 +718,6 @@ impl<'a> Lexer<'a> {
             None => TokenRef::Owned(Token::Eof),
             Some('\'' | '"') => self.scan_string()?,
             Some('a'..='z' | 'A'..='Z' | '_') => self.scan_identifier()?,
-            // JSON objects start with a quoted key or are empty. Other
-            // braces (such as Cypher property bags) remain separate tokens.
             Some('{') if self.looks_like_json_object_start() => {
                 TokenRef::JsonLiteral(self.scan_json_literal(start)?)
             }
@@ -874,18 +729,12 @@ impl<'a> Lexer<'a> {
             end: self.position(),
         })
     }
-
     #[inline(always)]
     fn scan_symbol_or_number(&mut self, ch: char, start: Position) -> Result<Token, LexerError> {
         let token = match ch {
-            // Numbers
             '0'..='9' => self.scan_number()?,
-
-            // Operators and delimiters
             '=' => {
                 self.advance();
-                // `=>` is the named-argument arrow (e.g. `resolution => 0.5`);
-                // a bare `=` stays the equality operator.
                 if self.peek() == Some('>') {
                     self.advance();
                     Token::FatArrow
@@ -1011,14 +860,10 @@ impl<'a> Lexer<'a> {
         Ok(token)
     }
 
-    /// Mode detection has no error channel. An unfinished comment has no
-    /// command word; the parser reports the error against the original input.
     pub(crate) fn after_trivia(input: &'a str) -> &'a str {
         Self::try_after_trivia(input).unwrap_or_default()
     }
 
-    /// Borrow the statement after leading whitespace and SQL comments.
-    /// Pre-dispatch recognizers must leave literals and the remaining SQL intact.
     pub fn try_after_trivia(input: &'a str) -> Result<&'a str, LexerError> {
         let trimmed = input.trim_start();
         if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
@@ -1029,7 +874,6 @@ impl<'a> Lexer<'a> {
         Ok(&input[lexer.offset as usize..])
     }
 
-    /// Skip whitespace, line comments and block comments.
     fn skip_whitespace_simple(&mut self) -> Result<(), LexerError> {
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {
@@ -1069,9 +913,8 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// Scan a string literal
     fn scan_string(&mut self) -> Result<TokenRef<'a>, LexerError> {
-        let quote = self.advance().unwrap(); // ' or "
+        let quote = self.advance().unwrap();
         let start = self.position();
         let mut segment = start.offset as usize;
         let mut value = String::new();
@@ -1084,8 +927,6 @@ impl<'a> Lexer<'a> {
             if ch != quote && ch != '\\' {
                 continue;
             }
-
-            // Only escapes need a decoding buffer.
             let text = &self.input[segment..end];
             if ch == quote && self.peek() != Some(quote) {
                 if value.is_empty() {
@@ -1104,7 +945,6 @@ impl<'a> Lexer<'a> {
             }
 
             value.push_str(text);
-            // A doubled quote and a backslash-escaped quote both decode to one quote.
             match self.advance() {
                 Some('n') => value.push('\n'),
                 Some('r') => value.push('\r'),
@@ -1121,7 +961,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Return the byte offset just past the digits.
     fn scan_digits(&mut self) -> usize {
         while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             self.advance();
@@ -1129,7 +968,6 @@ impl<'a> Lexer<'a> {
         self.offset as usize
     }
 
-    /// Scan a number (integer or float)
     fn scan_number(&mut self) -> Result<Token, LexerError> {
         let start = self.offset as usize;
         let mut end = self.scan_digits();
@@ -1142,7 +980,6 @@ impl<'a> Lexer<'a> {
                 is_float = true;
                 end = self.scan_digits();
             } else {
-                // Keep the dot out of the numeric slice for ranges and method calls.
                 self.unget('.', dot_pos);
             }
         }
@@ -1176,7 +1013,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Scan an identifier or keyword
     fn scan_identifier(&mut self) -> Result<TokenRef<'a>, LexerError> {
         let start_pos = self.position();
         let max = self.max_identifier_chars;
@@ -1202,8 +1038,6 @@ impl<'a> Lexer<'a> {
             char_count += 1;
             self.advance();
         }
-
-        // Only ASCII keywords need case folding. Keep the original spelling for identifiers.
         let word = &self.input[start_pos.offset as usize..self.offset as usize];
         let mut upper_buf = [0u8; 32];
         if word.len() > upper_buf.len() || !word.is_ascii() {
@@ -1213,8 +1047,6 @@ impl<'a> Lexer<'a> {
         upper.copy_from_slice(word.as_bytes());
         upper.make_ascii_uppercase();
         let upper = std::str::from_utf8(upper).expect("invariant: upper_buf holds ASCII bytes");
-
-        // Check for keywords (case-insensitive, zero heap allocations)
         if let Some(token_ref) = lookup_upper_keyword_token(upper) {
             return Ok(token_ref);
         }
@@ -1224,9 +1056,8 @@ impl<'a> Lexer<'a> {
         Ok(TokenRef::Ident(word))
     }
 
-    /// Scan less-than variants: <, <=, <>, <-
     fn scan_less_than(&mut self) -> Result<Token, LexerError> {
-        self.advance(); // consume '<'
+        self.advance();
         match self.peek() {
             Some('=') => {
                 self.advance();
@@ -1248,9 +1079,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Scan greater-than variants: >, >=
     fn scan_greater_than(&mut self) -> Result<Token, LexerError> {
-        self.advance(); // consume '>'
+        self.advance();
         if self.peek() == Some('=') {
             self.advance();
             Ok(Token::Ge)
@@ -1259,9 +1089,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Scan minus variants: -, ->, --comment
     fn scan_minus(&mut self) -> Result<Token, LexerError> {
-        self.advance(); // consume '-'
+        self.advance();
         match self.peek() {
             Some('>') => {
                 self.advance();
@@ -1273,7 +1102,6 @@ impl<'a> Lexer<'a> {
                 }
             }
             Some('-') => {
-                // Line comment, skip to end of line
                 self.advance();
                 while let Some(c) = self.peek() {
                     if c == '\n' {
@@ -1281,7 +1109,6 @@ impl<'a> Lexer<'a> {
                     }
                     self.advance();
                 }
-                // Recursively get next token
                 self.skip_whitespace_simple()?;
                 if self.peek().is_none() {
                     Ok(Token::Eof)
@@ -1294,9 +1121,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Scan dot variants: ., ..
     fn scan_dot(&mut self) -> Result<Token, LexerError> {
-        self.advance(); // consume '.'
+        self.advance();
         if self.peek() == Some('.') {
             self.advance();
             Ok(Token::DotDot)
@@ -1305,14 +1131,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Look ahead from the current `{` to decide whether this is a
-    /// JSON object literal (next non-ws char is `"` or `}`) or a
-    /// legacy brace token (Cypher property bag, Python-style key
-    /// without quotes, etc.). Pure read — does not advance.
     fn looks_like_json_object_start(&self) -> bool {
         let bytes = self.input.as_bytes();
         let mut i = self.offset as usize;
-        // We're at `{`. Look one past it.
         debug_assert!(bytes.get(i) == Some(&b'{'));
         i += 1;
         while i < bytes.len() {
@@ -1325,25 +1146,8 @@ impl<'a> Lexer<'a> {
         false
     }
 
-    /// JSON sub-mode: scan a balanced `{...}` from the current `{`,
-    /// returning the raw slice including both braces.
-    ///
-    /// Tracks string boundaries so `{` and `}` inside `"..."` don't
-    /// affect the brace counter. Honours `\\`, `\"`, `\\` etc. so an
-    /// escaped quote does not close the string. Errors on EOF inside
-    /// an unbalanced literal and on payload size > JSON_LITERAL_MAX_BYTES.
-    ///
-    /// State machine:
-    /// - `Outside` (default): counts `{`/`}`, transitions to `InString` on `"`
-    /// - `InString`: ignores braces, transitions back to `Outside` on
-    ///   unescaped `"`. On `\`, transitions to `EscapeInString`.
-    /// - `EscapeInString`: consume one byte unconditionally then back to
-    ///   `InString`. Multi-byte UTF-8 sequences after `\u` are handled by
-    ///   ordinary char iteration; we don't validate the JSON here, just
-    ///   the brace balance.
     fn scan_json_literal(&mut self, start: Position) -> Result<&'a str, LexerError> {
         let start_offset = self.offset as usize;
-        // Consume the opening `{`.
         self.advance();
         let mut depth: u32 = 1;
         let mut in_string = false;
@@ -1361,8 +1165,6 @@ impl<'a> Lexer<'a> {
                     ));
                 }
             };
-
-            // Enforce payload size limit on the raw scan.
             let scanned_bytes = self.offset as usize - start_offset;
             if scanned_bytes > JSON_LITERAL_MAX_BYTES {
                 return Err(LexerError::new(
@@ -1397,7 +1199,6 @@ impl<'a> Lexer<'a> {
                     depth -= 1;
                     if depth == 0 {
                         let end_offset = self.offset as usize;
-                        // Final size check including the trailing `}`.
                         if end_offset - start_offset > JSON_LITERAL_MAX_BYTES {
                             return Err(LexerError::new(
                                 format!(
@@ -1415,7 +1216,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Tokenize entire input
     pub fn tokenize(&mut self) -> Result<Vec<Spanned>, LexerError> {
         let mut tokens = Vec::new();
         loop {
@@ -1430,10 +1230,6 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Classify an already-uppercased ASCII word into its RQL keyword or special
-/// identifier token. Single source of truth shared by `Lexer::scan_identifier`
-/// and fast-path guards such as Express KV so unquoted keywords (`k` -> `Token::K`)
-/// normalize identically everywhere.
 fn lookup_upper_keyword_token(upper: &str) -> Option<TokenRef<'static>> {
     let token = match upper {
         "SELECT" => Token::Select,
@@ -1625,8 +1421,6 @@ fn lookup_upper_keyword_token(upper: &str) -> Option<TokenRef<'static>> {
     Some(TokenRef::Owned(token))
 }
 
-/// Returns `true` if `word` matches any RQL keyword or case-folded special
-/// identifier token (`LPUSH`/`RPUSH`/`LPOP`/`RPOP`). Zero heap allocations.
 pub fn is_keyword_or_special_token(word: &str) -> bool {
     let mut upper_buf = [0u8; 32];
     if word.is_empty() || word.len() > upper_buf.len() || !word.is_ascii() {
@@ -1638,10 +1432,6 @@ pub fn is_keyword_or_special_token(word: &str) -> bool {
     let upper = std::str::from_utf8(upper).expect("invariant: upper_buf holds ASCII bytes");
     lookup_upper_keyword_token(upper).is_some()
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1865,10 +1655,6 @@ mod tests {
 
     #[test]
     fn test_delimiters() {
-        // Note: `{ a }` (not `{ }`) — a bare `{ }` now triggers JSON
-        // sub-mode and lexes as a single `JsonLiteral("{ }")` token.
-        // The brace pair around a non-string token still produces the
-        // legacy LBrace/RBrace pair (Cypher property bag, etc.).
         let tokens = tokenize("( ) [ ] { a } , . : ;");
         assert_eq!(
             tokens,
@@ -1913,7 +1699,6 @@ mod tests {
 
     #[test]
     fn test_json_literal_escaped_quote_in_string() {
-        // The `}` inside the escaped-quote string must not close the object.
         let raw = r#"{"path":"O\"Brien}"}"#;
         let tokens = tokenize(raw);
         assert_eq!(tokens, vec![Token::JsonLiteral(raw.into()), Token::Eof]);
@@ -1932,8 +1717,6 @@ mod tests {
 
     #[test]
     fn test_json_literal_property_bag_compatible() {
-        // Cypher-style property bag must still tokenise as LBrace/.../RBrace
-        // because the inner content does not start with `"`.
         let tokens = tokenize("{name: 'value'}");
         assert_eq!(tokens[0], Token::LBrace);
         assert_eq!(*tokens.last().unwrap(), Token::Eof);
@@ -2580,7 +2363,6 @@ mod tests {
 
     #[test]
     fn fat_arrow_lexes_distinctly_from_eq() {
-        // `=>` is the named-argument arrow; a bare `=` stays equality.
         assert_eq!(
             tokenize("resolution => 0.5"),
             vec![

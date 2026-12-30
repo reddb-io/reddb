@@ -1,13 +1,3 @@
-//! `QueueLifecycle` Module.
-//!
-//! Owns queue delivery and retirement policy over a narrow `QueueStore`
-//! trait: WORK/FANOUT selection, pending locks, ACK/NACK, retries, DLQ,
-//! claim, pop, purge, and move. Storage owns persistence; callers own
-//! auth/statement framing.
-//!
-//! `EffectiveScope` / auth checks stay with the Statement frame at the
-//! caller; this Module trusts that callers have already authorised.
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,14 +9,10 @@ use crate::storage::queue::lifecycle::{
 use crate::storage::queue::mode::QueueMode;
 use reddb_types::Value;
 
-/// Monotonic clock abstraction. The Module reads "now" through this so
-/// unit tests can drive lock-expiry transitions without `std::thread::sleep`.
-/// Production wiring uses [`SystemClock`].
 pub(crate) trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
-/// Production clock — thin wrapper over [`Instant::now`].
 pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
@@ -35,22 +21,10 @@ impl Clock for SystemClock {
     }
 }
 
-/// Lock duration + retry policy. Constructor takes this so the catalog
-/// wiring slice can swap the source without touching the Module surface.
-///
-/// `max_attempts` is *not* a config field — the retry budget lives on
-/// each message and is read at decision time via
-/// [`QueueStore::read_max_attempts`], so a single queue can carry
-/// per-message overrides instead of being capped at one global value.
 #[derive(Debug, Clone)]
 pub(crate) struct LifecycleConfig {
     pub(crate) lock_duration: Duration,
-    /// Destination queue for retired messages. `None` → drop on retire.
     pub(crate) dlq_target: Option<DlqTarget>,
-    /// Delivery semantics. WORK reserves each message for exactly one
-    /// consumer; FANOUT delivers every message to every group
-    /// independently. Caller supplies — sourced from the queue's
-    /// `CollectionDescriptor` in the eventual production wiring.
     pub(crate) mode: QueueMode,
 }
 
@@ -64,10 +38,6 @@ impl Default for LifecycleConfig {
     }
 }
 
-/// Internal outcome of a retirement decision. Kept private — the public
-/// `nack` surface returns `Result<()>`. Exposed for tests via a tap so
-/// slice 10 (observability wiring) can replace the tap with the real
-/// Prometheus / AuditLogger emitters without changing this Module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RetirementOutcome {
     Requeued,
@@ -75,17 +45,12 @@ pub(crate) enum RetirementOutcome {
     Dropped,
 }
 
-/// What `deliver` returns to the caller — opaque handle plus payload.
 #[derive(Debug, Clone)]
 pub(crate) struct Delivery {
     pub(crate) delivery_id: DeliveryId,
     pub(crate) payload: Value,
 }
 
-/// Non-mutating view of a queue message, returned by [`QueueLifecycle::peek`].
-/// Carries the per-message retry budget (sourced via
-/// [`QueueStore::read_max_attempts`]) so callers don't need a second lookup
-/// to build the peek projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QueueMessageView {
     pub(crate) message_id: MessageId,
@@ -93,18 +58,6 @@ pub(crate) struct QueueMessageView {
     pub(crate) max_attempts: u32,
 }
 
-/// Result of a delivering lifecycle method ([`QueueLifecycle::group_read`],
-/// [`QueueLifecycle::claim_delivering`]). Carries the opaque
-/// `delivery_id` used by ACK/NACK plus the consumer-facing projection:
-///
-/// - the opaque `delivery_id` that identifies the pending delivery,
-/// - the entity `message_id` clients key on (NOT the opaque `delivery_id`),
-/// - the `consumer` echoed back (the lifecycle store keys pending by
-///   consumer *group*, not consumer, so the value is the caller-supplied
-///   consumer threaded straight through — matching the legacy projection),
-/// - the `delivery_count` after this delivery's bump.
-///
-/// Runtime call sites decide which fields to expose on each public surface.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DeliveredMessage {
     pub(crate) delivery_id: DeliveryId,
@@ -114,25 +67,16 @@ pub(crate) struct DeliveredMessage {
     pub(crate) delivery_count: u32,
 }
 
-/// Internal carrier for the shared claim loop ([`QueueLifecycle::claim_inner`]):
-/// the opaque handle (consumed by the `Vec<DeliveryId>`-returning
-/// [`QueueLifecycle::claim`]) alongside the client-shaped projection
-/// (consumed by [`QueueLifecycle::claim_delivering`]).
 struct ClaimedDelivery {
     delivery_id: DeliveryId,
     message: DeliveredMessage,
 }
 
-/// WORK-mode queue lifecycle.
 pub(crate) struct QueueLifecycle<S: QueueStore> {
     store: S,
     config: LifecycleConfig,
     clock: Arc<dyn Clock>,
     outcomes: Mutex<Vec<RetirementOutcome>>,
-    /// Optional handle to the runtime-shared Prometheus counters.
-    /// `None` in lifecycle unit tests so the Module stays free of
-    /// runtime-state dependencies; production wiring (slice 12)
-    /// will pass `Some(runtime.queue_telemetry_arc())`.
     telemetry: Option<Arc<QueueTelemetryCounters>>,
 }
 
@@ -141,9 +85,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         Self::with_clock(store, config, Arc::new(SystemClock))
     }
 
-    /// Same as [`new`], but with a caller-supplied clock. Used by unit
-    /// tests exercising lazy lock-expiry reclaim so deadlines can be
-    /// crossed without sleeping.
     pub(crate) fn with_clock(store: S, config: LifecycleConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             store,
@@ -153,20 +94,12 @@ impl<S: QueueStore> QueueLifecycle<S> {
             telemetry: None,
         }
     }
-
-    /// Attach the runtime-shared Prometheus counters. Called by the
-    /// production wiring (slice 12 of issue #527); lifecycle unit
-    /// tests omit it.
     #[allow(dead_code)]
     pub(crate) fn with_telemetry(mut self, telemetry: Arc<QueueTelemetryCounters>) -> Self {
         self.telemetry = Some(telemetry);
         self
     }
 
-    /// Reserve up to `count` available messages from `queue` for `group`
-    /// and return their opaque delivery handles + payloads. WORK
-    /// semantics: each message is reserved for exactly one consumer
-    /// (subsequent `deliver` calls skip messages already pending).
     pub(crate) fn deliver(
         &self,
         txn: &QueueTxn,
@@ -184,23 +117,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .collect())
     }
 
-    /// Reserve up to `count` available messages for `(group, consumer)`,
-    /// bump each one's `delivery_count`, and return the legacy `GROUP READ`
-    /// projection (`message_id, delivery_id, payload, consumer, delivery_count`).
-    ///
-    /// Both this method and [`deliver`] count a WORK delivery here, at
-    /// reservation. A NACK must not consume another attempt.
-    ///
-    /// - WORK: `delivery_count` is the bumped attempt counter; FANOUT:
-    ///   each delivery is the group's first, so `delivery_count` is always
-    ///   `1` (matching the legacy `if mode == Fanout { 1 } else { increment }`).
-    /// - a message whose bump pushes `delivery_count` past
-    ///   `read_max_attempts` is routed through retirement (DLQ when
-    ///   `LifecycleConfig::dlq_target` is set, else dropped) and is NOT
-    ///   returned — and does not consume a `count` slot, exactly as the
-    ///   legacy read-path auto-DLQ does.
-    ///
-    /// [`deliver`]: Self::deliver
     pub(crate) fn group_read(
         &self,
         txn: &QueueTxn,
@@ -222,14 +138,10 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         };
         let mut out = Vec::with_capacity(count.min(available.len()));
-        // A reserved message is hidden from everyone else and has used up an
-        // attempt. So a later failure must not keep the others from the caller.
         let mut failed = None;
         let mut available = available.into_iter().peekable();
         while out.len() < count {
             let mut selected = Vec::new();
-            // Keep ordered-key transitions sequential. Unkeyed deliveries share
-            // one WAL publication: up to 256 messages cost one fsync, not 256.
             while selected.len() < (count - out.len()).min(256) {
                 let Some(&message_id) = available.peek() else {
                     break;
@@ -318,15 +230,10 @@ impl<S: QueueStore> QueueLifecycle<S> {
         Ok(out)
     }
 
-    /// Retire `delivery_id` — the message is consumed and will not be
-    /// redelivered. Unknown delivery ids surface `UnknownDelivery`.
     pub(crate) fn ack(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         self.retire(txn, delivery_id)
     }
 
-    /// Refresh a pending delivery's visibility deadline without changing its
-    /// attempt count or ownership. A stale handle is an error: callers must
-    /// stop processing rather than assume they still own the delivery.
     pub(crate) fn extend(
         &self,
         txn: &QueueTxn,
@@ -337,9 +244,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .refresh_pending_deadline(txn, delivery_id, deadline)
     }
 
-    /// Apply mode-appropriate retirement: WORK consumes the message
-    /// (removes from queue + payload); FANOUT retires only the calling
-    /// group's pending row and marks the (msg, group) as acked.
     fn retire(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         match self.config.mode {
             QueueMode::Work => self.store.ack_pending(txn, delivery_id),
@@ -347,11 +251,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         }
     }
 
-    /// Negative-acknowledge `delivery_id`. The Module picks one of
-    /// `Requeued | MovedToDlq | Dropped` based on the attempt counter
-    /// against `LifecycleConfig::max_attempts` + `dlq_target` and applies
-    /// it. Callers never see the decision — observe outcomes via the test
-    /// tap.
     pub(crate) fn nack(&self, txn: &QueueTxn, delivery_id: &str) -> Result<RetirementOutcome> {
         self.nack_with_retry_deadline(txn, delivery_id, None)
     }
@@ -362,8 +261,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         delivery_id: &str,
         retry_deadline: Option<Instant>,
     ) -> Result<RetirementOutcome> {
-        // A terminal delivery has no next attempt to persist. In particular
-        // a rejected DLQ publication must leave the original lease retryable.
         let pending = self.store.read_pending_attempt(delivery_id)?;
         let max_attempts = self
             .store
@@ -390,9 +287,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         } else {
             if let Some(deadline) = retry_deadline {
-                // The message keeps its place until the delay is over. For
-                // FANOUT the end of a lease counts the delivery, so counting
-                // it here too would count it twice.
                 self.store
                     .refresh_pending_deadline(txn, delivery_id, deadline)?;
             } else if self.config.mode == QueueMode::Fanout {
@@ -406,9 +300,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         Ok(outcome)
     }
 
-    /// How often the message of an open delivery was delivered, this time
-    /// included. WORK counts when it hands a message over. FANOUT counts when
-    /// a delivery ends without an ACK.
     pub(crate) fn deliveries(&self, pending: &BumpedAttempt) -> u32 {
         match self.config.mode {
             QueueMode::Work => pending.attempts.max(1),
@@ -416,13 +307,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         }
     }
 
-    /// Non-mutating peek — returns up to `count` available messages on
-    /// `queue` from the left.
-    /// Does **not** mark anything pending, does **not** record tombstones,
-    /// does **not** bump attempt counters. The `&QueueTxn` parameter is
-    /// kept for shape-consistency with the mutating ops (so the bridge
-    /// in PRD #598 doesn't need a different call site convention) but
-    /// is intentionally unused here.
     pub(crate) fn peek(&self, queue: &str, count: usize, _txn: &QueueTxn) -> Vec<QueueMessageView> {
         if count == 0 {
             return Vec::new();
@@ -444,33 +328,10 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .collect()
     }
 
-    /// Non-mutating read — returns the payload backing `delivery_id` if it
-    /// is currently held pending. Mirrors the read-shaped portion of
-    /// queue delivery without touching pending state or
-    /// the attempts counter. Returns `None` for unknown / already-retired
-    /// delivery ids.
     pub(crate) fn read(&self, delivery_id: &str, _txn: &QueueTxn) -> Option<Value> {
         self.store.read_pending_payload(delivery_id)
     }
 
-    /// Claim (steal) every pending delivery on `queue` whose lock has
-    /// expired beyond `min_idle_ms`.
-    ///
-    /// - selection criterion is `(now - lock_deadline) >= min_idle_ms`;
-    ///   non-expired locks are skipped silently
-    /// - each claimed delivery has its lock refreshed (idempotent
-    ///   `mark_pending` on the same `(queue, message_id, group)` key) and
-    ///   its attempt counter bumped — claim counts as a delivery attempt
-    /// - if the bump pushes attempts past `read_max_attempts`, the
-    ///   delivery is routed through nack-style retirement (DLQ when
-    ///   `LifecycleConfig::dlq_target` is set, else dropped) and is NOT
-    ///   returned to the caller
-    ///
-    /// `new_consumer` is accepted for shape-consistency with the legacy
-    /// the legacy `CLAIM` signature; the lifecycle layer
-    /// does not track per-consumer identity (the pending row is keyed by
-    /// consumer group, not consumer), so the parameter is intentionally
-    /// not persisted here.
     pub(crate) fn claim(
         &self,
         queue: &str,
@@ -485,15 +346,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .collect())
     }
 
-    /// Delivering counterpart to [`claim`]: identical steal-after-min-idle
-    /// semantics, but returns delivery-shaped rows with the opaque
-    /// `delivery_id` plus the `CLAIM` projection fields. `new_consumer`
-    /// is echoed into each returned `consumer` field (the lifecycle store
-    /// keys pending by group, not consumer, so the value is threaded
-    /// straight through — matching the legacy `CLAIM` projection). The
-    /// `delivery_count` is the attempt counter after the claim's bump.
-    ///
-    /// [`claim`]: Self::claim
     pub(crate) fn claim_delivering(
         &self,
         queue: &str,
@@ -508,14 +360,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .collect())
     }
 
-    /// Shared steal-after-min-idle loop powering both [`claim`] (handles
-    /// only) and [`claim_delivering`] (full projection). Selects pending
-    /// deliveries whose lock has expired beyond `min_idle_ms`, bumps each
-    /// attempt counter, retires the over-budget ones (DLQ/drop, not
-    /// returned), and refreshes the lock on the survivors.
-    ///
-    /// [`claim`]: Self::claim
-    /// [`claim_delivering`]: Self::claim_delivering
     fn claim_inner(
         &self,
         queue: &str,
@@ -532,8 +376,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .filter(|p| p.deadline <= now && now.duration_since(p.deadline) >= threshold)
             .filter(|p| self.store.admits(queue, p.message_id))
             .collect();
-        // Stable ordering by deadline keeps the oldest delivery first
-        // because all rows in a queue share the same lock duration.
         candidates.sort_by_key(|p| p.deadline);
 
         let mut claimed = Vec::with_capacity(candidates.len());
@@ -544,8 +386,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
                 Err(error) => failed = Some(error),
             }
         }
-        // As in `group_read`: the deliveries that are claimed already belong
-        // to this consumer.
         if let Some(error) = failed {
             if claimed.is_empty() {
                 return Err(error);
@@ -555,7 +395,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         Ok(claimed)
     }
 
-    /// `None` when the delivery has used up its attempts and is retired.
     fn claim_one(
         &self,
         entry: PendingDeliveryView,
@@ -575,9 +414,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .store
             .read_pending_payload(&entry.delivery_id)
             .ok_or_else(|| QueueStoreError::UnknownDelivery(entry.delivery_id.clone()))?;
-        // Refresh the lock on the same (queue, message_id, group) key.
-        // `mark_pending` is idempotent on that key — it returns the
-        // existing delivery_id and refreshes the deadline.
         let new_deadline = now + self.config.lock_duration;
         self.store.mark_pending(
             txn,
@@ -599,10 +435,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         }))
     }
 
-    /// Route an over-budget pending delivery through retirement: move to the
-    /// configured DLQ when `LifecycleConfig::dlq_target` is set, else drop.
-    /// Records the outcome for the test tap. Shared by the read-path and
-    /// claim-path max-attempts gates so both retire identically.
     fn retire_exhausted(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         match &self.config.dlq_target {
             Some(target) => {
@@ -622,20 +454,10 @@ impl<S: QueueStore> QueueLifecycle<S> {
         Ok(())
     }
 
-    /// Atomically remove every pending and available message from
-    /// `queue`. Records one tombstone per removed message id via
-    /// `txn.record_pending_tombstone(...)`, in the same shape
-    /// `ack_pending` uses. Returns the count of message ids purged.
-    /// Mirrors legacy `QUEUE PURGE` semantics; failure modes
-    /// propagate and no partial purge is observable.
     pub(crate) fn purge(&self, queue: &str, txn: &QueueTxn) -> Result<usize> {
         self.store.purge_queue(txn, queue)
     }
 
-    /// Destructive read: pop up to `count` messages from `queue`,
-    /// scanning from `side`, retiring each through the MVCC tombstone
-    /// path. Returns `(message_id, payload)` pairs in scan order.
-    /// Backing operation for `QueueCommand::Pop`.
     pub(crate) fn pop(
         &self,
         queue: &str,
@@ -646,8 +468,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         self.store.pop_available(txn, queue, side, count)
     }
 
-    /// Retire `(queue, message_id)` through the same MVCC tombstone path
-    /// `ack` uses, without going through a pending row.
     pub(crate) fn delete_with_state(
         &self,
         queue: &str,
@@ -655,23 +475,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         txn: &QueueTxn,
     ) -> Result<()> {
         self.store.delete_with_state(txn, queue, message_id)
-    }
-
-    /// Atomically move up to `count` messages from `source` onto `dest`
-    /// (scanning `source` from `side`). Each moved message lands on
-    /// `dest` with a fresh `message_id` and is retired on `source` via
-    /// the same MVCC tombstone path as `delete_with_state`. Returns the
-    /// count actually moved. Lifecycle-side replacement for the inline
-    /// MOVE logic in `impl_queue.rs:1017-1053`.
-    pub(crate) fn move_between_queues(
-        &self,
-        source: &str,
-        dest: &str,
-        side: QueueSide,
-        count: usize,
-        txn: &QueueTxn,
-    ) -> Result<usize> {
-        self.store.move_to_queue(txn, source, dest, side, count)
     }
 
     fn record(&self, outcome: RetirementOutcome) {
@@ -930,8 +733,6 @@ mod tests {
             .expect("deliver");
         let delivery_id = delivered[0].delivery_id.clone();
         lc.ack(&QueueTxn::new(), &delivery_id).expect("ack");
-
-        // Same group should not see it again.
         let again = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("redeliver attempt");
@@ -968,12 +769,6 @@ mod tests {
         assert!(got.is_empty());
     }
 
-    /// Build a [`LifecycleConfig`] for the WORK-mode nack tests and seed
-    /// the per-message retry budget on the store under
-    /// `(queue="q", message_id=1)` — every WORK test in this module
-    /// uses message id `1` as the sole seeded message. Per-message
-    /// `max_attempts` is no longer a config field; the lifecycle reads
-    /// it via `QueueStore::read_max_attempts` at nack time.
     fn config_with(
         store: &InMemoryQueueStore,
         max_attempts: u32,
@@ -1046,14 +841,11 @@ mod tests {
         let store = store_with(&[(1, "orders/42")]);
         let cfg = config_with(&store, 2, Some("orders.dlq"));
         let lc = QueueLifecycle::new(store, cfg);
-
-        // First nack → Requeued
         let a = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver-a");
         lc.nack(&QueueTxn::new(), &a[0].delivery_id)
             .expect("nack-a");
-        // Second nack → MovedToDlq
         let b = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver-b");
@@ -1072,8 +864,6 @@ mod tests {
         assert_eq!(dlq.len(), 1, "exactly one DLQ enqueue");
         assert_eq!(dlq[0].target, "orders.dlq");
         assert_eq!(dlq[0].original, Value::text("orders/42"));
-
-        // Original is retired — not redeliverable on the source queue.
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .unwrap()
@@ -1162,27 +952,19 @@ mod tests {
             .expect("deliver b");
 
         lc.ack(&QueueTxn::new(), &a[0].delivery_id).expect("ack a");
-
-        // A must not see the message again.
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .unwrap()
             .is_empty());
-
-        // B's delivery is still ackable — pending row untouched.
         lc.ack(&QueueTxn::new(), &b[0].delivery_id)
             .expect("ack b still valid");
     }
 
     #[test]
     fn fanout_nack_by_one_group_does_not_touch_other() {
-        // Two groups deliver; group A nacks (below max) and requeues
-        // *for A only*. Group B's attempt counter must stay at 0 and
-        // its pending row must remain intact.
         let store = store_with(&[(1, "shared")]);
         let cfg = fanout_config_with(&store, 3, None);
         let lc = QueueLifecycle::new(store, cfg);
-
         let a = lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .expect("deliver a");
@@ -1194,30 +976,20 @@ mod tests {
         lc.nack(&QueueTxn::new(), &a[0].delivery_id)
             .expect("nack a");
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Requeued]);
-
-        // A redelivery on group A should hand back the same message,
-        // because the message wasn't removed and A's pending was released.
         let a2 = lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .expect("a redeliver");
         assert_eq!(a2.len(), 1);
         assert_eq!(a2[0].payload, Value::text("shared"));
-
-        // B's original delivery is still valid and acks cleanly — its
-        // attempt counter never moved, its pending row never released.
         lc.ack(&QueueTxn::new(), &b_delivery)
             .expect("ack b's original delivery_id");
     }
 
     #[test]
     fn fanout_terminal_nack_with_dlq_only_retires_caller_group() {
-        // max=1 + DLQ target. Group A nacks → MovedToDlq. Group B has
-        // not yet delivered: it must still be able to deliver the
-        // original message (FANOUT keeps the payload for other groups).
         let store = store_with(&[(1, "orders/42")]);
         let cfg = fanout_config_with(&store, 1, Some("orders.dlq"));
         let lc = QueueLifecycle::new(store, cfg);
-
         let a = lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .expect("deliver a");
@@ -1231,8 +1003,6 @@ mod tests {
         let dlq = lc.store.dlq_snapshot();
         assert_eq!(dlq.len(), 1);
         assert_eq!(dlq[0].original, Value::text("orders/42"));
-
-        // A is done; B has never delivered — message must still be available to B.
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .unwrap()
@@ -1249,7 +1019,6 @@ mod tests {
         let store = store_with(&[(1, "p")]);
         let cfg = fanout_config_with(&store, 1, None);
         let lc = QueueLifecycle::new(store, cfg);
-
         let a = lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .expect("deliver a");
@@ -1262,8 +1031,6 @@ mod tests {
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .unwrap()
             .is_empty());
-
-        // B still sees it.
         let b = lc
             .deliver(&QueueTxn::new(), "q", "subs.b", 1)
             .expect("deliver b");
@@ -1273,9 +1040,6 @@ mod tests {
 
     #[test]
     fn fanout_does_not_share_pending_across_groups_with_work_semantics() {
-        // Regression for the WORK code path leaking into FANOUT: in WORK
-        // a single deliver call blocks the message from a second group;
-        // in FANOUT it must not.
         let lc = QueueLifecycle::new(store_with(&[(1, "x"), (2, "y")]), fanout_config());
 
         let a = lc
@@ -1293,9 +1057,6 @@ mod tests {
 
     #[test]
     fn nack_requeue_preserves_attempt_count_across_new_delivery_id() {
-        // With max=3, a NACK→requeue→NACK→requeue→NACK should retire,
-        // even though the second and third nacks operate on fresh
-        // delivery_ids (the redelivery path).
         let store = store_with(&[(1, "p")]);
         let cfg = config_with(&store, 3, Some("dlq"));
         let lc = QueueLifecycle::new(store, cfg);
@@ -1309,9 +1070,6 @@ mod tests {
             ids.push(d[0].delivery_id.clone());
             lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("nack");
         }
-
-        // All three delivery_ids must differ — each nack-then-deliver
-        // forges a new handle, but attempts persist via (queue,msg,group).
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[1], ids[2]);
 
@@ -1335,8 +1093,6 @@ mod tests {
 
     #[test]
     fn expired_pending_is_reclaimed_lazily_on_next_deliver() {
-        // Acceptance: deliver, advance test clock past deadline,
-        // deliver again — the same message must come back.
         let clock = Arc::new(TestClock::new());
         let lc = QueueLifecycle::with_clock(
             store_with(&[(1, "only")]),
@@ -1349,16 +1105,11 @@ mod tests {
             .expect("first");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].payload, Value::text("only"));
-
-        // Before deadline: no redelivery (slot held).
         clock.advance(Duration::from_millis(50));
         let blocked = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("still locked");
         assert!(blocked.is_empty(), "lock still held — must not redeliver");
-
-        // Cross the deadline: next deliver reclaims and hands the
-        // message back. A fresh delivery_id is forged for the new lease.
         clock.advance(Duration::from_millis(60));
         let second = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
@@ -1370,10 +1121,6 @@ mod tests {
 
     #[test]
     fn partial_advance_then_recreate_module_keeps_lock_held() {
-        // Acceptance: deliver, advance clock partially (still within
-        // deadline), recreate Module against same store — message
-        // stays locked. Models a primary restart: in-flight pending
-        // rows are not flushed; the original deadline is honored.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "in-flight")]);
 
@@ -1387,13 +1134,7 @@ mod tests {
             .expect("deliver");
         assert_eq!(first.len(), 1);
         let original_delivery_id = first[0].delivery_id.clone();
-
-        // Partial advance — still well within the 30s deadline.
         clock.advance(Duration::from_secs(5));
-
-        // "Restart": new Module instance pointing at the same store
-        // (and same clock — the lock deadline is anchored in wall time,
-        // not in process identity).
         let lc2 = QueueLifecycle::with_clock(
             store.clone(),
             config_with_lock(Duration::from_secs(30)),
@@ -1406,14 +1147,9 @@ mod tests {
             again.is_empty(),
             "pending row must survive Module recreation while deadline holds"
         );
-
-        // The original delivery handle remains ackable through the new
-        // Module — confirming the pending row was not silently dropped.
         lc2.ack(&QueueTxn::new(), &original_delivery_id)
             .expect("original delivery still ackable");
     }
-
-    // Issue #602 — peek + read (non-mutating inspection).
 
     #[test]
     fn peek_returns_available_slice_without_mutating_state() {
@@ -1427,16 +1163,11 @@ mod tests {
         assert_eq!(view[0].payload, Value::text("a"));
         assert_eq!(view[1].message_id, 2);
         assert_eq!(view[1].payload, Value::text("b"));
-
-        // peek must not mark anything pending: the same deliver should
-        // still hand back message 1 from the front.
         let delivered = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].payload, Value::text("a"));
-
-        // peek must not have recorded a tombstone either.
         assert!(
             t.recorded_tombstones().is_empty(),
             "peek must not tombstone"
@@ -1468,7 +1199,6 @@ mod tests {
     #[test]
     fn peek_skips_pending_messages() {
         let lc = lifecycle(store_with(&[(1, "a"), (2, "b"), (3, "c")]));
-        // Reserve message 1 — peek must skip it.
         let _ = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
@@ -1481,7 +1211,6 @@ mod tests {
     fn peek_carries_per_message_max_attempts() {
         let store = store_with(&[(1, "a"), (2, "b")]);
         store.seed_max_attempts("q", 1, 7);
-        // 2 unseeded — falls back to crate default (3).
         let lc = lifecycle(store);
         let view = lc.peek("q", 2, &QueueTxn::new());
         assert_eq!(view[0].message_id, 1);
@@ -1492,11 +1221,6 @@ mod tests {
 
     #[test]
     fn peek_works_on_fanout_queue_and_does_not_mutate() {
-        // FANOUT acceptance: peek behaves like WORK — the store-level
-        // `available_messages` filter (pending across any group) is the
-        // same surface both modes use. Acked-per-group state is not
-        // peek's concern (peek mirrors the non-mutating queue projection
-        // which is mode-agnostic).
         let store = store_with(&[(1, "x"), (2, "y")]);
         let lc = QueueLifecycle::new(store, fanout_config());
 
@@ -1504,9 +1228,6 @@ mod tests {
         assert_eq!(view.len(), 2);
         assert_eq!(view[0].payload, Value::text("x"));
         assert_eq!(view[1].payload, Value::text("y"));
-
-        // Two FANOUT groups should still both see both messages — peek
-        // didn't touch any pending row.
         let a = lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 2)
             .expect("deliver a");
@@ -1527,15 +1248,11 @@ mod tests {
 
         let got = lc.read(&id, &t);
         assert_eq!(got, Some(Value::text("payload-1")));
-
-        // read must not touch the lock deadline — same instant before and after.
         assert_eq!(lc.store_ref().read_lock_deadline(&id), deadline_before);
-        // read must not record a tombstone.
         assert!(
             t.recorded_tombstones().is_empty(),
             "read must not tombstone"
         );
-        // The delivery handle stays valid and ackable.
         lc.ack(&QueueTxn::new(), &id)
             .expect("delivery still ackable after read");
     }
@@ -1545,8 +1262,6 @@ mod tests {
         let lc = lifecycle(store_with(&[(1, "p")]));
         assert!(lc.read("does-not-exist", &QueueTxn::new()).is_none());
     }
-
-    // Issue #604 — purge (atomic remove-all, txn-context tombstones).
 
     #[test]
     fn purge_on_empty_queue_returns_zero_and_records_no_tombstones() {
@@ -1565,23 +1280,18 @@ mod tests {
 
         let n = lc.purge("q", &t).expect("purge");
         assert_eq!(n, 3);
-
-        // Available pool is empty afterwards.
         assert!(
             lc.store_ref()
                 .available_messages("q", QueueSide::Left)
                 .is_empty(),
             "no available messages after purge",
         );
-        // Payloads are gone too — read_message returns None.
         for id in [1u64, 2, 3] {
             assert!(
                 lc.store_ref().read_message("q", id).is_none(),
                 "message {id} payload should be purged",
             );
         }
-
-        // One tombstone per removed message id, ordered by message id.
         assert_eq!(
             t.recorded_tombstones(),
             vec![
@@ -1603,9 +1313,6 @@ mod tests {
 
     #[test]
     fn purge_removes_pending_rows_and_records_tombstone_per_message() {
-        // Two messages, one of them currently pending under a WORK
-        // delivery — purge must clean up the pending row alongside the
-        // available row, and tombstone both.
         let lc = lifecycle(store_with(&[(1, "first"), (2, "second")]));
         let delivered = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
@@ -1616,13 +1323,10 @@ mod tests {
         let t = QueueTxn::new();
         let n = lc.purge("q", &t).expect("purge");
         assert_eq!(n, 2);
-
-        // No pending row survives (lock deadline lookup returns None).
         assert!(
             lc.store_ref().read_lock_deadline(&pending_id).is_none(),
             "pending row should be gone after purge",
         );
-        // Re-purge is idempotent — empty queue + no new tombstones.
         let t2 = QueueTxn::new();
         assert_eq!(lc.purge("q", &t2).expect("re-purge"), 0);
         assert!(t2.recorded_tombstones().is_empty());
@@ -1644,9 +1348,6 @@ mod tests {
 
     #[test]
     fn purge_on_fanout_queue_tombstones_each_message_once() {
-        // FANOUT acceptance: two groups each holding a pending row for
-        // the same message must produce exactly one tombstone per
-        // message id after purge, not one per pending row.
         let lc = QueueLifecycle::new(store_with(&[(1, "shared"), (2, "other")]), fanout_config());
         let _a = lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 2)
@@ -1671,8 +1372,6 @@ mod tests {
                 },
             ],
         );
-
-        // Neither group can deliver anything afterwards.
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 5)
             .unwrap()
@@ -1682,8 +1381,6 @@ mod tests {
             .unwrap()
             .is_empty());
     }
-
-    // Issue #603 — claim (steal-after-min-idle, bumps attempt).
 
     fn lifecycle_with_clock(
         store: InMemoryQueueStore,
@@ -1700,7 +1397,6 @@ mod tests {
             .claim("q", "consumer-x", 0, &QueueTxn::new())
             .expect("claim");
         assert!(claimed.is_empty());
-        // Unknown queue is also empty.
         let claimed = lc
             .claim("missing", "c", 0, &QueueTxn::new())
             .expect("claim");
@@ -1709,10 +1405,6 @@ mod tests {
 
     #[test]
     fn claim_on_idle_but_not_expired_returns_empty() {
-        // Deliver a message, advance the clock slightly (well within the
-        // lock_duration), and request `min_idle_ms=0`. Even with a zero
-        // threshold the lock is *not yet* expired (deadline is in the
-        // future), so no candidate is selected.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
         let lc = lifecycle_with_clock(
@@ -1734,8 +1426,6 @@ mod tests {
             .claim("q", "consumer-x", 0, &QueueTxn::new())
             .expect("claim");
         assert!(claimed.is_empty(), "lock still held; nothing to claim");
-
-        // Deadline unchanged, no tombstone written.
         assert_eq!(
             lc.store_ref().read_lock_deadline(&d[0].delivery_id),
             original_deadline
@@ -1764,8 +1454,6 @@ mod tests {
             .store_ref()
             .read_lock_deadline(&id)
             .expect("pre-deadline");
-
-        // Cross the lock deadline plus the requested idle threshold.
         clock.advance(Duration::from_millis(500));
         let t = QueueTxn::new();
         let claimed = lc.claim("q", "consumer-x", 100, &t).expect("claim");
@@ -1774,8 +1462,6 @@ mod tests {
             vec![id.clone()],
             "expired delivery must be claimed"
         );
-
-        // Deadline refreshed forward.
         let post_deadline = lc
             .store_ref()
             .read_lock_deadline(&id)
@@ -1784,14 +1470,6 @@ mod tests {
             post_deadline > pre_deadline,
             "deadline must move forward on claim"
         );
-
-        // Attempt counter bumped to 1 — observable by tripping
-        // `read_max_attempts` later. Easiest check: another claim with
-        // max_attempts=10 still succeeds; with max_attempts=1 (re-seed
-        // and re-expire) the second claim would route through retirement
-        // (covered in the next test).
-
-        // claim does not write a tombstone on the happy path.
         assert!(
             t.recorded_tombstones().is_empty(),
             "happy-path claim must not tombstone"
@@ -1800,7 +1478,6 @@ mod tests {
 
     #[test]
     fn claim_that_exhausts_attempts_retires_delivery() {
-        // One initial delivery and one successful claim use both attempts.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
         store.seed_max_attempts("q", 1, 2);
@@ -1817,27 +1494,20 @@ mod tests {
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
         let id = d[0].delivery_id.clone();
-
-        // First claim — within budget, reassigns.
         clock.advance(Duration::from_millis(500));
         let c1 = lc
             .claim("q", "consumer-x", 100, &QueueTxn::new())
             .expect("claim-1");
         assert_eq!(c1, vec![id.clone()]);
-
-        // Second claim — over budget, retired (dropped).
         clock.advance(Duration::from_millis(500));
         let t = QueueTxn::new();
         let c2 = lc.claim("q", "consumer-y", 100, &t).expect("claim-2");
         assert!(c2.is_empty(), "exhausted delivery must not be returned");
-
-        // WORK-mode retirement tombstones the underlying message.
         assert!(
             lc.store_ref().read_lock_deadline(&id).is_none(),
             "pending row must be gone after retirement",
         );
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Dropped],);
-        // ack_pending records one tombstone per retired message.
         assert_eq!(t.recorded_tombstones().len(), 1);
     }
 
@@ -1865,7 +1535,6 @@ mod tests {
         let _ = lc
             .claim("q", "consumer-x", 100, &QueueTxn::new())
             .expect("claim-1");
-
         clock.advance(Duration::from_millis(500));
         let c2 = lc
             .claim("q", "consumer-y", 100, &QueueTxn::new())
@@ -1884,8 +1553,6 @@ mod tests {
 
     #[test]
     fn claim_respects_min_idle_threshold_per_delivery() {
-        // Two messages delivered at the same instant. After expiry, advance
-        // by an amount that satisfies min_idle_ms=0 but not min_idle_ms=200.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "a"), (2, "b")]);
         let lc = lifecycle_with_clock(
@@ -1901,9 +1568,6 @@ mod tests {
             .deliver(&QueueTxn::new(), "q", "workers", 2)
             .expect("deliver");
         assert_eq!(d.len(), 2);
-
-        // Cross the deadline by 50ms — locks are expired, but not by
-        // 200ms beyond expiry.
         clock.advance(Duration::from_millis(150));
         let none = lc
             .claim("q", "consumer-x", 200, &QueueTxn::new())
@@ -1912,8 +1576,6 @@ mod tests {
             none.is_empty(),
             "min_idle 200ms not yet satisfied past deadline"
         );
-
-        // Loosen the threshold — both deliveries claim.
         let both = lc
             .claim("q", "consumer-x", 0, &QueueTxn::new())
             .expect("loose");
@@ -1933,13 +1595,8 @@ mod tests {
         );
     }
 
-    // Issue #626 — group_read + claim_delivering (consumer/delivery_count
-    // parity with the legacy GROUP READ / CLAIM projections).
-
     #[test]
     fn group_read_returns_legacy_projection_in_work_mode() {
-        // The lifecycle projection carries the opaque delivery handle
-        // alongside the legacy GROUP READ columns.
         let lc = lifecycle(store_with(&[(1, "first"), (2, "second")]));
         let got = lc
             .group_read(&QueueTxn::new(), "q", "workers", "consumer-1", 2)
@@ -1972,8 +1629,6 @@ mod tests {
 
     #[test]
     fn group_read_message_id_is_entity_id_not_opaque_delivery_id() {
-        // The seeded entity message id (7) must surface verbatim — the
-        // opaque base32 delivery handle must never leak into message_id.
         let lc = lifecycle(store_with(&[(7, "payload")]));
         let got = lc
             .group_read(&QueueTxn::new(), "q", "workers", "c", 1)
@@ -1998,10 +1653,6 @@ mod tests {
 
     #[test]
     fn group_read_work_redelivery_bumps_delivery_count() {
-        // WORK counts each (re)delivery against the persistent attempt
-        // budget — mirroring the legacy `increment_queue_attempts`. A
-        // reclaim-then-reread must hand back the same message_id with an
-        // incremented delivery_count.
         let clock = Arc::new(TestClock::new());
         let lc = QueueLifecycle::with_clock(
             store_with(&[(1, "only")]),
@@ -2030,8 +1681,6 @@ mod tests {
 
     #[test]
     fn group_read_fanout_delivery_count_is_one_per_group() {
-        // FANOUT: each group's read is its own first delivery, so
-        // delivery_count is always 1 (legacy `if mode == Fanout { 1 }`).
         let lc = QueueLifecycle::new(store_with(&[(1, "shared")]), fanout_config());
         let a = lc
             .group_read(&QueueTxn::new(), "q", "subs.a", "c-a", 1)
@@ -2043,17 +1692,12 @@ mod tests {
         assert_eq!(a[0].consumer, "c-a");
         assert_eq!(b[0].delivery_count, 1);
         assert_eq!(b[0].consumer, "c-b");
-        // Both groups see the same entity message.
         assert_eq!(a[0].message_id, 1);
         assert_eq!(b[0].message_id, 1);
     }
 
     #[test]
     fn group_read_routes_over_budget_message_to_dlq_without_returning_it() {
-        // max=1: the first read's bump makes delivery_count 1 (delivered).
-        // After a reclaim, the second read bumps to 2 (> max) — the message
-        // is routed to the DLQ and NOT returned, mirroring the legacy
-        // read-path auto-DLQ.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "doomed")]);
         store.seed_max_attempts("q", 1, 1);
@@ -2090,9 +1734,6 @@ mod tests {
 
     #[test]
     fn claim_delivering_returns_legacy_projection_with_new_consumer() {
-        // Field set must equal the legacy CLAIM projection:
-        // message_id, payload, consumer, delivery_count. The new consumer
-        // is echoed; delivery_count is the post-bump attempt count.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
         store.seed_max_attempts("q", 1, 10);
@@ -2104,7 +1745,6 @@ mod tests {
             },
             clock.clone(),
         );
-        // Expire the initial delivery. The new consumer gets delivery two.
         let _ = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
@@ -2132,9 +1772,6 @@ mod tests {
 
     #[test]
     fn claim_delivering_and_claim_agree_on_which_deliveries_are_stolen() {
-        // The handle-returning claim and the projection-returning
-        // claim_delivering share one loop — non-expired deliveries are
-        // skipped by both.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "a")]);
         let lc = lifecycle_with_clock(
@@ -2149,7 +1786,6 @@ mod tests {
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
         clock.advance(Duration::from_secs(5));
-        // Still locked → neither variant claims.
         assert!(lc
             .claim("q", "x", 0, &QueueTxn::new())
             .expect("handles")
@@ -2162,7 +1798,6 @@ mod tests {
 
     #[test]
     fn claim_delivering_skips_exhausted_delivery() {
-        // The initial delivery and the first claim consume the budget.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
         store.seed_max_attempts("q", 1, 2);
@@ -2177,7 +1812,6 @@ mod tests {
         let _ = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
-
         clock.advance(Duration::from_millis(500));
         let c1 = lc
             .claim_delivering("q", "cx", 100, &QueueTxn::new())

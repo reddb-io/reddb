@@ -1,4 +1,3 @@
-// Test-only logical recovery. The public SDK still exposes artifact storage.
 import init, { storeWalFixtureCount, storeWalFixtureAction, StoreWalRecoveryFixture } from './wasm/conformance.js'
 
 self.onmessage = async ({ data: payloads }) => {

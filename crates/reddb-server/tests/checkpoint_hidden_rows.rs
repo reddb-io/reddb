@@ -1,8 +1,6 @@
-//! A row the checkpoint leaves out, because its transaction is open or rolled
-//! back, does not turn a delta into a copy of the collection (B-169). Neither
-//! does a row that is published as it is (B-538). A committed row without a WAL
-//! proof still does.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
@@ -13,7 +11,6 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 const PUBLISHED: u64 = 2_048;
-/// More than one checkpoint batch, so the delta is prepared ahead.
 const CHANGED: u64 = 1_024;
 
 static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -30,7 +27,6 @@ impl Write for Capture {
     }
 }
 
-/// The log is shared by the process: tests in this file take turns.
 fn captured() -> MutexGuard<'static, ()> {
     let turn = ONE_AT_A_TIME
         .lock()
@@ -66,8 +62,7 @@ fn run(runtime: &RedDBRuntime, connection: u64, sql: &str) {
 fn notes(runtime: &RedDBRuntime, connection: u64, sql: &str) -> Vec<String> {
     set_current_connection_id(connection);
     let mut found: Vec<String> = runtime
-        .execute_query(sql)
-        .expect("read visible rows")
+        .exec(sql)
         .result
         .records
         .iter()
@@ -103,7 +98,6 @@ fn insert_samples(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
     );
 }
 
-/// Checkpoint, and return the log lines that report a copy of all of `c`.
 fn whole_copies(runtime: &RedDBRuntime) -> Vec<String> {
     LOG.lock().expect("checkpoint log").clear();
     set_current_connection_id(1);
@@ -115,7 +109,6 @@ fn whole_copies(runtime: &RedDBRuntime) -> Vec<String> {
         .collect()
 }
 
-/// Close the store and check the trees, indexes and row counts it wrote.
 fn close_and_scrub(runtime: RedDBRuntime, path: &std::path::Path) {
     let report = runtime.graceful_shutdown(false).expect("shutdown");
     assert!(report.final_checkpoint, "the last checkpoint did not run");
@@ -162,8 +155,6 @@ fn one_row_of_an_open_transaction_does_not_copy_the_collection() {
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     assert_eq!(notes(&runtime, 2, all), writer);
-
-    // The row left out must reach the next delta once it is committed.
     run(&runtime, 2, "COMMIT");
     assert_eq!(notes(&runtime, 1, all), writer);
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
@@ -171,7 +162,6 @@ fn one_row_of_an_open_transaction_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), writer);
 }
 
-/// Closed with the transaction still open: its row must leave no trace.
 #[test]
 fn a_store_closed_with_the_transaction_open_scrubs_clean() {
     let _turn = captured();
@@ -209,8 +199,6 @@ fn a_rolled_back_row_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
-/// The old version of a row that an open transaction replaces is still
-/// published as it was (B-538).
 #[test]
 fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
     let _turn = captured();
@@ -231,8 +219,6 @@ fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     assert_eq!(notes(&runtime, 2, all), writer);
-
-    // Both versions must reach the next delta once the change is committed.
     run(&runtime, 2, "COMMIT");
     assert_eq!(notes(&runtime, 1, all), writer);
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
@@ -240,8 +226,6 @@ fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), writer);
 }
 
-/// Maintenance loads a row from disk to remove it, and leaves it alone when a
-/// statement is reading the collection. Nothing about the row changed (B-538).
 #[test]
 fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     let _turn = captured();
@@ -268,7 +252,6 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     let mut asked = false;
     manager
         .try_for_each_entity(usize::MAX, |_| {
-            // Part-way through the walk, on another thread as maintenance is.
             if !std::mem::replace(&mut asked, true) {
                 let wait = std::time::Duration::from_millis(5);
                 let removed = std::thread::scope(|scope| {
@@ -284,7 +267,6 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
         .expect("walk");
     assert!(asked);
     assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
-    // The rows on disk are read through this reference, so it keeps the file open.
     drop(manager);
 
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
@@ -293,15 +275,12 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
-/// The list of changed rows has no room for one very large commit. It then
-/// forgets the rows of that table, but not those of the others (B-1126).
 #[test]
 fn a_large_commit_does_not_copy_the_other_changed_tables() {
     let _turn = captured();
     let dir = tempfile::tempdir().expect("fixture directory");
     let path = dir.path().join("beside.rdb");
     let runtime = published_table(&path);
-    // Long rows, so that their WAL records are not all kept in memory.
     let mut noise = 7u64;
     for first in (PUBLISHED + CHANGED..PUBLISHED + 2 * CHANGED).step_by(128) {
         let rows: Vec<String> = (first..first + 128)
@@ -362,8 +341,7 @@ fn proven_points_append_without_copying_the_collection() {
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     close_and_scrub(runtime, &path);
     let rows = open(&path)
-        .execute_query("SELECT value FROM c ORDER BY timestamp")
-        .expect("read appended points")
+        .exec("SELECT value FROM c ORDER BY timestamp")
         .result
         .records;
     assert_eq!(rows.len() as u64, PUBLISHED + CHANGED);
@@ -387,8 +365,7 @@ fn deleting_a_published_point_stages_the_copy_before_publication() {
     );
     close_and_scrub(runtime, &path);
     let result = open(&path)
-        .execute_query("SELECT value FROM c ORDER BY timestamp")
-        .expect("read points after deletion")
+        .exec("SELECT value FROM c ORDER BY timestamp")
         .result;
     assert_eq!(result.records.len() as u64, PUBLISHED + CHANGED - 1);
     assert_eq!(result.records[0].get("value"), Some(&Value::Float(1.0)));

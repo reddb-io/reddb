@@ -3,8 +3,6 @@ use std::collections::BinaryHeap;
 
 use crate::storage::{EntityId, SimilarResult, UnifiedEntity};
 
-/// A bounded selection heap. The worst retained result is at the root.
-/// Ties prefer the smaller physical entity id, independent of scan order.
 pub(crate) struct VectorTopK {
     limit: usize,
     entries: BinaryHeap<RankedVector>,
@@ -74,9 +72,6 @@ impl VectorTopK {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
-
-    /// Distance of the worst retained entry once the heap is full (`len == limit`).
-    /// Used by exact-bound `SQ8` pruning (`lower_bound > worst_distance`).
     #[inline]
     pub(crate) fn worst_distance(&self) -> Option<f32> {
         (self.limit > 0 && self.entries.len() == self.limit)

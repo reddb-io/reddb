@@ -1,4 +1,3 @@
-//! Native aliases to canonical field and document-path resolution.
 use super::*;
 pub(in crate::runtime) use reddb_engine::query::runtime::field_resolution::*;
 

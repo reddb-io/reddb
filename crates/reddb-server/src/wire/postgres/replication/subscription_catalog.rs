@@ -1,4 +1,3 @@
-//! Catalog projections used by PostgreSQL subscription and table-sync workers.
 use super::super::catalog_views::{pg_type_oid, relation_oid};
 use super::*;
 use regex::Regex;

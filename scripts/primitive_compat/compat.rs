@@ -1,4 +1,3 @@
-//! Run with cargo test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml.
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use primitive_compat::{b64::Base64, hexadecimal, numeric, serde_json, text};
@@ -8,7 +7,6 @@ const CODECS: [(Base64, GeneralPurpose); 2] = [
     (Base64::UrlSafeNoPad, URL_SAFE_NO_PAD),
 ];
 
-// A fixed stream makes a failing case reproducible across machines.
 fn samples() -> impl Iterator<Item = u64> {
     samples_from(0x4d59_5df4_d0f3_3173)
 }
@@ -51,8 +49,6 @@ fn binary_outputs_and_reused_buffers_match_originals() {
 
 #[test]
 fn every_three_byte_group_matches_base64_in_both_alphabets() {
-    // A complete 24-bit group cannot affect its neighbours. Compare in
-    // batches to keep allocations bounded and exercise the wide loop.
     let mut input = Vec::with_capacity(3 * 4096);
     for high in 0..4096u32 {
         input.clear();
@@ -110,8 +106,6 @@ fn base64_substitutions_insertions_and_truncations_match_originals() {
 
 #[test]
 fn hex_errors_and_partial_writes_match_originals() {
-    // Compare the error text, first bad offset and the contents of the
-    // destination on success and failure, including the untouched suffix.
     for pair in 0..=u16::MAX {
         let [a, b] = pair.to_be_bytes();
         let input = [b'a', b'B', a, b, b'0', b'1'];
@@ -171,8 +165,6 @@ fn json_integer_bytes_and_round_trips_match_itoa() {
 
 #[test]
 fn edit_distance_matches_strsim_across_utf8_boundaries() {
-    // Long shared prefixes ending inside a UTF-8 scalar must not change
-    // the edit count or make a byte offset an invalid string boundary.
     let prefix = "a".repeat(16_384);
     assert_eq!(
         text::levenshtein(&(prefix.clone() + "🍎"), &(prefix + "🍏")),

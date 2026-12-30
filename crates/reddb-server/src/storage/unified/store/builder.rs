@@ -43,8 +43,6 @@ mod tests {
     #[test]
     fn test_cross_references() {
         let store = UnifiedStore::new();
-
-        // Create hosts collection
         let host_entity = UnifiedEntity::table_row(
             store.next_entity_id(),
             "hosts",
@@ -52,8 +50,6 @@ mod tests {
             vec![Value::text("192.168.1.1".to_string())],
         );
         let host_id = store.insert_auto("hosts", host_entity).unwrap();
-
-        // Create vulns collection
         let vuln_entity = UnifiedEntity::table_row(
             store.next_entity_id(),
             "vulns",
@@ -61,32 +57,20 @@ mod tests {
             vec![Value::text("CVE-2024-1234".to_string())],
         );
         let vuln_id = store.insert_auto("vulns", vuln_entity).unwrap();
-
-        // Add cross-reference
         store
             .add_cross_ref("hosts", host_id, "vulns", vuln_id, RefType::RelatedTo, 1.0)
             .unwrap();
-
-        // Verify forward reference
         let refs = store.get_refs_from(host_id);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].0, vuln_id);
-
-        // Verify reverse reference
         let back_refs = store.get_refs_to(vuln_id);
         assert_eq!(back_refs.len(), 1);
         assert_eq!(back_refs[0].0, host_id);
     }
 
-    /// Pins issue #113: when a delete batch covers entities with no
-    /// inbound *or* outbound cross-refs, `unindex_cross_refs_batch` must
-    /// take the read-only fast path and skip the `reverse_refs` write
-    /// lock entirely. Observable via `unindex_cross_refs_fast_path_hits`.
     #[test]
     fn unindex_cross_refs_batch_takes_fast_path_when_no_inbound_refs() {
         let store = UnifiedStore::new();
-
-        // Insert plain rows with zero cross-refs.
         let mut ids = Vec::new();
         for i in 0..16 {
             let row = UnifiedEntity::table_row(
@@ -101,23 +85,16 @@ mod tests {
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("rows", &ids).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
-
-        // Exactly one fast-path hit recorded for the single batch call.
         assert_eq!(
             after - before,
             1,
             "expected unindex_cross_refs_batch to take the read-only fast path"
         );
-
-        // And of course, the rows are gone.
         for id in &ids {
             assert!(store.get("rows", *id).is_none());
         }
     }
 
-    /// Inverse of the above: when at least one deleted entity *does*
-    /// have an inbound cross-ref, the slow path must run and the
-    /// fast-path counter must NOT advance.
     #[test]
     fn unindex_cross_refs_batch_uses_slow_path_when_inbound_refs_exist() {
         let store = UnifiedStore::new();
@@ -143,25 +120,18 @@ mod tests {
             .unwrap();
 
         let before = store.unindex_cross_refs_fast_path_hits();
-        // Deleting the *target* (vuln_id) — it has an inbound ref from host_id,
-        // so reverse_refs has it as a key and the slow path is mandatory.
         store.delete_batch("vulns", &[vuln_id]).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
-
         assert_eq!(
             after, before,
             "fast-path counter must not advance when inbound refs exist"
         );
-
-        // Reverse ref is gone.
         assert!(store.get_refs_to(vuln_id).is_empty());
     }
 
     #[test]
     fn test_expand_refs() {
         let store = UnifiedStore::new();
-
-        // Create a chain: A → B → C
         let _ = store.get_or_create_collection("test");
 
         let a = UnifiedEntity::vector(store.next_entity_id(), "v", vec![0.1]);
@@ -179,17 +149,13 @@ mod tests {
         store
             .add_cross_ref("test", b_id, "test", c_id, RefType::SimilarTo, 0.8)
             .unwrap();
-
-        // Expand from A with depth 2
         let expanded = store.expand_refs(a_id, 2, None);
-        assert_eq!(expanded.len(), 2); // Should find B and C
+        assert_eq!(expanded.len(), 2);
     }
 
     #[test]
     fn test_query_all_collections() {
         let store = UnifiedStore::new();
-
-        // Insert into multiple collections
         store
             .insert_auto(
                 "hosts",
@@ -203,8 +169,6 @@ mod tests {
                 UnifiedEntity::table_row(store.next_entity_id(), "vulns", 1, vec![]),
             )
             .unwrap();
-
-        // Query all
         let results = store.query_all(|_| true);
         assert_eq!(results.len(), 2);
     }
@@ -212,7 +176,6 @@ mod tests {
     #[test]
     fn test_stats() {
         let store = UnifiedStore::new();
-
         let _ = store.get_or_create_collection("test");
         for i in 0..5 {
             store
@@ -330,11 +293,6 @@ mod tests {
         }));
     }
 
-    /// #2376: every DDL ends in `persist()`, which deletes and re-inserts
-    /// every key of every collection B-tree. Concurrent `insert_auto` calls
-    /// into the same tree (control events, index registry) raced that
-    /// rebuild: duplicate-key errors on both sides and torn trees that
-    /// broke every later DDL and the reopen.
     #[test]
     fn concurrent_insert_auto_and_persist_keep_paged_btree_consistent() {
         const WRITER_COUNT: usize = 4;
@@ -534,7 +492,6 @@ mod tests {
                 .try_set_config_tree("system", &crate::json!({"value": "new", "other": 2}))
                 .unwrap();
             let open = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
-            // V3 appends one transaction frame without rotating the superblock.
             assert_eq!(
                 open.selected_superblock.generation,
                 initial.selected_superblock.generation
@@ -572,7 +529,6 @@ mod tests {
                 .try_set_config_tree("system", &crate::json!({"value": "old", "other": 1}))
                 .unwrap();
             add_duplicate_system_value(&store);
-            // A directory cannot be opened as the embedded WAL artifact.
             store.config.embedded_wal_path = Some(directory.path().to_path_buf());
             store.config.durability_mode = mode;
             assert!(store
@@ -647,8 +603,6 @@ mod tests {
                 let recovered = UnifiedStore::load_from_bytes(&snapshot.unwrap()).unwrap();
                 let payloads =
                     crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap();
-                // Before sync the whole frame may already be visible. After sync
-                // it must be present, and both keys must replay together.
                 let expected = match payloads.as_slice() {
                     [] if point == "wal_after_frame_write" => ("old", 1),
                     [payload] => {

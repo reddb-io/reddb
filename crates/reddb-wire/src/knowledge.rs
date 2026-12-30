@@ -1,24 +1,13 @@
-//! Agent-facing connection-model knowledge reference.
-//!
-//! Supported URI schemes are generated from the connection layer's
-//! [`crate::conn_string::SUPPORTED_SCHEMES`] catalog. The deployment topology
-//! guidance is hand-authored narrative per ADR 0061.
-
 use crate::conn_string::{ConnectionScheme, SUPPORTED_SCHEMES};
 
-/// Canonical URI for the connection-model knowledge resource served over MCP.
 pub const RESOURCE_URI: &str = "reddb://knowledge/connections";
 
-/// Short human title for the connection knowledge resource.
 pub const RESOURCE_TITLE: &str = "RedDB Connection Model";
 
-/// One-line description of the connection knowledge resource.
 pub const RESOURCE_DESCRIPTION: &str =
     "Generated URI scheme/transport catalog plus the RedDB deployment topology guide.";
 
-/// Markers delimiting the generated connection block inside `docs/llms.txt`.
 pub const LLMS_BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: connections -->";
-/// Closing marker for the generated connection block in `docs/llms.txt`.
 pub const LLMS_END_MARKER: &str = "<!-- END GENERATED: connections -->";
 
 struct Topology {
@@ -53,7 +42,6 @@ compatibility/admin surfaces, not the only way to connect.",
     },
 ];
 
-/// Full Markdown body served by the MCP resource.
 pub fn connection_reference_markdown() -> String {
     let mut out = String::new();
     push_intro(&mut out);
@@ -62,7 +50,6 @@ pub fn connection_reference_markdown() -> String {
     out
 }
 
-/// The connection block as embedded in `docs/llms.txt`.
 pub fn connection_llms_section() -> String {
     format!(
         "{LLMS_BEGIN_MARKER}\n{}\n{LLMS_END_MARKER}",

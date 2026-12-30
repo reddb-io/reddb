@@ -1,4 +1,3 @@
-//! Canonical logical WAL framing and resident replay, shared with browser Workers.
 use reddb_engine::storage::{
     entity::{CrossRef, EntityId, RefType, UnifiedEntity},
     manager::ManagerConfig,
@@ -179,7 +178,7 @@ fn impossible_counts_and_truncation() {
     }
     for tag in [5, 6] {
         let mut bytes = vec![reddb_file::STORE_WAL_ACTION_VERSION, tag];
-        bytes.extend_from_slice(&0_u32.to_le_bytes()); // Empty collection name.
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
         bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             StoreWalAction::decode(&bytes)
@@ -305,8 +304,6 @@ fn host_index_boundaries() {
     store
         .apply_replayed_delete("nodes", node.id, || {
             called.set(true);
-            // The native pager hook runs outside resident locks, after deleting the
-            // entity and evicting its cached copy, before derived-index cleanup.
             assert!(store.get_any(node.id).is_none());
             assert_eq!(store.get_refs_from(node.id).len(), 1);
             assert_eq!(store.lookup_graph_nodes_by_label("Person"), [node.id]);

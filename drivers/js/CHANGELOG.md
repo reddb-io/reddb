@@ -1,5 +1,11 @@
 # @reddb-io/sdk
 
+## 1.64.1
+
+### Patch Changes
+
+- [#4460](https://github.com/reddb-io/reddb/pull/4460) [`c449331`](https://github.com/reddb-io/reddb/commit/c4493319af77e1f5267a35d69aa517d9a9fcd0c8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Build the embedded Node addon for size again so it fits alongside the RedDB executable in the platform npm packages. The direct query API is unchanged.
+
 ## 1.64.0
 
 ### Minor Changes

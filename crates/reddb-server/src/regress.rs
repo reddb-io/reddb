@@ -1,76 +1,12 @@
-//! Regression test harness — Post-MVP credibility item.
-//!
-//! `.sql + .out` snapshot tests in the `src/test/regress`
-//! style of PostgreSQL. Each test case is a pair:
-//!
-//! - `tests/regress/sql/<name>.sql` — input statements
-//! - `tests/regress/expected/<name>.out` — golden output
-//!
-//! The harness:
-//!
-//! 1. Walks the `sql/` directory.
-//! 2. For each `.sql` file, opens an in-memory reddb runtime.
-//! 3. Splits the file by semicolon, executes each statement.
-//! 4. Captures the output (rows + error if any) into a
-//!    canonical text format.
-//! 5. Diffs against the matching `.out` file.
-//! 6. Reports pass/fail with a unified diff on mismatch.
-//!
-//! ## Why
-//!
-//! End-to-end tests are reddb's biggest credibility gap.
-//! Cargo unit tests prove individual functions work; a
-//! regression suite proves the *whole stack* still parses,
-//! plans, and executes a given query the same way release
-//! after release. PG's regression suite is the reason
-//! upgrading from 13 to 16 doesn't silently change query
-//! semantics.
-//!
-//! ## Format
-//!
-//! Output canonical form:
-//!
-//! ```text
-//! -- <statement-1>
-//! col1 | col2 | col3
-//! -----+------+-----
-//!  v1  |  v2  |  v3
-//!  v4  |  v5  |  v6
-//! (2 rows)
-//!
-//! -- <statement-2>
-//! ERROR: <error message>
-//!
-//! -- <statement-3>
-//! INSERT 0 5
-//! ```
-//!
-//! Mirrors PG's psql tabular output as much as practical so
-//! the .out files are human-readable and CI failure messages
-//! are obvious.
-//!
-//! ## Wiring
-//!
-//! Phase post-MVP: a `tests/regress.rs` integration test in
-//! Cargo's `tests/` directory walks the harness over every
-//! `.sql` file. Initial fixture suite covers Fase 1 unblock
-//! features (CAST, CASE, aritmética, BETWEEN, JOIN, ORDER BY,
-//! ||, subquery FROM) — each becomes one .sql/.out pair so
-//! a regression in any of them fails CI loudly.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Runs a single regression test case against an executor
-/// callback. Returns the diff between expected and actual
-/// output, or `None` when they match.
 pub struct RegressCase {
     pub name: String,
     pub sql_path: PathBuf,
     pub expected_path: PathBuf,
 }
 
-/// Aggregate result of a regression run.
 #[derive(Debug, Default)]
 pub struct RegressReport {
     pub passed: Vec<String>,
@@ -97,10 +33,6 @@ impl RegressReport {
     }
 }
 
-/// Discover every `.sql` file under `sql_dir` and pair it
-/// with the matching `.out` file under `expected_dir`. Files
-/// without a matching `.out` are reported as a missing-golden
-/// failure.
 pub fn discover_cases(sql_dir: &Path, expected_dir: &Path) -> std::io::Result<Vec<RegressCase>> {
     let mut cases = Vec::new();
     for entry in fs::read_dir(sql_dir)? {
@@ -124,13 +56,6 @@ pub fn discover_cases(sql_dir: &Path, expected_dir: &Path) -> std::io::Result<Ve
     Ok(cases)
 }
 
-/// Runs a single case by feeding the SQL through `executor`,
-/// capturing stdout-equivalent output, and diffing against
-/// the expected golden.
-///
-/// `executor` is a closure so the harness doesn't depend on
-/// the runtime types directly — tests inject a closure that
-/// takes a SQL string and returns the canonical output.
 pub fn run_case<F>(
     case: &RegressCase,
     executor: F,
@@ -153,9 +78,6 @@ where
     }
 }
 
-/// Walk an entire suite of cases, returning the aggregate
-/// report. Continues past failures so CI can show every
-/// regression at once.
 pub fn run_suite<F>(cases: &[RegressCase], mut executor: F) -> Result<RegressReport, std::io::Error>
 where
     F: FnMut(&str) -> String,
@@ -170,9 +92,6 @@ where
     Ok(report)
 }
 
-/// Split a SQL file into individual statements by semicolon
-/// boundaries (respecting string literals) and feed each to
-/// the executor, accumulating the canonical output.
 fn run_sql_to_canonical<F>(sql: &str, mut executor: F) -> String
 where
     F: FnMut(&str) -> String,
@@ -196,9 +115,6 @@ where
     out
 }
 
-/// Split a SQL blob by semicolons, respecting `'..'` and
-/// `"..."` string literals so semicolons inside strings don't
-/// terminate statements early.
 fn split_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -230,10 +146,6 @@ fn split_statements(sql: &str) -> Vec<String> {
     out
 }
 
-/// Render a unified-style line-by-line diff of expected vs
-/// actual. Produces output similar to `diff -u` so CI logs
-/// are familiar to humans. Hand-rolled to avoid pulling a
-/// diff crate into the dep graph.
 fn render_diff(expected: &str, actual: &str) -> String {
     let exp_lines: Vec<&str> = expected.lines().collect();
     let act_lines: Vec<&str> = actual.lines().collect();
@@ -270,14 +182,10 @@ fn render_diff(expected: &str, actual: &str) -> String {
     out
 }
 
-/// Format a tabular result set in psql-style for the
-/// canonical output. Used by test executors that want to
-/// produce the exact same shape PG's regression tests do.
 pub fn format_result(columns: &[String], rows: &[Vec<String>]) -> String {
     if columns.is_empty() {
         return String::new();
     }
-    // Compute column widths.
     let mut widths: Vec<usize> = columns.iter().map(|c| c.len()).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
@@ -287,7 +195,6 @@ pub fn format_result(columns: &[String], rows: &[Vec<String>]) -> String {
         }
     }
     let mut out = String::new();
-    // Header.
     for (i, col) in columns.iter().enumerate() {
         if i > 0 {
             out.push_str(" | ");
@@ -295,7 +202,6 @@ pub fn format_result(columns: &[String], rows: &[Vec<String>]) -> String {
         out.push_str(&pad_right(col, widths[i]));
     }
     out.push('\n');
-    // Separator.
     for (i, w) in widths.iter().enumerate() {
         if i > 0 {
             out.push_str("-+-");
@@ -303,7 +209,6 @@ pub fn format_result(columns: &[String], rows: &[Vec<String>]) -> String {
         out.push_str(&"-".repeat(*w));
     }
     out.push('\n');
-    // Rows.
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             if i > 0 {
@@ -314,7 +219,6 @@ pub fn format_result(columns: &[String], rows: &[Vec<String>]) -> String {
         }
         out.push('\n');
     }
-    // Footer.
     out.push_str(&format!(
         "({} row{})\n",
         rows.len(),

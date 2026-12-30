@@ -1,41 +1,13 @@
-//! ClickHouse-parity aggregate functions (Track B4 sprint).
-//!
-//! These live in a self-contained helper module so the SQL dispatcher
-//! can adopt them incrementally: each aggregate is a small struct
-//! with `add`, `merge`, and `finalize`. When the planner wires them
-//! to `AggregateFunction::*` variants, nothing inside here changes.
-//!
-//! Algorithms favoured from the ClickHouse surface:
-//!
-//! * `uniq` / `uniqHLL12` — cardinality via HyperLogLog, reusing
-//!   [`crate::storage::primitives::HyperLogLog`].
-//! * `quantileTDigest` — [`crate::storage::primitives::TDigest`]
-//!   with ClickHouse-compatible 0.99/0.95/0.5 defaults.
-//! * `corr`, `covar_pop`, `covar_samp` — Welford-style numerically
-//!   stable two-variable accumulators.
-//! * `sum_if`, `avg_if`, `count_if` — conditional aggregation over
-//!   an arbitrary predicate callable.
-//! * `any`, `anyLast` — first / last observed value.
-//! * `groupArray(n)` — first `n` values as an ordered list.
-//! * `arrayJoin` — UNNEST helper that expands a Vec input into
-//!   flattened iteration.
-
 use std::collections::VecDeque;
 
 use crate::storage::primitives::{HyperLogLog, TDigest};
 
-/// Cardinality estimator. Thin wrapper over HLL keeping the API
-/// consistent with the other aggregators in this module.
 #[derive(Debug, Clone)]
 pub struct UniqAggregator {
     hll: HyperLogLog,
 }
 
 impl UniqAggregator {
-    /// Underlying HLL uses fixed 2¹⁴ registers (~16 KB) with ~0.81%
-    /// standard error. The `precision` parameter is accepted for
-    /// ClickHouse-surface compatibility (`uniqHLL12` etc.) but
-    /// currently informational only.
     pub fn new(_precision: u8) -> Self {
         Self {
             hll: HyperLogLog::new(),
@@ -58,14 +30,11 @@ impl UniqAggregator {
         self.hll.merge(&other.hll);
     }
 
-    /// Estimate of the distinct count observed so far.
     pub fn estimate(&self) -> u64 {
         self.hll.count()
     }
 }
 
-/// Streaming median / percentile over a TDigest core. Accepts f64
-/// samples; callers cast from int before adding.
 #[derive(Debug, Clone, Default)]
 pub struct QuantileTDigestAggregator {
     digest: TDigest,
@@ -84,24 +53,18 @@ impl QuantileTDigestAggregator {
         self.digest.merge(&other.digest);
     }
 
-    /// ClickHouse-compat: `q ∈ [0.0, 1.0]`. `quantile(0.5)` = median.
     pub fn quantile(&self, q: f64) -> f64 {
         self.digest.quantile(q)
     }
 }
 
-/// Numerically stable two-variable accumulator backing
-/// `corr(x, y)` / `covar_pop(x, y)` / `covar_samp(x, y)`.
 #[derive(Debug, Clone, Default)]
 pub struct CovarianceAggregator {
     n: u64,
     mean_x: f64,
     mean_y: f64,
-    /// Co-moment: Σ (x - mean_x)(y - mean_y).
     c2: f64,
-    /// Σ (x - mean_x)²
     m2_x: f64,
-    /// Σ (y - mean_y)²
     m2_y: f64,
 }
 
@@ -126,7 +89,6 @@ impl CovarianceAggregator {
         self.c2 += dx * dy2;
     }
 
-    /// Population covariance. Returns 0 when no samples.
     pub fn covar_pop(&self) -> f64 {
         if self.n == 0 {
             return 0.0;
@@ -134,7 +96,6 @@ impl CovarianceAggregator {
         self.c2 / self.n as f64
     }
 
-    /// Sample covariance. Returns 0 with fewer than 2 samples.
     pub fn covar_samp(&self) -> f64 {
         if self.n < 2 {
             return 0.0;
@@ -142,8 +103,6 @@ impl CovarianceAggregator {
         self.c2 / (self.n - 1) as f64
     }
 
-    /// Pearson correlation coefficient. Returns NaN when either
-    /// series has zero variance.
     pub fn corr(&self) -> f64 {
         if self.n < 2 {
             return f64::NAN;
@@ -155,8 +114,6 @@ impl CovarianceAggregator {
         self.c2 / denom
     }
 
-    /// Merge another partial accumulator in. Mirrors Welford's
-    /// parallel combination rule for both moments and the co-moment.
     pub fn merge(&mut self, other: &Self) {
         if other.n == 0 {
             return;
@@ -179,7 +136,6 @@ impl CovarianceAggregator {
     }
 }
 
-/// `count_if(cond)` — count of truthy rows.
 #[derive(Debug, Clone, Default)]
 pub struct CountIfAggregator {
     count: u64,
@@ -205,7 +161,6 @@ impl CountIfAggregator {
     }
 }
 
-/// `sum_if(x, cond)` / `avg_if(x, cond)`.
 #[derive(Debug, Clone, Default)]
 pub struct SumAvgIfAggregator {
     sum: f64,
@@ -246,9 +201,6 @@ impl SumAvgIfAggregator {
     }
 }
 
-/// `any(x)` — returns the first observed value. Deterministic
-/// ordering is caller responsibility (ClickHouse doesn't guarantee
-/// which row wins either).
 #[derive(Debug, Clone, Default)]
 pub struct AnyAggregator<T: Clone> {
     first: Option<T>,
@@ -278,7 +230,6 @@ impl<T: Clone> AnyAggregator<T> {
     }
 }
 
-/// `anyLast(x)` — returns the last observed value.
 #[derive(Debug, Clone, Default)]
 pub struct AnyLastAggregator<T: Clone> {
     last: Option<T>,
@@ -304,7 +255,6 @@ impl<T: Clone> AnyLastAggregator<T> {
     }
 }
 
-/// `groupArray(n)` — collects up to `n` values. Preserves order.
 #[derive(Debug, Clone)]
 pub struct GroupArrayAggregator<T: Clone> {
     limit: usize,
@@ -312,8 +262,6 @@ pub struct GroupArrayAggregator<T: Clone> {
 }
 
 impl<T: Clone> GroupArrayAggregator<T> {
-    /// Pass `0` for unbounded (careful — high-cardinality groups can
-    /// blow memory).
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -350,9 +298,6 @@ impl<T: Clone> GroupArrayAggregator<T> {
     }
 }
 
-/// `arrayJoin` — flattens a `Vec<T>` into an iterator. In SQL this
-/// fans a single row into N rows; callers iterate this inside their
-/// scan loop.
 pub fn array_join<T: Clone>(arr: &[T]) -> impl Iterator<Item = T> + '_ {
     arr.iter().cloned()
 }
@@ -390,8 +335,6 @@ mod tests {
 
     #[test]
     fn quantile_tdigest_agrees_with_sorted_median_within_mvp_tolerance() {
-        // See note on `TDigest::median_of_uniform_is_near_half` — MVP
-        // tolerance is wide; precision-tuning is follow-on.
         let mut q = QuantileTDigestAggregator::new();
         for i in 0..10_000 {
             q.add(i as f64);
@@ -428,7 +371,6 @@ mod tests {
         }
         let pop = c.covar_pop();
         let samp = c.covar_samp();
-        // samp = pop * n / (n-1) ⇒ samp > pop for finite n.
         assert!(samp > pop);
         assert!((samp - pop * 4.0 / 3.0).abs() < 1e-9);
     }
@@ -458,7 +400,7 @@ mod tests {
         for i in 0..20 {
             c.add(i % 3 == 0);
         }
-        assert_eq!(c.finalize(), 7); // 0,3,6,9,12,15,18
+        assert_eq!(c.finalize(), 7);
     }
 
     #[test]

@@ -236,8 +236,6 @@ pub(crate) struct HttpRequest {
 }
 
 pub(crate) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    // Accepted sockets can inherit the nonblocking listener's mode on Windows.
-    // Wait for both the headers and the body, even if they arrive separately.
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut buffer = Vec::new();

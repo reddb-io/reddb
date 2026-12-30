@@ -1,4 +1,3 @@
-//! Measure real, compressible values, not a sparse file full of holes.
 #![cfg(any(target_os = "linux", windows))]
 
 use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore, UnifiedStoreConfig};
@@ -18,7 +17,6 @@ fn limit_memory() {
         rlim_cur: MEMORY_LIMIT as _,
         rlim_max: MEMORY_LIMIT as _,
     };
-    // Isolate this limit to the fixture child; the parent and host are unaffected.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
 }
 
@@ -57,7 +55,6 @@ fn limit_memory() {
             "apply memory limit: {}",
             std::io::Error::last_os_error()
         );
-        // Keep the job handle alive for the lifetime of this short-lived child.
     }
 }
 
@@ -138,8 +135,6 @@ fn allocated_bytes(path: &Path) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
-/// The count without the rows. There is none while the server works on the file
-/// in the background and holds the store lock, as it does after a start.
 fn saved_count(store: &UnifiedStore) -> Option<u64> {
     for _ in 0..100 {
         let count = store.try_count_from_index("rows", None).unwrap();

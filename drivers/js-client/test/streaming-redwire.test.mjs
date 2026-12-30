@@ -6,7 +6,6 @@ import { once } from 'node:events'
 import { connect } from '../src/index.js'
 import { RedDBError } from '../src/protocol.js'
 
-// Frame kinds we exercise (mirror src/redwire.js MessageKind).
 const K = {
   Hello: 0x10,
   HelloAck: 0x11,
@@ -32,11 +31,6 @@ function encodeFrame(kind, corr, obj, streamId = 0) {
   return buf
 }
 
-/**
- * A fake RedWire TCP server. Handles the [magic+version] prefix and the
- * Hello/Auth handshake internally; delegates stream frames to `onFrame`.
- * `onFrame(frame, ctx)` where ctx has `{ send(kind, obj, streamId), socket }`.
- */
 async function startFakeRedwire(onFrame) {
   const server = createServer((socket) => {
     let buf = Buffer.alloc(0)
@@ -114,7 +108,6 @@ test('redwire: a StreamError frame propagates as a rejected iteration', async ()
       const sid = frame.streamId
       ctx.send(K.OpenAck, { lease_handle: '1', snapshot_lsn: 1, resumable: false }, sid)
       ctx.send(K.StreamChunk, { seq: 0, rows: [{ id: 1 }], terminal: false }, sid)
-      // Delay the error so the row is consumed before the failure lands.
       setTimeout(() => ctx.send(K.StreamError, { code: 'query_error', message: 'kaboom' }, sid), 25)
     }
   })
@@ -131,8 +124,6 @@ test('redwire: a StreamError frame propagates as a rejected iteration', async ()
       })(),
       (err) => err instanceof RedDBError && err.code === 'query_error',
     )
-    // An errored teardown discards any row still buffered, so a `for await`
-    // sees a prefix of the rows; what matters is the error propagation.
     assert.ok(rows.length <= 1, `unexpected rows before error: ${JSON.stringify(rows)}`)
     if (rows.length === 1) assert.deepEqual(rows[0], { id: 1 })
     assert.equal(errorEvents[0].code, 'query_error')
@@ -172,7 +163,6 @@ test('redwire: cancel() mid-stream emits StreamCancel and rejects the iteration'
       (err) => err instanceof RedDBError && err.code === 'STREAM_CANCELLED',
     )
     assert.equal(rows[0].id, 1)
-    // Give the StreamCancel frame a moment to land on the fake server.
     await new Promise((r) => setTimeout(r, 30))
     assert.ok(cancelled, 'server must have received a StreamCancel frame')
     await db.close()

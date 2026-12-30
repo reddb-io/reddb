@@ -3,8 +3,6 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 
-// Only the private, patched binary emits this header. Match it to the exact
-// client's latency sample even when concurrently completed responses reorder.
 export function profile(engine, output) {
   const syncOnly = engine === 'redis' || process.env.KV_BENCH_SYNC_ONLY === '1'
   const scope = new AsyncLocalStorage()
@@ -23,8 +21,6 @@ export function profile(engine, output) {
     globalThis.fetch = async (...args) => {
       const index = scope.getStore()
       const response = await fetch(...args)
-      // The SDK can also refresh its topology during this call. Its latency
-      // stays in client_ms, but only the counter response supplies KV spans.
       if (index !== undefined && response.ok && args[1]?.method === 'POST'
           && new URL(args[0]).pathname === '/query') {
         const header = response.headers.get('x-reddb-kv-phases')

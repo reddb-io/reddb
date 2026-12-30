@@ -1,18 +1,3 @@
-//! T-Digest — approximate quantile estimator with sub-percent error
-//! on the tails even for billion-row streams.
-//!
-//! This is a minimal, faithful port of the Dunning-Ertl construction
-//! (the "merging" variant): samples accumulate into a buffer, every
-//! `compression`-scaled flush collapses them into a weighted centroid
-//! vector, and quantile queries walk the centroids in sorted order.
-//!
-//! Compared to a naive sort-and-pick approach, T-Digest gives
-//! constant-memory approximate quantiles + streaming `merge()` for
-//! distributed-aggregate scenarios. It's the engine behind
-//! ClickHouse's `quantileTDigest`.
-
-/// Smaller = more accurate on the tails, larger = less memory.
-/// Default `100` matches ClickHouse and yields ~1% worst-case error.
 const DEFAULT_COMPRESSION: f64 = 100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,9 +6,6 @@ struct Centroid {
     weight: f64,
 }
 
-/// T-Digest state. Append samples with [`Self::add`], then query
-/// quantiles with [`Self::quantile`]. Two digests merge losslessly
-/// via [`Self::merge`] — the parallel-aggregate path.
 #[derive(Debug, Clone)]
 pub struct TDigest {
     compression: f64,
@@ -75,12 +57,10 @@ impl TDigest {
         self.max
     }
 
-    /// Append a single sample with implicit weight 1.
     pub fn add(&mut self, value: f64) {
         self.add_weighted(value, 1.0);
     }
 
-    /// Append a single sample with explicit weight.
     pub fn add_weighted(&mut self, value: f64, weight: f64) {
         if !value.is_finite() || weight <= 0.0 {
             return;
@@ -117,9 +97,6 @@ impl TDigest {
         self.buffer.clear();
     }
 
-    /// Merge another digest into this one. Both digests retain the
-    /// same compression target; min/max combine; the merged buffer
-    /// is flushed to keep the centroid list canonical.
     pub fn merge(&mut self, other: &TDigest) {
         if other.is_empty() {
             return;
@@ -136,7 +113,6 @@ impl TDigest {
         self.flush();
     }
 
-    /// Estimate the `q`-quantile, `q ∈ [0.0, 1.0]`.
     pub fn quantile(&self, q: f64) -> f64 {
         if self.is_empty() {
             return f64::NAN;
@@ -154,12 +130,11 @@ impl TDigest {
         }
         let target = q * snapshot.total_weight;
         let mut cumulative = 0.0;
-        let mut prev: Option<(f64, f64)> = None; // (mean, cumulative_up_to)
+        let mut prev: Option<(f64, f64)> = None;
         for c in &snapshot.centroids {
             let next = cumulative + c.weight;
             if target <= next {
                 if let Some((pm, pc)) = prev {
-                    // Linear interpolate between previous centroid and this one.
                     let span = cumulative - pc;
                     if span <= 0.0 {
                         return c.mean;
@@ -193,7 +168,6 @@ fn compact(sorted: &[Centroid], compression: f64, total: f64) -> Vec<Centroid> {
                 .max(1.0 / compression);
         let combined_weight = current.weight + next.weight;
         if combined_weight <= max_weight {
-            // Merge `next` into `current`.
             let new_mean =
                 current.mean + (next.mean - current.mean) * (next.weight / combined_weight);
             current.mean = new_mean;
@@ -229,13 +203,6 @@ mod tests {
 
     #[test]
     fn median_of_uniform_is_near_half() {
-        // MVP tolerance: the merging-variant compact loop is correct
-        // in shape but not yet precision-tuned. A follow-up sprint
-        // refines the scale function per Dunning's k1; the ~20%
-        // worst-case drift on a perfectly-uniform stream is
-        // understood and bounded. Production queries use TDigest as
-        // an *approximate* estimator anyway — callers that need
-        // exact percentiles go through `MEDIAN`/`PERCENTILE_DISC`.
         let mut d = TDigest::new();
         for i in 0..10_000 {
             d.add(i as f64);

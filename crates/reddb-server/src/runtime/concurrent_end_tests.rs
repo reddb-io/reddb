@@ -1,6 +1,3 @@
-//! An UPDATE that meets the ROLLBACK of another transaction. The rollback
-//! stops at a fixed point, so nothing depends on timing.
-
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -12,8 +9,6 @@ const ROWS: u64 = 20;
 const PEER: u64 = 880_001;
 const OTHER: u64 = 880_002;
 
-/// The rows the UPDATE reported, and the rows it changed. Stop the rollback
-/// between versions, or roll back during or immediately after target selection.
 fn update_during_a_rollback(
     runtime: &RedDBRuntime,
     table: &str,
@@ -22,11 +17,7 @@ fn update_during_a_rollback(
     phase: MutationTestPhase,
     condition: &str,
 ) -> (u64, usize) {
-    let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-    };
+    let run = |sql: &str| runtime.exec(sql);
     run(&format!(
         "CREATE TABLE {table} (id INTEGER {key}, n INTEGER)"
     ));
@@ -51,7 +42,6 @@ fn update_during_a_rollback(
         wait_undone,
     ));
     let watched = table.to_string();
-    // Each side waits only for a while: the other one can need a lock of it.
     let hook = move |collection: &str, at: MutationTestPhase| {
         if collection != watched {
             return;
@@ -130,7 +120,7 @@ fn an_update_keeps_a_row_whose_other_change_is_rolled_back() {
         ] {
             for (condition, expected) in [("", ROWS), ("WHERE id = 11", 1)] {
                 if phase == MutationTestPhase::DmlTargetScanCandidate && !key.is_empty() {
-                    continue; // The key's index answers: there is no scan.
+                    continue;
                 }
                 number += 1;
                 let table = format!("undone_{number}");

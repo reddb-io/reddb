@@ -1,15 +1,3 @@
-//! Join query executor.
-//!
-//! Handles INNER/LEFT/RIGHT/FULL joins across the canonical plan tree,
-//! plus filter/sort/projection passes on join results. Split out of
-//! `query_exec.rs` to isolate the ~580-line join code from the rest
-//! of the table-scan executor.
-//!
-//! Uses `use super::*;` to inherit everything query_exec.rs already
-//! imports from the runtime module. Public entry point is
-//! [`execute_runtime_join_query`].
-
-use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
 use crate::runtime::join_filter::refuse_unnamed_variant;
@@ -46,8 +34,6 @@ mod sorted_rows;
 mod through_index;
 use sorted_rows::SortedRows;
 
-/// The select list of a join has no window functions yet: they would all be
-/// NULL (B-885). Remove this check when they are computed.
 fn refuse_window_functions(query: &JoinQuery) -> RedDBResult<()> {
     let mut found = query
         .return_
@@ -115,8 +101,7 @@ pub(crate) fn execute_runtime_join_query(
             return Ok(UnifiedResult {
                 columns,
                 records,
-                stats: Default::default(),
-                pre_serialized_json: None,
+                ..Default::default()
             });
         }
         if effective_projections
@@ -133,8 +118,7 @@ pub(crate) fn execute_runtime_join_query(
     Ok(UnifiedResult {
         columns,
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     })
 }
 
@@ -197,7 +181,6 @@ pub(crate) fn execute_runtime_canonical_join_query(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
-    // A grouped join accepts only a column, a name or a position (`sort_keys`).
     validate_sort_keys(&query.order_by, &query.return_items, |name| {
         !query.group_by.is_empty() || join_may_read(&runtime.inner.db.snapshot(), query, name)
     })?;
@@ -216,8 +199,6 @@ pub(crate) fn execute_runtime_canonical_join_query(
     crate::runtime::virtual_columns::expand_join_sides(runtime, &mut bound)?;
     through_index::copy_inner_key_condition(runtime, db, &mut bound);
     if !bound.group_by.is_empty() {
-        // Every column of a base relation is determined by its full primary
-        // key. Adding those projected columns leaves group membership intact.
         let projections = effective_join_projections(query);
         for relation in [query.left.as_ref(), query.right.as_ref()] {
             let QueryExpr::Table(source) = relation else {
@@ -350,8 +331,6 @@ pub(crate) fn execute_runtime_canonical_join_node(
     }
 }
 
-/// Sends the rows of a node to `output`. A condition and a join pass on each
-/// row at once, so that the output decides what stays in memory.
 fn stream_runtime_canonical_join_node(
     runtime: &RedDBRuntime,
     node: &crate::storage::query::planner::CanonicalLogicalNode,
@@ -366,8 +345,6 @@ fn stream_runtime_canonical_join_node(
             let Some(filter) = bind_join_filter(db, query)? else {
                 return stream_runtime_canonical_join_node(runtime, child, query, output);
             };
-            // The row test reads a subquery as "no value", and NOT would
-            // then accept every row.
             if super::super::where_subquery::contains_subquery(&filter_to_expr(&filter)) {
                 return Err(RedDBError::Query(
                     "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
@@ -410,7 +387,6 @@ fn push_all(output: &mut dyn JoinOutput, records: Vec<UnifiedRecord>) -> RedDBRe
         .try_for_each(|record| output.push(record))
 }
 
-/// Passes on the rows that the condition of the statement accepts.
 struct AcceptedRows<'a> {
     db: &'a RedDB,
     filter: &'a Filter,
@@ -802,7 +778,6 @@ fn decode_join_value(value: Value, sensitive: &Cell<bool>) -> Result<Value, Eval
         })
 }
 
-/// A joined row for the evaluator that a single table uses for its conditions.
 struct JoinConditionRow<F> {
     field: F,
     sensitive: Cell<bool>,
@@ -856,13 +831,8 @@ fn join_integer_average(total: i128, count: u64) -> Value {
     let count = u128::from(count);
     let (sum_weight, sum_digit) = leading_group(magnitude);
     let (count_weight, count_digit) = leading_group(count);
-    // PostgreSQL estimates the quotient's weight in groups of four digits
-    // and aims for at least 16 significant decimal digits.
     let quotient_weight = sum_weight - count_weight - i32::from(sum_digit <= count_digit);
     let scale = (16 - 4 * quotient_weight).max(0) as usize;
-
-    // Divide one decimal digit at a time so scaling the full i128 sum
-    // cannot overflow. The u64 divisor bounds the scale to 36 digits.
     let mut whole = magnitude / count;
     let mut remainder = magnitude % count;
     let mut fraction = 0_u128;
@@ -898,7 +868,6 @@ fn aggregate_join_records(
     output: &JoinGroupOutput<'_>,
     records: &[UnifiedRecord],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    // Storage slots must distinguish typed operands such as 5 and 5.0.
     let typed_projections: Vec<_> = projections
         .iter()
         .chain(output.having.iter().flat_map(|having| &having.aggregates))
@@ -1067,8 +1036,6 @@ fn aggregate_join_records(
                 .unwrap_or(Value::Boolean(true));
             if let ProjSlot::SumCount(index) = *slot {
                 if let Some(total) = &mut group.integer_sums[index] {
-                    // A materialized Vec has at most isize::MAX inputs. Even
-                    // the largest u64 addends fit in an i128 at that bound.
                     match value {
                         Value::Integer(value) | Value::BigInt(value) => *total += i128::from(value),
                         Value::UnsignedInteger(value) => *total += i128::from(value),
@@ -1261,8 +1228,6 @@ fn attach_join_aggregate_columns(
             )));
         }
     }
-    // Carry each source's inputs separately. An absent outer-join source
-    // contributes NULL even when the other source has a column of the same name.
     let keys = [JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS];
     for (side, (records, _, _)) in inputs.iter_mut().enumerate() {
         let has_inputs = bound[side].iter().any(Option::is_some);
@@ -1810,8 +1775,6 @@ fn try_execute_expression_equi_join(
         EXPR_EQUI_JOIN_HASH_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
         return Ok(true);
     }
-
-    // Fallback using the already-materialized left/right inputs (zero rescan).
     let mut accepted = AcceptedRows {
         db,
         filter,
@@ -1962,8 +1925,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
             )?;
         }
     }
-    // A SQL equality key that is NULL can never match. A full join still
-    // returns each of these input rows once, with its opposite side absent.
     let mut unmatched = Vec::new();
     if matches!(join_type, JoinType::FullOuter)
         && matches!(query.left.as_ref(), QueryExpr::Table(_))
@@ -2004,8 +1965,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
             }
         }
     }
-    // The keys of the other strategies differ between types, where `7` has to
-    // find `7.0`. The nested loop makes its own keys for them.
     let join_strategy = if !matches!(join_strategy, CanonicalJoinStrategy::GraphLookupJoin)
         && typed_join_target(
             (
@@ -2024,7 +1983,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
         .is_some()
     {
         CanonicalJoinStrategy::NestedLoop
-    // Auto-upgrade to hash join for large datasets
     } else if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
         && left_records.len() * right_records.len() > 10_000
     {
@@ -2038,60 +1996,25 @@ pub(crate) fn execute_runtime_canonical_join_base(
             left = left_records.len(), right = right_records.len(),
             input_us = start.elapsed().as_micros(), "join inputs ready");
     }
-    match join_strategy {
-        CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-        CanonicalJoinStrategy::HashJoin => execute_runtime_hash_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-        CanonicalJoinStrategy::NestedLoop => execute_runtime_full_scan_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-        CanonicalJoinStrategy::GraphLookupJoin => execute_runtime_graph_lookup_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-    }?;
+    let join_fn = match join_strategy {
+        CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join,
+        CanonicalJoinStrategy::HashJoin => execute_runtime_hash_join,
+        CanonicalJoinStrategy::NestedLoop => execute_runtime_full_scan_join,
+        CanonicalJoinStrategy::GraphLookupJoin => execute_runtime_graph_lookup_join,
+    };
+    join_fn(
+        left_query,
+        &left_records,
+        left_table_name,
+        left_table_alias,
+        &left_join_field,
+        &right_records,
+        right_table_name,
+        right_table_alias,
+        &right_join_field,
+        join_type,
+        output,
+    )?;
     push_all(output, unmatched)
 }
 
@@ -2135,95 +2058,6 @@ pub(crate) fn runtime_join_table_context(
         QueryExpr::Vector(vector) => (Some("vector"), vector.alias.as_deref().or(Some("vector"))),
         QueryExpr::Hybrid(hybrid) => (Some("hybrid"), hybrid.alias.as_deref().or(Some("hybrid"))),
         QueryExpr::Join(_) => (Some("join"), Some("join")),
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::GraphCommand(_)
-        | QueryExpr::SearchCommand(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::ProbabilisticCommand(_)
-        | QueryExpr::Ask(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::ShowTenant
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::QueueSelect(_)
-        | QueryExpr::QueueCommand(_)
-        | QueryExpr::CreateStream(_)
-        | QueryExpr::AlterStream(_)
-        | QueryExpr::DropStream(_)
-        | QueryExpr::StreamCommand(_)
-        | QueryExpr::KvCommand(_)
-        | QueryExpr::ConfigCommand(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::TreeCommand(_)
-        | QueryExpr::ExplainAlter(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreatePolicy(_)
-        | QueryExpr::DropPolicy(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_)
-        | QueryExpr::Grant(_)
-        | QueryExpr::Revoke(_)
-        | QueryExpr::AlterUser(_)
-        | QueryExpr::CreateUser(_)
-        | QueryExpr::CreateIamPolicy { .. }
-        | QueryExpr::DropIamPolicy { .. }
-        | QueryExpr::AttachPolicy { .. }
-        | QueryExpr::DetachPolicy { .. }
-        | QueryExpr::ShowPolicies { .. }
-        | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::RankOf(_)
-        | QueryExpr::ApproxRankOf(_)
-        | QueryExpr::RankRange(_)
-        | QueryExpr::SimulatePolicy { .. }
-        | QueryExpr::LintPolicy { .. }
-        | QueryExpr::MigratePolicyMode { .. }
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::ExplainMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::EventsBackfillStatus { .. } => (None, None),
         _ => (None, None),
     };
 
@@ -2249,8 +2083,6 @@ pub(crate) fn resolve_runtime_join_field(
                 runtime_table_context_matches(table.as_str(), left_table_name, left_table_alias);
             let matches_right =
                 runtime_table_context_matches(table.as_str(), right_table_name, right_table_alias);
-            // Numeric aggregates carry source presence through null extension,
-            // so a qualified WHERE field cannot fall through to the other side.
             let left_present = record.contains_column(JOIN_LEFT_AGGREGATE_INPUTS);
             let right_present = record.contains_column(JOIN_RIGHT_AGGREGATE_INPUTS);
             if (matches_left && right_present && !left_present)
@@ -2291,26 +2123,6 @@ pub(crate) fn resolve_runtime_join_field(
         }
         _ => resolve_runtime_field(record, field, None, None),
     }
-}
-
-pub(crate) fn project_runtime_join_record(
-    source: &UnifiedRecord,
-    projections: &[Projection],
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> UnifiedRecord {
-    project_runtime_join_record_with_db(
-        None,
-        source,
-        projections,
-        left_table_name,
-        left_table_alias,
-        right_table_name,
-        right_table_alias,
-    )
-    .unwrap_or_else(|_| UnifiedRecord::new())
 }
 
 pub(crate) fn project_runtime_join_record_with_db(
@@ -2369,7 +2181,6 @@ pub(crate) fn project_runtime_join_record_with_db(
                 .get(&label)
                 .cloned()
             }
-            // A constant can look like a path: `'x.email'` is not `email`.
             Projection::Column(column) | Projection::Alias(column, _)
                 if column.starts_with("LIT:") =>
             {
@@ -2426,20 +2237,10 @@ pub(crate) fn project_runtime_join_record_with_db(
     Ok(record)
 }
 
-/// Fused direct-scan L1/L2 cache-resident radix-partitioned integer hash join
-/// for plain `Table INNER/LEFT JOIN Table ON l.col = r.col` queries.
-///
-/// Bypasses intermediate full-row `UnifiedRecord` materialization (50k × 14 cols),
-/// full-row join merging (25k × 27 cols), and per-row HashMap re-projection by
-/// scanning both resident `SegmentManager`s directly for ONLY the join key and
-/// projected columns, partitioning into 128 L1-hot (~4–16 KiB) buckets, and
-/// probing + materializing columnar `UnifiedRecord::with_schema` outputs in
-/// parallel across CPU cores.
 fn try_execute_direct_table_radix_join(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    // Even a single radix partition worker spawns an OS thread.
     if cfg!(target_family = "wasm")
         || query.lateral
         || !query.using_columns.is_empty()
@@ -2568,7 +2369,6 @@ fn try_execute_direct_table_radix_join(
         }
         match (in_left, in_right) {
             (Some(l), None) => Some((false, l)),
-            // The first table has it too, but no value in these rows.
             (None, Some(r))
                 if !left_contract
                     .declared_columns
@@ -2597,7 +2397,6 @@ fn try_execute_direct_table_radix_join(
     if projections.is_empty() || projections.iter().any(|p| matches!(p, Projection::All)) {
         return Ok(None);
     }
-
     #[derive(Clone, Copy)]
     enum OutSrc {
         Left(usize),
@@ -2842,8 +2641,6 @@ fn try_execute_direct_table_radix_join(
                 let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
                 let est: usize = l_chunk.iter().map(Vec::len).sum();
                 let mut out = Vec::with_capacity(est);
-                // Every 256 rows: stop when all workers together are over the row
-                // limit, or when the query is cancelled or out of time.
                 let must_stop = |rows: usize| {
                     if !rows.is_multiple_of(256) {
                         return false;
@@ -2961,14 +2758,6 @@ fn try_execute_direct_table_radix_join(
     Ok(Some(records))
 }
 
-/// Fused direct-scan integer hash-join + pushed single-side filter + streaming
-/// hash aggregation for `INNER JOIN` queries with `GROUP BY` and/or aggregates
-/// (`COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`).
-///
-/// Eliminates full-row `UnifiedRecord` materialization, `attach_join_aggregate_columns`,
-/// intermediate joined-row HashMaps, and post-join filter scans by pushing
-/// single-side filters directly into the resident `SegmentManager` scans and
-/// updating per-group aggregate accumulators inline on every hash match.
 fn try_execute_direct_table_join_aggregate(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
@@ -3105,7 +2894,6 @@ fn try_execute_direct_table_join_aggregate(
         }
         match (in_left, in_right) {
             (Some(l), None) => Some((false, l)),
-            // The first table has it too, but no value in these rows.
             (None, Some(r))
                 if !left_contract
                     .declared_columns
@@ -3130,7 +2918,6 @@ fn try_execute_direct_table_join_aggregate(
         _ => return Ok(None),
     };
 
-    // Push simple conjunctive single-column filters directly to left or right scans.
     enum DirectPred {
         Compare {
             col_idx: usize,
@@ -3249,8 +3036,6 @@ fn try_execute_direct_table_join_aggregate(
             return Ok(None);
         }
     }
-
-    // Resolve GROUP BY columns.
     let mut group_cols: Vec<(bool, usize)> = Vec::with_capacity(query.group_by.len());
     for field in &query.group_by {
         let Some(side_col) = resolve_side_col(field) else {
@@ -3258,8 +3043,6 @@ fn try_execute_direct_table_join_aggregate(
         };
         group_cols.push(side_col);
     }
-
-    // Track only the right-side columns actually referenced by GROUP BY or aggregates.
     let mut right_needed: Vec<usize> = Vec::new();
     let mut intern_right = |col_idx: usize| -> usize {
         if let Some(pos) = right_needed.iter().position(|&c| c == col_idx) {
@@ -3285,8 +3068,6 @@ fn try_execute_direct_table_join_aggregate(
             ValSrc::Left(col_idx)
         });
     }
-
-    // Verify return_items don't carry expressions/FILTER clauses that alter simple arg semantics.
     let mut select_items = query
         .return_items
         .iter()
@@ -3346,7 +3127,6 @@ fn try_execute_direct_table_join_aggregate(
                     return Ok(None);
                 }
                 let func = base_function_name(name);
-                // Guard against complex expressions in return_items (e.g. SUM(a + b)).
                 if let Some(SelectItem::Expr {
                     expr:
                         Expr::FunctionCall {
@@ -3393,8 +3173,6 @@ fn try_execute_direct_table_join_aggregate(
             _ => return Ok(None),
         }
     }
-
-    // Resolve optional ORDER BY over output labels or grouped columns.
     #[derive(Clone, Copy)]
     enum FastOrderSrc {
         OutSlot(usize),
@@ -3481,7 +3259,7 @@ fn try_execute_direct_table_join_aggregate(
             }
         }
         let key = match &row.columns[right_key_idx] {
-            Value::Null => return true, // SQL INNER JOIN: NULL never matches
+            Value::Null => return true,
             Value::Integer(n) | Value::BigInt(n) => *n,
             Value::UnsignedInteger(u) => match i64::try_from(*u) {
                 Ok(n) => n,
@@ -3512,8 +3290,6 @@ fn try_execute_direct_table_join_aggregate(
     if bail {
         return Ok(None);
     }
-
-    // Build flat L1-hot hash table over right keys.
     let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
         crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(right_keys.len(), hasher);
     let mut next: Vec<u32> = vec![CHAIN_END; right_keys.len()];
@@ -3726,7 +3502,7 @@ fn try_execute_direct_table_join_aggregate(
                 }
             }
             let key = match &row.columns[left_key_idx] {
-                Value::Null => return true, // SQL INNER JOIN: NULL never matches
+                Value::Null => return true,
                 Value::Integer(n) | Value::BigInt(n) => *n,
                 Value::UnsignedInteger(u) => match i64::try_from(*u) {
                     Ok(n) => n,
@@ -3916,8 +3692,6 @@ fn try_execute_direct_table_join_aggregate(
     Ok(Some(records))
 }
 
-/// Columnar O(1) projection fast path for general join outputs whose rows share
-/// a uniform columnar schema with no overflow map or secrets.
 fn try_project_join_records_columnar(
     records: &[UnifiedRecord],
     projections: &[Projection],
@@ -3987,7 +3761,6 @@ fn try_project_join_records_columnar(
                             found = find_col(column.as_str());
                         }
                     } else if found.is_none() {
-                        // A table inside a nested join, which has no name of its own.
                         if left_table_name.is_some() || left_table_alias.is_some() {
                             return None;
                         }
@@ -4031,25 +3804,6 @@ fn try_project_join_records_columnar(
     Some(out)
 }
 
-pub(crate) fn evaluate_runtime_join_filter(
-    record: &UnifiedRecord,
-    filter: &Filter,
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> bool {
-    evaluate_runtime_join_filter_with_db(
-        None,
-        record,
-        filter,
-        left_table_name,
-        left_table_alias,
-        right_table_name,
-        right_table_alias,
-    )
-}
-
 pub(crate) fn evaluate_runtime_join_filter_with_db(
     db: Option<&RedDB>,
     record: &UnifiedRecord,
@@ -4071,7 +3825,6 @@ pub(crate) fn evaluate_runtime_join_filter_with_db(
     .unwrap_or(false)
 }
 
-/// Test a condition as a single table does.
 fn evaluate_join_condition(
     condition: &Expr,
     field: &impl Fn(&FieldRef) -> Option<Value>,
@@ -4083,7 +3836,6 @@ fn evaluate_join_condition(
     };
     match super::super::expr_eval::evaluate_typed_expr_with_secret_literals(condition, &row) {
         Ok(value) => Ok(value),
-        // The leaf test may know it, but there NOT and `<>` accept a NULL.
         Err(EvalError::UnknownFunction { name, .. }) => Err(RedDBError::Query(format!(
             "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead"
         ))),
@@ -4133,8 +3885,6 @@ fn try_evaluate_runtime_join_filter_with_db(
         )),
     };
     reddb_engine::query::runtime::filter::evaluate_conditions(filter, &|filter| {
-        // The leaf test has no NULL logic: `(id <> NULL) = TRUE` accepts every
-        // row there.
         if let Filter::CompareExpr {
             lhs,
             op: CompareOp::Eq,
@@ -4164,7 +3914,6 @@ fn try_evaluate_runtime_join_filter_with_db(
             return truth(value).map(|value| value.map(|value| value == expected));
         }
         if let Filter::CompareExpr { lhs, op, rhs } = filter {
-            // A column of either side names its table, and is found by it.
             let side = |expression: &Expr| {
                 super::super::expr_eval::try_evaluate_condition_expr_with_db(
                     db, expression, record, &tables,
@@ -4391,8 +4140,6 @@ mod expression_equi_join_tests {
         runtime
             .execute_query("CREATE TABLE events (bid INT, payload_json TEXT, kind TEXT)")
             .expect("create events table");
-
-        // 2,000 left rows: 1,995 keyed rows + 5 NULL id rows (must never match NULL).
         for batch_start in (0..2_000_usize).step_by(500) {
             let mut rows = Vec::with_capacity(500);
             for i in batch_start..(batch_start + 500) {
@@ -4405,11 +4152,6 @@ mod expression_equi_join_tests {
             let sql = format!("INSERT INTO messages (id, grp) VALUES {}", rows.join(", "));
             runtime.execute_query(&sql).expect("seed messages batch");
         }
-
-        // 2,000 right rows:
-        // - 0..1500 match `msg-0`..`msg-1499`
-        // - 1500..1750 have JSON missing `$.refId` (extracts NULL -> must not match)
-        // - 1750..2000 have `payload_json = NULL` (must not match)
         for batch_start in (0..2_000_usize).step_by(500) {
             let mut rows = Vec::with_capacity(500);
             for i in batch_start..(batch_start + 500) {
@@ -4474,8 +4216,6 @@ mod expression_equi_join_tests {
             elapsed_ms < 5_000,
             "2,000 x 2,000 expression hash join must not stall O(N*M) (took {elapsed_ms} ms)"
         );
-
-        // Reversed operands + residual AND predicate.
         reset_expr_equi_join_hash_hits();
         let filtered = runtime
             .execute_query(

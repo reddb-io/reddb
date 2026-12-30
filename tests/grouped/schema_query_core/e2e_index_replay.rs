@@ -1,11 +1,4 @@
-//! Repro for T1.3: secondary indexes must survive a restart.
-//!
-//! Open a persistent DB, CREATE TABLE + INSERT + CREATE INDEX, drop the
-//! runtime, reopen the same path, and assert that:
-//!   1. table data is still there
-//!   2. equality queries on the indexed column hit the index
-//!      (correctness — they must return the right rows)
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -18,28 +11,22 @@ fn persistent_reopen_restores_indexed_query_results() {
     let path = dir.join("data.rdb");
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        rt.execute_query("CREATE TABLE users (id INT, age INT, city TEXT)")
-            .unwrap();
+        rt.exec("CREATE TABLE users (id INT, age INT, city TEXT)");
         for i in 0..50u32 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO users (id, age, city) VALUES ({i}, {}, 'NYC')",
                 20 + (i % 10)
-            ))
-            .unwrap();
+            ));
         }
-        rt.execute_query("CREATE INDEX idx_city ON users (city) USING HASH")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
+        rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
 
-        let pre = rt
-            .execute_query("SELECT * FROM users WHERE city = 'NYC'")
-            .unwrap();
+        let pre = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
         assert_eq!(pre.result.records.len(), 50, "pre-restart sanity");
     }
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-    let total = rt.execute_query("SELECT * FROM users").unwrap();
+    let total = rt.exec("SELECT * FROM users");
     assert_eq!(
         total.result.records.len(),
         50,
@@ -47,9 +34,7 @@ fn persistent_reopen_restores_indexed_query_results() {
         total.result.records.len()
     );
 
-    let post = rt
-        .execute_query("SELECT * FROM users WHERE city = 'NYC'")
-        .unwrap();
+    let post = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
     assert_eq!(
         post.result.records.len(),
         50,
@@ -57,23 +42,14 @@ fn persistent_reopen_restores_indexed_query_results() {
         post.result.records.len()
     );
 
-    let range = rt
-        .execute_query("SELECT * FROM users WHERE age >= 25")
-        .unwrap();
+    let range = rt.exec("SELECT * FROM users WHERE age >= 25");
     assert_eq!(
         range.result.records.len(),
         25,
         "after restart, BTREE range must still return correct rows: got {}",
         range.result.records.len()
     );
-
-    // Verify the index is actually re-hydrated (not just a full-scan
-    // fallback yielding correct results). EXPLAIN should mention an
-    // index_seek-style operator on `idx_city` for the equality, not a
-    // raw `table_scan`.
-    let explain = rt
-        .execute_query("EXPLAIN SELECT * FROM users WHERE city = 'NYC'")
-        .unwrap();
+    let explain = rt.exec("EXPLAIN SELECT * FROM users WHERE city = 'NYC'");
     let plan_text = explain
         .result
         .records

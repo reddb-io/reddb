@@ -1,7 +1,6 @@
 use super::*;
 
 impl AllShortestPaths {
-    /// Find all paths with minimum length from source to target
     pub fn find(graph: &GraphStore, source: &str, target: &str) -> AllPathsResult {
         if source == target {
             return AllPathsResult {
@@ -9,8 +8,6 @@ impl AllShortestPaths {
                 nodes_visited: 1,
             };
         }
-
-        // First, find minimum distance using BFS
         let first_result = BFS::shortest_path(graph, source, target);
         let min_distance = match &first_result.path {
             Some(p) => p.len(),
@@ -21,8 +18,6 @@ impl AllShortestPaths {
                 }
             }
         };
-
-        // Then find all paths with that exact length
         let mut paths: Vec<Path> = Vec::new();
         let mut nodes_visited = 0;
 

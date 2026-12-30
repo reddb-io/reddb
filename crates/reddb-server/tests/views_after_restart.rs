@@ -1,6 +1,3 @@
-//! B-600: after a restart the rows are on disk and not in memory. The `red.*`
-//! views, the catalog and `ANALYZE` must show the same as before.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -14,7 +11,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
 }
 
-/// The value without the quotes that `display_string` puts around a text.
 fn text(value: &Value) -> String {
     match value {
         Value::Text(text) => text.to_string(),
@@ -22,7 +18,6 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// The rows as sorted text, because a view promises no order.
 fn rows(rt: &RedDBRuntime, columns: &str, from: &str) -> Vec<String> {
     let sql = format!("SELECT * FROM {from}");
     let answer = rt
@@ -75,7 +70,6 @@ const VIEWS: [(&str, &str); 9] = [
     ),
     (
         "collection, entity, metric, value",
-        // The position in the change feed starts again with the server.
         "red.stats WHERE collection IN ('people', 'notes', 'links', 'cpu') AND metric <> 'current_lsn' AND metric <> 'projection_lag'",
     ),
     (
@@ -133,14 +127,12 @@ fn views_show_the_same_after_a_restart() {
     exec(&rt, "QUEUE READ jobs GROUP workers CONSUMER one COUNT 1");
 
     let before = VIEWS.map(|(columns, from)| rows(&rt, columns, from));
-    // Otherwise two empty answers would be the same too.
     assert_eq!(before[0].len(), 5, "{:?}", before[0]);
     assert!(
         before[1][0].starts_with("links | 2 | 1 | "),
         "{:?}",
         before[1]
     );
-    // `title`, `stars`, `draft` and `body`.
     assert_eq!(before[2], ["notes | 2 | 4"]);
     assert_eq!(before[5].len(), 1, "{:?}", before[5]);
     for (answer, (_, from)) in before.iter().zip(VIEWS) {
@@ -160,7 +152,6 @@ fn views_show_the_same_after_a_restart() {
             .query_all(|_| true)
             .len()
     };
-    // The test means nothing when the restart has loaded the rows.
     for name in ["people", "notes", "links", "jobs", "red.queue.meta"] {
         assert_eq!(resident(name), 0, "{name} is in memory");
     }
@@ -170,14 +161,11 @@ fn views_show_the_same_after_a_restart() {
     assert_eq!(max_attempts(&rt), attempts, "queue settings in the catalog");
 }
 
-/// `red.columns` reads only a part of a large collection. A field that came with
-/// the last document must be there, whether it is on disk or in memory.
 #[test]
 fn columns_have_the_fields_of_the_newest_documents() {
     let folder = tempfile::tempdir().expect("folder");
     let rt = open(&folder);
     exec(&rt, "CREATE DOCUMENT notes");
-    // More than are read from the start.
     for _ in 0..11 {
         let documents = vec![r#"({"title": "old"})"#; 1_000].join(", ");
         exec(

@@ -1,4 +1,3 @@
-//! Identical catalog semantics in native Rust and browser WASM.
 use reddb_engine::catalog::{cache::CollectionContractCache, codec::*, schema::*, *};
 use reddb_engine::storage::{manager::ManagerConfig, resident_store::ResidentStore};
 use reddb_file::{PhysicalCollectionContract, PhysicalDeclaredColumnContract};
@@ -187,9 +186,6 @@ fn legacy_defaults_and_corruption() {
             "typed failure for retired model {retired}"
         );
     }
-
-    // A whole catalog opens without its old sketch declarations, and a refusal
-    // names every collection that needs work.
     let named = |name: &str, model: &str| {
         let mut value = collection_contract_to_json(&contract());
         value["name"] = reddb_types::json::Value::String(name.into());
@@ -226,7 +222,6 @@ fn schema_resolution() {
     assert_eq!(columns[0].data_type, DataType::Integer);
     assert!(columns[0].not_null);
     assert_eq!(columns[0].default.as_deref(), Some("1"));
-    // A decoded table definition remains authoritative over declared columns.
     contract.table_def = Some(TableDef {
         name: "orders".into(),
         columns: vec![ColumnDef::new("status", DataType::Enum)
@@ -240,7 +235,6 @@ fn schema_resolution() {
         created_at: 123,
         updated_at: 456,
     });
-    // Test the table codec without expression definitions referring to other fields.
     contract.declared_columns.clear();
     let value = collection_contract_to_json(&contract);
     let restored = collection_contract_from_json(&value).expect("table definition payload");
@@ -342,8 +336,6 @@ pub fn verify_snapshot(bytes: &[u8]) -> u32 {
     1
 }
 
-/// An older version gave `ROUND` with two arguments no type, so it accepted the
-/// `CASE` below. The database must still open.
 fn stored_expression_types() {
     let mut price = column("price");
     price.data_type = "float".into();

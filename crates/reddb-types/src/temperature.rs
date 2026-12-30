@@ -1,5 +1,3 @@
-//! Native measured quantity, following MONEY's minor-units/scale/unit pattern.
-
 use core::{
     cmp::Ordering,
     hash::{Hash, Hasher},
@@ -76,7 +74,6 @@ impl Temperature {
         self.unit
     }
 
-    /// Exact rational Kelvin. Decimal input and affine unit offsets stay exact.
     pub fn kelvin_fraction(self) -> (i128, i128) {
         let base = 10i128.pow(u32::from(self.scale));
         let amount = i128::from(self.minor_units);
@@ -135,7 +132,6 @@ impl Ord for Temperature {
         let (mut a, mut b) = self.kelvin_fraction();
         let (mut c, mut d) = other.kelvin_fraction();
         let mut reverse = false;
-        // Continued fractions avoid overflowing i128 cross-products at scale 18.
         loop {
             let order = (a / b).cmp(&(c / d));
             if order != Ordering::Equal {

@@ -1,7 +1,3 @@
-//! What one session defines while the transaction of another is open. The
-//! definitions of all sessions are one record, and the log is read again in
-//! the order in which it was written (B-1006).
-
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::api::DurabilityMode;
 use crate::replication::ReplicationConfig;
@@ -9,9 +5,6 @@ use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::path::Path;
 
-/// Between the `BEGIN` and the end of the first session. `{t}` is a graph of
-/// its own with the tree `old`, `{root}` the root of this tree and `{new}` a
-/// collection that nobody has written to.
 const OPEN: [&[&str]; 9] = [
     &["CREATE TREE mine IN {t} ROOT LABEL a MAX_CHILDREN 3"],
     &["TREE INSERT INTO {t}.old PARENT {root} LABEL b"],
@@ -33,10 +26,7 @@ const OPEN: [&[&str]; 9] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Server {
     Paged,
-    /// One file that is read into memory. It keeps the definitions of tables
-    /// in another place (B-1015).
     OneFile,
-    /// It logs rows together with their records for the replicas.
     Primary,
 }
 
@@ -75,7 +65,6 @@ fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> crate::runtime::Runtime
     on(rt, connection, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// The files as a server leaves them that is killed now.
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("directory");
     for entry in std::fs::read_dir(from).expect("directory") {
@@ -142,8 +131,6 @@ fn open_transactions_beside_definitions(server: Server) {
                 panic!("{old:?}")
             };
             run(&rt, 2, &format!("CREATE TABLE {table} (id INTEGER)"));
-
-            // Each of these transactions has a connection of its own.
             let first = 100 + expected.len() as u64;
             run(&rt, first, "BEGIN");
             for sql in *statements {
@@ -168,8 +155,6 @@ fn open_transactions_beside_definitions(server: Server) {
                 2,
                 &format!("CREATE TREE theirs IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
             );
-            // A tree of a transaction changes the record in its place, a new
-            // one would win over an older copy that is written behind it.
             let third = 1000 + first;
             run(&rt, third, "BEGIN");
             run(
@@ -181,8 +166,6 @@ fn open_transactions_beside_definitions(server: Server) {
             if end != "still open" {
                 run(&rt, first, end);
             }
-            // As soon as the transaction has ended: nothing newer of another
-            // session may be needed to put the definitions right.
             let killed = directory.path().join(format!("killed_{name}"));
             copy(&files, &killed);
             expected.push((statements, end, name, killed));
@@ -213,8 +196,6 @@ fn open_transactions_beside_definitions(server: Server) {
             2,
             &format!("INSERT INTO t_{name} (id, extra) VALUES (1, 2)"),
         );
-
-        // And the transaction itself did all or nothing.
         let committed = end == "COMMIT";
         let has = |part: &str| statements.iter().any(|sql| sql.contains(part));
         if has("CREATE TREE mine") {
@@ -249,8 +230,6 @@ fn open_transactions_beside_definitions(server: Server) {
     }
 }
 
-/// The definition of a collection that began in a transaction is there for
-/// everybody at once, so the rows of others keep it after a `ROLLBACK`.
 #[test]
 fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
     for server in [Server::Paged, Server::OneFile, Server::Primary] {
@@ -281,8 +260,6 @@ fn a_rollback_beside_rows_of_others(server: Server) {
     assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
 }
 
-/// The log of one file without pages has a fixed size. When it is full, the
-/// file gets a snapshot, and the definition that found it full is in there.
 #[test]
 fn a_full_log_loses_no_definition_in_a_file_without_pages() {
     let directory = tempfile::tempdir().expect("directory");
@@ -330,7 +307,6 @@ fn a_full_log_loses_no_definition_in_a_file_without_pages() {
     panic!("the log was full {found_full:?} times");
 }
 
-/// The first opening makes one file without pages, a later one gives it pages.
 #[test]
 fn a_new_file_of_a_client_library_has_trees() {
     let directory = tempfile::tempdir().expect("directory");

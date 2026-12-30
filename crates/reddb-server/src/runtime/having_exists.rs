@@ -1,5 +1,3 @@
-//! Bind a HAVING EXISTS to one outer group and an ordinary inner SELECT.
-
 use super::authz::policy_columns::collect_expr_columns;
 use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::join_filter::evaluate_runtime_filter_result_with_db;
@@ -117,8 +115,6 @@ impl RedDBRuntime {
         })?;
         table.having_expr = Some(having);
         table.having = None;
-        // Correlation inputs now appear as ordinary HAVING arguments, so
-        // the column gate also checks aggregates used only in the subquery.
         self.check_table_column_projection_authz_with_columns(&table, frame, outer_columns)?;
 
         let exists = |query: &QueryExpr, parameters: &[Value]| {
@@ -374,10 +370,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
-        // Authorize predicate columns and apply row policies before scanning.
-        // Preserve the original projection for the column gate. EXISTS itself
-        // only tests whether there is a row, so the scan can project a constant.
         let mut inner_columns = BTreeSet::new();
         if let Some(predicate) = &inner.where_expr {
             collect_expr_columns(
@@ -387,7 +379,6 @@ impl RedDBRuntime {
                 &mut inner_columns,
             );
         }
-        // The row policy comes first here.
         let predicate = inner.where_expr.take();
         let Some(authorized) = self.authorize_relational_table_select_with_columns(
             inner.clone(),
@@ -419,7 +410,6 @@ impl RedDBRuntime {
         Ok((parameters, None))
     }
 
-    /// Whether one of `rows`, which `inner` stands for, passes its conditions.
     fn any_row_matches(&self, rows: &[UnifiedRecord], inner: TableQuery) -> RedDBResult<bool> {
         if inner.limit == Some(0) {
             return Ok(false);
@@ -449,7 +439,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Whether `EXISTS (inner)` depends on its FROM and WHERE only.
 fn only_tests_rows(inner: &TableQuery) -> bool {
     inner.group_by.is_empty()
         && inner.group_by_exprs.is_empty()
@@ -475,7 +464,6 @@ fn test_one_row(inner: &mut TableQuery) {
     inner.limit = Some(inner.limit.unwrap_or(1).min(1));
 }
 
-/// Keeps the rows of a view for `inner`, under a name that no table can have.
 fn keep_rows(
     inner: &mut TableQuery,
     read: Vec<UnifiedRecord>,
@@ -532,7 +520,6 @@ impl DeletePredicate<'_> {
 
 pub(super) struct RowExists<'a> {
     rows: HashMap<String, Vec<UnifiedRecord>>,
-    /// The columns of the outer row that a subquery reads.
     pub(super) outer_columns: BTreeSet<String>,
     memory: super::memory_admission::MutationMemoryReservations<'a>,
     runtime: &'a RedDBRuntime,
@@ -551,8 +538,6 @@ impl<'a> RowExists<'a> {
         if !original.is_some_and(super::where_subquery::contains_subquery) {
             return Ok(None);
         }
-        // Resolve ordinary IN/scalar SELECTs once in the statement snapshot.
-        // EXISTS retains its inner scope for correlation against each target.
         let mut predicate = runtime.resolve_where_subqueries(
             filter_to_expr(filter),
             &OuterScope::of([&written_table(table, alias)]),
@@ -611,8 +596,6 @@ impl<'a> RowExists<'a> {
                 keep_rows(inner, read, &mut plan.rows);
             }
             if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
-                // Materialize the statement snapshot before acquiring target row locks.
-                // Each bound inner predicate below still includes its own SELECT policies.
                 let db = runtime.inner.db.snapshot();
                 let contract = db.collection_contract_arc(&inner.table);
                 let retained = super::retention_filter::retained_rows(contract.as_deref());
@@ -667,8 +650,6 @@ impl<'a> RowExists<'a> {
     }
 }
 
-/// The conditions of an inner `WHERE`, each with NULL logic. They are tested
-/// one after the other, the row policy first.
 fn conditions(predicate: Expr) -> Filter {
     match predicate {
         Expr::BinaryOp {
@@ -677,7 +658,6 @@ fn conditions(predicate: Expr) -> Filter {
             rhs,
             ..
         } => Filter::And(Box::new(conditions(*lhs)), Box::new(conditions(*rhs))),
-        // The tests that a row policy adds stand on their own.
         Expr::BinaryOp {
             op: BinOp::Or,
             lhs,
@@ -694,7 +674,6 @@ fn conditions(predicate: Expr) -> Filter {
             op: CompareOp::Eq,
             rhs: *rhs,
         },
-        // So does a part of a row policy that can fail.
         part if super::rule_columns::holds_guard(&part) => super::rule_columns::guarded_whole(part),
         lhs => Filter::CompareExpr {
             lhs,
@@ -704,8 +683,6 @@ fn conditions(predicate: Expr) -> Filter {
     }
 }
 
-// The replacement is visited at its original scope only. In particular a
-// nested SELECT never inherits correlation bindings from a sibling EXISTS.
 pub(super) fn rewrite_expr(
     expr: &mut Expr,
     replace: &mut impl FnMut(&mut Expr) -> RedDBResult<bool>,

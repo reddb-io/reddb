@@ -1,41 +1,10 @@
-//! Bidirectional Graph-Table Index
-//!
-//! Enables unified queries by maintaining bidirectional mappings:
-//! - node_id → (table_id, row_id)
-//! - (table_id, row_id) → node_id
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                    GraphTableIndex                           │
-//! ├─────────────────────────────────────────────────────────────┤
-//! │  NodeToRow Index (16 shards)    RowToNode Index (16 shards) │
-//! │  ┌────┐┌────┐┌────┐...         ┌────┐┌────┐┌────┐...       │
-//! │  │ S0 ││ S1 ││ S2 │            │ S0 ││ S1 ││ S2 │          │
-//! │  └────┘└────┘└────┘            └────┘└────┘└────┘          │
-//! │      │                              │                       │
-//! │      ▼                              ▼                       │
-//! │  node_id → TableRef            RowKey → node_id             │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # Thread Safety
-//!
-//! Uses sharded RwLock for concurrent access:
-//! - Multiple readers can access different shards simultaneously
-//! - Writers only block their specific shard
-//! - FNV hashing distributes keys evenly across shards
-
 use std::collections::HashMap;
 use std::sync::RwLock;
 
 use super::graph_store::TableRef;
 
-/// Number of shards for concurrent access
 const NUM_SHARDS: usize = 16;
 
-/// FNV-1a hash for fast shard selection
 fn fnv_hash(data: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
@@ -48,7 +17,6 @@ fn fnv_hash(data: &[u8]) -> u64 {
     hash
 }
 
-/// Composite key for row lookups: (table_id, row_id)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowKey {
     pub table_id: u16,
@@ -67,7 +35,6 @@ impl RowKey {
         }
     }
 
-    /// Convert to bytes for hashing
     fn to_bytes(&self) -> [u8; 10] {
         reddb_file::encode_graph_table_ref(reddb_file::GraphTableRef {
             table_id: self.table_id,
@@ -76,7 +43,6 @@ impl RowKey {
     }
 }
 
-/// Sharded index for node_id → TableRef
 struct NodeToRowIndex {
     shards: Vec<RwLock<HashMap<String, TableRef>>>,
 }
@@ -137,7 +103,6 @@ impl NodeToRowIndex {
     }
 }
 
-/// Sharded index for (table_id, row_id) → node_id
 struct RowToNodeIndex {
     shards: Vec<RwLock<HashMap<RowKey, String>>>,
 }
@@ -189,7 +154,6 @@ impl RowToNodeIndex {
         }
     }
 
-    /// Get all nodes for a specific table
     fn nodes_for_table(&self, table_id: u16) -> Vec<(u64, String)> {
         let mut results = Vec::new();
         for shard in &self.shards {
@@ -213,20 +177,12 @@ impl RowToNodeIndex {
     }
 }
 
-/// Bidirectional index for graph-table linkage
-///
-/// Enables efficient lookups in both directions:
-/// - From graph node to table row
-/// - From table row to graph node
-///
-/// Thread-safe with sharded locking for concurrent access.
 pub struct GraphTableIndex {
     node_to_row: NodeToRowIndex,
     row_to_node: RowToNodeIndex,
 }
 
 impl GraphTableIndex {
-    /// Create a new empty index
     pub fn new() -> Self {
         Self {
             node_to_row: NodeToRowIndex::new(),
@@ -234,10 +190,6 @@ impl GraphTableIndex {
         }
     }
 
-    /// Link a graph node to a table row
-    ///
-    /// Creates bidirectional mapping between node_id and (table_id, row_id).
-    /// Overwrites existing mappings if present.
     pub fn link(&self, node_id: &str, table_id: u16, row_id: u64) {
         let table_ref = TableRef::new(table_id, row_id);
         let row_key = RowKey::new(table_id, row_id);
@@ -246,10 +198,6 @@ impl GraphTableIndex {
         self.row_to_node.insert(row_key, node_id.to_string());
     }
 
-    /// Unlink a graph node from its table row
-    ///
-    /// Removes both directions of the mapping.
-    /// Returns the TableRef if it existed.
     pub fn unlink_node(&self, node_id: &str) -> Option<TableRef> {
         if let Some(table_ref) = self.node_to_row.remove(node_id) {
             let row_key = RowKey::from_table_ref(&table_ref);
@@ -260,10 +208,6 @@ impl GraphTableIndex {
         }
     }
 
-    /// Unlink a table row from its graph node
-    ///
-    /// Removes both directions of the mapping.
-    /// Returns the node_id if it existed.
     pub fn unlink_row(&self, table_id: u16, row_id: u64) -> Option<String> {
         let row_key = RowKey::new(table_id, row_id);
         if let Some(node_id) = self.row_to_node.remove(&row_key) {
@@ -274,36 +218,28 @@ impl GraphTableIndex {
         }
     }
 
-    /// Get the table row for a graph node
     pub fn get_row_for_node(&self, node_id: &str) -> Option<TableRef> {
         self.node_to_row.get(node_id)
     }
 
-    /// Get the graph node for a table row
     pub fn get_node_for_row(&self, table_id: u16, row_id: u64) -> Option<String> {
         let row_key = RowKey::new(table_id, row_id);
         self.row_to_node.get(&row_key)
     }
 
-    /// Check if a node is linked to a table row
     pub fn is_node_linked(&self, node_id: &str) -> bool {
         self.node_to_row.contains(node_id)
     }
 
-    /// Check if a table row is linked to a graph node
     pub fn is_row_linked(&self, table_id: u16, row_id: u64) -> bool {
         let row_key = RowKey::new(table_id, row_id);
         self.row_to_node.contains(&row_key)
     }
 
-    /// Get all nodes linked to a specific table
-    ///
-    /// Returns pairs of (row_id, node_id) for the given table.
     pub fn nodes_for_table(&self, table_id: u16) -> Vec<(u64, String)> {
         self.row_to_node.nodes_for_table(table_id)
     }
 
-    /// Get statistics about the index
     pub fn stats(&self) -> GraphTableIndexStats {
         GraphTableIndexStats {
             node_to_row_count: self.node_to_row.len(),
@@ -312,7 +248,6 @@ impl GraphTableIndex {
         }
     }
 
-    /// Clear all mappings
     pub fn clear(&self) {
         for shard in &self.node_to_row.shards {
             if let Ok(mut map) = shard.write() {
@@ -326,7 +261,6 @@ impl GraphTableIndex {
         }
     }
 
-    /// Serialize to bytes for persistence
     pub fn serialize(&self) -> Vec<u8> {
         let mut mappings = Vec::new();
         for shard in &self.node_to_row.shards {
@@ -347,7 +281,6 @@ impl GraphTableIndex {
             .expect("in-memory graph-table index should encode")
     }
 
-    /// Deserialize from bytes
     pub fn deserialize(data: &[u8]) -> Result<Self, GraphTableIndexError> {
         let index = Self::new();
         let mappings = reddb_file::decode_graph_table_index_frame(data)
@@ -370,7 +303,6 @@ impl Default for GraphTableIndex {
     }
 }
 
-/// Statistics for GraphTableIndex
 #[derive(Debug, Clone, Copy)]
 pub struct GraphTableIndexStats {
     pub node_to_row_count: usize,
@@ -378,7 +310,6 @@ pub struct GraphTableIndexStats {
     pub num_shards: usize,
 }
 
-/// Error type for GraphTableIndex operations
 #[derive(Debug, Clone)]
 pub enum GraphTableIndexError {
     InvalidData(String),
@@ -404,17 +335,11 @@ mod tests {
 
         index.link("host:192.168.1.1", 1, 100);
         index.link("service:ssh", 2, 200);
-
-        // Forward lookup (node → row)
         let tref = index.get_row_for_node("host:192.168.1.1").unwrap();
         assert_eq!(tref.table_id, 1);
         assert_eq!(tref.row_id, 100);
-
-        // Reverse lookup (row → node)
         let node_id = index.get_node_for_row(2, 200).unwrap();
         assert_eq!(node_id, "service:ssh");
-
-        // Non-existent
         assert!(index.get_row_for_node("unknown").is_none());
         assert!(index.get_node_for_row(99, 999).is_none());
     }
@@ -426,8 +351,6 @@ mod tests {
         index.link("node1", 1, 10);
         assert!(index.is_node_linked("node1"));
         assert!(index.is_row_linked(1, 10));
-
-        // Unlink by node
         let tref = index.unlink_node("node1").unwrap();
         assert_eq!(tref.table_id, 1);
         assert_eq!(tref.row_id, 10);
@@ -488,8 +411,6 @@ mod tests {
 
         let index = Arc::new(GraphTableIndex::new());
         let mut handles = vec![];
-
-        // Spawn writers
         for i in 0..10 {
             let idx = Arc::clone(&index);
             handles.push(thread::spawn(move || {
@@ -498,8 +419,6 @@ mod tests {
                 }
             }));
         }
-
-        // Spawn readers
         for _ in 0..5 {
             let idx = Arc::clone(&index);
             handles.push(thread::spawn(move || {

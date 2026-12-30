@@ -1,5 +1,3 @@
-//! Adapted from itoa 1.0.18, tests/test.rs. Narrow inputs are widened
-//! exactly as they are before reaching the two RedDB formatters.
 use primitive_compat::numeric::{format_i64, format_u64};
 
 #[test]

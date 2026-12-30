@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -9,10 +10,8 @@ use support::{temp_db, TestDb};
 
 fn create_db(path: &Path) {
     let rt = RedDBRuntime::with_options(reddb::RedDBOptions::persistent(path)).expect("open db");
-    rt.execute_query("CREATE TABLE cleanup_harness (id INT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO cleanup_harness (id) VALUES (1)")
-        .expect("insert row");
+    rt.exec("CREATE TABLE cleanup_harness (id INT)");
+    rt.exec("INSERT INTO cleanup_harness (id) VALUES (1)");
     drop(rt);
 }
 

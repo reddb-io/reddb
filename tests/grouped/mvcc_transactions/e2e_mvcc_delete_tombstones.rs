@@ -1,22 +1,11 @@
-//! MVCC table-row DELETE tombstones.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn rid(rt: &RedDBRuntime, table: &str) -> u64 {
-    let result = rt
-        .execute_query(&format!("SELECT rid FROM {table} WHERE id = 1"))
-        .expect("select rid");
+    let result = rt.exec(&format!("SELECT rid FROM {table} WHERE id = 1"));
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
@@ -25,9 +14,7 @@ fn rid(rt: &RedDBRuntime, table: &str) -> u64 {
 }
 
 fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SELECT label FROM {table} WHERE rid = {rid}"))
-        .expect("select label");
+    let result = rt.exec(&format!("SELECT label FROM {table} WHERE rid = {rid}"));
     result
         .result
         .records
@@ -39,8 +26,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
 }
 
 fn scanned_ids(rt: &RedDBRuntime, table: &str) -> Vec<i64> {
-    rt.execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
-        .expect("scan ids")
+    rt.exec(&format!("SELECT id FROM {table} ORDER BY id"))
         .result
         .records
         .iter()

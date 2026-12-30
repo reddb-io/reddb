@@ -1,14 +1,4 @@
 #!/usr/bin/env node
-// Release-blocking gate for the public-surface contract matrix.
-//
-// Rule (issue #567): every cell marked `supported` or `partial` MUST name at
-// least one automated test, and every named test must exist on disk. A
-// `supported`/`partial` cell with no backing test — or a dangling test path —
-// is a release blocker, so this script exits non-zero and the release/CI job
-// fails. `unsupported` cells require nothing.
-//
-// Usage: node scripts/verify-contract-matrix.mjs [path-to-matrix.json]
-// Exit codes: 0 = all enforced cells backed, 1 = violations, 2 = malformed input.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -58,8 +48,6 @@ for (const promise of matrix.promises) {
     violations.push(`${id}: missing \`cells\``);
     continue;
   }
-  // Every declared surface must have a cell, so a new surface can't be
-  // silently left blank for an existing promise.
   for (const surface of surfaces) {
     if (!(surface in promise.cells)) {
       violations.push(`${id}: no cell for surface \`${surface}\``);
@@ -95,7 +83,6 @@ for (const promise of matrix.promises) {
         }
       }
     } else if (tests.length > 0) {
-      // Tests on an `unsupported` cell are confusing — flag so the row is fixed.
       violations.push(
         `${id}.${surface}: status \`unsupported\` should not list tests (found ${tests.length})`,
       );

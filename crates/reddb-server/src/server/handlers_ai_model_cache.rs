@@ -1,20 +1,3 @@
-//! Local AI embedding model artifact cache (#679).
-//!
-//! Builds on the registry from #678. Adds an explicit pull/inspect/drop
-//! lifecycle for registered local HuggingFace embedding models so the
-//! operator can:
-//!
-//! * Pull artifacts from a fixture or fake source into a RedDB-managed
-//!   cache directory and write a validated manifest.
-//! * Inspect cache status, footprint, and per-file checksums.
-//! * Drop the cached artifacts without losing the registered metadata.
-//!
-//! Artifact acquisition is fixture-based here — the slice intentionally
-//! does not call out to HuggingFace. A `fixture_dir` (per-request or via
-//! `ai.local.fixture_dir`) supplies the bytes that simulate
-//! a downloaded model, so tests stay deterministic and offline. Live
-//! pull is a follow-up slice owned by the PRD.
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -39,9 +22,6 @@ const AI_MODEL_KEY_PREFIX: &str = "ai.models.";
 const AI_LOCAL_CACHE_DIR_KEY: &str = "ai.local.cache_dir";
 const AI_LOCAL_FIXTURE_DIR_KEY: &str = "ai.local.fixture_dir";
 
-/// Body fields the pull endpoint must reject outright: the boundary
-/// never accepts plaintext credentials. Operators stage them in the
-/// vault and reference them by `credential_alias`.
 const PULL_REJECTED_PLAINTEXT_FIELDS: &[&str] = &[
     "api_key",
     "apikey",
@@ -62,10 +42,6 @@ const STATUS_MISSING: &str = "missing";
 const STATUS_UNHEALTHY: &str = "unhealthy";
 
 impl RedDBServer {
-    /// POST /ai/models/{name}/pull — install the artifact bundle into
-    /// the managed cache. The request body may carry `fixture_dir` to
-    /// override the configured fixture path. Returns 409 if the model
-    /// is not registered, 400 if the fixture is missing, 500 on I/O.
     pub(crate) fn handle_ai_model_pull(&self, name: &str, body: Vec<u8>) -> HandlerResp {
         let name = match validate_path_name(name) {
             Ok(value) => value,
@@ -76,10 +52,6 @@ impl RedDBServer {
             Ok(p) => p,
             Err(resp) => return resp,
         };
-
-        // The pull boundary must never accept a plaintext provider
-        // credential. Operators stage HuggingFace tokens through the
-        // vault and the model registry references them by alias.
         for field in PULL_REJECTED_PLAINTEXT_FIELDS {
             if payload.get(field).is_some() {
                 return json_error(
@@ -102,13 +74,6 @@ impl RedDBServer {
             }
             Err(err) => return json_error(500, err),
         };
-
-        // Resolve provider credentials for the eventual live pull. The
-        // alias falls back to whatever was registered on the model
-        // entry; absence is allowed only for public sources. We do not
-        // attach the resolved key to the response — it stays in
-        // memory just long enough to authenticate the (future) HTTP
-        // pull call.
         let credential_alias = payload
             .get("credential_alias")
             .and_then(JsonValue::as_str)
@@ -175,7 +140,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// GET /ai/models/{name}/cache — inspect installed/missing/unhealthy.
     pub(crate) fn handle_ai_model_cache_status(&self, name: &str) -> HandlerResp {
         let name = match validate_path_name(name) {
             Ok(v) => v,
@@ -216,8 +180,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// DELETE /ai/models/{name}/cache — drop the cached artifacts.
-    /// The registry entry is preserved so the model stays registered.
     pub(crate) fn handle_ai_model_cache_drop(&self, name: &str) -> HandlerResp {
         let name = match validate_path_name(name) {
             Ok(v) => v,
@@ -256,27 +218,11 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// Resolve provider credentials for a pull request, when the
-    /// registered source is a private remote (HuggingFace today). The
-    /// resolver returns `Ok(None)` if no alias is set AND the source
-    /// does not appear to need one; `Ok(Some(_))` when a key was
-    /// successfully resolved via env/vault/legacy config; and
-    /// `Err((status, message))` when the operator asked for credential
-    /// resolution but the vault did not have a usable secret.
-    ///
-    /// The returned value is intentionally consumed by the caller and
-    /// never persisted into the model entry or the HTTP response — the
-    /// pull surface is the only code that should ever materialise the
-    /// plaintext key.
     fn resolve_pull_credential(
         &self,
         _entry: &JsonValue,
         credential_alias: Option<&str>,
     ) -> Result<Option<String>, (u16, String)> {
-        // Public HuggingFace repos do not need a key; only attempt
-        // resolution when the operator opted in by setting an alias.
-        // Private/gated repos still flow through this gate by virtue
-        // of an alias on the model entry or the pull request body.
         let Some(alias) = credential_alias else {
             return Ok(None);
         };
@@ -356,9 +302,6 @@ impl RedDBServer {
             None => std::env::temp_dir(),
         };
         if let Some(override_path) = self.read_config_text(AI_LOCAL_CACHE_DIR_KEY) {
-            // The cache root is `remove_dir_all`-ed on cache drop, so a
-            // config-writable override must stay inside the data directory;
-            // otherwise `cache_dir=/var/lib` + DELETE …/cache is `rm -rf`.
             let p = PathBuf::from(override_path);
             ensure_dir(&p)?;
             let resolved = std::fs::canonicalize(&p)
@@ -448,8 +391,6 @@ impl RedDBServer {
             .map_err(|err| format!("failed to persist model update: {err}"))
     }
 
-    /// Read one `red.config` value through the config store (red.config is
-    /// not reachable through the KV surfaces).
     fn read_red_config(&self, key: &str) -> Result<Option<Value>, String> {
         self.runtime()
             .db()
@@ -488,16 +429,6 @@ where
         if trimmed.is_empty() {
             return Err("'fixture_dir' cannot be empty".to_string());
         }
-        // The handler walks, copies and hashes every file under this
-        // directory, so an unconstrained path is a filesystem-enumeration
-        // primitive. The route being admin-only (see `ai.route.rs`) is the
-        // security boundary; an operator who wants to narrow it further sets
-        // `AI_LOCAL_FIXTURE_DIR_KEY`, and the override is then confined to
-        // that root. Leaving it unset keeps the documented workflow of
-        // pulling from a per-request fixture directory.
-        // Canonicalise only when there is a root to compare against, so a
-        // path that simply does not exist keeps reaching the downstream
-        // validation that reports it as such.
         let Some(root) = configured_root else {
             return Ok(PathBuf::from(trimmed));
         };
@@ -551,7 +482,6 @@ fn install_artifacts(
         .to_string();
     let staging_dir = ai_model_cache_staging_dir(cache_root, &name, &unique);
     if staging_dir.exists() {
-        // Should not happen, but defend against suffix collision.
         let _ = fs::remove_dir_all(&staging_dir);
     }
     fs::create_dir_all(&staging_dir).map_err(|err| {
@@ -560,8 +490,6 @@ fn install_artifacts(
             staging_dir.display()
         )
     })?;
-
-    // Roll back staging on any error after this point.
     let result = (|| -> Result<Manifest, String> {
         let mut files = Vec::new();
         let mut total: u64 = 0;
@@ -637,12 +565,6 @@ fn install_artifacts(
             return Err(err);
         }
     };
-
-    // Promote staging → final atomically. If a previous install exists,
-    // move it aside first into a purge dir, then promote, then nuke the
-    // purge dir. That keeps the active path coherent at every step: a
-    // crash mid-promotion leaves either the new or the old artifact
-    // valid, never a half-merged tree.
     promote_ai_model_cache_staging(cache_root, &name, &unique, &staging_dir, model_dir)
         .map_err(|err| format!("failed to promote staging dir: {err}"))?;
 
@@ -668,9 +590,6 @@ fn collect_files_relative(root: &Path) -> Result<Vec<CollectedFile>, String> {
                 .file_type()
                 .map_err(|err| format!("fixture file type error: {err}"))?;
             let name = entry.file_name().to_string_lossy().to_string();
-            // Skip dotfiles/staging artefacts and skip the manifest itself
-            // if a caller includes one in the fixture — the cache owns
-            // manifest.json.
             if name.starts_with('.') || name == AI_MODEL_CACHE_MANIFEST_FILE {
                 continue;
             }

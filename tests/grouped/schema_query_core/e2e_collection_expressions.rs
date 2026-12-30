@@ -1,15 +1,13 @@
-//! Executable capability matrix: operation × public surface × clean recovery.
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn schema(runtime: &RedDBRuntime) {
-    runtime.execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL CHECK (quantity > 0), price INTEGER DEFAULT=5, final_total INTEGER GENERATED ALWAYS AS (total + 1) STORED, total INTEGER GENERATED ALWAYS AS (price * quantity) STORED CHECK (total < 100))").expect("expression schema");
+    runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL CHECK (quantity > 0), price INTEGER DEFAULT=5, final_total INTEGER GENERATED ALWAYS AS (total + 1) STORED, total INTEGER GENERATED ALWAYS AS (price * quantity) STORED CHECK (total < 100))");
 }
 
 fn value(runtime: &RedDBRuntime, field: &str) -> Value {
-    let result = runtime
-        .execute_query("SELECT * FROM orders WHERE id = 1")
-        .expect("read");
+    let result = runtime.exec("SELECT * FROM orders WHERE id = 1");
     result
         .result
         .records
@@ -27,31 +25,23 @@ fn expressions_insert_update_index_and_reopen() {
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
         schema(&runtime);
-        runtime
-            .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 3)")
-            .expect("insert");
+        runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 3)");
         assert_eq!(value(&runtime, "total"), Value::Integer(15));
         assert_eq!(value(&runtime, "final_total"), Value::Integer(16));
-        runtime
-            .execute_query("CREATE INDEX total_lookup ON orders (total) USING HASH")
-            .expect("index");
-        runtime
-            .execute_query("UPDATE orders SET quantity = 4 WHERE id = 1")
-            .expect("update");
+        runtime.exec("CREATE INDEX total_lookup ON orders (total) USING HASH");
+        runtime.exec("UPDATE orders SET quantity = 4 WHERE id = 1");
         assert_eq!(value(&runtime, "total"), Value::Integer(20));
         assert_eq!(value(&runtime, "final_total"), Value::Integer(21));
         assert_eq!(
             runtime
-                .execute_query("SELECT * FROM orders WHERE total = 20")
-                .expect("new index key")
+                .exec("SELECT * FROM orders WHERE total = 20")
                 .result
                 .records
                 .len(),
             1
         );
         assert!(runtime
-            .execute_query("SELECT * FROM orders WHERE total = 15")
-            .expect("old index key")
+            .exec("SELECT * FROM orders WHERE total = 15")
             .result
             .records
             .is_empty());
@@ -65,9 +55,7 @@ fn expressions_insert_update_index_and_reopen() {
     assert!(runtime
         .execute_query("UPDATE orders SET quantity = -1 WHERE id = 1")
         .is_err());
-    runtime
-        .execute_query("UPDATE orders SET price = 6 WHERE id = 1")
-        .expect("recompute after reopen");
+    runtime.exec("UPDATE orders SET price = 6 WHERE id = 1");
     assert_eq!(value(&runtime, "final_total"), Value::Integer(25));
     let contract = runtime
         .db()
@@ -107,24 +95,17 @@ fn expressions_check_null_bulk_and_statement_rollback() {
         .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2), (2, -1)")
         .is_err());
     assert!(runtime
-        .execute_query("SELECT * FROM orders")
-        .expect("read")
+        .exec("SELECT * FROM orders")
         .result
         .records
         .is_empty());
-    runtime
-        .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 10)")
-        .expect("batch");
+    runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 10)");
     assert!(runtime
         .execute_query("UPDATE orders SET quantity = quantity + 10")
         .is_err());
     assert_eq!(value(&runtime, "quantity"), Value::Integer(2));
-    runtime
-        .execute_query("CREATE TABLE optional (amount INTEGER CHECK (amount > 0))")
-        .expect("nullable check");
-    runtime
-        .execute_query("INSERT INTO optional (amount) VALUES (NULL)")
-        .expect("SQL unknown check passes");
+    runtime.exec("CREATE TABLE optional (amount INTEGER CHECK (amount > 0))");
+    runtime.exec("INSERT INTO optional (amount) VALUES (NULL)");
     assert!(runtime
         .execute_query("INSERT INTO optional (amount) VALUES (0)")
         .is_err());
@@ -134,27 +115,20 @@ fn expressions_check_null_bulk_and_statement_rollback() {
 fn expressions_explicit_transaction_rollback_and_generated_uniqueness() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     schema(&runtime);
-    runtime
-        .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-        .expect("insert");
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("UPDATE orders SET quantity = 4 WHERE id = 1")
-        .expect("update");
+    runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE orders SET quantity = 4 WHERE id = 1");
     assert_eq!(value(&runtime, "total"), Value::Integer(20));
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));
-    runtime.execute_query("CREATE TABLE unique_totals (base INTEGER, derived INTEGER GENERATED ALWAYS AS (base * 2) STORED UNIQUE)").expect("unique schema");
-    runtime
-        .execute_query("INSERT INTO unique_totals (base) VALUES (1), (2)")
-        .expect("seed");
+    runtime.exec("CREATE TABLE unique_totals (base INTEGER, derived INTEGER GENERATED ALWAYS AS (base * 2) STORED UNIQUE)");
+    runtime.exec("INSERT INTO unique_totals (base) VALUES (1), (2)");
     assert!(runtime
         .execute_query("UPDATE unique_totals SET base = 1 WHERE base = 2")
         .is_err());
     assert_eq!(
         runtime
-            .execute_query("SELECT * FROM unique_totals WHERE derived = 4")
-            .expect("unchanged")
+            .exec("SELECT * FROM unique_totals WHERE derived = 4")
             .result
             .records
             .len(),
@@ -175,9 +149,7 @@ fn expressions_fail_closed_for_alter_without_backfill() {
             .execute_query(&format!("ALTER TABLE orders {operation}"))
             .is_err());
     }
-    runtime
-        .execute_query("CREATE TABLE plain (base INTEGER)")
-        .expect("plain schema");
+    runtime.exec("CREATE TABLE plain (base INTEGER)");
     for column in [
         "derived INTEGER GENERATED ALWAYS AS (base * 2) STORED",
         "checked INTEGER CHECK (checked > 0)",
@@ -211,9 +183,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
             ("id".into(), Value::Integer(id)),
             ("quantity".into(), Value::Integer(quantity)),
         ],
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let api = EntityUseCases::new(&runtime);
     let created = api.create_row(input(1, 2)).expect("native insert");
@@ -233,25 +203,15 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
             suppress_events: false
         })
         .is_err());
-    assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM orders")
-            .expect("no partial batch")
-            .result
-            .records
-            .len(),
-        1
-    );
+    assert_eq!(runtime.exec("SELECT * FROM orders").result.records.len(), 1);
 }
 
 #[test]
 fn expressions_upsert_recomputes_final_record() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     schema(&runtime);
-    runtime
-        .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-        .expect("seed");
-    runtime.execute_query("INSERT INTO orders (id, quantity) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET quantity = 4").expect("upsert");
+    runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
+    runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET quantity = 4");
     assert_eq!(value(&runtime, "total"), Value::Integer(20));
     assert!(runtime.execute_query("INSERT INTO orders (id, quantity) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET quantity = 30").is_err());
     assert_eq!(value(&runtime, "total"), Value::Integer(20));
@@ -280,29 +240,21 @@ fn expressions_public_example_schemas_execute() {
 fn expressions_generated_outputs_enforce_types_nullability_and_overflow() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     schema(&runtime);
-    let given = runtime
-        .execute_query("INSERT INTO orders (id, quantity, total) VALUES (1, 2, 999)")
-        .expect_err("a generated column takes no value (B-1172)");
+    let given = runtime.exec_err("INSERT INTO orders (id, quantity, total) VALUES (1, 2, 999)");
     assert!(given.to_string().contains("total"), "{given}");
-    runtime
-        .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-        .expect("insert");
+    runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));
     assert!(runtime
         .execute_query("UPDATE orders SET price = 9223372036854775807 WHERE id = 1")
         .is_err());
     assert_eq!(value(&runtime, "price"), Value::Integer(5));
-    runtime.execute_query("CREATE TABLE required_output (base INTEGER, derived INTEGER NOT NULL GENERATED ALWAYS AS (base + 1) STORED)").expect("schema");
+    runtime.exec("CREATE TABLE required_output (base INTEGER, derived INTEGER NOT NULL GENERATED ALWAYS AS (base + 1) STORED)");
     assert!(runtime
         .execute_query("INSERT INTO required_output (base) VALUES (NULL)")
         .is_err());
-    runtime.execute_query("CREATE TABLE conditionals (base INTEGER, derived INTEGER GENERATED ALWAYS AS (CASE WHEN base BETWEEN 1 AND 3 THEN base + 1 ELSE 0 END) STORED CHECK (derived IN (0, 2, 3, 4)))").expect("conditional schema");
-    runtime
-        .execute_query("INSERT INTO conditionals (base) VALUES (2)")
-        .expect("conditional expression");
-    let rows = runtime
-        .execute_query("SELECT derived FROM conditionals")
-        .expect("read");
+    runtime.exec("CREATE TABLE conditionals (base INTEGER, derived INTEGER GENERATED ALWAYS AS (CASE WHEN base BETWEEN 1 AND 3 THEN base + 1 ELSE 0 END) STORED CHECK (derived IN (0, 2, 3, 4)))");
+    runtime.exec("INSERT INTO conditionals (base) VALUES (2)");
+    let rows = runtime.exec("SELECT derived FROM conditionals");
     assert_eq!(
         rows.result.records[0].get("derived"),
         Some(&Value::Integer(3))
@@ -319,9 +271,7 @@ fn expressions_invalid_single_file_contract_refuses_reopen() {
         )
         .expect("open");
         schema(&runtime);
-        runtime
-            .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-            .expect("seed");
+        runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
         let source = String::from_utf8(runtime.db().store().aux_metadata()).expect("contract JSON");
         assert!(source.contains("price * quantity"));
         runtime.db().store().set_aux_metadata(
@@ -353,9 +303,7 @@ fn expressions_invalid_operational_contract_cannot_fall_back_to_old_schema() {
     let mut metadata = {
         let runtime = RedDBRuntime::with_options(options()).expect("open");
         schema(&runtime);
-        runtime
-            .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-            .expect("seed");
+        runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
         runtime.checkpoint().expect("checkpoint");
         runtime.db().physical_metadata().expect("metadata")
     };
@@ -393,45 +341,29 @@ fn expressions_invalid_operational_contract_cannot_fall_back_to_old_schema() {
 fn expressions_savepoint_restores_repeated_versions_and_index_candidates() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     schema(&runtime);
-    runtime
-        .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-        .expect("seed");
-    runtime
-        .execute_query("CREATE INDEX rollback_total ON orders (total) USING HASH")
-        .expect("index");
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("UPDATE orders SET quantity = 3 WHERE id = 1")
-        .expect("outer update");
-    runtime
-        .execute_query("SAVEPOINT inner_write")
-        .expect("savepoint");
-    runtime
-        .execute_query("UPDATE orders SET quantity = 4 WHERE id = 1")
-        .expect("inner update");
-    runtime
-        .execute_query("UPDATE orders SET price = 6 WHERE id = 1")
-        .expect("second inner update");
-    runtime
-        .execute_query("ROLLBACK TO SAVEPOINT inner_write")
-        .expect("rollback savepoint");
+    runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
+    runtime.exec("CREATE INDEX rollback_total ON orders (total) USING HASH");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE orders SET quantity = 3 WHERE id = 1");
+    runtime.exec("SAVEPOINT inner_write");
+    runtime.exec("UPDATE orders SET quantity = 4 WHERE id = 1");
+    runtime.exec("UPDATE orders SET price = 6 WHERE id = 1");
+    runtime.exec("ROLLBACK TO SAVEPOINT inner_write");
     assert_eq!(value(&runtime, "total"), Value::Integer(15));
     assert_eq!(
         runtime
-            .execute_query("SELECT * FROM orders WHERE total = 15")
-            .expect("index candidates restored")
+            .exec("SELECT * FROM orders WHERE total = 15")
             .result
             .records
             .len(),
         1
     );
     assert!(runtime
-        .execute_query("SELECT * FROM orders WHERE total = 24")
-        .expect("aborted index candidates hidden")
+        .exec("SELECT * FROM orders WHERE total = 24")
         .result
         .records
         .is_empty());
-    runtime.execute_query("ROLLBACK").expect("rollback outer");
+    runtime.exec("ROLLBACK");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));
 }
 
@@ -439,9 +371,7 @@ fn expressions_savepoint_restores_repeated_versions_and_index_candidates() {
 fn expressions_show_create_roundtrips_the_enforced_contract() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     schema(&runtime);
-    let shown = runtime
-        .execute_query("SHOW CREATE TABLE orders")
-        .expect("show create");
+    let shown = runtime.exec("SHOW CREATE TABLE orders");
     let Value::Text(ddl) = shown.result.records[0].get("ddl").expect("DDL column") else {
         panic!("DDL must be text");
     };
@@ -453,13 +383,9 @@ fn expressions_show_create_roundtrips_the_enforced_contract() {
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
     {
-        imported
-            .execute_query(statement)
-            .expect("import schema through public DDL");
+        imported.exec(statement);
     }
-    imported
-        .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
-        .expect("derived default");
+    imported.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     assert_eq!(value(&imported, "total"), Value::Integer(10));
     assert!(imported
         .execute_query("INSERT INTO orders (id, quantity) VALUES (2, -1)")

@@ -1,12 +1,3 @@
-//! Result-cache read-path benchmark.
-//!
-//! Run:
-//!   cargo bench -p reddb-io-server --bench result_cache_bench
-//!
-//! Each workload compares the authoritative executor with a verified hot
-//! result-cache hit. Runtime construction and data loading are outside the
-//! measured loop.
-
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use reddb_server::RedDBRuntime;
 use std::hint::black_box;

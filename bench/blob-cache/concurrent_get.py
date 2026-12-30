@@ -11,7 +11,6 @@ import math
 import random
 import time
 
-
 class Connection:
     def __init__(self, reader, writer):
         self.reader = reader
@@ -48,7 +47,6 @@ class Connection:
         self.writer.close()
         await self.writer.wait_closed()
 
-
 def payloads(shape, size):
     result = {}
     for i in range(64):
@@ -58,11 +56,9 @@ def payloads(shape, size):
         result[f"key{i:02}"] = value
     return result
 
-
 def capacity_evictions(metrics):
     prefix = 'reddb_cache_blob_evict_total{namespace="__all__",reason="capacity"} '
     return int(next(s[len(prefix):] for s in metrics.splitlines() if s.startswith(prefix)))
-
 
 async def run(args):
     async def connect():
@@ -88,7 +84,6 @@ async def run(args):
 
                     async def lane(lane_id, count, warm=False):
                         conn = connections[lane_id]
-                        # Disjoint per-client key sets even when clients run at different rates.
                         choices = keys[lane_id::clients] if pattern == "distinct" else keys[:1]
                         samples = []
                         for i in range(count):
@@ -137,7 +132,6 @@ async def run(args):
                     print(json.dumps(result), flush=True)
     finally:
         await setup.close()
-
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)

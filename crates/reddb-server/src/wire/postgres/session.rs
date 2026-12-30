@@ -78,7 +78,6 @@ impl Session {
         tenant: Option<String>,
         default_transaction_read_only: bool,
     ) -> Result<Self, PgWireError> {
-        // Runtime transaction IDs are process-wide. Backend PIDs are listener-local.
         static NEXT_PG_CONNECTION: AtomicU64 = AtomicU64::new(0x5047_0000_0000_0000);
         let mut key = vec![0; if version >= PG_PROTOCOL_V3_2 { 32 } else { 4 }];
         os_random::fill_bytes(&mut key).map_err(|e| PgWireError::Io(std::io::Error::other(e)))?;
@@ -123,8 +122,6 @@ impl Session {
         }
     }
 
-    /// Engine transaction context is thread-local. Install it for one poll,
-    /// restoring the worker's prior context even when the future yields or unwinds.
     pub fn enter(&self) -> ConnectionScope {
         let previous_conn = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
@@ -183,8 +180,6 @@ impl Session {
     }
 
     pub fn publish(&self, channel: &str, payload: &str) -> bool {
-        // Serialize publishers across the preflight and enqueue steps so a
-        // queue limit can reject a notification before anyone receives it.
         let sessions = self.sessions.lock().expect("PG session registry");
         let mut targets = Vec::new();
         for backend in sessions

@@ -1,15 +1,3 @@
-//! Constant-time byte-slice comparison.
-//!
-//! Defends against timing oracles when comparing secrets (auth
-//! tokens, MAC tags, password hashes). Returns `false` if the
-//! lengths differ without leaking which prefix matched. Centralised
-//! so every site that compares secret material uses the same
-//! audited routine.
-
-/// Constant-time equality that does not return early on a length
-/// mismatch either: the loop runs over the longer input and the length
-/// difference is folded into the result, so the time taken reveals
-/// neither the bytes nor the length of the expected value.
 #[inline]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let len = a.len().max(b.len());

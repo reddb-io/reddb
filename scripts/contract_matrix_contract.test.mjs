@@ -18,7 +18,6 @@ test("contract matrix is machine-readable JSON with promises, surfaces, statuses
   const matrix = JSON.parse(read(MATRIX));
   assert.ok(Array.isArray(matrix.promises) && matrix.promises.length > 0);
   assert.ok(matrix.surfaces && Object.keys(matrix.surfaces).length > 0);
-  // The surfaces named in the issue must all be columns.
   for (const surface of ["sql", "http", "redwire", "grpc", "driver_helpers"]) {
     assert.ok(surface in matrix.surfaces, `missing surface ${surface}`);
   }
@@ -81,7 +80,6 @@ test("contract matrix gate is wired into CI and the release workflow", () => {
   assert.match(ci, /node scripts\/verify-contract-matrix\.mjs/);
   assert.match(ci, /contract-matrix:/);
   assert.match(release, /node scripts\/verify-contract-matrix\.mjs/);
-  // Release gate must live in the `plan` job that every publish-* job needs.
   assert.match(release, /release-blocking/i);
 });
 

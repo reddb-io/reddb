@@ -1,10 +1,3 @@
-//! Two ENUM columns with different lists of values (B-424).
-//!
-//! A row holds only the place of a value in the list of its column. Place 1 is
-//! `paid` in one list and `new` in another, so a comparison across two lists,
-//! or a copy from one to the other, gives a wrong answer. Such a statement is
-//! refused before it reads a row, as PostgreSQL does.
-
 use super::RedDBRuntime;
 use crate::physical::{CollectionContract, DeclaredColumnContract};
 use crate::{RedDBError, RedDBResult};
@@ -19,19 +12,16 @@ use std::sync::Arc;
 
 type Names = Vec<String>;
 
-/// Views and subqueries inside each other. Deeper ones are not looked at.
 const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Copy)]
 enum From<'q> {
     Table(&'q str),
     Query(&'q QueryExpr),
-    /// The columns of a definition that no table has yet.
     Columns(&'q [CreateColumnDef]),
     Unknown,
 }
 
-/// One relation of a statement, with the names that a column can put before it.
 #[derive(Clone, Copy)]
 struct Side<'q> {
     table: Option<&'q str>,
@@ -62,15 +52,12 @@ struct Lists<'a> {
 }
 
 impl RedDBRuntime {
-    /// Every statement comes here, so it looks up a table only for a value that
-    /// comes from a column and meets another one.
     pub(super) fn refuse_enum_lists(&self, statement: &QueryExpr) -> RedDBResult<()> {
         let lists = Lists { runtime: self };
         lists.statement(statement, &[], 0).map_or(Ok(()), Err)
     }
 }
 
-/// Whether `filter` compares two values that both can come from a column.
 fn compares_columns(filter: &Filter) -> bool {
     match filter {
         Filter::CompareFields { .. } | Filter::CompareExpr { .. } => true,
@@ -107,8 +94,6 @@ fn sides<'q>(query: &'q QueryExpr, found: &mut Vec<Side<'q>>) {
     }
 }
 
-/// A side of a join has no select list, unless it is the SELECT of a `WITH`
-/// that took the place of its name.
 fn join_side<'q>(query: &'q QueryExpr, found: &mut Vec<Side<'q>>) {
     let is_select = match query {
         QueryExpr::Table(table) => {
@@ -149,13 +134,10 @@ fn names(variants: &[String]) -> Option<Names> {
     (!variants.is_empty()).then(|| variants.to_vec())
 }
 
-/// Whether the places mean the same value. Values that one list only adds at
-/// its end change no place.
 pub(super) fn fit(left: &[String], right: &[String]) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-/// Functions that return one of their arguments.
 fn returns_an_argument(name: &str) -> bool {
     ["MIN", "MAX", "COALESCE", "NULLIF"]
         .iter()
@@ -167,14 +149,11 @@ impl Lists<'_> {
         self.runtime.db().collection_contract_arc(table)
     }
 
-    /// Only for a name that is no table. The lock of the views is free again
-    /// when this returns: a table is looked up without it.
     fn view(&self, name: &str) -> Option<Arc<CreateViewQuery>> {
         let views = self.runtime.inner.views.read();
         views.get(name).cloned()
     }
 
-    /// The list of a column, and `Some(None)` for a column that has none.
     fn column(&self, side: Side<'_>, column: &str, depth: usize) -> Option<Option<Names>> {
         if depth > MAX_DEPTH {
             return None;
@@ -197,7 +176,6 @@ impl Lists<'_> {
         }
     }
 
-    /// The list of the column that a query returns under this name.
     fn output(&self, query: &QueryExpr, column: &str, depth: usize) -> Option<Option<Names>> {
         let mut inner = Vec::new();
         sides(query, &mut inner);
@@ -226,7 +204,6 @@ impl Lists<'_> {
             .flatten()
     }
 
-    /// The list of the column that a query returns at this place.
     fn nth_output(&self, query: &QueryExpr, place: usize, depth: usize) -> Option<Names> {
         if depth > MAX_DEPTH {
             return None;
@@ -254,7 +231,6 @@ impl Lists<'_> {
         }
     }
 
-    /// How many columns a query returns, or 0 when it isn't known here.
     fn width(&self, query: &QueryExpr, depth: usize) -> usize {
         let items = items(query);
         if !reads_all_columns(items) || depth > MAX_DEPTH {
@@ -280,7 +256,6 @@ impl Lists<'_> {
         }
     }
 
-    /// Both queries fill the same columns, as in a `UNION`.
     fn combine(&self, left: &QueryExpr, right: &QueryExpr, depth: usize) -> Option<RedDBError> {
         (0..self.width(left, depth)).find_map(|place| {
             self.compare(
@@ -299,7 +274,6 @@ impl Lists<'_> {
     ) -> Option<Option<Names>> {
         let is_named =
             |side: &Side<'_>| side.alias == Some(qualifier) || side.table == Some(qualifier);
-        // The name of a `WITH` query is gone when its SELECT took its place.
         let is_lost = !scope.iter().any(is_named);
         let has_no_name = |side: &Side<'_>| side.alias.is_none() && side.table.is_none();
         scope
@@ -316,12 +290,10 @@ impl Lists<'_> {
         self.find(scope, table, column, depth).flatten()
     }
 
-    /// The list that the value of an expression belongs to.
     fn of(&self, expr: &Expr, scope: &[Side<'_>], depth: usize) -> Option<Names> {
         match expr {
             Expr::Column { field, .. } => self.field(field, scope, depth),
             Expr::Subquery { query, .. } => self.nth_output(&query.query, 0, depth + 1),
-            // As text, a value is `enum(1)` in every list.
             Expr::Cast {
                 inner,
                 target: DataType::Text,
@@ -352,7 +324,6 @@ impl Lists<'_> {
         })
     }
 
-    /// The values that become one column, as in `COALESCE(a, b)`.
     fn mixed<'e>(
         &self,
         values: impl Iterator<Item = &'e Expr>,
@@ -371,7 +342,6 @@ impl Lists<'_> {
         scope: &[Side<'_>],
         depth: usize,
     ) -> Option<RedDBError> {
-        // Most comparisons are with a literal.
         let is_plain = |expr: &Expr| matches!(expr, Expr::Literal { .. } | Expr::Parameter { .. });
         if is_plain(left) || is_plain(right) {
             return None;
@@ -379,7 +349,6 @@ impl Lists<'_> {
         self.compare(self.of(left, scope, depth), self.of(right, scope, depth))
     }
 
-    /// `source` goes into the column `target` of a table.
     fn copy(&self, table: &str, target: &str, source: Option<Names>) -> Option<RedDBError> {
         let source = source?;
         let target_names = self.column(Side::table(table, None), target, 0)??;

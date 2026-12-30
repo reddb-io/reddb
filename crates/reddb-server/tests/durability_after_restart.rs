@@ -1,6 +1,6 @@
-//! `SET CONFIG durability.mode` also counts after a restart, until the server
-//! starts with another mode.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -11,7 +11,6 @@ use reddb_types::Value;
 
 const CHILD: &str = "REDDB_DURABILITY_RESTART_CHILD";
 
-/// Start with this mode, as `REDDB_DURABILITY` does.
 fn open(options: RedDBOptions, start: &str) -> RedDBRuntime {
     let (mode, window_ms) = DurabilityMode::parse_spec(start).expect("mode");
     let options = options.with_durability_mode(mode);
@@ -23,20 +22,15 @@ fn open(options: RedDBOptions, start: &str) -> RedDBRuntime {
 }
 
 fn exec(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn set(runtime: &RedDBRuntime, mode: &str) {
     exec(runtime, &format!("SET CONFIG durability.mode = '{mode}'"));
 }
 
-/// The mode in use, which must be the one that `SHOW CONFIG` tells.
 fn mode(runtime: &RedDBRuntime) -> DurabilityMode {
-    let shown = runtime
-        .execute_query("SHOW CONFIG durability.mode")
-        .expect("setting");
+    let shown = runtime.exec("SHOW CONFIG durability.mode");
     let rows = &shown.result.records;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let Some(Value::Text(shown)) = rows[0].get("value") else {
@@ -81,7 +75,6 @@ fn another_mode_at_the_start_replaces_the_setting() {
         set(&runtime, "sync");
         drop(runtime);
         assert_eq!(mode(&open(options(), "strict")), Strict);
-        // The old setting doesn't come back.
         assert_eq!(mode(&open(options(), "async_window(1000)")), Async);
     });
 }
@@ -101,7 +94,6 @@ fn without_a_setting_the_start_decides() {
     });
 }
 
-/// Longer than this test takes to stop the writer.
 const START: &str = "async_window(60000)";
 
 #[test]
@@ -116,7 +108,6 @@ fn a_synced_write_does_not_wait_for_the_window_of_the_start() {
     });
 }
 
-/// Set `sync`, restart, confirm rows and wait to be killed.
 fn writer(path: &Path) -> ! {
     let options = || RedDBOptions::persistent(path).with_auto_checkpoint(0);
     let runtime = open(options(), START);
@@ -164,8 +155,6 @@ fn a_kill_after_the_restart_loses_no_confirmed_row() {
     assert!(!process.wait().expect("reap writer").success());
 
     let runtime = open(RedDBOptions::persistent(&path), START);
-    let rows = runtime
-        .execute_query("SELECT id FROM kept")
-        .expect("read rows");
+    let rows = runtime.exec("SELECT id FROM kept");
     assert_eq!(rows.result.records.len(), 40);
 }

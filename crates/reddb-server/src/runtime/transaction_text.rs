@@ -1,11 +1,5 @@
-//! The transaction commands that nearly every client sends, known without the
-//! parser.
-
 use reddb_rql::ast::TxnControl;
 
-/// `BEGIN`, `START TRANSACTION`, `COMMIT` or `ROLLBACK` with nothing else in the
-/// text than `WORK` or `TRANSACTION`. Everything else is for the parser:
-/// options, a savepoint, a comment, a `;`.
 pub(super) fn plain_transaction_command(query: &str) -> Option<TxnControl> {
     let mut words = query.split_ascii_whitespace();
     let first = words.next()?;

@@ -1,16 +1,3 @@
-//! Generic exact-once range cut verification across live moves and opt-in
-//! partial-region scatter reporting (ADR 0089 Step 6).
-//!
-//! Generalizes distributed scatter cut verification beyond fixed `u16` hash
-//! slots `[0, 16_384)` to arbitrary [`RangeBounds`] covering `LIST`, `RANGE`,
-//! `HASH`, and composite partitions. Also provides:
-//! - [`FragmentReconciliationPlan`] to retry only ranges affected by a
-//!   mid-query move or split without discarding healthy unaffected region legs.
-//! - [`PartialReadReport`] + [`build_scatter_report`] to fail closed when any
-//!   region/partition is missing by default, or emit an explicit partial
-//!   envelope that lists every omitted partition and marks missing regions
-//!   `Missing` without ever synthesizing `0` rows or totals.
-
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,8 +8,6 @@ use serde::{Deserialize, Serialize};
 use super::cross_range::ReadFanoutPolicy;
 use super::ownership::{RangeBound, RangeBounds};
 
-/// Total ordering over [`RangeBound`] matching `ownership.rs`:
-/// `Min < Key(lexicographical) < Max`.
 pub fn cmp_range_bound(left: &RangeBound, right: &RangeBound) -> Ordering {
     match (left, right) {
         (RangeBound::Min, RangeBound::Min) | (RangeBound::Max, RangeBound::Max) => Ordering::Equal,
@@ -32,8 +17,6 @@ pub fn cmp_range_bound(left: &RangeBound, right: &RangeBound) -> Ordering {
     }
 }
 
-/// Exact per-range ownership cut tuple generalizing `LegRangeCut` to arbitrary
-/// half-open [`RangeBounds`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericRangeCut {
     pub range_id: u64,
@@ -54,7 +37,6 @@ impl GenericRangeCut {
     }
 }
 
-/// Verified exact-once tiling summary produced by [`verify_exact_partition_coverage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutVerificationOutcome {
     pub catalog_version: u64,
@@ -63,7 +45,6 @@ pub struct CutVerificationOutcome {
     pub cut_count: usize,
 }
 
-/// Rejection reasons when served scatter cuts fail exact-once coverage checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CutVerificationError {
     InvalidCutMetadata {
@@ -145,8 +126,6 @@ impl fmt::Display for CutVerificationError {
 
 impl std::error::Error for CutVerificationError {}
 
-/// Verify that `served_cuts` tile `expected_bounds` **exactly once** with zero
-/// overlaps, zero gaps, and a single consistent `catalog_version`.
 pub fn verify_exact_partition_coverage(
     expected_bounds: &RangeBounds,
     served_cuts: &[GenericRangeCut],
@@ -165,7 +144,6 @@ pub fn verify_exact_partition_coverage(
     Ok(build_verification_outcome(expected_version, &sorted))
 }
 
-/// Failure planning a fragment reconciliation across a catalog version bump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconciliationError {
     EmptyPlan,
@@ -212,10 +190,6 @@ impl fmt::Display for ReconciliationError {
 
 impl std::error::Error for ReconciliationError {}
 
-/// Targeted retry plan produced when one or more ranges move or split mid-query.
-///
-/// Healthy unaffected region legs remain in `preserved_cuts`; only affected
-/// fragments appear in `retry_cuts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentReconciliationPlan {
     pub original_catalog_version: u64,
@@ -226,8 +200,6 @@ pub struct FragmentReconciliationPlan {
 }
 
 impl FragmentReconciliationPlan {
-    /// Compute the minimal set of affected range fragments to retry when the
-    /// catalog advances from `original_plan` to `updated_catalog`.
     pub fn compute(
         original_plan: &[GenericRangeCut],
         updated_catalog: &[GenericRangeCut],
@@ -281,9 +253,6 @@ impl FragmentReconciliationPlan {
         })
     }
 
-    /// Verify that combining preserved healthy cuts (at `original_catalog_version`)
-    /// with retried affected cuts (at `updated_catalog_version`) tiles
-    /// `expected_bounds` **exactly once**.
     pub fn verify_reconciled_coverage(
         &self,
         expected_bounds: &RangeBounds,
@@ -330,7 +299,6 @@ impl FragmentReconciliationPlan {
     }
 }
 
-/// Completeness status for a distributed scatter read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadCompleteness {
@@ -353,9 +321,6 @@ impl fmt::Display for ReadCompleteness {
     }
 }
 
-/// Per-region freshness and availability status for a scatter dashboard query.
-///
-/// Missing regions never carry synthesized `0` LSNs, counts, or totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RegionFreshnessStatus {
@@ -373,7 +338,6 @@ pub enum RegionFreshnessStatus {
     },
 }
 
-/// Explicit record of one logical/physical partition omitted from a partial read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OmittedPartition {
     pub collection: String,
@@ -382,8 +346,6 @@ pub struct OmittedPartition {
     pub reason: String,
 }
 
-/// Fail-closed error returned by [`build_scatter_report`] when `allow_partial`
-/// is `false` and one or more regions or partitions are missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScatterIncompleteError {
     pub catalog_version: u64,
@@ -406,7 +368,6 @@ impl fmt::Display for ScatterIncompleteError {
 
 impl std::error::Error for ScatterIncompleteError {}
 
-/// Canonical scatter completeness and per-region freshness report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialReadReport {
     pub completeness: ReadCompleteness,
@@ -424,7 +385,6 @@ impl PartialReadReport {
         self.completeness == ReadCompleteness::Partial
     }
 
-    /// Canonically sorted names of all regions marked [`RegionFreshnessStatus::Missing`].
     pub fn missing_regions(&self) -> Vec<&str> {
         self.regions
             .iter()
@@ -435,10 +395,6 @@ impl PartialReadReport {
             .collect()
     }
 
-    /// Deterministic JSON envelope suitable for HTTP/dashboard metadata.
-    ///
-    /// Missing regions emit `{"status": "missing", "reason": ...}` with zero
-    /// synthesized numeric totals or LSNs.
     pub fn to_json_value(&self) -> Value {
         let omitted: Vec<Value> = self
             .omitted_partitions
@@ -491,7 +447,6 @@ impl PartialReadReport {
     }
 }
 
-/// Extract the `allow_partial` posture from a [`ReadFanoutPolicy`].
 pub fn allow_partial_from_fanout_policy(policy: ReadFanoutPolicy) -> bool {
     matches!(
         policy,
@@ -502,8 +457,6 @@ pub fn allow_partial_from_fanout_policy(policy: ReadFanoutPolicy) -> bool {
     )
 }
 
-/// Build a [`PartialReadReport`], failing closed with [`ScatterIncompleteError`]
-/// when `allow_partial` is `false` and any region or partition is missing.
 pub fn build_scatter_report(
     allow_partial: bool,
     catalog_version: u64,
@@ -604,9 +557,6 @@ fn verify_tiling_and_metadata<'a>(
 
     let mut sorted: Vec<&GenericRangeCut> = served_cuts.iter().collect();
     sorted.sort_by(|a, b| cmp_cuts(a, b));
-
-    // Check overlaps across all adjacent pairs before gaps so double-counting is
-    // never masked by an unrelated gap.
     for pair in sorted.windows(2) {
         let (prev, curr) = (pair[0], pair[1]);
         if cmp_range_bound(curr.bounds.lower(), prev.bounds.upper()) == Ordering::Less {
@@ -621,8 +571,6 @@ fn verify_tiling_and_metadata<'a>(
             });
         }
     }
-
-    // Check leading, interior, and trailing gaps.
     if cmp_range_bound(sorted[0].bounds.lower(), expected_bounds.lower()) == Ordering::Greater {
         let missing = RangeBounds::new(
             expected_bounds.lower().clone(),
@@ -758,8 +706,6 @@ mod tests {
             RangeBound::key(b"us:2026-01"),
         );
         let us_bounds = bounds(RangeBound::key(b"us:2026-01"), RangeBound::Max);
-
-        // Unordered input still verifies cleanly when exact tiling holds.
         let served = vec![
             cut(30, us_bounds.clone(), 2, 15, "us-east", "us-1"),
             cut(10, ap_bounds.clone(), 1, 15, "ap-south", "ap-1"),
@@ -778,8 +724,6 @@ mod tests {
                 "us-east".to_owned(),
             ])
         );
-
-        // Interior gap rejected as MissingSpan.
         let with_gap = vec![
             cut(10, ap_bounds.clone(), 1, 15, "ap-south", "ap-1"),
             cut(30, us_bounds.clone(), 2, 15, "us-east", "us-1"),
@@ -791,8 +735,6 @@ mod tests {
                 missing: eu_bounds.clone(),
             }
         );
-
-        // Catalog version mismatch across legs rejected even when tiling matches.
         let stale_leg = vec![
             cut(10, ap_bounds, 1, 15, "ap-south", "ap-1"),
             cut(20, eu_bounds, 4, 14, "eu-west", "eu-1"),
@@ -815,9 +757,6 @@ mod tests {
         let eu_old_bounds = bounds(RangeBound::key(b"eu:00"), RangeBound::key(b"us:00"));
         let eu_split_upper = bounds(RangeBound::key(b"eu:80"), RangeBound::key(b"us:00"));
         let us_bounds = bounds(RangeBound::key(b"us:00"), RangeBound::Max);
-
-        // Old owner served pre-split [eu:00, us:00) at v5 while new owner also
-        // served moved split child [eu:80, us:00) at v6: double-count overlap!
         let served = vec![
             cut(1, ap_bounds, 1, 5, "ap-south", "ap-1"),
             cut(2, eu_old_bounds, 2, 5, "eu-west", "eu-1"),
@@ -848,9 +787,6 @@ mod tests {
         let ap_v10 = cut(1, ap_bounds.clone(), 1, 10, "ap-south", "ap-1");
         let eu_v10 = cut(2, eu_full, 2, 10, "eu-west", "eu-1");
         let us_v10 = cut(3, us_bounds.clone(), 1, 10, "us-east", "us-1");
-
-        // Mid-query, EU range 2 splits into retained range 2 (epoch 3) + moved
-        // range 4 (eu-2, epoch 1) at catalog_version 11. AP and US are untouched.
         let ap_v11 = cut(1, ap_bounds, 1, 11, "ap-south", "ap-1");
         let eu_lower_v11 = cut(2, eu_lower, 3, 11, "eu-west", "eu-1");
         let eu_upper_v11 = cut(4, eu_upper, 1, 11, "eu-west", "eu-2");
@@ -864,9 +800,7 @@ mod tests {
 
         assert_eq!(plan.original_catalog_version, 10);
         assert_eq!(plan.updated_catalog_version, 11);
-        // Healthy AP and US legs are preserved, NOT retried.
         assert_eq!(plan.preserved_cuts, vec![ap_v10.clone(), us_v10.clone()]);
-        // Only the split EU fragments are scheduled for retry.
         assert_eq!(
             plan.retry_cuts,
             vec![eu_lower_v11.clone(), eu_upper_v11.clone()]
@@ -922,8 +856,6 @@ mod tests {
                 reason: "region eu-west unreachable after node kill".to_owned(),
             },
         ];
-
-        // Default ReadFanoutPolicy (allow_partial = false) fails closed!
         let strict_policy = ReadFanoutPolicy::explicit(ReadFanoutBudget::default());
         assert!(!allow_partial_from_fanout_policy(strict_policy));
         let err = build_scatter_report(
@@ -936,10 +868,6 @@ mod tests {
         assert_eq!(err.catalog_version, 19);
         assert_eq!(err.missing_regions, vec!["eu-west".to_owned()]);
         assert_eq!(err.omitted_partitions.len(), 2);
-
-        // Explicit opt-in (allow_partial = true) emits Partial report listing every
-        // omitted partition in deterministic order and marking eu-west Missing
-        // with zero synthesized numeric fields.
         let partial_policy = strict_policy.allowing_partial();
         assert!(allow_partial_from_fanout_policy(partial_policy));
         let report = build_scatter_report(
@@ -968,7 +896,6 @@ mod tests {
             eu_obj.get("reason"),
             Some(&json!("region eu-west unreachable after node kill"))
         );
-        // Never synthesize zero counts/LSNs/totals for a missing region.
         assert!(!eu_obj.contains_key("applied_lsn"));
         assert!(!eu_obj.contains_key("lag_ms"));
         assert!(!eu_obj.contains_key("rows"));
@@ -997,9 +924,6 @@ mod tests {
             .expect("invariant: complete scatter succeeds with allow_partial=false");
         assert!(report.is_complete());
         assert_eq!(report.to_json_value()["completeness"], json!("complete"));
-
-        // If an omitted partition references a region omitted from `regions`,
-        // build_scatter_report promotes that region explicitly to Missing.
         let omitted = vec![OmittedPartition {
             collection: "logs".to_owned(),
             range_id: 99,

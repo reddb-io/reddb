@@ -1,6 +1,5 @@
-//! A call that names a row by its id keeps the rules that SQL has for the same
-//! change: rights on columns, identity columns, the key of a KV entry, and the
-//! commands of CONFIG and VAULT.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::entity::{
     DeleteEntityInput, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
@@ -13,25 +12,21 @@ use reddb_server::json::Value as JsonValue;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::storage::{EntityId, StorageDeployPreset};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     runtime
 }
 
-/// `field` of the only row of `table`.
 fn only(runtime: &RedDBRuntime, table: &str, field: &str) -> String {
-    let answer = runtime
-        .execute_query(&format!("SELECT * FROM {table}"))
-        .expect("read");
+    let answer = runtime.exec(&format!("SELECT * FROM {table}"));
     assert_eq!(answer.result.records.len(), 1, "{table}");
     answer.result.records[0]
         .get(field)
@@ -39,7 +34,6 @@ fn only(runtime: &RedDBRuntime, table: &str, field: &str) -> String {
         .plain_text()
 }
 
-/// The id of the only current row of `table`. A change leaves the old version.
 fn id(runtime: &RedDBRuntime, table: &str) -> EntityId {
     let store = runtime.db().store();
     let rows = store
@@ -50,7 +44,6 @@ fn id(runtime: &RedDBRuntime, table: &str) -> EntityId {
     rows[0].logical_id()
 }
 
-/// Changes the only row of `table`, with `payload` or with one operation.
 fn patch(runtime: &RedDBRuntime, table: &str, payload: &str, path: &str) -> Result<(), String> {
     let json = |text: &str| reddb_server::json::from_str::<JsonValue>(text).expect("json");
     let operations = match path {
@@ -123,7 +116,6 @@ fn a_column_the_caller_may_not_update_stays() {
         let answer = patch(&rt, table, payload, path);
         (format!("{table} {payload} {path}"), answer)
     });
-    // The refusal is the same for a row that does not exist.
     let unknown = rt.patch_entity(PatchEntityInput {
         collection: "pay".to_string(),
         id: EntityId::new(987_654),
@@ -149,7 +141,6 @@ fn a_column_the_caller_may_not_update_stays() {
         assert_eq!(only(&rt, table, "salary"), "10");
         assert_eq!(only(&rt, table, "note"), "b");
     }
-    // A caller without a policy changes it.
     patch(&rt, "pay", r#"{"fields":{"salary":11}}"#, "").expect("no policy");
     assert_eq!(only(&rt, "pay", "salary"), "11");
 }
@@ -184,8 +175,6 @@ fn an_identity_column_and_a_key_stay() {
     assert_eq!(only(&rt, "names", "value"), "two");
 }
 
-/// A server with a vault, and a user `clerk` with write rights whom no policy
-/// limits.
 fn with_vault(statements: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
     let dir = tempfile::tempdir().expect("folder");
     let options = RedDBOptions::persistent(dir.path().join("rows.rdb"))
@@ -200,9 +189,7 @@ fn with_vault(statements: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
         .expect("create user");
     runtime.set_auth_store(Arc::new(auth));
     for sql in statements {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     (dir, runtime)
 }
@@ -245,7 +232,6 @@ fn config_and_vault_entries_change_only_by_their_commands() {
     }
 }
 
-/// What clients do every day.
 #[test]
 fn a_user_with_write_rights_changes_and_deletes_rows_by_id() {
     let (_dir, rt) = with_vault(&[
@@ -291,9 +277,7 @@ fn a_user_with_write_rights_changes_and_deletes_rows_by_id() {
         let answer = remove(&rt, table, row);
         clear_current_auth_identity();
         assert_eq!(answer, Ok(true), "{table}");
-        let left = rt
-            .execute_query(&format!("SELECT * FROM {table}"))
-            .expect("read");
+        let left = rt.exec(&format!("SELECT * FROM {table}"));
         assert!(left.result.records.is_empty(), "{table}");
     }
 }

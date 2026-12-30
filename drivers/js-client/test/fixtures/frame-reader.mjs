@@ -1,4 +1,3 @@
-// Scripted anonymous handshake; the production reader handles every data event.
 export async function openFrameReader(core) {
   const listeners = new Map()
   const socket = {
@@ -26,7 +25,6 @@ export async function openFrameReader(core) {
   return { socket, reader: client.reader }
 }
 
-// Include the decoder's owned payload copy. Instrument only the synchronous receive path.
 export function countFrameCopies(run) {
   const { set, slice } = Uint8Array.prototype
   let copiedBytes = 0

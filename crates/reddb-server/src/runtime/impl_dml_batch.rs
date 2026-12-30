@@ -1,12 +1,3 @@
-//! DML batch-flush / delete / secondary-index refresh helpers extracted from
-//! `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1634). Names and behaviour are unchanged
-//! from `impl_dml`; the only adjustment is `pub(super)` visibility on the
-//! methods still called from the sibling `impl_dml` UPDATE/DELETE paths
-//! (`delete_entities_batch`, `flush_update_chunk`, `persist_update_chunk`) so
-//! they keep calling them by bare name.
-
 use super::impl_dml_update_analysis::*;
 use super::transactional_replication::StatementRecords;
 use super::*;
@@ -17,31 +8,21 @@ use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
 #[cfg(test)]
 thread_local! {
-    /// Called once when an update of this thread is committed and the indexes
-    /// don't know its new version yet. Unlike a hook of the index store, it
-    /// leaves the fast way of other statements on.
     pub(super) static UPDATE_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-    /// The next refresh of the index entries of this thread fails.
     pub(super) static FAIL_INDEX_ENTRY: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
-    /// The deleted rows, each with its position in the change log. In a
-    /// transaction, the rows are only here for events, and the position is one
-    /// reserved for the event.
     pub(super) changes: Vec<(EntityId, u64)>,
     pub(super) pre_images: HashMap<u64, UnifiedEntity>,
     pub(super) returned: Vec<UnifiedRecord>,
-    // Event snapshots and rollback images share admission until both owners end.
     _reservations: Vec<std::rc::Rc<super::memory_admission::OwnedMemoryReservation>>,
 }
 
 impl RedDBRuntime {
-    /// Correlate CDC with actual physical identities, including skipped inputs.
-    /// Transactional tombstones defer their CDC until commit.
     pub(crate) fn delete_entities_batch(
         &self,
         collection: &str,
@@ -61,9 +42,6 @@ impl RedDBRuntime {
             None,
         )
     }
-
-    /// [`Self::delete_entities_batch`] for a caller that holds the row already.
-    /// `ids` is then the version it has read.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn delete_entities_batch_holding(
         &self,
@@ -129,9 +107,7 @@ impl RedDBRuntime {
                 reservations,
             )
         };
-        // The order stays: reservation, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
-        // In a transaction, no other row than these can be deleted.
         let active_xid = self.write_xid_closing(collection, closes);
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
@@ -147,8 +123,6 @@ impl RedDBRuntime {
         let mut pre_images = HashMap::new();
         let mut returned = Vec::new();
         let mut physical_returning = HashMap::new();
-        // A waited autocommit writer must recheck what its predecessor
-        // committed, rather than overwriting an older snapshot's xmax.
         let snapshot = if active_xid.is_none() {
             super::execution_context::fresh_current_snapshot()
         } else {
@@ -157,14 +131,8 @@ impl RedDBRuntime {
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
-
-        // For maintenance, the SQL predicate only selects candidate IDs.
-        // The locked row must still pass its TTL or retention deadline check.
         let recheck_expiry = super::retention_sweeper::ttl_expiry_now_ms().is_some()
             || super::retention_sweeper::explicit_retention_now_ms(collection).is_some();
-
-        // Compile the DELETE WHERE filter once against the collection schema so
-        // bulk deletes don't re-interpret the AST 20,000 times after locking.
         let compiled_delete_filter = filter.and_then(|pred| {
             if recheck_expiry || pred.exists.is_some() {
                 return None;
@@ -184,21 +152,9 @@ impl RedDBRuntime {
             };
             (!compiled.has_fallback()).then_some(compiled)
         });
-
-        // A primary logs what it sends to its replicas together with the rows.
-        // A statement that collects its writes does that at its end.
         let mut records = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| self.statement_records(ids.len()))
             .flatten();
-
-        // Zero-clone bulk autocommit DELETE fast path:
-        // When we already hold `TableExclusive` + `reserve_table_bulk_write` +
-        // `vault_publication_lock`, and no pre-images, RETURNING, logical PG
-        // publications, VCS branches, TTL/retention sweeps, or small paged
-        // `WalRowReference` proofs are required, scan candidates by reference
-        // under a single growing read lock, stamp `xmax` in place without
-        // cloning `UnifiedEntity`s, log one compact `BulkStampXmax` WAL frame,
-        // and remove secondary-index entries directly from `manager`.
         let can_zero_clone_bulk = bulk_table_lock
             && !capture_pre_images
             && !capture_returning
@@ -323,12 +279,7 @@ impl RedDBRuntime {
                 });
             }
         }
-
-        // A row that is in memory for good has its values in the bounds of its
-        // segment already. Only one that comes from disk can widen them.
         let bounds_can_grow = store.config().resident_memory_bytes_max.is_some();
-        // Finish every fallible source read before allocating a writer or
-        // publishing a tombstone. A later read cannot turn into a partial delete.
         for &id in ids {
             let Some(mut entity) = manager.try_get(id, usize::MAX)? else {
                 continue;
@@ -372,9 +323,6 @@ impl RedDBRuntime {
                 if !visible || !filter_matched {
                     continue;
                 }
-                // Retained preimages, postimages and the resident replacement
-                // overlap through WAL publication. Keep their admission owned
-                // by the rollback journal, including a captured event callback.
                 let bounds = if bounds_can_grow {
                     crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity)
                 } else {
@@ -454,8 +402,6 @@ impl RedDBRuntime {
             );
             let persistence = (|| -> RedDBResult<Vec<UnifiedEntity>> {
                 let entities = publication.apply()?;
-                // Never dirty tree pages before this batch has durable WAL.
-                // Checkpoint and WAL replay merge the resident replacements.
                 self.log_deletions(
                     collection,
                     &old_keys,
@@ -480,8 +426,6 @@ impl RedDBRuntime {
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
-                // The change log gets its entry with the COMMIT. An event is a
-                // message of this transaction, so it is queued now.
                 if capture_pre_images {
                     let first = self.inner.cdc.reserve(tombstoned_ids.len());
                     changes.extend(tombstoned_ids.iter().copied().zip(first..));
@@ -492,8 +436,6 @@ impl RedDBRuntime {
                     }
                 }
             } else {
-                // With event capture, visibility and index removal wait for
-                // the outer WAL append. Failure there restores the preimages.
                 publication.finish_autocommit()?;
                 if (old_keys.is_empty() || records.is_some()) && !tombstoned_ids.is_empty() {
                     self.invalidate_result_cache_for_table(collection);
@@ -588,9 +530,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Runs `write`, which stages and logs the deletion of rows. On a primary
-    /// (`statement`), what it logs and the records of the deleted rows become
-    /// one log batch. The caller holds the publication fence.
     fn log_deletions<T>(
         &self,
         collection: &str,
@@ -612,8 +551,6 @@ impl RedDBRuntime {
         Ok(written)
     }
 
-    /// Change events for deleted rows, and their records unless they are
-    /// logged already.
     fn announce_deletions(
         &self,
         collection: &str,
@@ -667,11 +604,6 @@ impl RedDBRuntime {
         filter.matches(self, collection, entity)
     }
 
-    /// Flushes context-index updates and CDC for each applied mutation.
-    /// Returns one LSN per entity in the same order as `applied`.
-    ///
-    /// `records` holds the records of these rows if
-    /// [`Self::persist_update_chunk`] has logged them.
     pub(super) fn flush_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
@@ -735,9 +667,6 @@ impl RedDBRuntime {
         Ok(lsns)
     }
 
-    /// The index entries of changed rows. The rows are stored. If one of them
-    /// can't get its entries, the others still do, and no query uses these
-    /// indexes any more. The check of a UNIQUE key still reads them.
     pub(crate) fn refresh_indexes_of_updates(
         &self,
         applied: &[AppliedEntityMutation],
@@ -757,8 +686,6 @@ impl RedDBRuntime {
         refreshed
     }
 
-    /// Stores new versions and logs what the replicas get for them in the same
-    /// batch, so a crash keeps both or neither (B-452).
     pub(crate) fn persist_updates_with_records(
         &self,
         applied: &[AppliedEntityMutation],
@@ -784,7 +711,6 @@ impl RedDBRuntime {
             self.stage_or_publish_logical_records(records)
         };
         if UnifiedStore::deferred_store_wal_capture_active() {
-            // The statement logs its rows and records at its end.
             write()
         } else {
             self.with_deferred_store_wal_for_dml_chunk(&mut statement.last_lsn, write)
@@ -796,9 +722,6 @@ impl RedDBRuntime {
         applied: &[AppliedEntityMutation],
         records: Option<&mut StatementRecords<'_>>,
     ) -> RedDBResult<()> {
-        // A single update can share a WAL append with other callers. A
-        // multi-row chunk uses the statement's own capture, preserving writes
-        // completed before a later item fails.
         if let Some(records) = records {
             self.persist_updates_with_records(applied, update_cdc_item_kind, records)?;
         } else if let [item] = applied {
@@ -831,20 +754,11 @@ impl RedDBRuntime {
         else {
             return Ok(false);
         };
-        // The queue commits under the publication lock. A LoggedBeforeCommit
-        // hook can run a backup, which needs that lock, so use the path that
-        // releases it before waiting for the WAL and calling the hook.
         #[cfg(test)]
         if self.index_store_ref().mutation_hook.lock().is_some() {
             return Ok(false);
         }
         let store = self.db().store();
-        // When `WalDurableGrouped` runs with zero timer linger (`window_ms == 0`,
-        // the default NVMe/SSD auto-tuned profile), bypass the serial
-        // `RowPublicationQueue` (which holds `vault_publication_lock` across
-        // `fdatasync`) so `persist_applied_entity_mutations` enqueues directly
-        // into `XLogFlushPipelined` and drops `vault_publication_lock` BEFORE
-        // awaiting `fdatasync` (`M-14`).
         if !store.can_group_row_updates()
             || store.config().group_commit.window_ms == 0
             || previous.branch_version().is_some()
@@ -879,8 +793,6 @@ impl RedDBRuntime {
         };
         store
             .prepare_and_publish_rows(move |_, _| {
-                // Changing the collection's VCS mode while it was queued must
-                // not publish an unstamped version under the checkpoint fence.
                 if runtime
                     .vcs_is_versioned(&publication.collection)
                     .map_err(|error| {
@@ -917,23 +829,12 @@ impl RedDBRuntime {
         if post.is_empty() {
             return Ok(());
         }
-
-        // Use the parent-expanded set so that dot-path indexes (e.g.
-        // "body.service.tier") are triggered when the root field ("body")
-        // is modified.
         let indexed_cols = self
             .index_store_ref()
             .indexed_columns_set_with_parents(&applied.collection);
         if indexed_cols.is_empty() {
             return Ok(());
         }
-
-        // Single-source documents keep promoted index columns (`score`) in the
-        // body, not as stored fields, and fall back to the row logical ID when
-        // top-level `"id"` is absent from a Document body (`B-90c`). Resolve
-        // each indexed column and fold it into the field snapshots so the diff
-        // below sees the value move — for an ordinary stored column this adds
-        // nothing.
         let pre_logical_id = applied
             .replaced_entity
             .as_ref()

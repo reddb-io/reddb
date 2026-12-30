@@ -1,20 +1,3 @@
-//! 16-client wire-level stress tool that targets an already-running
-//! RedDB server on `127.0.0.1:5050`. Used in tandem with the
-//! bench's Docker container to collect `REDDB_WIRE_TIMING=1` logs
-//! without the bench-runner tearing the server down.
-//!
-//! Usage:
-//!   1. In one terminal, bring up the reddb container with wire
-//!      timing on:
-//!        cd reddb-benchmark/docker
-//!        REDDB_WIRE_TIMING=1 docker compose -p probe up -d reddb
-//!   2. In another terminal, run this example:
-//!        cargo run --release --example stress_wire_client
-//!   3. Pull the timing output:
-//!        docker logs probe-reddb-1 2>&1 | grep wire-timing
-//!   4. Clean up:
-//!        docker compose -p probe down -v
-
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;

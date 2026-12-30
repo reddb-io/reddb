@@ -144,7 +144,7 @@ fn malformed_publication_extensions_are_rejected_before_ready_recovery_writes() 
                 header.required_capabilities |= f::FILE_CAPABILITY_CATALOG_ROOT;
                 f::encode_database_header(slot, &header).expect("enable catalog capability");
                 slot[256..292].fill(0);
-                slot[256] = 70; // Nonzero root without its independent digest.
+                slot[256] = 70;
             } else {
                 slot[296..300].copy_from_slice(&99u32.to_le_bytes());
             }

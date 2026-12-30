@@ -1,5 +1,3 @@
-//! Test-only persisted B-tree records, shared by the native and OPFS fixtures.
-//! Includes native encoded entities, but no application schemas or transactions.
 use reddb_engine::query::{
     records::{
         runtime_table_record_from_entity_ref, runtime_table_record_from_entity_ref_projected,
@@ -203,8 +201,6 @@ pub fn mutate<P: PageStore>(tree: &BTree<P>) -> Result<(), BTreeError> {
     verify(tree, true)
 }
 
-/// A single test collection root, using the canonical native metadata codecs.
-/// Callers sync all children before this root, then sync the root itself.
 pub fn publish_root<P: PageStore>(pager: &P, root: u32) -> Result<(), PagerError> {
     let mut metadata = Vec::new();
     reddb_file::encode_native_paged_metadata_header(

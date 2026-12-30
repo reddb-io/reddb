@@ -1,22 +1,3 @@
-// JSON Patch / JSON Pointer helpers shared by document and KV patch surfaces
-// (issue #751). Builds a `ParsedPatchPayload` from the request body and emits
-// structured, Red UI-friendly error envelopes with a JSON Pointer location
-// for the failing operation so the editor can highlight the right field.
-//
-// Wire shape consumed:
-//   { "operations": [ { "op": "set" | "replace" | "unset",
-//                        "path": "/body/meta/ip",
-//                        "value": <any-json> } ],
-//     "dry_run": true | false }
-//
-// Error envelope emitted on validation failure:
-//   { "ok": false,
-//     "code": "PATCH_PATH_INVALID" | "PATCH_OP_INVALID" | ...,
-//     "error": "<message>",
-//     "message": "<message>",
-//     "op_index": 0,
-//     "pointer": "/body/meta/ip" }
-
 use super::*;
 
 pub(crate) struct ParsedPatchPayload {
@@ -52,8 +33,6 @@ impl PatchValidationError {
     }
 }
 
-/// Render a path segment list back into a JSON Pointer string with the
-/// RFC 6901 escapes (`~` → `~0`, `/` → `~1`).
 pub(crate) fn pointer_string(path: &[String]) -> String {
     if path.is_empty() {
         return String::new();
@@ -91,16 +70,6 @@ pub(crate) fn parse_patch_payload(
         operations,
         dry_run,
     })
-}
-
-/// Legacy shim kept so the existing document patch handler can keep its
-/// signature while the rest of the helper is migrated. Returns the same
-/// operations the original helper returned, but using the structured
-/// validation error type underneath.
-pub(crate) fn parse_patch_operations(
-    payload: &JsonValue,
-) -> Result<Vec<PatchOperation>, HttpResponse> {
-    parse_patch_operations_inner(payload).map_err(|err| patch_error_response(400, &err))
 }
 
 fn parse_patch_operations_inner(
@@ -238,7 +207,6 @@ fn parse_patch_path(path: &str) -> Result<Vec<String>, PatchValidationError> {
     Ok(out)
 }
 
-/// Build the structured HTTP response for a patch validation error.
 pub(crate) fn patch_error_response(status: u16, err: &PatchValidationError) -> HttpResponse {
     let mut object = Map::new();
     object.insert("ok".to_string(), JsonValue::Bool(false));
@@ -260,8 +228,6 @@ pub(crate) fn patch_error_response(status: u16, err: &PatchValidationError) -> H
     json_response(status, JsonValue::Object(object))
 }
 
-/// Build the dry-run success envelope — same shape across document and KV
-/// surfaces so Red UI can reuse one decoder.
 pub(crate) fn patch_dry_run_response(operations: usize) -> HttpResponse {
     let mut object = Map::new();
     object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -273,11 +239,6 @@ pub(crate) fn patch_dry_run_response(operations: usize) -> HttpResponse {
     json_response(200, JsonValue::Object(object))
 }
 
-/// Convert a stored KV `Value` into a `JsonValue` for nested patching.
-/// Returns a structured `KV_VALUE_NOT_JSON` error when the stored value is
-/// not a JSON-compatible scalar / object / array. Text values that round-trip
-/// through `parse_json` are accepted because driver code commonly serializes
-/// JSON payloads through the `Value::Text` path before they reach storage.
 pub(crate) fn kv_value_to_json_value(
     value: &reddb_types::Value,
 ) -> Result<JsonValue, PatchValidationError> {
@@ -318,17 +279,11 @@ pub(crate) fn kv_value_to_json_value(
     }
 }
 
-/// Wrap an apply-phase error (from `apply_patch_operations_to_json`) into the
-/// structured patch error envelope, attaching the pointer of the operation
-/// that failed when we can identify it from the message.
 pub(crate) fn patch_apply_error_response(
     status: u16,
     operations: &[PatchOperation],
     message: String,
 ) -> HttpResponse {
-    // The application layer reports errors against the whole patch payload
-    // without an explicit op_index. For the common single-op case we can
-    // still surface the pointer.
     let pointer = if operations.len() == 1 {
         Some(pointer_string(&operations[0].path))
     } else {

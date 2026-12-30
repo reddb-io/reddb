@@ -1,19 +1,11 @@
-//! Public CLI coverage for the Redis-to-Blob-Cache migration command.
-//! These tests spawn the real `red` binary so help text, flag parsing,
-//! exit status, and JSON envelopes stay wired through main().
-
+use crate::runtime_ext::red_binary;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn one_shot_tcp_listener() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

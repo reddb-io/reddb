@@ -1,5 +1,3 @@
-//! Shared owned admission for resident index candidates and intersection workspaces.
-
 use super::memory_admission::QueryBufferReservation;
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::{HashCandidateAdmission, HashIndexError};
@@ -67,27 +65,18 @@ mod tests {
             RedDBOptions::in_memory().with_memory_budget(16 * 1024 * 1024),
         )
         .unwrap();
-        runtime
-            .execute_query("CREATE TABLE candidate_budget (id INT, bucket INT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX candidate_bucket ON candidate_budget (bucket) USING HASH")
-            .unwrap();
+        runtime.exec("CREATE TABLE candidate_budget (id INT, bucket INT)");
+        runtime.exec("CREATE INDEX candidate_bucket ON candidate_budget (bucket) USING HASH");
         for start in (0..4096).step_by(512) {
             let rows = (start..start + 512)
                 .map(|id| format!("({id},7)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO candidate_budget (id,bucket) VALUES {rows}"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "INSERT INTO candidate_budget (id,bucket) VALUES {rows}"
+            ));
         }
         runtime.flush().expect("settle fixture WAL");
-        // These tests control the exact headroom between a storage sample and
-        // candidate admission. Keep background maintenance from changing the
-        // sampled resident footprint inside that deliberately narrow window.
         drop(runtime.background_tasks.take());
         runtime.refresh_memory_accounting();
         runtime
@@ -188,11 +177,9 @@ mod tests {
             .map(|id| format!("({id},8)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO candidate_budget (id,bucket) VALUES {rows}"
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "INSERT INTO candidate_budget (id,bucket) VALUES {rows}"
+        ));
         let expected = [7i64, 8]
             .into_iter()
             .flat_map(|key| {
@@ -203,7 +190,6 @@ mod tests {
                     .into_iter()
             })
             .collect::<Vec<_>>();
-        // Each posting list fits independently; the combined allocation does not.
         let filter = in_filter(vec![Value::Integer(7), Value::UnsignedInteger(8)]);
         let held = leave_headroom(&runtime, 34 * 1024);
         let baseline = query_bytes(&runtime);
@@ -410,13 +396,11 @@ mod tests {
             "CREATE TABLE candidate_denial (id INT, bucket INT)",
             "INSERT INTO candidate_denial (id, bucket) VALUES (1, 7), (2, 8), (3, 9)",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         runtime.flush().expect("settle fixture WAL");
         drop(runtime.background_tasks.take());
-        let before = runtime
-            .execute_query("SELECT id, bucket FROM candidate_denial ORDER BY id")
-            .unwrap();
+        let before = runtime.exec("SELECT id, bucket FROM candidate_denial ORDER BY id");
         let baseline = query_bytes(&runtime);
         for sql in [
             "DELETE FROM candidate_denial WHERE bucket = 7",
@@ -424,15 +408,13 @@ mod tests {
         ] {
             let held = leave_headroom(&runtime, 0);
             let pressure_baseline = query_bytes(&runtime);
-            let error = runtime.execute_query(sql).unwrap_err();
+            let error = runtime.exec_err(sql);
             assert!(error.to_string().contains("budget"), "{sql}: {error}");
             assert_eq!(query_bytes(&runtime), pressure_baseline);
             drop(held);
             assert_eq!(query_bytes(&runtime), baseline);
         }
-        let after = runtime
-            .execute_query("SELECT id, bucket FROM candidate_denial ORDER BY id")
-            .unwrap();
+        let after = runtime.exec("SELECT id, bucket FROM candidate_denial ORDER BY id");
         assert_eq!(before.result.records.len(), 3);
         assert_eq!(before.result.records.len(), after.result.records.len());
         for (before, after) in before.result.records.iter().zip(&after.result.records) {
@@ -455,7 +437,7 @@ mod tests {
             "CREATE INDEX candidate_bucket ON candidate_budget (bucket) USING HASH",
             "INSERT INTO candidate_budget (id,bucket) VALUES (1,'alpha'),(2,'beta')",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let expected = ["beta", "alpha", "beta"]
             .into_iter()

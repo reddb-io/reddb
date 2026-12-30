@@ -1,15 +1,6 @@
-//! Free IAM/policy-column helpers extracted from `impl_core` (issue
-//! #1622, PRD #1619). These pure functions back the query privilege
-//! gates ([`super::privilege`]) and relational SELECT/JOIN column
-//! authorization ([`super::projection`]); they moved together with their
-//! consumers because the gates depend on them. Behaviour-preserving move.
 use super::super::*;
 use reddb_types::encoding::hex;
 
-/// Translate a parsed GRANT into a synthetic IAM policy whose id
-/// starts with `_grant_<unique>`. PUBLIC is represented as an
-/// implicit IAM group; legacy GROUP grants are still rejected by the
-/// grant store and are not translated here.
 pub(crate) fn grant_to_iam_policy(
     principal: &crate::auth::privileges::GrantPrincipal,
     resource: &crate::auth::privileges::Resource,
@@ -40,12 +31,6 @@ pub(crate) fn grant_to_iam_policy(
             None => format!("function:{name}"),
         },
     };
-
-    // Compile actions — fall back to `*` only when the grant included
-    // `Action::All`. Map every other action keyword to its lowercase
-    // form so it lines up with the kernel's allowlist. `Action::Unmask` is
-    // evaluated directly against the ACL store and must not synthesize a
-    // deny-by-default IAM policy.
     let action_patterns: Vec<ActionPattern> = if actions.contains(&Action::All) {
         vec![ActionPattern::Wildcard]
     } else {
@@ -58,11 +43,6 @@ pub(crate) fn grant_to_iam_policy(
     if action_patterns.is_empty() {
         return None;
     }
-
-    // Inline resource compilation matching the kernel's `compile_resource`:
-    //   * `*` → wildcard
-    //   * contains `*` → glob
-    //   * `kind:name` → exact
     let resource_patterns = if resource_str == "*" {
         vec![ResourcePattern::Wildcard]
     } else if resource_str.contains('*') {
@@ -96,7 +76,6 @@ pub(crate) fn grant_to_iam_policy(
     Some(policy)
 }
 
-// Clock resolution cannot be the uniqueness boundary for independent grants.
 fn grant_policy_id(now_ms: u128) -> String {
     let entropy = hex::encode(crate::auth::store::random_bytes(16));
     format!("_grant_{now_ms:x}_{entropy}")
@@ -116,11 +95,6 @@ mod grant_identity_tests {
     }
 }
 
-/// Coerce a `key => <number>` table-function named argument into a positive
-/// iteration count for the centrality TVFs (issue #797). The parser lexes all
-/// named values as `f64`, so an integral, finite, strictly-positive value is
-/// required here; anything else (fractional, zero, negative, NaN/inf) is a
-/// clear query error. `func` names the function for the message.
 pub(crate) fn parse_positive_iterations(func: &str, value: &f64) -> RedDBResult<usize> {
     if !value.is_finite() || *value < 1.0 || value.fract() != 0.0 {
         return Err(RedDBError::Query(format!(
@@ -156,8 +130,6 @@ pub(crate) fn update_set_target_columns(query: &reddb_rql::ast::UpdateQuery) -> 
     columns
 }
 
-/// The UPDATE that `ON CONFLICT DO UPDATE` stands for, to check its rights.
-/// What the statement reads is checked with the INSERT.
 pub(crate) fn update_of_upsert(
     insert: &reddb_rql::ast::InsertQuery,
 ) -> Option<reddb_rql::ast::UpdateQuery> {
@@ -168,23 +140,10 @@ pub(crate) fn update_of_upsert(
     };
     Some(reddb_rql::ast::UpdateQuery {
         table: insert.table.clone(),
-        source: None,
-        target: Default::default(),
         assignment_exprs: assignments.clone(),
         compound_assignment_ops: vec![None; assignments.len()],
-        assignments: Vec::new(),
-        where_expr: None,
-        filter: None,
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        returning: None,
-        keyword_names: Vec::new(),
-        claim_limit: None,
-        claim_exact: false,
-        order_by: Vec::new(),
-        limit: None,
         suppress_events: insert.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -233,7 +192,6 @@ pub(crate) fn update_returning_columns_for_policy(
             push_returning_policy_column(&mut columns, column);
         }
     }
-    // `*` reads the collection, also one without named columns.
     (project_all || !columns.is_empty()).then_some(columns)
 }
 
@@ -374,9 +332,6 @@ pub(crate) fn requested_table_columns_for_policy(
     columns.into_iter().collect()
 }
 
-/// Every column that a SELECT reads outside its projection. The statement
-/// gate and the relational read path both use this, so a column that a user
-/// may not read can't be filtered, grouped or sorted by at any depth.
 pub(crate) fn collect_clause_columns(
     table: &reddb_rql::ast::TableQuery,
     columns: &mut std::collections::BTreeSet<String>,
@@ -410,7 +365,6 @@ pub(crate) fn collect_clause_columns(
     }
 }
 
-/// [`collect_clause_columns`] for a join, as seen from one of its tables.
 pub(crate) fn collect_join_clause_columns(
     join: &JoinQuery,
     table_name: &str,
@@ -433,9 +387,6 @@ pub(crate) fn collect_join_clause_columns(
     collect_order_columns(&join.order_by, table_name, table_alias, columns);
 }
 
-/// The table that a write changes, the columns of it that the write reads, and
-/// the RETURNING items that show stored values. A joined write is `None`: it
-/// authorizes each of its relations when it runs.
 pub(crate) fn write_read_columns(
     expr: &QueryExpr,
 ) -> Option<(&str, BTreeSet<String>, &[reddb_rql::ast::ReturningItem])> {
@@ -517,7 +468,6 @@ pub(crate) fn collect_projection_columns(
         Projection::All => {
             columns.insert("*".to_string());
         }
-        // Its mark alone stands for a constant: the text can look like a path.
         Projection::Column(column) | Projection::Alias(column, _) if is_constant(column) => {
             columns.insert(CONSTANT.to_string());
         }
@@ -537,9 +487,6 @@ pub(crate) fn collect_projection_columns(
         Projection::Field(field, _) => {
             collect_field_ref_column(field, table_name, table_alias, columns);
         }
-        // Slice 7a (#589): no runtime support yet; recurse into args so
-        // any column references are still tracked in case a future
-        // executor needs the column set.
         Projection::Window { args, .. } => {
             for arg in args {
                 collect_projection_columns(arg, table_name, table_alias, columns);
@@ -714,9 +661,6 @@ pub(crate) fn legacy_resource_to_iam(
     out
 }
 
-/// The stored tables that a join reads, at any depth. A subquery side is
-/// authorized on its own, and the right side of a LATERAL join is bound to
-/// each left row before it is authorized.
 pub(crate) fn join_tables<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>) {
     let right = (!join.lateral).then_some(join.right.as_ref());
     for side in std::iter::once(join.left.as_ref()).chain(right) {
@@ -728,7 +672,6 @@ pub(crate) fn join_tables<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>
     }
 }
 
-/// Whether `table` reads a stored table, and not a subquery or a list of rows.
 pub(crate) fn is_stored_table(table: &TableQuery) -> bool {
     use reddb_rql::ast::TableSource;
 
@@ -744,8 +687,6 @@ pub(crate) fn is_stored_table(table: &TableQuery) -> bool {
     ) && !super::super::query_exec::table_query_is_implicit_scalar_select(table)
 }
 
-/// Every relation that the clauses of a join can name, at any depth: its stored
-/// tables, subqueries and lists of rows.
 pub(crate) fn join_sources<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>) {
     for side in [join.left.as_ref(), join.right.as_ref()] {
         match side {
@@ -756,8 +697,6 @@ pub(crate) fn join_sources<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery
     }
 }
 
-/// Columns of `table` that a projection reads. A name qualified by something
-/// else is kept whole, as the statement gate does: it may be a document path.
 pub(crate) fn collect_projection_columns_for_table(
     projection: &Projection,
     table: &str,
@@ -802,7 +741,6 @@ pub(crate) fn collect_projection_columns_for_table(
         }
         Projection::Function(_, args) => {
             for arg in args {
-                // The type in a CAST. A column in an argument is a `Field`.
                 if !matches!(arg, Projection::Column(name) if name.starts_with("TYPE:")) {
                     collect_projection_columns_for_table(arg, table, alias, out);
                 }
@@ -842,16 +780,10 @@ pub(crate) fn push_policy_column(column: &str, out: &mut BTreeSet<String>) {
 
 const CONSTANT: &str = "LIT:";
 
-/// Whether the whole text of a projected column is a constant of the parser.
-/// Only [`Projection::Column`] and [`Projection::Alias`] hold them. In a
-/// [`FieldRef`], the same text is a name that the user wrote.
 fn is_constant(column: &str) -> bool {
     column.starts_with(CONSTANT)
 }
 
-/// What the conditions of a policy can ask: who is logged in (`account`, see
-/// [`caller_account`](super::super::execution_context::caller_account)) and
-/// for which `tenant` the statement works.
 pub(crate) fn runtime_iam_context(
     role: crate::auth::Role,
     account: &crate::auth::UserId,
@@ -860,33 +792,11 @@ pub(crate) fn runtime_iam_context(
     crate::auth::policies::EvalContext {
         principal_tenant: account.tenant.clone(),
         current_tenant: tenant.map(|t| t.to_string()),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: crate::auth::now_ms(),
         principal_is_admin_role: role == crate::auth::Role::Admin,
         principal_is_platform_scoped: account.tenant.is_none(),
+        ..Default::default()
     }
-}
-
-pub(crate) fn explicit_table_projection_columns(query: &reddb_rql::ast::TableQuery) -> Vec<String> {
-    use reddb_rql::ast::{FieldRef, Projection};
-
-    let mut columns = Vec::new();
-    for projection in reddb_rql::sql_lowering::effective_table_projections(query) {
-        match projection {
-            Projection::Column(column) | Projection::Alias(column, _) => {
-                push_unique(&mut columns, column)
-            }
-            Projection::Field(FieldRef::TableColumn { column, .. }, _) => {
-                push_unique(&mut columns, column)
-            }
-            // SELECT * and expression/function projections need the
-            // executor-wide column-policy context mapped in
-            // docs/security/select-relational-column-policy-audit-2026-05-08.md.
-            _ => {}
-        }
-    }
-    columns
 }
 
 pub(crate) fn explicit_graph_projection_properties(
@@ -907,8 +817,6 @@ pub(crate) fn explicit_graph_projection_properties(
     columns
 }
 
-/// Every property that a MATCH returns or tests. A node returned as a whole
-/// also shows its label and type; its denied properties are left out later.
 pub(crate) fn graph_query_properties(query: &reddb_rql::ast::GraphQuery) -> Vec<String> {
     use reddb_rql::ast::Expr;
 
@@ -958,8 +866,6 @@ pub(crate) fn principal_label(p: &reddb_rql::ast::PolicyPrincipalRef) -> String 
     }
 }
 
-/// Render a `Decision` into the (decision, matched_policy_id, matched_sid)
-/// shape used by every audit emit + the simulator response.
 pub(crate) fn decision_to_strings(
     d: &crate::auth::policies::Decision,
 ) -> (String, Option<String>, Option<String>) {

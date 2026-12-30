@@ -1,58 +1,28 @@
-//! Error type for `reddb-client`.
-//!
-//! Mirrors the JSON-RPC error codes used by `red rpc --stdio` so that
-//! client error mapping is consistent across all language drivers.
-//! See `PLAN_DRIVERS.md` § "Spec do protocolo stdio".
-
 use std::fmt;
 
-/// Result alias for the entire crate.
 pub type Result<T> = std::result::Result<T, ClientError>;
 
-/// Stable, machine-readable error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
-    /// Caller passed an unsupported `connect()` URI scheme.
     UnsupportedScheme,
-    /// URL parser rejected the connection string.
     InvalidUri,
-    /// File backend reported an I/O failure.
     IoError,
-    /// Engine query parser rejected the SQL.
     QueryError,
-    /// Feature requested is gated behind a Cargo feature that wasn't enabled.
     FeatureDisabled,
-    /// The user called a method on a closed connection.
     ClientClosed,
-    /// Catch-all for unexpected engine failures.
     Internal,
-    /// TCP / TLS / DNS layer reported a failure (RedWire client).
     Network,
-    /// Wire-level decode failure or unexpected message kind.
     Protocol,
-    /// Server refused the credentials the client supplied.
     AuthRefused,
-    /// Engine returned an error string in response to a Query frame.
     Engine,
-    /// HTTP 404 / collection or resource missing.
     NotFound,
-    /// Server admission refused retryable work because a bounded resource
-    /// (in-flight requests, execution slots, or a principal share) is full.
     Overloaded,
-    /// Server does not advertise support for parameterized transport frames.
     ParamsUnsupported,
-    /// Server does not advertise support for typed mutation frames.
     TypedMutationsUnsupported,
-    /// The selected transport cannot enforce the requested read consistency.
     ConsistencyUnsupported,
-    /// Helper input failed local validation before contacting the server.
     InvalidArgument,
-    /// Server-side response did not match the helper contract.
     InvalidResponse,
-    /// A queue handler exceeded its configured processing budget.
     QueueHandlerTimeout,
-    /// Write or read-write operation rejected because the connection is in
-    /// read-only mode or no replica satisfies read-only routing policy.
     ReadOnly,
 }
 
@@ -89,7 +59,6 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// Error returned by every fallible call in this crate.
 #[derive(Debug, Clone)]
 pub struct ClientError {
     pub code: ErrorCode,

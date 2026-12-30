@@ -1,74 +1,22 @@
-//! Granular RBAC: per-table/action privileges plus user attributes.
-//!
-//! RedDB's baseline auth model exposes three fixed roles (`Read` / `Write`
-//! / `Admin`). Postgres users expect finer-grained `GRANT`/`REVOKE` on
-//! individual tables, schemas, and functions, plus account attributes
-//! such as `VALID UNTIL` and `CONNECTION LIMIT`. This module adds those
-//! pieces alongside the existing role model — the legacy fast-path still
-//! applies when no grants exist for the principal (back-compat for
-//! deployments that pre-date this work).
-//!
-//! # Resolution algorithm
-//! `check_grant(ctx, action, resource)` walks the ACL in this order:
-//!
-//! 1. `Admin` role bypasses every check. (Fast path.)
-//! 2. If the principal has zero grants AND zero `Public` grants exist,
-//!    fall back to the legacy `Role::Write` / `Role::Read` rule. This is
-//!    the back-compat shim for already-deployed instances that have
-//!    not issued a single GRANT — they keep working without surprise.
-//! 3. Otherwise scan the principal's own grants, then group memberships
-//!    (reserved for future role-as-group support), then `Public` grants.
-//!    A grant matches when:
-//!      * its `Resource` equals the requested `Resource`, OR the request
-//!        is for a `Table` whose schema matches a `Schema(s)` grant, OR
-//!        a `Database` grant covers everything.
-//!      * its `actions` set contains the requested action OR `All`.
-//! 4. If any matching grant is found, allow; otherwise deny (fail-closed).
-//!
-//! # Tenant scoping
-//! Grants carry an implicit tenant that is taken from the user's tenant
-//! at GRANT time (the user record owns the tenant; see `AuthStore`).
-//! `check_grant` rejects cross-tenant matches: if the request's tenant
-//! does not equal the grant's tenant the grant is skipped. A `None`
-//! tenant on either side is treated as the global/platform tenant and
-//! only matches another `None`.
-
 use std::collections::{BTreeSet, HashMap};
 
 use super::{Role, UserId};
 
-// ---------------------------------------------------------------------------
-// Action
-// ---------------------------------------------------------------------------
-
-/// SQL action covered by a grant. Mirrors PG's privilege vocabulary.
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Action {
-    /// SELECT on a table / view.
     Select,
-    /// INSERT on a table.
     Insert,
-    /// UPDATE on a table.
     Update,
-    /// DELETE on a table.
     Delete,
-    /// TRUNCATE TABLE.
     Truncate,
-    /// REFERENCES (FK target privilege).
     References,
-    /// EXECUTE on a function.
     Execute,
-    /// USAGE on a schema or sequence.
     Usage,
-    /// Dynamic PII unmask privilege (explicit only; never implied by `ALL`).
     Unmask,
-    /// All privileges (PG `ALL [PRIVILEGES]`).
     All,
 }
 
 impl Action {
-    /// Parse a privilege keyword (case-insensitive). Returns `None` for
-    /// unrecognised tokens so the parser can produce a precise error.
     pub fn from_keyword(kw: &str) -> Option<Self> {
         match kw.to_ascii_uppercase().as_str() {
             "SELECT" => Some(Self::Select),
@@ -101,24 +49,14 @@ impl Action {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Resource
-// ---------------------------------------------------------------------------
-
-/// Object the grant covers. Schemas and tables form a hierarchy: a grant
-/// on `Schema("public")` implicitly covers every table in `public`.
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Resource {
-    /// Cluster-wide (PG: `ON DATABASE`).
     Database,
-    /// All objects within a schema.
     Schema(String),
-    /// A specific table (optionally schema-qualified).
     Table {
         schema: Option<String>,
         table: String,
     },
-    /// A function (UDF / aggregate).
     Function {
         schema: Option<String>,
         name: String,
@@ -126,9 +64,6 @@ pub enum Resource {
 }
 
 impl Resource {
-    /// Construct a `Table` resource from a possibly dotted name.
-    /// `"public.users"` → `Table { schema: Some("public"), table: "users" }`.
-    /// `"users"` → `Table { schema: None, table: "users" }`.
     pub fn table_from_name(name: &str) -> Self {
         let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
         match name.split_once('.') {
@@ -143,10 +78,6 @@ impl Resource {
         }
     }
 
-    /// Does `self` (a grant resource) cover `requested`?
-    /// `Database` covers everything; `Schema(s)` covers any
-    /// `Table { schema: Some(s), .. }`; everything else requires
-    /// equality.
     pub fn covers(&self, requested: &Resource) -> bool {
         match (self, requested) {
             (Resource::Database, _) => true,
@@ -161,18 +92,10 @@ impl Resource {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GrantPrincipal
-// ---------------------------------------------------------------------------
-
-/// Who the grant applies to.
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub enum GrantPrincipal {
-    /// A specific user (tenant-scoped via `UserId`).
     User(UserId),
-    /// A named group (role-as-group, future expansion).
     Group(String),
-    /// Everyone — equivalent to PG's `PUBLIC`.
     Public,
 }
 
@@ -186,33 +109,19 @@ impl GrantPrincipal {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Grant
-// ---------------------------------------------------------------------------
-
-/// A single GRANT row.
 #[derive(Debug, Clone)]
 pub struct Grant {
     pub principal: GrantPrincipal,
     pub resource: Resource,
     pub actions: BTreeSet<Action>,
-    /// `WITH GRANT OPTION` — recipient may re-grant.
     pub with_grant_option: bool,
-    /// Username of the grantor.
     pub granted_by: String,
-    /// Timestamp (ms since epoch) for audit.
     pub granted_at: u128,
-    /// Tenant the grant lives in. `None` = global/platform tenant.
     pub tenant: Option<String>,
-    /// Optional column list for column-level privileges. `None`
-    /// means the grant covers all columns. Storage-only (the
-    /// AST/parser populates it; enforcement is deferred — see
-    /// the module docstring).
     pub columns: Option<Vec<String>>,
 }
 
 impl Grant {
-    /// Convenience constructor — most callers want a single-action grant.
     pub fn single(
         principal: GrantPrincipal,
         resource: Resource,
@@ -235,14 +144,10 @@ impl Grant {
         }
     }
 
-    /// Whether this grant opens an object. `UNMASK` alone only changes how
-    /// values that the user can already read are shown.
     pub fn gives_access(&self) -> bool {
         self.actions.iter().any(|action| *action != Action::Unmask)
     }
 
-    /// True iff this grant authorises `action` on `resource` for the
-    /// given `tenant`. `Action::All` never implies `Action::Unmask`.
     pub fn authorises(&self, action: Action, resource: &Resource, tenant: Option<&str>) -> bool {
         if self.tenant.as_deref() != tenant {
             return false;
@@ -256,9 +161,6 @@ impl Grant {
         self.actions.contains(&action) || self.actions.contains(&Action::All)
     }
 
-    /// True iff this grant authorises `action` on `column` of `resource`
-    /// for the given `tenant`. Unscoped grants (`columns: None`) cover every
-    /// column; column-scoped grants match case-insensitively.
     pub fn authorises_column(
         &self,
         action: Action,
@@ -276,39 +178,18 @@ impl Grant {
     }
 }
 
-// ---------------------------------------------------------------------------
-// UserAttributes
-// ---------------------------------------------------------------------------
-
-/// Per-user account attributes that PG exposes via `ALTER USER`. None of
-/// these are tied to the underlying password hash — they live alongside
-/// the `User` record so they can be modified without rotating credentials.
 #[derive(Debug, Clone, Default)]
 pub struct UserAttributes {
-    /// Account expiry (ms since epoch). Logins after this point are
-    /// rejected with `InvalidCredentials`.
     pub valid_until: Option<u128>,
-    /// Maximum concurrent sessions. `None` = unlimited.
     pub connection_limit: Option<u32>,
-    /// `SET search_path = ...` style default applied at connection time.
     pub search_path: Option<String>,
-    /// IAM policy groups this user belongs to.
     pub groups: Vec<String>,
 }
 
-// ---------------------------------------------------------------------------
-// AuthzContext + check_grant
-// ---------------------------------------------------------------------------
-
-/// Caller identity threaded through the privilege check.
 #[derive(Debug, Clone)]
 pub struct AuthzContext<'a> {
-    /// Username of the principal making the request.
     pub principal: &'a str,
-    /// The principal's effective role (legacy fast-path input).
     pub effective_role: Role,
-    /// Tenant of the principal, also when the request works for another one.
-    /// `None` = global/platform tenant.
     pub tenant: Option<&'a str>,
 }
 
@@ -322,17 +203,17 @@ impl<'a> AuthzContext<'a> {
     }
 }
 
-/// Privilege-check error.
 #[derive(Debug, Clone)]
 pub enum AuthzError {
-    /// Action denied by the privilege engine.
     PermissionDenied {
         action: Action,
         resource: Resource,
         principal: String,
     },
-    /// Tenant mismatch — request tenant does not match grant tenant.
-    CrossTenantDenied { action: Action, principal: String },
+    CrossTenantDenied {
+        action: Action,
+        principal: String,
+    },
 }
 
 impl std::fmt::Display for AuthzError {
@@ -359,35 +240,20 @@ impl std::fmt::Display for AuthzError {
 
 impl std::error::Error for AuthzError {}
 
-/// Inputs to `check_grant`. Decoupled from `AuthStore` so unit tests
-/// can construct fixtures without booting a vault.
 pub struct GrantsView<'a> {
-    /// Grants owned directly by the principal.
     pub user_grants: &'a [Grant],
-    /// Grants applied to PUBLIC (everyone).
     pub public_grants: &'a [Grant],
 }
 
-/// Core privilege check. See module docstring for the resolution order.
-///
-/// **Fail-closed.** Any internal ambiguity (e.g. an unparseable resource)
-/// produces `Err(PermissionDenied)` — never an `Ok`.
 pub fn check_grant(
     ctx: &AuthzContext<'_>,
     action: Action,
     resource: &Resource,
     grants: &GrantsView<'_>,
 ) -> Result<(), AuthzError> {
-    // 1. Admin bypass — keeps the existing 3-role model intact for
-    //    operators who haven't switched to per-object grants yet.
     if ctx.effective_role == Role::Admin {
         return Ok(());
     }
-
-    // 2. Legacy fallback: when no non-UNMASK access grants are configured
-    //    anywhere, defer standard DML actions to the role-wide rule so an
-    //    upgraded instance keeps working (and granting UNMASK alone never
-    //    breaks legacy Read/Write access). UNMASK itself never falls back.
     if action != Action::Unmask {
         let no_access_grants = !grants.user_grants.iter().any(Grant::gives_access)
             && !grants.public_grants.iter().any(Grant::gives_access);
@@ -400,7 +266,6 @@ pub fn check_grant(
                     ctx.effective_role >= Role::Write
                 }
                 Action::References => ctx.effective_role >= Role::Read,
-                // ALL / UNMASK only apply to Admin (returned above) or explicit grants.
                 Action::All | Action::Unmask => false,
             };
             return if allowed {
@@ -414,8 +279,6 @@ pub fn check_grant(
             };
         }
     }
-
-    // 3. Walk per-user grants, then PUBLIC grants. First match wins.
     let scan = |g: &Grant| g.columns.is_none() && g.authorises(action, resource, ctx.tenant);
     if grants.user_grants.iter().any(scan) || grants.public_grants.iter().any(scan) {
         return Ok(());
@@ -428,18 +291,8 @@ pub fn check_grant(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Pre-resolved permission cache (per user)
-// ---------------------------------------------------------------------------
-
-/// Compact (resource, action) lookup pre-built from a user's grants
-/// + PUBLIC grants. The privilege check first probes this cache before
-///   falling back to the linear scan above. Invalidated on every
-///   GRANT / REVOKE / ALTER USER.
 #[derive(Debug, Default, Clone)]
 pub struct PermissionCache {
-    /// Set of (resource, action) tuples authorised. `Action::All` is
-    /// expanded into one entry per concrete action so lookups stay O(1).
     entries: HashMap<(Resource, Action), ()>,
 }
 
@@ -457,9 +310,6 @@ impl PermissionCache {
         Self { entries }
     }
 
-    /// O(1) cache check. Returns `true` if the cache contains an exact
-    /// (resource, action) match. Caller must still consult `check_grant`
-    /// for hierarchical lookups (Schema covers Table, etc.).
     pub fn allows(&self, resource: &Resource, action: Action) -> bool {
         self.entries.contains_key(&(resource.clone(), action))
     }
@@ -484,10 +334,6 @@ fn concrete_actions(set: &BTreeSet<Action>) -> Vec<Action> {
     }
     set.iter().copied().collect()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -535,10 +381,8 @@ mod tests {
             user_grants: &[],
             public_grants: &[],
         };
-        // Read role can SELECT, can't INSERT.
         assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &t("u"), &view).is_ok());
         assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("u"), &view).is_err());
-        // Write role can INSERT.
         assert!(check_grant(&ctx("bob", Role::Write), Action::Insert, &t("u"), &view).is_ok());
     }
 
@@ -556,7 +400,6 @@ mod tests {
             &view
         )
         .is_ok());
-        // Different table — denied.
         assert!(check_grant(
             &ctx("alice", Role::Read),
             Action::Select,
@@ -564,7 +407,6 @@ mod tests {
             &view
         )
         .is_err());
-        // Same table, different action — denied.
         assert!(check_grant(
             &ctx("alice", Role::Read),
             Action::Insert,
@@ -593,7 +435,6 @@ mod tests {
             table: "x".into(),
         };
         assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &r, &view).is_ok());
-        // Different schema — denied.
         let bad = Resource::Table {
             schema: Some("public".into()),
             table: "x".into(),
@@ -759,8 +600,6 @@ mod tests {
         col_unmask.columns = Some(vec!["email".into()]);
         assert!(col_unmask.authorises_column(Action::Unmask, &t("users"), "EMAIL", None));
         assert!(!col_unmask.authorises_column(Action::Unmask, &t("users"), "ssn", None));
-
-        // An UNMASK-only grant must not break legacy Role::Read SELECT fallback.
         let view = GrantsView {
             user_grants: std::slice::from_ref(&col_unmask),
             public_grants: &[],
@@ -772,7 +611,6 @@ mod tests {
             &view
         )
         .is_ok());
-        // Column-scoped UNMASK does not grant table-wide UNMASK.
         assert!(check_grant(
             &ctx("alice", Role::Read),
             Action::Unmask,

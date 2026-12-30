@@ -1,13 +1,3 @@
-//! PostgreSQL 18-style `GENERATED ALWAYS AS (...) VIRTUAL` column expansion.
-//!
-//! Virtual generated columns occupy zero bytes in row storage and WAL.
-//! On read, `expand_virtual_generated_columns` rewrites column references in
-//! `SELECT`, `SELECT *`, `WHERE`, `GROUP BY`, `HAVING`, and `ORDER BY` into
-//! their validated deterministic `SchemaExpression` ASTs (in topological order
-//! so nested virtual-on-virtual references expand cleanly to stored columns).
-//! An `UPDATE` or `DELETE` goes through the same rewrite as a `SELECT` of what it
-//! reads, see [`expand_virtual_columns_in_update`]. So both choose the same rows.
-
 use std::collections::HashMap;
 
 use reddb_rql::ast::{
@@ -35,9 +25,6 @@ pub(crate) fn contract_has_virtual_generated_columns(
 
 type VirtualExpressions = (Arc<CollectionContract>, HashMap<String, Expr>);
 
-/// What stands for each virtual column of `table` in a statement, in terms of
-/// stored columns: its value, or what the caller sees in place of it. `None` if
-/// the table has no virtual column.
 fn virtual_expressions(
     runtime: &RedDBRuntime,
     table: &str,
@@ -53,7 +40,6 @@ fn virtual_expressions(
     })
 }
 
-/// `value` as `function` shows it.
 fn masked(value: Expr, function: &ColumnMaskingFunction) -> Expr {
     Expr::FunctionCall {
         name: MASKED_EXPR.to_string(),
@@ -62,7 +48,6 @@ fn masked(value: Expr, function: &ColumnMaskingFunction) -> Expr {
     }
 }
 
-/// The value of each virtual column of `table`, after `shown`.
 fn virtual_values(
     runtime: &RedDBRuntime,
     table: &str,
@@ -103,8 +88,6 @@ pub(crate) fn expand_virtual_generated_columns(
     Ok(())
 }
 
-/// The same for a check of what a query reads. A column that `plan` masks is a
-/// call of [`MASKED_EXPR`], whatever the mask is, with the columns it reads.
 pub(super) fn expand_with_marks(
     runtime: &RedDBRuntime,
     table: &mut TableQuery,
@@ -126,10 +109,7 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
     let table_name = table.table.clone();
     let table_alias = table.alias.clone();
     let mut touched = false;
-
-    // 1. Expand `SELECT *` and rewrite virtual column references in `select_items`.
     if table.select_items.is_empty() && table.columns.is_empty() {
-        // Bare `TableQuery` with implicit SELECT *
         table.select_items = expand_wildcard_items(&contract, &virtual_exprs);
         touched = true;
     } else if !table.select_items.is_empty() {
@@ -144,7 +124,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
                     mut expr,
                     mut alias,
                 } => {
-                    // Preserve column header when user writes bare `SELECT total`.
                     if alias.is_none() {
                         if let Some(col_name) = matching_virtual_column_name(
                             &expr,
@@ -172,8 +151,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
         table.select_items = expand_wildcard_items(&contract, &virtual_exprs);
         touched = true;
     }
-
-    // 2. Rewrite `WHERE` expression.
     if let Some(where_expr) = table.where_expr.as_mut() {
         if rewrite_expr(
             where_expr,
@@ -185,15 +162,11 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
             touched = true;
         }
     }
-
-    // 3. Rewrite `GROUP BY` expressions.
     for expr in &mut table.group_by_exprs {
         if rewrite_expr(expr, &table_name, table_alias.as_deref(), &virtual_exprs) {
             touched = true;
         }
     }
-
-    // 4. Rewrite `HAVING` expression.
     if let Some(having_expr) = table.having_expr.as_mut() {
         if rewrite_expr(
             having_expr,
@@ -205,8 +178,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
             touched = true;
         }
     }
-
-    // 5. Rewrite `ORDER BY` clauses.
     for clause in &mut table.order_by {
         if let Some(expr) = clause.expr.as_mut() {
             if rewrite_expr(expr, &table_name, table_alias.as_deref(), &virtual_exprs) {
@@ -222,9 +193,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
             touched = true;
         }
     }
-
-    // Clear pre-lowered projections whenever select_items were expanded so
-    // `effective_table_projections` re-lowers from the expanded expressions.
     if touched && !table.select_items.is_empty() {
         table.columns.clear();
     }
@@ -237,8 +205,6 @@ fn has_virtual_columns(runtime: &RedDBRuntime, table: &str) -> bool {
         .is_some_and(|contract| contract_has_virtual_generated_columns(&contract))
 }
 
-/// The SELECT of what a write reads from its own table, expanded. `values` are
-/// its select items.
 fn expanded_read(
     runtime: &RedDBRuntime,
     table: &str,
@@ -248,12 +214,10 @@ fn expanded_read(
     order_by: &[OrderByClause],
 ) -> RedDBResult<TableQuery> {
     let mut read = TableQuery::new(table);
-    // The filter decides which rows a write changes, if it has both.
     read.where_expr = filter
         .as_ref()
         .map(filter_to_expr)
         .or_else(|| where_expr.clone());
-    // Without an item it would be `SELECT *`.
     read.select_items = std::iter::once(Expr::lit(Value::Null))
         .chain(values)
         .map(|expr| SelectItem::Expr { expr, alias: None })
@@ -263,7 +227,6 @@ fn expanded_read(
     Ok(read)
 }
 
-/// `None` if the table has no virtual column.
 pub(super) fn expand_virtual_columns_in_update(
     runtime: &RedDBRuntime,
     query: &UpdateQuery,
@@ -293,7 +256,6 @@ pub(super) fn expand_virtual_columns_in_update(
     Ok(Some(expanded))
 }
 
-/// `None` if the table has no virtual column.
 pub(super) fn expand_virtual_columns_in_delete(
     runtime: &RedDBRuntime,
     query: &DeleteQuery,
@@ -315,7 +277,6 @@ pub(super) fn expand_virtual_columns_in_delete(
     Ok(Some(expanded))
 }
 
-/// Read `query`, a plain list of `names`, with the values of virtual columns.
 pub(super) fn expand_named_columns<'n>(
     runtime: &RedDBRuntime,
     query: &mut TableQuery,
@@ -344,9 +305,6 @@ fn is_returned(items: &[ReturningItem], name: &str) -> bool {
     })
 }
 
-/// Add the virtual columns that `items` name to the rows that a write returns.
-/// `failed` decides about a value that cannot be computed: a statement that has
-/// changed rows already must not end with an error.
 pub(super) fn add_virtual_values(
     runtime: &RedDBRuntime,
     table: &str,
@@ -375,7 +333,6 @@ pub(super) fn add_virtual_values(
     Ok(())
 }
 
-/// For [`add_virtual_values`] after the change.
 pub(super) fn null_if_failed(_: RedDBError) -> RedDBResult<Value> {
     Ok(Value::Null)
 }
@@ -386,9 +343,6 @@ fn field_of(row: &[(String, Value)], name: &str) -> Option<Value> {
     field.map(|(_, value)| value.clone())
 }
 
-/// Compute what `DELETE ... RETURNING items` shows of the rows `ids` before the
-/// first of them is gone. A column that was added later can fail for an old row.
-/// Every newer version of a row has passed this when it was written.
 pub(super) fn check_rows_to_return(
     runtime: &RedDBRuntime,
     table: &str,
@@ -429,7 +383,6 @@ fn is_named_table(table: &TableQuery) -> bool {
     matches!(table.source, None | Some(TableSource::Name(_)))
 }
 
-/// Whether a join gets the rows of `table` as they are stored.
 fn reads_stored_rows(table: &TableQuery) -> bool {
     is_named_table(table)
         && matches!(
@@ -442,8 +395,6 @@ fn relation(table: &TableQuery) -> &str {
     table.alias.as_deref().unwrap_or(&table.table)
 }
 
-/// Rewrite what each relation of the current join reads for itself. A relation
-/// that keeps its stored rows gets the values from [`add_to_join_side`].
 pub(super) fn expand_join_sides(runtime: &RedDBRuntime, join: &mut JoinQuery) -> RedDBResult<()> {
     for side in [join.left.as_mut(), join.right.as_mut()] {
         match side {
@@ -464,8 +415,6 @@ pub(super) fn expand_join_sides(runtime: &RedDBRuntime, join: &mut JoinQuery) ->
                     }
                 }
             }
-            // The columns of a view. One that the join does not name stays as
-            // it is: its expression could fail for a row.
             QueryExpr::Table(table) if is_named_table(table) => {
                 let items = table.select_items.clone();
                 expand_virtual_generated_columns(runtime, table)?;
@@ -498,8 +447,6 @@ pub(super) fn expand_join_sides(runtime: &RedDBRuntime, join: &mut JoinQuery) ->
     Ok(())
 }
 
-/// Add the virtual columns that the current join names to the rows that it read
-/// from `side`.
 pub(super) fn add_to_join_side(
     runtime: &RedDBRuntime,
     side: &QueryExpr,
@@ -528,7 +475,6 @@ pub(super) fn add_to_join_side(
             } else {
                 match columns.value(name, &|name| row.get(name).cloned()) {
                     Ok(value) => function.map_or(value.clone(), |f| f.mask_value(&value)),
-                    // The row can hold a mask in place of the value.
                     Err(_) if shown.is_some() => Value::Null,
                     Err(error) => return Err(error.into()),
                 }
@@ -539,8 +485,6 @@ pub(super) fn add_to_join_side(
     Ok(())
 }
 
-/// `policy`, a row policy of `table`, with the expressions of virtual columns.
-/// A policy tests the value, also where the caller sees a mask.
 pub(super) fn expand_in_policy(
     runtime: &RedDBRuntime,
     table: &str,
@@ -551,7 +495,6 @@ pub(super) fn expand_in_policy(
         return Ok(policy);
     };
     let mut condition = filter_to_expr(&policy);
-    // A policy also finds a stored column that is written in another case.
     super::having_exists::rewrite_expr(&mut condition, &mut |expr| {
         if let Expr::Column {
             field: FieldRef::TableColumn { column, .. },
@@ -584,7 +527,6 @@ pub(super) fn expand_in_policy(
     })
 }
 
-/// Replace the virtual columns of `table` in `expr`. Tells whether it has any.
 pub(super) fn expand_in_expr(
     runtime: &RedDBRuntime,
     table: &str,
@@ -602,10 +544,6 @@ fn expand_wildcard_items(
     virtual_exprs: &HashMap<String, Expr>,
 ) -> Vec<SelectItem> {
     if !matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict) {
-        // Preserve dynamic / custom fields alongside declared columns on
-        // `FLEXIBLE` (`SemiStructured`) and `Dynamic` tables: `Wildcard`
-        // projects every stored field on each row, and the trailing virtual
-        // expressions evaluate and attach every `VIRTUAL` generated column.
         let mut items = Vec::with_capacity(1 + virtual_exprs.len());
         items.push(SelectItem::Wildcard);
         for column in &contract.declared_columns {
@@ -753,7 +691,7 @@ mod tests {
     #[test]
     fn wave_4b_virtual_generated_columns_pure_functions_and_alter_add() {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE v_orders (\
                 id UUID DEFAULT uuidv7() PRIMARY KEY, \
                 email TEXT NOT NULL, \
@@ -762,29 +700,16 @@ mod tests {
                 total INTEGER GENERATED ALWAYS AS (price * qty) VIRTUAL CHECK (total > 0), \
                 email_domain TEXT GENERATED ALWAYS AS (LOWER(SPLIT_PART(email, '@', 2))) VIRTUAL\
             )",
-        )
-        .expect("create table with virtual generated columns and uuidv7 default");
-
-        // Virtual column cannot be indexed directly; use STORED instead.
+        );
         assert!(rt
             .execute_query("CREATE INDEX idx_v_total ON v_orders (total)")
             .is_err());
-
-        // CHECK constraint referencing VIRTUAL column rejects invalid rows.
         assert!(rt
             .execute_query("INSERT INTO v_orders (email, price, qty) VALUES ('a@RedDB.IO', 10, 0)")
             .is_err());
 
-        rt.execute_query(
-            "INSERT INTO v_orders (email, price, qty) VALUES ('Alice@RedDB.IO', 25, 4)",
-        )
-        .expect("insert valid row 1");
-        rt.execute_query(
-            "INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)",
-        )
-        .expect("insert valid row 2");
-
-        // Verify ZERO bytes stored for VIRTUAL columns on raw storage entities!
+        rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Alice@RedDB.IO', 25, 4)");
+        rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)");
         let mgr = rt
             .db()
             .store()
@@ -801,11 +726,7 @@ mod tests {
                 "VIRTUAL generated columns must NOT be stored on disk/WAL: {fields:?}"
             );
         }
-
-        // SELECT *, SELECT virtual col, WHERE on virtual col, ORDER BY on virtual col.
-        let all = rt
-            .execute_query("SELECT * FROM v_orders ORDER BY total DESC")
-            .expect("select * order by virtual");
+        let all = rt.exec("SELECT * FROM v_orders ORDER BY total DESC");
         assert_eq!(all.result.records.len(), 2);
         assert_eq!(
             all.result.records[0].get("total"),
@@ -823,8 +744,6 @@ mod tests {
             all.result.records[1].get("email_domain"),
             Some(&Value::text("stone.com"))
         );
-
-        // Verify auto-generated UUIDv7 primary keys are monotonic and version 7.
         let id0 = match all.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
             other => panic!("expected Value::Uuid, got {other:?}"),
@@ -839,25 +758,16 @@ mod tests {
             id1 > id0,
             "second row's UUIDv7 must sort after first row's UUIDv7"
         );
-
-        // WHERE filter on VIRTUAL column works natively.
-        let filtered = rt
-            .execute_query("SELECT email_domain, total FROM v_orders WHERE total >= 50")
-            .expect("where virtual");
+        let filtered = rt.exec("SELECT email_domain, total FROM v_orders WHERE total >= 50");
         assert_eq!(filtered.result.records.len(), 1);
         assert_eq!(
             filtered.result.records[0].get("email_domain"),
             Some(&Value::text("reddb.io"))
         );
-
-        // Instant O(1) metadata-only ALTER TABLE ADD COLUMN ... VIRTUAL!
-        rt.execute_query(
+        rt.exec(
             "ALTER TABLE v_orders ADD COLUMN taxed_total INTEGER GENERATED ALWAYS AS (total + 5) VIRTUAL",
-        )
-        .expect("instant ALTER ADD VIRTUAL column");
-        let after_alter = rt
-            .execute_query("SELECT taxed_total FROM v_orders ORDER BY taxed_total DESC")
-            .expect("select newly added nested virtual column");
+        );
+        let after_alter = rt.exec("SELECT taxed_total FROM v_orders ORDER BY taxed_total DESC");
         assert_eq!(after_alter.result.records.len(), 2);
         assert_eq!(
             after_alter.result.records[0].get("taxed_total"),
@@ -867,13 +777,10 @@ mod tests {
             after_alter.result.records[1].get("taxed_total"),
             Some(&Value::Integer(35))
         );
-
-        // INSERT ... RETURNING virtual generated columns + auto-default UUIDv7!
         let ret = rt
-            .execute_query(
+            .exec(
                 "INSERT INTO v_orders (email, price, qty) VALUES ('Carol@Dev.ORG', 40, 3) RETURNING id, total, email_domain",
-            )
-            .expect("insert returning virtual columns");
+            );
         assert_eq!(ret.result.records.len(), 1);
         assert!(matches!(
             ret.result.records[0].get("id"),
@@ -887,14 +794,8 @@ mod tests {
             ret.result.records[0].get("email_domain"),
             Some(&Value::text("dev.org"))
         );
-
-        // Standalone SQL SELECT UUIDV7() returns fresh monotonic v7 UUIDs (never cached).
-        let u1 = rt
-            .execute_query("SELECT uuidv7() AS id")
-            .expect("select uuidv7 1");
-        let u2 = rt
-            .execute_query("SELECT uuidv7() AS id")
-            .expect("select uuidv7 2");
+        let u1 = rt.exec("SELECT uuidv7() AS id");
+        let u2 = rt.exec("SELECT uuidv7() AS id");
         let b1 = match u1.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
             other => panic!("expected Value::Uuid, got {other:?}"),
@@ -908,13 +809,8 @@ mod tests {
             b2 > b1,
             "repeated SELECT uuidv7() must never be result-cached and must stay monotonic"
         );
-
-        // Full EXPLAIN ANALYZE SELECT works on ordinary non-COUNT SELECTs!
-        let analyzed = rt
-            .execute_query(
-                "EXPLAIN ANALYZE SELECT email_domain, total FROM v_orders WHERE total >= 50",
-            )
-            .expect("explain analyze general select");
+        let analyzed =
+            rt.exec("EXPLAIN ANALYZE SELECT email_domain, total FROM v_orders WHERE total >= 50");
         assert!(!analyzed.result.records.is_empty());
         assert_eq!(
             analyzed.result.records[0].get("actual_rows"),

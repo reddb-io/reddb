@@ -1,23 +1,8 @@
-// Regression coverage for issue #551 — Documents: SQL JSON access.
-//
-// Each test maps to one bullet in the issue's `## Acceptance` list:
-//   - `SELECT body.field FROM doc_collection WHERE body.field = ?` works.
-//   - `json_extract(body, '$.path')` parses and evaluates.
-//   - `CONTAINS` operator works for arrays in WHERE.
-//   - Combined SELECT/WHERE case using `body.field` access.
-//
-// User stories: PRD #449 #11, #12, #13. The SQL surface is the
-// dotted field-access form (`body.level`), the explicit
-// `json_extract(body, '$.level')` form, and the array-membership
-// `CONTAINS(body.tags, 'checkout')` form on a document collection.
-
+use crate::runtime_ext::rt as runtime;
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
@@ -26,38 +11,27 @@ fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     }
 }
 
-// Seed three documents with a known shape:
-//   { "level": "info" | "warn", "tags": [...], "seq": <int> }
-// Two of them carry the string "checkout" inside `tags` so the
-// `CONTAINS` acceptance test can pick them out by array membership.
 fn seed_documents(rt: &RedDBRuntime, collection: &str) {
-    rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
-        .expect("CREATE DOCUMENT");
+    rt.exec(&format!("CREATE DOCUMENT {collection}"));
     let docs = [
         r#"{"level":"info","tags":["page_view","checkout"],"seq":1}"#,
         r#"{"level":"warn","tags":["page_view"],"seq":2}"#,
         r#"{"level":"info","tags":["checkout","logout"],"seq":3}"#,
     ];
     for d in docs {
-        rt.execute_query(&format!("INSERT INTO {collection} DOCUMENT VALUES ({d})"))
-            .expect("INSERT DOCUMENT");
+        rt.exec(&format!("INSERT INTO {collection} DOCUMENT VALUES ({d})"));
     }
 }
 
-// Bullet 1: `SELECT body.field FROM doc_collection WHERE body.field = ?`.
-// The projection materialises the JSON leaf and the WHERE clause filters
-// down to matching rows.
 #[test]
 fn sql_select_body_field_with_where_returns_matching_rows() {
     let rt = runtime();
     seed_documents(&rt, "issue551_body_field");
 
-    let page = rt
-        .execute_query(
-            "SELECT body.level FROM issue551_body_field \
+    let page = rt.exec(
+        "SELECT body.level FROM issue551_body_field \
              WHERE body.level = 'info'",
-        )
-        .expect("SELECT body.field WHERE body.field = ? should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         2,
@@ -72,7 +46,7 @@ fn sql_select_body_field_with_where_returns_matching_rows() {
 #[test]
 fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT doc_orders").unwrap();
+    rt.exec("CREATE DOCUMENT doc_orders");
     for doc in [
         r#"{"customer":{"name":"Zoe"},"items":[{"sku":"A","price":120}],"shipping":{"address":{"city":"Recife"}},"tags":["basic","premium"]}"#,
         r#"{"customer":{"name":"Ana"},"items":[{"sku":"B","price":150}],"shipping":{"address":{"city":"Natal"}},"tags":["premium"]}"#,
@@ -80,8 +54,7 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
         r#"{"customer":{"name":"Cal"},"items":[{"sku":"E","price":200}],"tags":["basic"]}"#,
         r#"{"customer":{"name":"Dan"},"items":[],"tags":["premium"]}"#,
     ] {
-        rt.execute_query(&format!("INSERT INTO doc_orders DOCUMENT VALUES ({doc})"))
-            .unwrap();
+        rt.exec(&format!("INSERT INTO doc_orders DOCUMENT VALUES ({doc})"));
     }
     for prefix in ["", "body."] {
         let sql = format!(
@@ -90,9 +63,7 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
              WHERE {prefix}items[0].price > 100 AND 'premium' = ANY({prefix}tags) \
              ORDER BY {prefix}customer.name"
         );
-        let page = rt
-            .execute_query(&sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let page = rt.exec(&sql);
         let rows = &page.result.records;
         assert_eq!(rows.len(), 2, "{sql}: {rows:?}");
         for (row, name, sku, city) in [
@@ -107,12 +78,10 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
             );
         }
     }
-    let page = rt
-        .execute_query(
-            "SELECT o.items[0].sku AS product FROM doc_orders AS o \
+    let page = rt.exec(
+        "SELECT o.items[0].sku AS product FROM doc_orders AS o \
              WHERE o.body.items[0].price > 100 ORDER BY o.items[0].sku DESC",
-        )
-        .unwrap();
+    );
     let products: Vec<_> = page
         .result
         .records
@@ -125,22 +94,21 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
 #[test]
 fn document_any_projects_json_arrays_like_explicit_body_paths() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT orders").unwrap();
+    rt.exec("CREATE DOCUMENT orders");
     for (n, tags) in [
         (1, r#"["premium"]"#),
         (2, r#"["premium-plus"]"#),
         (3, "[]"),
         (4, "[null]"),
     ] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"tags":{tags}}})"#
-        ))
-        .unwrap();
+        ));
     }
-    let rows = rt.execute_query(
+    let rows = rt.exec(
         "SELECT n, 'premium' = ANY(tags) AS direct_hit, 'premium' = ANY(body.tags) AS body_hit \
          FROM orders ORDER BY n",
-    ).unwrap().result.records;
+    ).result.records;
     assert_eq!(rows.len(), 4);
     for (row, expected) in rows.iter().zip([
         Value::Boolean(true),
@@ -156,20 +124,18 @@ fn document_any_projects_json_arrays_like_explicit_body_paths() {
 #[test]
 fn document_sort_position_preserves_the_source_when_an_alias_shadows_it() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT orders").unwrap();
+    rt.exec("CREATE DOCUMENT orders");
     for doc in [
         r#"{"x":1,"y":2,"info":{"n":1}}"#,
         r#"{"x":2,"y":1,"info":{"n":2}}"#,
     ] {
-        rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"))
-            .unwrap();
+        rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"));
     }
     for (order, value) in [("1", 1), ("x", 2)] {
         let rows = rt
-            .execute_query(&format!(
+            .exec(&format!(
                 "SELECT x AS output_key, y AS x, info.n FROM orders ORDER BY {order} LIMIT 1"
             ))
-            .unwrap()
             .result
             .records;
         assert_eq!(rows.len(), 1);
@@ -180,13 +146,12 @@ fn document_sort_position_preserves_the_source_when_an_alias_shadows_it() {
 #[test]
 fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT orders").unwrap();
+    rt.exec("CREATE DOCUMENT orders");
     for doc in [
         r#"{"x":1,"y":10,"d.x":20,"name":"Zoe"}"#,
         r#"{"x":2,"y":20,"d.x":10,"name":"Ana"}"#,
     ] {
-        rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"))
-            .unwrap();
+        rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"));
     }
     for sql in [
         "SELECT x AS output_key, y AS x, body, body.kind AS item_kind FROM orders AS d ORDER BY 1 LIMIT 1",
@@ -194,7 +159,7 @@ fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
         "SELECT x AS output_key, customer.name AS buyer, body.kind AS item_kind FROM orders ORDER BY buyer, x LIMIT 1",
         "SELECT x AS output_key, customer.name AS buyer, name AS plain FROM orders ORDER BY buyer, x LIMIT 1",
     ] {
-        let rows = rt.execute_query(sql).unwrap().result.records;
+        let rows = rt.exec(sql).result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)), "{sql}");
     }
@@ -203,17 +168,16 @@ fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
 #[test]
 fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT doc_lots").unwrap();
-    rt.execute_query(
+    rt.exec("CREATE DOCUMENT doc_lots");
+    rt.exec(
         r#"INSERT INTO doc_lots DOCUMENT VALUES ({"items":[{"sku":null},{"lots":[{"code":"A\"1"}]}]})"#,
-    ).unwrap();
+    );
     let rows = rt
-        .execute_query(
+        .exec(
             "SELECT items[1].lots[0].code AS batch, body.items[0].sku AS empty_sku, \
              items[5].sku AS missing_sku FROM doc_lots \
              WHERE items[0].sku IS NULL AND body.items[5].sku IS NULL",
         )
-        .unwrap()
         .result
         .records;
     assert_eq!(rows.len(), 1);
@@ -225,12 +189,11 @@ fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
 #[test]
 fn typed_sql_array_subscripts_remain_one_based() {
     let rows = runtime()
-        .execute_query(
+        .exec(
             "SELECT (ARRAY[7,8]::integer[])[0] AS zero_idx, \
              (ARRAY[7,8]::integer[])[1] AS first_item, \
              (ARRAY[7,8]::integer[])[2] AS second_item",
         )
-        .unwrap()
         .result
         .records;
     assert_eq!(rows.len(), 1);
@@ -239,20 +202,15 @@ fn typed_sql_array_subscripts_remain_one_based() {
     assert_eq!(rows[0].get("second_item"), Some(&Value::Integer(8)));
 }
 
-// Bullet 2: `json_extract(body, '$.path')` parses and evaluates.
-// This is the explicit alternative to dot-notation — it must work for
-// both SELECT projection and WHERE filtering.
 #[test]
 fn sql_json_extract_in_select_projects_leaf_value() {
     let rt = runtime();
     seed_documents(&rt, "issue551_json_extract_select");
 
-    let page = rt
-        .execute_query(
-            "SELECT json_extract(body, '$.level') FROM issue551_json_extract_select \
+    let page = rt.exec(
+        "SELECT json_extract(body, '$.level') FROM issue551_json_extract_select \
              WHERE level = 'warn'",
-        )
-        .expect("json_extract projection should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         1,
@@ -260,20 +218,9 @@ fn sql_json_extract_in_select_projects_leaf_value() {
         page.result.records
     );
     let record = &page.result.records[0];
-    // An unaliased function projection is labeled with its source-text form
-    // (#1370): `json_extract(body, '$.level')` lowers to the `JSON_EXTRACT`
-    // builtin, so the output column reads `JSON_EXTRACT(body, '$.level')`.
-    // The contract this test pins is that the function dispatched and the
-    // path resolved — not the exact column header — so we look the value up
-    // under the reconstructed label.
     let label = "JSON_EXTRACT(body, '$.level')";
     match record.get(label) {
         Some(Value::Text(value)) => {
-            // JSON_EXTRACT returns the raw JSON encoding of the leaf,
-            // so a string value comes back quoted. Both wrapped and
-            // unwrapped forms count as "evaluated correctly" — what
-            // the contract pins is that the function name dispatched
-            // and the path resolved.
             let raw = value.as_ref();
             assert!(
                 raw == "\"warn\"" || raw == "warn",
@@ -289,12 +236,10 @@ fn sql_json_extract_in_where_filters_rows() {
     let rt = runtime();
     seed_documents(&rt, "issue551_json_extract_where");
 
-    let page = rt
-        .execute_query(
-            "SELECT seq FROM issue551_json_extract_where \
+    let page = rt.exec(
+        "SELECT seq FROM issue551_json_extract_where \
              WHERE json_extract(body, '$.level') = '\"info\"'",
-        )
-        .expect("json_extract in WHERE should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         2,
@@ -303,23 +248,15 @@ fn sql_json_extract_in_where_filters_rows() {
     );
 }
 
-// Bullet 3: `body.tags CONTAINS 'checkout'` operator form. PRD user
-// story #13 calls this surface out explicitly — array membership as
-// an infix WHERE predicate on a document body's tag array. The
-// probabilistic SQL-read form (`CONTAINS(element)` against a
-// `FILTER` collection, slice #554) is a sibling surface, not the
-// document path.
 #[test]
 fn sql_contains_operator_filters_document_arrays() {
     let rt = runtime();
     seed_documents(&rt, "issue551_contains_op");
 
-    let page = rt
-        .execute_query(
-            "SELECT seq FROM issue551_contains_op \
+    let page = rt.exec(
+        "SELECT seq FROM issue551_contains_op \
              WHERE body.tags CONTAINS 'checkout'",
-        )
-        .expect("body.tags CONTAINS 'checkout' should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         2,
@@ -328,20 +265,15 @@ fn sql_contains_operator_filters_document_arrays() {
     );
 }
 
-// Bullet 4: combined SELECT/WHERE case. Project `body.level` and
-// filter on `body.tags CONTAINS 'checkout'` in the same statement so
-// the dotted projection and the array-membership filter cooperate.
 #[test]
 fn sql_combined_select_body_field_with_contains_where() {
     let rt = runtime();
     seed_documents(&rt, "issue551_combined");
 
-    let page = rt
-        .execute_query(
-            "SELECT body.level, seq FROM issue551_combined \
+    let page = rt.exec(
+        "SELECT body.level, seq FROM issue551_combined \
              WHERE body.tags CONTAINS 'checkout' ORDER BY seq",
-        )
-        .expect("combined dotted projection + CONTAINS filter should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         2,

@@ -11,19 +11,15 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-
 def require(condition, message):
     if not condition:
         raise ValueError(message)
-
 
 def api(path):
     repo = os.environ["GITHUB_REPOSITORY"]
     return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/{path}"]))
 
-
 def selection(ref):
-    # A lightweight tag points to a commit. Never parse the commit message.
     line = subprocess.check_output(
         ["git", "for-each-ref", "--format=%(objecttype)%0a%(contents)", ref], text=True
     )
@@ -38,7 +34,6 @@ def selection(ref):
     require(len(markers) == 1 and match, "Expected one RedDB-Build: RUN_ID SHA256 trailer")
     return match.groups()
 
-
 def verify_source(run, jobs, repo, sha, version):
     require(run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo
             and run["head_sha"] == sha and run["path"] == ".github/workflows/release.yml"
@@ -47,7 +42,6 @@ def verify_source(run, jobs, repo, sha, version):
             "Expected a successful first-attempt Release dispatch on this repository and commit")
     require(any(j["name"] == f"Record native release artifacts for v{version}" and j["conclusion"] == "success"
                 for j in jobs), "Missing successful build-only qualification")
-
 
 def inventory(rows, artifacts):
     names = {row["asset_name"] for row in rows}
@@ -64,11 +58,9 @@ def inventory(rows, artifacts):
     require(result.keys() == names, f"Missing archives: {sorted(names - result.keys())}")
     return result
 
-
 def fingerprint(repo, sha, version, rows, archives):
     data = json.dumps([repo, sha, version, rows, archives], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
-
 
 def restore(name, archive):
     if name.startswith("addon-"):
@@ -96,7 +88,6 @@ def restore(name, archive):
                 if filename.startswith(("red-", "red_client-")) and not filename.endswith(".sha256"):
                     Path(filename).chmod(0o755)
 
-
 def main(mode):
     env = os.environ
     if mode == "restore":
@@ -121,7 +112,6 @@ def main(mode):
         verify_source(api(f"runs/{run_id}"), api(f"runs/{run_id}/jobs?per_page=100")["jobs"], repo, sha, version)
 
     artifacts = api(f"runs/{run_id}/artifacts?per_page=100")["artifacts"]
-    # A failed optional platform must not turn a normal build-only run red.
     if mode == "record":
         available = {item["name"] for item in artifacts}
         for row in rows:
@@ -140,7 +130,6 @@ def main(mode):
         print(f"Promoting {len(archives)} native archives from run {run_id} at {sha}")
         with open(env["GITHUB_OUTPUT"], "a") as out:
             print("archives=" + json.dumps(archives, separators=(",", ":")), file=out)
-
 
 if __name__ == "__main__":
     main(sys.argv[1])

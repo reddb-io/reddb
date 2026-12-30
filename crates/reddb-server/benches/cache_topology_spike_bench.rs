@@ -1,11 +1,3 @@
-//! Cache topology spike benchmark for issue #1970.
-//!
-//! Re-runnable command:
-//!
-//! REDDB_CACHE_TOPOLOGY_COMMIT=$(git rev-parse --short HEAD) \
-//! REDDB_CACHE_TOPOLOGY_REPORT=docs/legacy/perf/cache-topology-spike-2026-07-10.md \
-//! cargo bench -p reddb-io-server --bench cache_topology_spike_bench -- --nocapture
-
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use reddb_server::storage::cache::{
     BlobCache, BlobCacheConfig, BlobCachePut, L2Compression, DEFAULT_BLOB_L2_BYTES_MAX,

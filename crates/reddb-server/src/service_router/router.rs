@@ -1,11 +1,3 @@
-//! Composable protocol-detection router.
-//!
-//! Holds an ordered list of `ProtocolDetector`s plus a fallback. Iterates the
-//! list once per peek; first `Match` wins. If at least one detector returns
-//! `Pending`, the router waits for more bytes (bounded by `probe_timeout`).
-//! If all detectors return `NoMatch`, the fallback protocol is selected
-//! immediately.
-
 use std::time::{Duration, Instant};
 
 use tokio::io;
@@ -45,7 +37,6 @@ impl Router {
         }
     }
 
-    /// Default router: H2 (gRPC) first, then HTTP/1.x; Wire as fallback.
     pub(crate) fn default_tcp() -> Self {
         Self::new(
             vec![Box::new(H2Detector), Box::new(HttpDetector)],
@@ -142,9 +133,6 @@ mod tests {
 
     #[test]
     fn first_match_wins_when_multiple_detectors_could_match() {
-        // A pathological detector that always claims HTTP. Place it first;
-        // an H2 preface should still be classified as Http because the first
-        // Match wins.
         struct AlwaysHttp;
         impl ProtocolDetector for AlwaysHttp {
             fn detect(&self, _: &[u8]) -> DetectOutcome {

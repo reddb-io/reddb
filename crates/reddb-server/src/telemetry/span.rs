@@ -1,17 +1,3 @@
-//! Span helpers that pull connection / transaction / tenant / auth
-//! context out of the runtime thread-locals and attach them to a
-//! `tracing::Span`. Any log emitted while the span is entered picks
-//! up these fields automatically — the caller never has to pass
-//! `conn_id` / `xid` / `tenant` as parameters down through the call
-//! graph.
-//!
-//! Usage:
-//! ```rust
-//! use reddb_server::telemetry::span;
-//! let _g = span::query_span().entered();
-//! // Events emitted here inherit the query span.
-//! ```
-
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -20,8 +6,6 @@ use tracing::Span;
 
 use crate::runtime::mvcc::{current_connection_id, current_tenant};
 
-/// The span of the statements of one connection. A new span costs more than
-/// many statements do, and the next statement nearly always has the same fields.
 #[derive(Debug, Default)]
 pub(crate) struct ConnectionLog {
     kept: Mutex<Option<KeptSpan>>,
@@ -38,8 +22,6 @@ thread_local! {
     static CONNECTION_LOG: RefCell<Option<Arc<ConnectionLog>>> = const { RefCell::new(None) };
 }
 
-/// Statements of this thread belong to the connection of the log until the
-/// guard is dropped.
 pub(crate) struct ConnectionLogGuard(Option<Arc<ConnectionLog>>);
 
 impl ConnectionLog {
@@ -55,7 +37,6 @@ impl ConnectionLog {
                 return kept.span.clone();
             }
         }
-        // It outlives the statement, so it can't be a part of another span.
         let span = tracing::info_span!(
             parent: None,
             "query",
@@ -77,11 +58,6 @@ impl Drop for ConnectionLogGuard {
     }
 }
 
-/// Span wrapping a single `execute_query` call. Stamps the current connection id
-/// and the tenant that counts for this statement, so every downstream event
-/// (filter eval, scan, CDC emit, error) inherits correlation context.
-///
-/// The query itself stays out of it, to avoid PII leakage into logs.
 pub fn query_span() -> Span {
     if let Some(log) = CONNECTION_LOG.with(|current| current.borrow().clone()) {
         return log.span();
@@ -93,9 +69,6 @@ pub fn query_span() -> Span {
     )
 }
 
-/// Span for a new wire/gRPC/HTTP connection. Call at accept time so
-/// every log inside that connection's lifetime carries the remote
-/// peer and transport kind.
 pub fn connection_span(transport: &'static str, peer: impl std::fmt::Display) -> Span {
     tracing::info_span!(
         "conn",
@@ -104,8 +77,6 @@ pub fn connection_span(transport: &'static str, peer: impl std::fmt::Display) ->
     )
 }
 
-/// Span for a listener bind — emits once at startup to mark the
-/// transport as ready.
 pub fn listener_span(transport: &'static str, bind: impl std::fmt::Display) -> Span {
     tracing::info_span!(
         "listener",
@@ -117,7 +88,6 @@ pub fn listener_span(transport: &'static str, bind: impl std::fmt::Display) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::auth::{Role, UserId};
     use crate::runtime::execution_context as context;
     use crate::RedDBRuntime;
@@ -133,9 +103,6 @@ mod tests {
         entered: Vec<String>,
         created: usize,
     }
-
-    /// The statements that were logged, as `conn_id/tenant`, and the number of
-    /// spans that this took.
     #[derive(Clone, Default)]
     struct Seen(Arc<Mutex<Log>>);
 
@@ -182,7 +149,7 @@ mod tests {
     }
 
     fn logged(test: impl FnOnce(&RedDBRuntime, &Seen)) {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let seen = Seen::default();
         let subscriber = tracing_subscriber::registry().with(seen.clone());
         tracing::subscriber::with_default(subscriber, || {
@@ -258,7 +225,6 @@ mod tests {
             let (entered, created) = seen.take();
             assert_eq!(entered, ["7/a", "7/b", "8/b", "7/b"]);
             assert_eq!(created, 3);
-            // A pooled connection has another number for its next user.
             let _log = ConnectionLog::enter(Some(first));
             context::set_current_connection_id(9);
             run(runtime, &["SELECT 5"]);

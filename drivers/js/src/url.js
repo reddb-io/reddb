@@ -1,46 +1,5 @@
-/**
- * `red://` connection-string parser.
- *
- * One URL covers every transport RedDB speaks:
- *
- *   red://                                          embedded in-memory
- *   red:///abs/path/data.rdb                        embedded persistent
- *   red://user:pass@host:5050                       remote, default proto=red (wire)
- *   red://host:5000?proto=https                     remote HTTPS
- *   red://host:5432?proto=pg                        PostgreSQL wire
- *   red://host:55055?proto=grpc&token=sk-abc         remote gRPC w/ bearer
- *   red://host:5000?proto=https&apiKey=ak-xyz       remote HTTPS w/ api key
- *
- * Backwards-compat: legacy `memory://`, `file://`, `grpc://` URLs
- * still work via `parseLegacyUrl`. New code should prefer `red://`
- * because it carries auth + protocol selection in one place.
- */
-
 import { RedDBError } from './protocol.js'
 
-/**
- * @typedef {object} ParsedUri
- * @property {'embedded' | 'http' | 'https' | 'red' | 'reds' | 'grpc' | 'grpcs' | 'pg'} kind
- * @property {string} [host]
- * @property {number} [port]
- * @property {string} [path]            // for embedded `file://`-equivalent
- * @property {string} [username]
- * @property {string} [password]
- * @property {string} [token]
- * @property {string} [apiKey]
- * @property {string} [loginUrl]        // explicit override for login flow
- * @property {URLSearchParams} [params] // remaining query params
- * @property {string} originalUri
- */
-
-/**
- * Parse any URI string into a normalised `ParsedUri`.
- * Accepts `red://`, `memory://`, `file://`, `grpc://` (the latter
- * three for backwards compat).
- *
- * @param {string} uri
- * @returns {ParsedUri}
- */
 export function parseUri(uri) {
   if (typeof uri !== 'string' || uri.length === 0) {
     throw new TypeError(
@@ -53,20 +12,7 @@ export function parseUri(uri) {
   return parseLegacyUrl(uri)
 }
 
-/**
- * Parse a `red://` URL.
- *
- * Authority shape: `[user[:pass]@]host[:port]`
- * Path: optional, used as filesystem path when `host` is absent or
- * is the special token `localhost-embedded` (rare).
- * Query: `proto`, `token`, `apiKey`, `loginUrl`.
- */
 export function parseRedUrl(uri) {
-  // The host might be missing (`red:///path`), the URL constructor
-  // requires *something* there. Re-write to a parse-friendly shape:
-  // - `red:///x`     → `red://embedded.local/x`   (embedded with path)
-  // - `red://memory` → `red://embedded.local`     (embedded in-memory)
-  // - `red://`       → `red://embedded.local`     (embedded in-memory)
   let normalised = uri
   if (uri === 'red:' || uri === 'red:/' || uri === 'red://') {
     normalised = 'red://embedded.local'
@@ -92,8 +38,6 @@ export function parseRedUrl(uri) {
   const proto = (params.get('proto') || '').toLowerCase()
   const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : ''
 
-  // Embedded: special host, OR `proto=embedded`, OR no proto + has path
-  // and the user clearly meant a file path (red:///abs/path).
   if (parsed.hostname === 'embedded.local') {
     if (path) {
       return {
@@ -110,7 +54,6 @@ export function parseRedUrl(uri) {
     }
   }
 
-  // Remote — default proto is red (wire).
   const kind = resolveKind(proto)
   const port = parsed.port ? Number(parsed.port) : defaultPortFor(kind)
   const username = parsed.username ? decodeURIComponent(parsed.username) : undefined
@@ -131,12 +74,6 @@ export function parseRedUrl(uri) {
   }
 }
 
-/**
- * Backwards-compat parser for the legacy URL shapes the driver
- * accepted before `red://` existed. Returns the same `ParsedUri`
- * shape so downstream code is uniform.
- * The browser SDK bundles this module, and browsers have no `process`.
- */
 export function parseLegacyUrl(uri, platform = globalThis.process?.platform) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
@@ -146,8 +83,6 @@ export function parseLegacyUrl(uri, platform = globalThis.process?.platform) {
   }
   if (uri.startsWith('file://')) {
     let path = uri.slice('file://'.length)
-    // `file:///C:/x` is the standard form of `C:/x`. Elsewhere `/C:/x` is a
-    // valid absolute path, so only Windows drops the slash.
     if (platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(path)) path = path.slice(1)
     if (!path) {
       throw new TypeError(`invalid file:// URI: missing path in '${uri}'`)
@@ -162,10 +97,6 @@ export function parseLegacyUrl(uri, platform = globalThis.process?.platform) {
     const scheme = uri.split('://', 1)[0]
     let parsed
     try {
-      // Borrow the URL parser via an `https://` authority so userinfo /
-      // host / port / query all decode with the standard rules — a naive
-      // `hostPort.split(':')` breaks on `reds://user:pass@host:5050`
-      // (host becomes `user`, port NaN).
       parsed = new URL('https://' + uri.slice(`${scheme}://`.length))
     } catch (err) {
       throw new RedDBError('UNPARSEABLE_URI', `failed to parse '${uri}': ${err.message}`)
@@ -264,15 +195,6 @@ function defaultPortFor(kind) {
   }
 }
 
-/**
- * Derive the HTTP login URL (`/auth/login`) from a parsed URI.
- * Used by the auto-login flow when the user supplies `username:password@`
- * but not an explicit `loginUrl`.
- *
- * Strategy: if proto is already http/https, just append `/auth/login`.
- * For grpc/grpcs/pg, default to https://host:443 — operators that
- * don't want that should pass `loginUrl=` explicitly.
- */
 export function deriveLoginUrl(parsed) {
   if (parsed.loginUrl) return parsed.loginUrl
   if (!parsed.host) {
@@ -286,7 +208,5 @@ export function deriveLoginUrl(parsed) {
     const port = parsed.port ?? defaultPortFor(parsed.kind)
     return `${scheme}://${parsed.host}:${port}/auth/login`
   }
-  // Non-HTTP transports — default to HTTPS on 443 unless the user
-  // tells us otherwise.
   return `https://${parsed.host}/auth/login`
 }

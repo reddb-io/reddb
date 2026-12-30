@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 
 use reddb_server::replication::cdc::ChangeRecord;
@@ -17,9 +20,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
     {
         let old_runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("old runtime");
-        old_runtime
-            .execute_query("INSERT INTO old_items (id, name) VALUES (1, 'old')")
-            .expect("insert old row");
+        old_runtime.exec("INSERT INTO old_items (id, name) VALUES (1, 'old')");
         old_runtime.flush().expect("flush old runtime");
     }
 
@@ -28,9 +29,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("source");
-        source_runtime
-            .execute_query("INSERT INTO new_items (id, name) VALUES (7, 'new')")
-            .expect("insert new row");
+        source_runtime.exec("INSERT INTO new_items (id, name) VALUES (7, 'new')");
         let manifest = source_runtime
             .create_primary_replica_basebackup(64)
             .expect("create source basebackup")
@@ -55,9 +54,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
             },
         )
         .expect("write ready marker");
-        source_runtime
-            .execute_query("INSERT INTO new_items (id, name) VALUES (8, 'after')")
-            .expect("insert post-checkpoint row");
+        source_runtime.exec("INSERT INTO new_items (id, name) VALUES (8, 'after')");
         source_runtime.flush().expect("flush source runtime");
         let post_checkpoint_records =
             reddb_server::replication::primary::LogicalWalSpool::open(&source_path)
@@ -73,9 +70,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
 
     let promoted =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("promoted runtime");
-    let result = promoted
-        .execute_query("SELECT id, name FROM new_items WHERE id = 7")
-        .expect("query promoted row");
+    let result = promoted.exec("SELECT id, name FROM new_items WHERE id = 7");
     assert_eq!(result.result.len(), 1);
     assert!(promoted
         .execute_query("SELECT id, name FROM old_items WHERE id = 1")
@@ -92,9 +87,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
         !reddb_file::layout::rebootstrap_pending_path(&data_path).exists(),
         "pending database should be promoted into active path"
     );
-    let config = promoted
-        .execute_query("SHOW CONFIG replication.last_applied_lsn")
-        .expect("show last applied lsn");
+    let config = promoted.exec("SHOW CONFIG replication.last_applied_lsn");
     let config_value = config
         .result
         .records
@@ -131,9 +124,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
         last_applied,
         "logical applier should advance from checkpoint through post-checkpoint WAL"
     );
-    let post_result = promoted
-        .execute_query("SELECT id, name FROM new_items WHERE id = 8")
-        .expect("query post-checkpoint replicated row");
+    let post_result = promoted.exec("SELECT id, name FROM new_items WHERE id = 8");
     assert_eq!(
         post_result.result.len(),
         1,
@@ -167,9 +158,7 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
     {
         let old_runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("old runtime");
-        old_runtime
-            .execute_query("INSERT INTO old_items (id, name) VALUES (1, 'old')")
-            .expect("insert old row");
+        old_runtime.exec("INSERT INTO old_items (id, name) VALUES (1, 'old')");
         old_runtime.flush().expect("flush old runtime");
     }
 
@@ -179,9 +168,7 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("source runtime");
-        source_runtime
-            .execute_query("INSERT INTO promoted_items (id, name) VALUES (7, 'promoted')")
-            .expect("insert promoted row");
+        source_runtime.exec("INSERT INTO promoted_items (id, name) VALUES (7, 'promoted')");
         let manifest = source_runtime
             .create_primary_replica_basebackup(64)
             .expect("create source basebackup")
@@ -219,9 +206,7 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
 
     let reopened =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen runtime");
-    let result = reopened
-        .execute_query("SELECT id, name FROM promoted_items WHERE id = 7")
-        .expect("query promoted row");
+    let result = reopened.exec("SELECT id, name FROM promoted_items WHERE id = 7");
     assert_eq!(result.result.len(), 1);
     let config_value =
         primary_replica_file::show_config_value(&reopened, "replication.last_applied_lsn");
@@ -253,9 +238,7 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
             RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
         )
         .expect("runtime");
-        runtime
-            .execute_query("INSERT INTO stable_items (id, name) VALUES (1, 'stable')")
-            .expect("insert stable row");
+        runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("flush runtime");
     }
 
@@ -299,9 +282,7 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
         RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
     )
     .expect("reopen active db");
-    let result = reopened
-        .execute_query("SELECT id, name FROM stable_items WHERE id = 1")
-        .expect("query stable row after failed closed rebootstrap");
+    let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
 
     primary_replica_file::cleanup(&data_path);
@@ -315,9 +296,7 @@ fn runtime_ignores_incomplete_rebootstrap_staging_without_ready_marker() {
     {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
-        runtime
-            .execute_query("INSERT INTO stable_items (id, name) VALUES (1, 'stable')")
-            .expect("insert stable row");
+        runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("flush runtime");
     }
 
@@ -327,9 +306,7 @@ fn runtime_ignores_incomplete_rebootstrap_staging_without_ready_marker() {
 
     let reopened =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen runtime");
-    let result = reopened
-        .execute_query("SELECT id, name FROM stable_items WHERE id = 1")
-        .expect("query stable row after incomplete staging");
+    let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(
         result.result.len(),
         1,
@@ -351,9 +328,7 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
     {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
-        runtime
-            .execute_query("INSERT INTO stable_items (id, name) VALUES (1, 'stable')")
-            .expect("insert stable row");
+        runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("flush runtime");
     }
 
@@ -393,9 +368,7 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
     let _ = fs::remove_file(&pending_path);
     let reopened =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen active db");
-    let result = reopened
-        .execute_query("SELECT id, name FROM stable_items WHERE id = 1")
-        .expect("query stable row after failed closed rebootstrap");
+    let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(
         result.result.len(),
         1,
@@ -416,9 +389,7 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
     {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
-        runtime
-            .execute_query("INSERT INTO stable_items (id, name) VALUES (1, 'stable')")
-            .expect("insert stable row");
+        runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("flush runtime");
     }
 
@@ -428,9 +399,7 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("source runtime");
-        source_runtime
-            .execute_query("INSERT INTO fresh_items (id, name) VALUES (7, 'fresh')")
-            .expect("insert fresh row");
+        source_runtime.exec("INSERT INTO fresh_items (id, name) VALUES (7, 'fresh')");
         let manifest = source_runtime
             .create_primary_replica_basebackup(64)
             .expect("create source basebackup")
@@ -480,17 +449,13 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
     let _ = fs::remove_file(&pending_path);
     let reopened =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen active db");
-    let result = reopened
-        .execute_query("SELECT id, name FROM stable_items WHERE id = 1")
-        .expect("query stable row after corrupt marker");
+    let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
 
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
 }
 
-/// A copy could not be opened, and neither could the previous database. The
-/// process ends then. The next start uses the previous database.
 #[test]
 fn a_start_after_a_failed_switch_uses_the_previous_database() {
     let paged_with_four_logs = |path: &std::path::Path| {
@@ -511,11 +476,9 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
         let data_path = folder.path().join("data.rdb");
         {
             let old = RedDBRuntime::with_options(options(&data_path)).expect("old database");
-            old.execute_query("CREATE TABLE items (id INT PRIMARY KEY)")
-                .expect("create table");
+            old.exec("CREATE TABLE items (id INT PRIMARY KEY)");
             for id in 1..=40 {
-                old.execute_query(&format!("INSERT INTO items (id) VALUES ({id})"))
-                    .expect("insert");
+                old.exec(&format!("INSERT INTO items (id) VALUES ({id})"));
             }
         }
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);

@@ -10,7 +10,6 @@ impl RedDBServer {
     }
 
     pub(super) fn charge_visitor_request(&self, publication: &str, headers: &Args) -> Result<()> {
-        // Only the transport can supply this pseudo-header from the socket.
         let peer = headers
             .get(":rest-peer")
             .map(String::as_str)
@@ -73,9 +72,6 @@ impl RedDBServer {
 
     fn increment_private_meter(&self, key: &str, seconds: u64) -> Result<i64> {
         let unavailable = || json_error(503, "REST rate limit store unavailable");
-        // The private meter has its own catalog and WAL. Runtime bootstrap and
-        // KV maintenance run under its embedded identity. Drop the guard here,
-        // before returning to the caller's application database.
         let _meter_identity = crate::server::request_identity::RequestIdentityGuard::install(None);
         let increment = |rt: &RedDBRuntime| {
             crate::runtime::impl_kv::KvAtomicOps::new(rt)
@@ -91,8 +87,6 @@ impl RedDBServer {
                     unavailable()
                 })
         };
-        // The private counter database has no HTTP listener, users or published
-        // collections. Opening it lazily keeps disabled meters off the write path.
         let mut slot = self.rest_meter.lock().map_err(|_| unavailable())?;
         if let Some(rt) = slot.as_ref() {
             let rt = rt.clone();
@@ -127,8 +121,6 @@ impl RedDBServer {
     }
 }
 
-// Multiple RedDB frontends may charge the same private KV writer. Only the
-// meter credential leaves the server, and the POST target is the native INCR verb.
 fn shared_increment(origin: &str, token: &str, key: &str, seconds: u64) -> Option<i64> {
     use std::sync::OnceLock;
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();

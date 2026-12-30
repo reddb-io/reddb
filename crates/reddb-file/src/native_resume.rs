@@ -1,8 +1,3 @@
-//! Generation-bound resume counters for the server's immutable disk base.
-//! The enclosing metadata checksum covers these bytes and their collection roots.
-//! Writers must fence PAGE_DISK_RESIDENCY_FILE_VERSION in both superblocks first.
-//! Secondary roots additionally require PAGE_SECONDARY_INDEX_FILE_VERSION.
-
 use crate::native_store::*;
 use crate::{RdbFileError, RdbFileResult, METADATA_HEADER_BYTES};
 use std::collections::BTreeMap;
@@ -14,9 +9,6 @@ const METADATA_EXPIRY_VERSION: u32 = 6;
 const SECONDARY_COUNT_MAX: usize = 4096;
 const SECONDARY_NAME_BYTES_MAX: usize = 1024;
 
-/// Identity of an immutable derived tree. The enclosing collection root binds
-/// its contents to the exact data generation; the metadata checksum protects
-/// that binding together with the codec and definition fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecondaryIndexResume {
     pub root_page: u32,
@@ -47,9 +39,6 @@ pub struct CatalogResume {
     pub verified_uuid_tables: BTreeMap<String, [u8; 32]>,
     pub entity_id_next: u64,
     pub xid_high_water_mark: Option<u64>,
-    /// Version 6 proves that every collection's persisted TTL projection is
-    /// complete, including the meaningful empty case. Older trailers rebuild
-    /// it incrementally instead of scanning during open.
     pub metadata_expiry_prepared: bool,
     pub collections: BTreeMap<String, CollectionResume>,
 }
@@ -156,8 +145,6 @@ pub fn encode_catalog_resume(out: &mut Vec<u8>, resume: &CatalogResume) -> RdbFi
     Ok(())
 }
 
-/// Optional, checksummed checkpoint extension. Older writers omit it, and
-/// older readers stop at the end of their known fields.
 pub fn encode_verified_uuid_tables(out: &mut Vec<u8>, tables: &BTreeMap<String, [u8; 32]>) {
     if tables.is_empty() {
         return;
@@ -175,7 +162,6 @@ pub fn decode_verified_uuid_tables(
     table_limit: u32,
 ) -> Option<BTreeMap<String, [u8; 32]>> {
     tail = tail.strip_prefix(b"RDU2")?;
-    // A small catalog occupies a fixed-size, zero-padded manifest page.
     let mut header = 0;
     let count = decode_native_dump_count(tail, &mut header).ok()?;
     tail = tail.get(header..)?;
@@ -196,8 +182,6 @@ pub fn decode_verified_uuid_tables(
     Some(tables)
 }
 
-/// Locate the optional resume trailer without reading collection pages. Missing
-/// trailers require legacy preparation; malformed or mismatched trailers fail.
 pub fn decode_catalog_resume(data: &[u8]) -> RdbFileResult<Option<CatalogResume>> {
     let Some(header) = decode_native_paged_metadata_header(data)? else {
         return Ok(None);
@@ -400,7 +384,6 @@ fn decode_secondary_indices(
     }
     let mut indices = BTreeMap::new();
     for _ in 0..count {
-        // Check before the shared decoder allocates the name.
         let mut probe = *position;
         let name_bytes = read_u32(data, &mut probe)? as usize;
         if name_bytes == 0 || name_bytes > SECONDARY_NAME_BYTES_MAX {
@@ -526,8 +509,6 @@ mod tests {
                 "truncation at {end}"
             );
         }
-        // No derived roots: retain v4, so legacy prepared databases do not
-        // acquire a new compatibility requirement just by being reopened.
         let mut data = catalog();
         encode_catalog_resume(&mut data, &resume()).expect("legacy");
         assert_eq!(&data[start + 4..start + 8], &4u32.to_le_bytes());

@@ -1,5 +1,3 @@
-//! Keyed writes use a single durable replacement for ordinary autocommit KV.
-
 use crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer;
 use crate::application::entity::{CreateEntityOutput, CreateKvInput};
 use crate::catalog::CollectionModel;
@@ -17,10 +15,6 @@ pub(crate) fn atomic_available(runtime: &RedDBRuntime, collection: &str) -> RedD
             .is_some_and(|contract| contract.declared_model == CollectionModel::KV))
 }
 
-/// Whether the caller may write keys of `collection`. A write that `replaces`
-/// the value of a key that is there also needs the right to update. Call it
-/// before looking the key up: the answer must not tell whether the key exists.
-/// Without a login nothing separates the two rights, and storing asks again.
 pub(super) fn check_may_write_keys(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -51,8 +45,6 @@ pub(crate) fn create(
     })
 }
 
-/// `INSERT INTO <kv> KV` with one pair. Like `KV PUT`, it replaces the value of
-/// a key that exists, so a key never has two rows.
 pub(crate) fn create_or_replace(
     runtime: &RedDBRuntime,
     input: CreateKvInput,
@@ -65,7 +57,6 @@ pub(crate) fn create_or_replace(
     {
         return create(runtime, input, None);
     }
-    // Before the collection is made for the first key.
     check_may_write_keys(runtime, &input.collection, true)?;
     CollectionContractWriteEnforcer::new(runtime, &db, &input.collection)
         .ensure_model(CollectionModel::KV)?;
@@ -84,12 +75,6 @@ pub(crate) fn create_or_replace(
     })
 }
 
-/// Insert a multi-row `INSERT INTO <kv> KV (key, value) VALUES ...` batch in a
-/// single `MutationEngine::apply` / `bulk_insert` WAL commit (`B-59`) instead
-/// of issuing one WAL `fdatasync` per row.
-///
-/// The batch holds the locks of all its keys, as `KV PUT` holds the one of its
-/// key, from the look for existing rows until its own rows are stored.
 pub(crate) fn create_batch(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -160,12 +145,7 @@ pub(crate) fn create_batch(
         } else {
             false
         };
-        // Overwrites, duplicate batch keys, or versioned KV collections must
-        // go through keyed MVCC replacement so `KV GET`, `KV LIST`, and SQL
-        // `SELECT` never observe duplicate live versions and `ROLLBACK` /
-        // `SAVEPOINT` restores prior committed rows cleanly (`B-83`).
         if versioned || has_duplicate_keys || has_existing_key {
-            // Each pair takes its own view, to see the pairs before it.
             drop(latest.take());
             let store = db.store();
             let mut outputs = Vec::with_capacity(inputs.len());
@@ -244,8 +224,6 @@ pub(crate) fn create_batch(
         .collect())
 }
 
-/// Store a new row for the key. The caller has checked that it may write the
-/// key, before removing the row that this one replaces.
 pub(super) fn create_returning_id(
     runtime: &RedDBRuntime,
     input: CreateKvInput,
@@ -300,9 +278,7 @@ mod tests {
     #[test]
     fn replacement_refuses_changed_contract_without_deleting_previous() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT changed.item = 'original'")
-            .expect("seed");
+        runtime.exec("KV PUT changed.item = 'original'");
         let (_, previous) = runtime
             .get_kv("changed", "item")
             .expect("read")
@@ -355,7 +331,7 @@ mod tests {
         .into_iter()
         .map(|(name, options)| {
             let runtime = RedDBRuntime::with_options(options).expect("open");
-            runtime.execute_query("CREATE KV pairs").expect("catalog");
+            runtime.exec("CREATE KV pairs");
             (name, runtime)
         })
         .collect()
@@ -366,11 +342,9 @@ mod tests {
         runtime.execute_query(sql).map(|_| ())
     }
 
-    /// The rows of a key, in no order.
     fn rows_of(runtime: &RedDBRuntime, key: &str) -> Vec<Value> {
         runtime
-            .execute_query(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
-            .expect("rows")
+            .exec(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
             .result
             .records
             .iter()
@@ -384,7 +358,6 @@ mod tests {
             .expect("read")
     }
 
-    /// As an older server could leave it: every value has its own row.
     fn store_rows(runtime: &RedDBRuntime, key: &str, values: &[i64]) {
         for value in values {
             runtime
@@ -415,7 +388,6 @@ mod tests {
         for (server, runtime) in servers() {
             let mut round = 0;
             for sql in inserts {
-                // An idle transaction keeps the view from before the wait.
                 for idle in [false, true] {
                     round += 1;
                     let place = format!("{server}, {sql}, idle transaction {idle}");
@@ -433,7 +405,6 @@ mod tests {
                     while Arc::strong_count(&lock) == alone && !waiter.is_finished() {
                         std::thread::yield_now();
                     }
-                    // Not a part of the idle transaction.
                     set_current_connection_id(1);
                     KvAtomicOps::new(&runtime)
                         .incr_locked(CollectionModel::KV, "pairs", "b", 70, None)
@@ -452,7 +423,6 @@ mod tests {
 
     #[test]
     fn batches_with_the_same_keys_in_any_order_store_each_key_once() {
-        // The last three names share one lock.
         let keys = [
             "a", "b", "c", "row:10", "row:9", "row:7", "row:07", "row:+7",
         ];
@@ -553,7 +523,7 @@ mod tests {
         let keys = ["put", "insert", "gone"];
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
-            runtime.execute_query("CREATE KV pairs").expect("catalog");
+            runtime.exec("CREATE KV pairs");
             for key in keys {
                 store_rows(&runtime, key, &[1, 2]);
             }
@@ -648,7 +618,6 @@ mod tests {
         }
     }
 
-    /// `COMMIT` and `KV PUT` of the same new key at the same moment.
     #[test]
     fn commits_and_puts_of_a_new_key_leave_one_row() {
         for (server, runtime) in servers() {
@@ -667,7 +636,6 @@ mod tests {
                             run_as(10 + writer, &runtime, "BEGIN").expect("begin");
                             run_as(10 + writer, &runtime, &put).expect(&put);
                             gate.wait();
-                            // Refused or not: both are right.
                             let _ = run_as(10 + writer, &runtime, "COMMIT");
                         })
                     })

@@ -1,15 +1,3 @@
-//! Natural Language Query Executor
-//!
-//! Translates natural language queries to RQL and executes them,
-//! providing explanations of the translation process.
-//!
-//! # Features
-//!
-//! - Intent classification: list, find, path, count, show
-//! - Entity extraction: hosts, users, credentials, services, vulnerabilities
-//! - Query generation with confidence scoring
-//! - Execution explanation for user understanding
-
 use std::sync::Arc;
 
 use crate::storage::engine::graph_store::GraphStore;
@@ -20,48 +8,37 @@ use reddb_rql::modes::natural::{
     EntityType, ExtractedEntity, NaturalParser, NaturalQuery, QueryIntent,
 };
 
-/// Natural language executor with translation explanation
 pub struct NaturalExecutor {
     graph: Arc<GraphStore>,
 }
 
 impl NaturalExecutor {
-    /// Create a new natural language executor
     pub fn new(graph: Arc<GraphStore>) -> Self {
         Self { graph }
     }
 
-    /// Execute a natural language query and return explanation
     pub fn execute_with_explanation(
         &self,
         query: &str,
     ) -> Result<(UnifiedResult, String), ExecutionError> {
-        // Parse natural language
         let parsed = NaturalParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
-
-        // Generate explanation
         let explanation = self.generate_explanation(&parsed, query);
-
-        // Execute
         let result = self.execute_natural(&parsed)?;
 
         Ok((result, explanation))
     }
 
-    /// Execute a natural language query
     pub fn execute(&self, query: &str) -> Result<UnifiedResult, ExecutionError> {
         let parsed = NaturalParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
         self.execute_natural(&parsed)
     }
 
-    /// Execute a parsed natural language query
     fn execute_natural(&self, query: &NaturalQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut stats = QueryStats::default();
         let mut result = UnifiedResult::empty();
 
         match query.intent {
             QueryIntent::Find => {
-                // Find handles both "find" and "list" semantics
                 self.execute_find(query, &mut result, &mut stats)?;
             }
             QueryIntent::Path => {
@@ -82,7 +59,6 @@ impl NaturalExecutor {
         Ok(result)
     }
 
-    /// Execute FIND intent (also handles LIST semantics)
     fn execute_find(
         &self,
         query: &NaturalQuery,
@@ -93,8 +69,6 @@ impl NaturalExecutor {
 
         for node in self.graph.iter_nodes() {
             stats.nodes_scanned += 1;
-
-            // Check label match — compare against the legacy enum's string form.
             let type_matches = match entity_label {
                 Some(label) => node.node_type.as_str() == label,
                 None => true,
@@ -103,17 +77,12 @@ impl NaturalExecutor {
             if !type_matches {
                 continue;
             }
-
-            // Check entity filters
             if !self.node_matches_filters(&node, &query.entities) {
                 continue;
             }
-
-            // Check relationship constraints
             let mut rel_match = true;
             for entity in &query.entities {
                 if let Some(ref value) = entity.value {
-                    // Check if node has relationship to this entity
                     if !self.has_relationship_to(&node.id, value, stats) {
                         rel_match = false;
                         break;
@@ -127,8 +96,6 @@ impl NaturalExecutor {
                 result.push(record);
             }
         }
-
-        // Apply limit if specified
         if let Some(limit) = query.limit {
             if result.len() > limit as usize {
                 result.records.truncate(limit as usize);
@@ -138,17 +105,13 @@ impl NaturalExecutor {
         Ok(())
     }
 
-    /// Execute PATH intent
     fn execute_path(
         &self,
         query: &NaturalQuery,
         result: &mut UnifiedResult,
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
-        // Extract source and target from entities
         let (source, target) = self.extract_path_endpoints(query)?;
-
-        // BFS to find path
         use crate::storage::query::unified::{GraphPath, MatchedEdge};
         use std::collections::{HashSet, VecDeque};
 
@@ -169,7 +132,7 @@ impl NaturalExecutor {
                 let mut record = UnifiedRecord::new();
                 record.paths.push(path);
                 result.push(record);
-                break; // Found shortest path
+                break;
             }
 
             for (edge_type, neighbor, weight) in self.graph.outgoing_edges(&current) {
@@ -194,7 +157,6 @@ impl NaturalExecutor {
         Ok(())
     }
 
-    /// Execute COUNT intent
     fn execute_count(
         &self,
         query: &NaturalQuery,
@@ -206,7 +168,6 @@ impl NaturalExecutor {
 
         for node in self.graph.iter_nodes() {
             stats.nodes_scanned += 1;
-
             let type_matches = match entity_label {
                 Some(label) => node.node_type.as_str() == label,
                 None => true,
@@ -225,20 +186,15 @@ impl NaturalExecutor {
         Ok(())
     }
 
-    /// Execute SHOW intent
     fn execute_show(
         &self,
         query: &NaturalQuery,
         result: &mut UnifiedResult,
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
-        // SHOW is like FIND but includes more details
         self.execute_find(query, result, stats)?;
-
-        // Add neighbors for context
         if result.len() == 1 {
             if let Some(node) = result.records.first().and_then(|r| r.nodes.get("_")) {
-                // Add outgoing connections
                 for (edge_type, target, _) in self.graph.outgoing_edges(&node.id) {
                     stats.edges_scanned += 1;
                     if let Some(target_node) = self.graph.get_node(&target) {
@@ -257,23 +213,18 @@ impl NaturalExecutor {
         Ok(())
     }
 
-    /// Execute CHECK intent - verify if a relationship exists
     fn execute_check(
         &self,
         query: &NaturalQuery,
         result: &mut UnifiedResult,
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
-        // Check requires two entities with a relationship
         let (source, target) = self.extract_path_endpoints(query)?;
-
-        // Check if direct connection exists
         let mut found = false;
         for (edge_type, neighbor, weight) in self.graph.outgoing_edges(&source) {
             stats.edges_scanned += 1;
             if neighbor == target || neighbor.contains(&target) {
                 found = true;
-                // Add the relationship to result
                 let mut record = UnifiedRecord::new();
                 if let Some(src_node) = self.graph.get_node(&source) {
                     record.set_node("source", MatchedNode::from_stored(&src_node));
@@ -293,7 +244,6 @@ impl NaturalExecutor {
         }
 
         if !found {
-            // Report that no relationship was found
             let mut record = UnifiedRecord::new();
             record.set("exists", reddb_types::Value::Boolean(false));
             record.set("source", reddb_types::Value::text(source));
@@ -310,8 +260,6 @@ impl NaturalExecutor {
         Ok(())
     }
 
-    /// Get the primary entity label from query — canonical lower-snake-case
-    /// label string corresponding to the first matched entity.
     fn primary_entity_label(&self, query: &NaturalQuery) -> Option<&'static str> {
         for entity in &query.entities {
             match entity.entity_type {
@@ -323,14 +271,12 @@ impl NaturalExecutor {
                 EntityType::Technology => return Some("technology"),
                 EntityType::Domain => return Some("domain"),
                 EntityType::Certificate => return Some("certificate"),
-                // Network has no canonical legacy label.
                 EntityType::Network => continue,
             }
         }
         None
     }
 
-    /// Check if node matches entity filters
     fn node_matches_filters(
         &self,
         node: &crate::storage::engine::graph_store::StoredNode,
@@ -338,7 +284,6 @@ impl NaturalExecutor {
     ) -> bool {
         for entity in entities {
             if let Some(ref value) = entity.value {
-                // Check if value matches node ID or label
                 let matches = node.id.contains(value)
                     || node.label.to_lowercase().contains(&value.to_lowercase())
                     || value.to_lowercase().contains(&node.label.to_lowercase());
@@ -347,18 +292,15 @@ impl NaturalExecutor {
                 }
             }
         }
-        // If no values to match, accept all
         entities.iter().all(|e| e.value.is_none())
     }
 
-    /// Check if node has relationship to target
     fn has_relationship_to(&self, node_id: &str, target: &str, stats: &mut QueryStats) -> bool {
         for (_, neighbor, _) in self.graph.outgoing_edges(node_id) {
             stats.edges_scanned += 1;
             if neighbor.contains(target) {
                 return true;
             }
-            // Check neighbor's label
             if let Some(neighbor_node) = self.graph.get_node(&neighbor) {
                 if neighbor_node
                     .label
@@ -372,18 +314,15 @@ impl NaturalExecutor {
         false
     }
 
-    /// Extract path endpoints from query
     fn extract_path_endpoints(
         &self,
         query: &NaturalQuery,
     ) -> Result<(String, String), ExecutionError> {
-        // Look for "from X to Y" pattern in entities
         let mut source = None;
         let mut target = None;
 
         for entity in &query.entities {
             if let Some(ref value) = entity.value {
-                // Find nodes matching this value
                 for node in self.graph.iter_nodes() {
                     if node.id.contains(value)
                         || node.label.to_lowercase().contains(&value.to_lowercase())
@@ -410,7 +349,6 @@ impl NaturalExecutor {
         }
     }
 
-    /// Generate explanation of query translation
     fn generate_explanation(&self, query: &NaturalQuery, original: &str) -> String {
         let mut explanation = Vec::new();
 
@@ -431,15 +369,12 @@ impl NaturalExecutor {
                 .collect();
             explanation.push(format!("Entities: {}", entities.join(", ")));
         }
-
-        // Generate equivalent RQL
         let rql = self.to_rql(query);
         explanation.push(format!("Equivalent RQL: {}", rql));
 
         explanation.join("\n")
     }
 
-    /// Convert natural query to RQL string
     fn to_rql(&self, query: &NaturalQuery) -> String {
         match query.intent {
             QueryIntent::Find => {
@@ -532,7 +467,6 @@ mod tests {
 
         let (result, explanation) = executor.execute_with_explanation("list all hosts").unwrap();
         assert_eq!(result.records.len(), 2);
-        // "list" maps to Find intent in NaturalParser
         assert!(explanation.contains("Intent: Find"));
     }
 

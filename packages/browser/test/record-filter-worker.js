@@ -1,4 +1,3 @@
-// Test-only projection/WHERE/ORDER BY over recovered rows; public SQL dispatch is pending.
 import init, { runRecordFilterFixture } from './wasm/pager.js'
 
 self.onmessage = async ({ data: { phase } }) => {

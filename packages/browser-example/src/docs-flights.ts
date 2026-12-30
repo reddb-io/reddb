@@ -16,7 +16,6 @@ export function flightQuery(mode: FlightMode, origins: string[], destinations: s
     sets.map(set => literal(JSON.stringify(set))).join(', ') + '\n) ORDER BY step'
 }
 
-// The embedded driver tags integers outside JavaScript's exact range.
 function rid(value: unknown): string {
   const id = typeof value === 'object' && value !== null && '$uint' in value ? value.$uint : value
   if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) return String(id)
@@ -37,7 +36,6 @@ export function flightLegs(data: Rows) {
 
 type Legs = ReturnType<typeof flightLegs>
 
-// Include alternative flights between the displayed stops for the graph's context view.
 export function flightDetailsQuery(legs: Legs) {
   const codes = [...new Set(legs.flatMap(leg => [leg.from, leg.to]))].map(literal).join(', ')
   return 'SELECT rid, origin, destination, minutes, weight FROM flight_network\nWHERE rid IN (' +
@@ -57,7 +55,6 @@ export function flightResult(legs: Legs, details: Rows, from: string, to: string
     if (index === undefined) throw new Error('A flight changed while reading the itinerary. Run the query again.')
     return index
   })
-  // Endpoint labels come from the traversed nodes, even if a local edge annotation was edited.
   const origin = details.columns.indexOf('origin'), destination = details.columns.indexOf('destination')
   const rows = legs.map((leg, i) => {
     const row = details.rows[pathEdges[i]]

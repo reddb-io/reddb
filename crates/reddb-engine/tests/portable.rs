@@ -251,8 +251,6 @@ fn unjournaled_trunk_allocation_preserves_unconsumed_free_pages_after_crash() {
         .expect("consume one free page")
         .page_id();
     assert!(ids.remove(&reserved));
-    // Capture only the durable bytes, before Drop or a checkpoint can flush the
-    // remaining in-memory free IDs. This models the native non-epoch WAL barrier.
     let crash = allocation
         .with_file(|file| file.durable.borrow().clone())
         .expect("crash image");
@@ -342,8 +340,6 @@ fn unjournaled_trunk_rewrite_io_failures_preserve_remaining_ownership() {
             );
             assert!(reused.insert(id), "duplicate reuse at boundary {fail_at}");
         }
-        // An uncertain allocation may have reserved its one ID. Every other
-        // free ID must survive either side of the protected trunk rewrite.
         assert!(
             reused.len() >= ids.len() - 1,
             "lost remainder at boundary {fail_at}"
@@ -351,7 +347,6 @@ fn unjournaled_trunk_rewrite_io_failures_preserve_remaining_ownership() {
     }
 }
 
-// B-1000: a held page is never free and never forgotten, whatever is published.
 #[test]
 fn held_pages_are_listed_until_their_owner_is_known() {
     use reddb_engine::storage::{
@@ -385,15 +380,12 @@ fn held_pages_are_listed_until_their_owner_is_known() {
     pager.hold_pages(&[u32::MAX]).expect_err("outside the file");
     let deferred = || pager.deferred_reclamation_pages().unwrap();
     assert_eq!(deferred(), (new[..5].to_vec(), Vec::new()));
-
-    // A catalog that lists them doesn't end the hold.
     pager.complete_deferred_publication(&new[..5], &[]).unwrap();
     assert_eq!(pager.held_pages().unwrap(), new[..5]);
     pager.name_pages(&new[..2]).unwrap();
     pager.release_pages(&new[2..5]).unwrap();
     assert_eq!(pager.held_pages().unwrap(), Vec::<u32>::new());
     assert_eq!(deferred(), (new[2..5].to_vec(), new[2..5].to_vec()));
-    // Nobody holds them any more, so this names nothing.
     pager.name_pages(&new[2..5]).unwrap();
     assert_eq!(deferred().0, new[2..5]);
     pager
@@ -404,7 +396,6 @@ fn held_pages_are_listed_until_their_owner_is_known() {
     let mut free = pager.reserve_free_pages(9).unwrap();
     free.sort_unstable();
     assert_eq!(free, new[2..5]);
-    // The next start asks the rows about everything that was listed.
     pager.restore_deferred_reclamation(&free).unwrap();
     assert_eq!(pager.held_pages().unwrap(), free);
 }
@@ -1440,8 +1431,6 @@ fn checkpoint_combines_only_adjacent_unpublished_pages() {
             f.fail_write_range = Some(start..start + 1);
         })
         .unwrap();
-
-    // A short write in a combined run must fence all later writes until recovery.
     for &id in &ids[..3] {
         let mut page = pager.read_page(id).unwrap();
         page.set_lsn(20);
@@ -1696,8 +1685,6 @@ fn portable_aggregation_conformance() {
     }
 }
 
-/// Recovery must not lose free-list trunks or hand a live page out as free.
-/// Exercise more than two trunks, two superblock fallback choices and repeated reuse.
 #[test]
 fn multi_trunk_recovery_reuses_every_page_without_growing() {
     use reddb_engine::storage::{
@@ -1716,8 +1703,6 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
             file,
             "multi-trunk-reuse.rdb".into(),
             PagerConfig {
-                // This fixture targets allocator trunks. Tiny-cache eviction is
-                // covered by the native crash matrix and portable pager tests.
                 cache_size: 2 * FREE_IDS_PER_TRUNK + 16,
                 ..Default::default()
             },
@@ -1772,15 +1757,12 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
             store
                 .sync_recovered_allocator()
                 .expect("valid multi-trunk recovery fixture");
-            // The free-page counter excludes the trunk pages themselves.
-            // The allocation-ID oracle below must recover those pages too.
             image = store
                 .with_file(|file| file.durable.take())
                 .expect("valid multi-trunk recovery fixture");
             drop(store);
             image[damaged_copy * PAGED_SUPERBLOCK_SLOT_SIZE + 64] ^= 1;
             let store = open(Some(image));
-            // Journal replay after losing either superblock must be idempotent.
             store
                 .recover_unowned_pages(&recovered)
                 .expect("valid multi-trunk recovery fixture");
@@ -1797,8 +1779,6 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
                 assert_ne!(id, live, "live sentinel was recycled");
                 assert!(ids.contains(&id), "lost reusable page, appended {id}");
                 assert!(allocated.insert(id), "page allocated twice: {id}");
-                // Touch both sides of trunk boundaries without fsyncing thousands
-                // of full in-memory file images in this portable fixture.
                 if index % FREE_IDS_PER_TRUNK <= 1 {
                     page.insert_cell(b"generation", &(cycle as u64).to_le_bytes())
                         .expect("valid multi-trunk recovery fixture");
@@ -1858,8 +1838,6 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
                 .expect("valid multi-trunk recovery fixture");
         }
     };
-    // Each fallback starts from the same immutable image. Reuse cycles within
-    // one fallback must still run in order, each reopening the previous image.
     if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
         std::thread::scope(|scope| {
             for damaged_copy in 0..PAGED_SUPERBLOCK_SLOT_COUNT {

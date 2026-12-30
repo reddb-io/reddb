@@ -1,12 +1,3 @@
-//! Queue lifecycle trait + in-memory fake.
-//!
-//! Narrow `QueueStore` interface the future `QueueLifecycle` Module will
-//! depend on. The fake (`InMemoryQueueStore`) is reused across
-//! `QueueLifecycle` unit tests so transitions can be exercised without
-//! booting the engine. This is tracer-bullet scope (PRD #527, issue #528):
-//! the trait compiles, the fake passes its own contract tests, and no
-//! production code consumes it yet.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -15,31 +6,23 @@ use std::time::Instant;
 
 use reddb_types::Value;
 
-/// Opaque queue identifier (user-facing queue name).
 pub(crate) type QueueId = String;
 
-/// Monotonic message sequence inside a queue — matches `QueueMessage::seq`.
 pub(crate) type MessageId = u64;
 
-/// Consumer group name.
 pub(crate) type ConsumerGroupId = String;
 
-/// Server-issued opaque delivery handle (base32, no embedded structure).
 pub(crate) type DeliveryId = String;
 
-/// DLQ routing target — for now just the destination queue name.
 pub(crate) type DlqTarget = String;
 
-/// Which end of a queue to scan.
 pub(crate) use super::deque::QueueSide;
 
-/// Errors surfaced by `QueueStore`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QueueStoreError {
     UnknownDelivery(DeliveryId),
     UnknownQueue(QueueId),
     Conflict(String),
-    /// The change is stored, but not the record that replicas need for it.
     NotRecorded,
 }
 
@@ -58,57 +41,18 @@ impl std::error::Error for QueueStoreError {}
 
 pub(crate) type Result<T> = std::result::Result<T, QueueStoreError>;
 
-/// Tombstone record observed through [`QueueTxn::record_pending_tombstone`].
-///
-/// Used by tests against [`InMemoryQueueStore`] to assert that the
-/// ack-and-delete flow records the expected tombstone calls. Production
-/// adapters route the same call through the runtime's pending-tombstones
-/// map (see `RedDBRuntime::record_pending_tombstone`); the field shape is
-/// kept narrow on purpose — only the public surface ADR-0020 calls out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TombstoneRecord {
     pub(crate) queue: QueueId,
     pub(crate) message_id: MessageId,
 }
 
-/// Bridge from a [`QueueTxn`] to the runtime's MVCC delete path.
-///
-/// The lifecycle layer depends only on this trait, so it stays free of
-/// `&Engine` / runtime types. The production runtime supplies an
-/// implementation (`runtime::primary_queue_store::RuntimeQueueBridge`)
-/// that retires the underlying message through
-/// `current_xid → set_xmax → record_pending_tombstone`, making lifecycle
-/// ack/purge **rollback-safe**: a retirement inside a statement that
-/// later rolls back leaves the message visible again, and on commit the
-/// message is gone — parity with the pre-lifecycle queue retirement path.
 pub(crate) trait QueueTxnContext: Send + Sync {
-    /// Retire `(queue, message_id)` through the runtime MVCC path. Inside
-    /// an open transaction this stamps `xmax` and records a pending
-    /// tombstone (revived on rollback); under autocommit it falls back to
-    /// a hard delete. No new transaction is opened — the call participates
-    /// in the caller's Statement frame. A message that can't be retired
-    /// fails the statement: it would be delivered again.
     fn retire_message(&self, queue: &str, message_id: MessageId) -> Result<()>;
 }
 
-/// Transaction-context handle threaded through every mutating
-/// [`QueueStore`] method. Carries two things: the observable tombstone
-/// log (asserted by in-memory tests) and — in production — the live
-/// connection context via an attached [`QueueTxnContext`].
-///
-/// In-memory tests construct a fresh `QueueTxn::new()` (no context) per
-/// call and assert `recorded_tombstones()` post-hoc. Production callers
-/// build one bound to the running `RedDBRuntime` connection (see
-/// `PrimaryQueueStore::new_txn`) so `record_pending_tombstone` actually
-/// drives the MVCC retire against the caller's transaction instead of
-/// discarding the record.
 pub(crate) struct QueueTxn {
     tombstones: Mutex<Vec<TombstoneRecord>>,
-    /// Live runtime connection context. `None` for the stub used by
-    /// in-memory unit tests; `Some` once a production caller binds the
-    /// running transaction. When present, `record_pending_tombstone`
-    /// routes the underlying message retirement through the real MVCC
-    /// path.
     context: Option<Arc<dyn QueueTxnContext>>,
 }
 
@@ -120,9 +64,6 @@ impl QueueTxn {
         }
     }
 
-    /// Bind a live runtime connection context (production path). The
-    /// resulting txn drives `record_pending_tombstone` through the
-    /// runtime MVCC retire in addition to logging the tombstone.
     pub(crate) fn with_context(context: Arc<dyn QueueTxnContext>) -> Self {
         Self {
             tombstones: Mutex::new(Vec::new()),
@@ -130,20 +71,10 @@ impl QueueTxn {
         }
     }
 
-    /// Whether a live runtime context is attached. The primary adapter
-    /// consults this to decide whether the retire is already being driven
-    /// by the txn (production) or must be performed against its own
-    /// runtime handle (no-context unit-test path).
     pub(crate) fn has_context(&self) -> bool {
         self.context.is_some()
     }
 
-    /// Record that the running transaction has marked `(queue, message_id)`
-    /// for deletion. Mirrors the runtime-side `record_pending_tombstone`
-    /// contract — the message stays addressable until the transaction
-    /// commits; rollback revives it. When a live [`QueueTxnContext`] is
-    /// attached, the underlying message is retired through the real MVCC
-    /// path here; otherwise this only appends to the observable log.
     pub(crate) fn record_pending_tombstone(
         &self,
         queue: &str,
@@ -162,8 +93,6 @@ impl QueueTxn {
         }
     }
 
-    /// Snapshot of every tombstone recorded against this txn — used by
-    /// in-memory tests asserting on the ack-and-delete flow.
     pub(crate) fn recorded_tombstones(&self) -> Vec<TombstoneRecord> {
         self.tombstones.lock().expect("queue txn poisoned").clone()
     }
@@ -175,29 +104,13 @@ impl Default for QueueTxn {
     }
 }
 
-/// Narrow storage surface the `QueueLifecycle` Module depends on.
-///
-/// Methods are intentionally minimal — the lifecycle owns transition
-/// policy; the store owns persistence semantics.
 pub(crate) trait QueueStore {
-    /// Available (not yet pending) message ids on `queue`, scanning from `side`.
     fn available_messages(&self, queue: &str, side: QueueSide) -> Vec<MessageId>;
 
-    /// Whether the caller may see this message. The lifecycle skips the others
-    /// and leaves them in the queue.
     fn admits(&self, _queue: &str, _message_id: MessageId) -> bool {
         true
     }
 
-    /// Look up the `DeliveryId` currently held for the
-    /// `(queue, message_id, group)` tuple, if any. Returns `None` when
-    /// no pending row matches — including the case where the tuple was
-    /// retired (acked / moved to DLQ) or never marked pending.
-    ///
-    /// Prereq seam for the wire compat bridge (PRD #598): exposes the
-    /// idempotency key `mark_pending` already consults internally so
-    /// the bridge can resolve a re-delivery to the same `DeliveryId`
-    /// without round-tripping through `mark_pending` itself.
     fn find_pending_by_key(
         &self,
         queue: &str,
@@ -205,9 +118,6 @@ pub(crate) trait QueueStore {
         group: &str,
     ) -> Option<DeliveryId>;
 
-    /// Reserve `message_id` for `group` with a pending deadline. Idempotent
-    /// on the `(queue, message_id, group)` key — repeated calls with the
-    /// same key return the same `DeliveryId` and refresh the deadline.
     fn mark_pending(
         &self,
         txn: &QueueTxn,
@@ -218,7 +128,6 @@ pub(crate) trait QueueStore {
         deadline: Instant,
     ) -> Result<DeliveryId>;
 
-    /// Reserve and count a delivery as one durable transition when supported.
     fn mark_pending_for_read(
         &self,
         txn: &QueueTxn,
@@ -238,7 +147,6 @@ pub(crate) trait QueueStore {
         Ok((delivery, attempts))
     }
 
-    /// Reserve a bounded group with a single durable publication when supported.
     fn mark_pending_many_for_read(
         &self,
         txn: &QueueTxn,
@@ -257,28 +165,12 @@ pub(crate) trait QueueStore {
             .collect()
     }
 
-    /// Release a pending delivery back to the available pool. No-op if
-    /// `delivery_id` is unknown (already released or never existed).
     fn release_pending(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()>;
 
-    /// Permanently retire a pending delivery — removes the pending entry
-    /// AND the underlying message from the available pool. Used for ACK
-    /// in WORK mode. Returns `UnknownDelivery` if `delivery_id` is not
-    /// currently held.
     fn ack_pending(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()>;
 
-    /// Retire a pending delivery for one consumer group only. Used for
-    /// ACK / terminal NACK in FANOUT mode: the pending row goes away and
-    /// the (queue, msg, group) tuple is recorded as "acked" so the same
-    /// group will not see the message again, but the message remains in
-    /// the queue and the payload stays addressable for other groups that
-    /// have not yet retired it.
     fn retire_for_group(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()>;
 
-    /// Available message ids on `queue` from the perspective of a single
-    /// consumer group: filters out messages that this group has already
-    /// retired or currently holds pending, but ignores other groups'
-    /// state. Used by `QueueLifecycle::deliver` in FANOUT mode.
     fn available_messages_for_group(
         &self,
         queue: &str,
@@ -286,29 +178,15 @@ pub(crate) trait QueueStore {
         side: QueueSide,
     ) -> Vec<MessageId>;
 
-    /// Increment attempt count for `delivery_id`. Returns the new count
-    /// alongside the `(queue, message_id)` the delivery resolves to —
-    /// callers (notably `QueueLifecycle::nack`) need the pair to consult
-    /// per-message policy via [`QueueStore::read_max_attempts`] without a
-    /// second pending-row lookup. Pending row is left in place; only the
-    /// attempts counter mutates.
     fn bump_attempt(&self, txn: &QueueTxn, delivery_id: &str) -> Result<BumpedAttempt>;
 
-    /// Count a delivery that ended without an ACK and give the message back.
-    /// Stores that survive a crash must do both or neither: a counted delivery
-    /// that is still pending would be counted again when its lease ends.
     fn release_failed(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         self.bump_attempt(txn, delivery_id)?;
         self.release_pending(txn, delivery_id)
     }
 
-    /// Read the current attempt count for `delivery_id` without
-    /// mutating pending state.
     fn read_pending_attempt(&self, delivery_id: &str) -> Result<BumpedAttempt>;
 
-    /// Refresh the visibility deadline for an existing pending delivery.
-    /// Returns `UnknownDelivery` when the handle is stale so a worker never
-    /// mistakes a lost lease for a successful heartbeat.
     fn refresh_pending_deadline(
         &self,
         txn: &QueueTxn,
@@ -316,15 +194,8 @@ pub(crate) trait QueueStore {
         deadline: Instant,
     ) -> Result<()>;
 
-    /// Per-message retry budget — the value the lifecycle compares the
-    /// `bump_attempt` return against to decide retire-vs-requeue. Sourced
-    /// from the row data on `Primary`/`Replica` (the same field
-    /// `impl_queue::queue_message_max_attempts` reads) and from the test
-    /// seed map on `InMemoryQueueStore`. Returns a sensible default if no
-    /// per-message override is set so the trait surface is total.
     fn read_max_attempts(&self, queue: &str, message_id: MessageId) -> u32;
 
-    /// Retire the source and publish the destination as one transition.
     fn promote_dlq(
         &self,
         txn: &QueueTxn,
@@ -333,7 +204,6 @@ pub(crate) trait QueueStore {
         dlq_target: &str,
     ) -> Result<()>;
 
-    /// Move `original` onto the DLQ at `dlq_target`.
     fn enqueue_dlq(
         &self,
         txn: &QueueTxn,
@@ -342,56 +212,22 @@ pub(crate) trait QueueStore {
         ordering_key: Option<&str>,
     ) -> Result<()>;
 
-    /// Pending deadline for `delivery_id`, if it is currently held.
     fn read_lock_deadline(&self, delivery_id: &str) -> Option<Instant>;
 
-    /// Read the stored payload for `message_id` on `queue`, if known.
     fn read_message(&self, queue: &str, message_id: MessageId) -> Option<Value>;
 
-    /// Read the optional ordering key stored on `message_id`.
     fn read_ordering_key(&self, queue: &str, message_id: MessageId) -> Option<String>;
 
-    /// Whether `group` already has a pending delivery with `ordering_key`.
     fn ordering_key_in_flight(&self, queue: &str, group: &str, ordering_key: &str) -> bool;
 
-    /// Read the stored payload for the message backing `delivery_id`, if it
-    /// is currently held. Used by `QueueLifecycle::nack` to capture the
-    /// payload before `ack_pending` retires the underlying message.
     fn read_pending_payload(&self, delivery_id: &str) -> Option<Value>;
 
-    /// Release every pending row on `queue` whose `lock_deadline` is at or
-    /// before `now`. The reclaimed messages become eligible for delivery
-    /// again. Attempt counts are preserved (release, not retire), so a
-    /// reclaim looks the same to NACK accounting as an explicit release.
-    /// Implementations must be idempotent — calling twice with the same
-    /// `now` is a no-op on the second call.
     fn reclaim_expired(&self, txn: &QueueTxn, queue: &str, now: Instant) -> Result<()>;
 
-    /// Atomically remove every message on `queue` — both available rows
-    /// and currently-pending ones. Records a tombstone per removed
-    /// `(queue, message_id)` through `txn.record_pending_tombstone(...)`,
-    /// in the same shape as `ack_pending`. Returns the count of message
-    /// ids purged. Mirrors legacy `QUEUE PURGE` semantics:
-    /// every pending row, every available row, and the underlying
-    /// payloads all go away. Failure modes propagate; no partial purge
-    /// is observable to readers after a successful return.
     fn purge_queue(&self, txn: &QueueTxn, queue: &str) -> Result<usize>;
 
-    /// Enumerate every pending delivery currently held on `queue`,
-    /// regardless of consumer group. Used by `QueueLifecycle::claim` to
-    /// find candidates whose lock has expired beyond the caller-supplied
-    /// `min_idle_ms` threshold. Read-only — no transaction context.
     fn pending_deliveries_for_queue(&self, queue: &str) -> Vec<PendingDeliveryView>;
 
-    /// Destructive read: pop up to `count` messages from `queue` scanning
-    /// from `side`, retiring each underlying message through the same
-    /// MVCC tombstone path as `ack_pending`. Returns the popped
-    /// `(message_id, payload)` pairs in scan order. Skips messages that
-    /// are currently pending (held by another delivery) or whose lock
-    /// cannot be acquired non-blockingly. Group-less — caller does not
-    /// hold a delivery handle.
-    ///
-    /// Backing store operation for `QueueLifecycle::pop`.
     fn pop_available(
         &self,
         txn: &QueueTxn,
@@ -400,26 +236,8 @@ pub(crate) trait QueueStore {
         count: usize,
     ) -> Result<Vec<(MessageId, Value)>>;
 
-    /// Retire `(queue, message_id)` through the same MVCC tombstone path
-    /// `ack_pending` uses, without going through a pending row. Used by
-    /// the auto-DLQ-exceed branch on read, the cross-queue MOVE delete
-    /// side, and any future caller that already holds the (queue,
-    /// message_id) pair directly. Idempotent — calling on a
-    /// already-retired message is a no-op.
-    ///
-    /// Backing store operation for `QueueLifecycle::delete_with_state`.
     fn delete_with_state(&self, txn: &QueueTxn, queue: &str, message_id: MessageId) -> Result<()>;
 
-    /// Atomically move up to `count` messages from `source` onto `dest`,
-    /// scanning `source` from `side`. Each moved message is inserted on
-    /// `dest` (gaining a fresh `message_id`) and then retired on
-    /// `source` via the same MVCC tombstone path as `delete_with_state`.
-    /// Returns the count actually moved (≤ `count`; can be 0 when
-    /// `source` is empty or every candidate is locked).
-    ///
-    /// Prereq for `QueueLifecycle::move_between_queues`, the
-    /// lifecycle-side replacement for the inline MOVE logic in
-    /// `impl_queue.rs`.
     fn move_to_queue(
         &self,
         txn: &QueueTxn,
@@ -429,14 +247,10 @@ pub(crate) trait QueueStore {
         count: usize,
     ) -> Result<usize>;
 
-    /// Remove expired push-idempotency entries for `queue`. Called on
-    /// producer push; there is no background sweeper.
     fn reclaim_expired_dedup(&self, txn: &QueueTxn, queue: &str, now_ns: u64) -> Result<usize>;
 
-    /// Look up a live push-idempotency key.
     fn find_dedup(&self, queue: &str, dedup_key: &str, now_ns: u64) -> Result<Option<MessageId>>;
 
-    /// Record the first producer push outcome for `dedup_key`.
     fn record_dedup(
         &self,
         txn: &QueueTxn,
@@ -447,10 +261,6 @@ pub(crate) trait QueueStore {
     ) -> Result<()>;
 }
 
-/// Read-only view of a pending delivery, returned by
-/// [`QueueStore::pending_deliveries_for_queue`]. Carries the same fields
-/// `mark_pending` needs to refresh a lock (queue, message_id, group) plus
-/// the delivery handle and current lock deadline.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingDeliveryView {
     pub(crate) delivery_id: DeliveryId,
@@ -470,8 +280,6 @@ struct PendingDelivery {
     attempts: u32,
 }
 
-/// Return value of [`QueueStore::bump_attempt`] — the new attempt count
-/// plus the pending key the delivery resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BumpedAttempt {
     pub(crate) attempts: u32,
@@ -481,11 +289,6 @@ pub(crate) struct BumpedAttempt {
     pub(crate) consumer: String,
 }
 
-/// Crate-wide fallback when a `read_max_attempts` caller hits a tuple
-/// without a configured override. Mirrors the user-facing
-/// `DEFAULT_QUEUE_MAX_ATTEMPTS` in `storage::query` — duplicated here so
-/// `InMemoryQueueStore` can resolve a default without a runtime/query
-/// dep.
 pub(crate) const DEFAULT_READ_MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone)]
@@ -497,30 +300,14 @@ pub(crate) struct DlqRecord {
 
 #[derive(Default)]
 struct State {
-    /// All known messages per queue, ordered by insertion (acts as the
-    /// "available" set minus anything currently pending).
     queues: HashMap<QueueId, Vec<MessageId>>,
     pending: HashMap<DeliveryId, PendingDelivery>,
-    /// Reverse index for idempotent `mark_pending`.
     by_key: HashMap<(QueueId, MessageId, ConsumerGroupId), DeliveryId>,
-    /// Stored payloads keyed by `(queue, message_id)`. Seeded by tests via
-    /// `seed_payload`; real storage hydrates from segment files.
     payloads: HashMap<(QueueId, MessageId), Value>,
-    /// Attempt counts keyed by `(queue, message_id, group)`. Survives
-    /// release/redeliver cycles so NACK→requeue→redeliver preserves the
-    /// retry budget; cleared on `ack_pending`.
     attempts: HashMap<(QueueId, MessageId, ConsumerGroupId), u32>,
-    /// Groups that have retired a message under FANOUT semantics — the
-    /// message remains in the queue for other groups, but `available_for_group`
-    /// must filter it out for any group present in this set.
     acked: std::collections::HashSet<(QueueId, MessageId, ConsumerGroupId)>,
-    /// Per-message retry budget overrides for the in-memory fake. Seeded
-    /// by tests via `seed_max_attempts`; absence falls back to
-    /// `DEFAULT_READ_MAX_ATTEMPTS`.
     max_attempts: HashMap<(QueueId, MessageId), u32>,
-    /// Optional ordering keys keyed by `(queue, message_id)`.
     ordering_keys: HashMap<(QueueId, MessageId), String>,
-    /// Queue-scoped push idempotency entries keyed by `(queue, dedup_key)`.
     dedup: HashMap<(QueueId, String), DedupEntry>,
     dlq: Vec<DlqRecord>,
 }
@@ -531,11 +318,6 @@ struct DedupEntry {
     expires_at_ns: u64,
 }
 
-/// In-memory fake for unit tests. Thread-safe via a single Mutex — the
-/// real implementation will live elsewhere; this only needs to be correct,
-/// not fast. Cloneable so the same backing state can be handed to two
-/// `QueueLifecycle` instances (used by the crash-safety test that
-/// recreates the Module against an existing store).
 #[derive(Clone)]
 pub(crate) struct InMemoryQueueStore {
     state: Arc<Mutex<State>>,
@@ -550,22 +332,15 @@ impl InMemoryQueueStore {
         }
     }
 
-    /// Seed a queue with message ids — test helper. Real storage hydrates
-    /// from the segment files; the fake takes a vector.
     pub(crate) fn seed_queue(&self, queue: &str, messages: Vec<MessageId>) {
         let mut state = self.state.lock().expect("state poisoned");
         state.queues.insert(queue.to_string(), messages);
     }
 
-    /// Snapshot of the DLQ — test helper.
     pub(crate) fn dlq_snapshot(&self) -> Vec<DlqRecord> {
         self.state.lock().expect("state poisoned").dlq.clone()
     }
 
-    /// Seed a per-message retry budget — test helper. Real adapters
-    /// source the value from the `QueueMessageData` row on push; the
-    /// fake takes the value directly so unit tests can drive the
-    /// retire-vs-requeue decision without booting the engine.
     pub(crate) fn seed_max_attempts(&self, queue: &str, message_id: MessageId, max_attempts: u32) {
         let mut state = self.state.lock().expect("state poisoned");
         state
@@ -573,8 +348,6 @@ impl InMemoryQueueStore {
             .insert((queue.to_string(), message_id), max_attempts);
     }
 
-    /// Associate `payload` with `(queue, message_id)` — test helper used
-    /// by lifecycle tests that need `read_message` to return data.
     pub(crate) fn seed_payload(&self, queue: &str, message_id: MessageId, payload: Value) {
         let mut state = self.state.lock().expect("state poisoned");
         state
@@ -582,7 +355,6 @@ impl InMemoryQueueStore {
             .insert((queue.to_string(), message_id), payload);
     }
 
-    /// Associate an ordering key with `(queue, message_id)` — test helper.
     pub(crate) fn seed_ordering_key(&self, queue: &str, message_id: MessageId, key: &str) {
         let mut state = self.state.lock().expect("state poisoned");
         state
@@ -708,11 +480,6 @@ impl QueueStore for InMemoryQueueStore {
         state
             .ordering_keys
             .remove(&(entry.queue.clone(), entry.message_id));
-        // ack-and-delete on a WORK-mode queue tombstones the underlying
-        // message — mirror the runtime-side `record_pending_tombstone`
-        // call so tests observe the would-be MVCC tombstone. Drop the
-        // state lock first so a future txn implementation that needs to
-        // re-enter the store can.
         drop(state);
         txn.record_pending_tombstone(&entry.queue, entry.message_id)
     }
@@ -920,14 +687,6 @@ impl QueueStore for InMemoryQueueStore {
     }
 
     fn purge_queue(&self, txn: &QueueTxn, queue: &str) -> Result<usize> {
-        // Collect the set of message ids first so the tombstones we
-        // record line up with the rows we actually remove. The unique
-        // set is the union of `queues[queue]` (everything ever pushed
-        // and not yet ack-removed) and any currently-pending row that
-        // references this queue — that second source catches the edge
-        // case where a pending row outlived its `queues` entry (which
-        // the in-memory fake never produces today, but the trait
-        // surface is total against either ordering).
         let mut message_ids: Vec<MessageId> = {
             let state = self.state.lock().expect("state poisoned");
             let mut ids: Vec<MessageId> = state.queues.get(queue).cloned().unwrap_or_default();
@@ -943,8 +702,6 @@ impl QueueStore for InMemoryQueueStore {
 
         {
             let mut state = self.state.lock().expect("state poisoned");
-            // Drop every pending row referencing this queue, plus its
-            // attempts/by_key/acked sibling entries.
             let pending_to_remove: Vec<DeliveryId> = state
                 .pending
                 .iter()
@@ -959,14 +716,10 @@ impl QueueStore for InMemoryQueueStore {
                 }
             }
             state.acked.retain(|(q, _, _)| q != queue);
-            // Drop the available rows and their payloads.
             state.queues.remove(queue);
             state.payloads.retain(|(q, _), _| q != queue);
             state.ordering_keys.retain(|(q, _), _| q != queue);
         }
-
-        // Tombstones recorded after the state mutation, mirroring the
-        // ack_pending shape (one tombstone per removed message_id).
         for message_id in &message_ids {
             txn.record_pending_tombstone(queue, *message_id)?;
         }
@@ -1002,8 +755,6 @@ impl QueueStore for InMemoryQueueStore {
         let mut popped: Vec<(MessageId, Value)> = Vec::new();
         {
             let mut state = self.state.lock().expect("state poisoned");
-            // `pending` snapshot keyed by message_id — pop must skip any
-            // available row that already has a pending delivery against it.
             let pending_ids: std::collections::HashSet<MessageId> = state
                 .pending
                 .values()
@@ -1081,9 +832,6 @@ impl QueueStore for InMemoryQueueStore {
         if count == 0 {
             return Ok(0);
         }
-        // Allocate fresh message ids on `dest` from the same counter that
-        // `seed_queue`/`mark_pending` use, so test assertions on the
-        // destination side can match.
         let popped = self.pop_available(txn, source, side, count)?;
         if popped.is_empty() {
             return Ok(0);
@@ -1091,9 +839,6 @@ impl QueueStore for InMemoryQueueStore {
         let moved = popped.len();
         {
             let mut state = self.state.lock().expect("state poisoned");
-            // Allocate new ids first, then drop the `state` borrow before
-            // re-entering it for the payload writes. Keeps the borrow
-            // checker happy and the lock contiguous.
             let assignments: Vec<(MessageId, Value)> = popped
                 .into_iter()
                 .map(|(_, payload)| (self.counter.fetch_add(1, Ordering::Relaxed), payload))
@@ -1150,8 +895,6 @@ impl QueueStore for InMemoryQueueStore {
     }
 }
 
-/// RFC 4648 base32 (lowercase, no padding). Hand-rolled — no `base32`
-/// crate in workspace deps, and the alphabet is trivial.
 fn base32_lower(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
@@ -1199,9 +942,7 @@ mod tests {
             popped.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![10, 20]
         );
-        // Remaining available is the un-popped id.
         assert_eq!(store.available_messages("q", QueueSide::Left), vec![30]);
-        // Tombstones recorded in pop order.
         let stones = t.recorded_tombstones();
         assert_eq!(stones.len(), 2);
         assert_eq!(stones[0].message_id, 10);
@@ -1216,7 +957,6 @@ mod tests {
             store.seed_payload("q", id, Value::Null);
         }
         let t = txn();
-        // Lock id=10 as pending — pop must skip it.
         store
             .mark_pending(&t, "q", 10, "g", "c", deadline_in(1000))
             .unwrap();
@@ -1239,8 +979,6 @@ mod tests {
         let stones = t.recorded_tombstones();
         assert_eq!(stones.len(), 1);
         assert_eq!(stones[0].message_id, 10);
-        // Idempotent: delete of an already-retired id is a silent no-op
-        // (no extra tombstone recorded).
         store.delete_with_state(&t, "q", 10).unwrap();
         assert_eq!(t.recorded_tombstones().len(), 1);
     }
@@ -1256,11 +994,9 @@ mod tests {
             .move_to_queue(&t, "src", "dst", QueueSide::Left, 5)
             .unwrap();
         assert_eq!(moved, 2);
-        // Source drained, dest carries two new ids (counter-allocated).
         assert!(store.available_messages("src", QueueSide::Left).is_empty());
         let dst_ids = store.available_messages("dst", QueueSide::Left);
         assert_eq!(dst_ids.len(), 2);
-        // Payloads survived the move in order.
         assert_eq!(
             store.read_message("dst", dst_ids[0]),
             Some(Value::Boolean(true))
@@ -1269,7 +1005,6 @@ mod tests {
             store.read_message("dst", dst_ids[1]),
             Some(Value::Boolean(false))
         );
-        // Tombstone recorded for each source id.
         let stones = t.recorded_tombstones();
         assert_eq!(stones.len(), 2);
     }
@@ -1383,21 +1118,12 @@ mod tests {
 
     #[test]
     fn ack_and_delete_records_one_pending_tombstone_per_call() {
-        // Acceptance criterion (issue #601): the ack-and-delete flow on
-        // `InMemoryQueueStore` must observe a `record_pending_tombstone`
-        // call for the message it tombstoned. Two seeded messages, two
-        // mark_pending + ack_pending pairs → exactly two tombstones in
-        // the order acked. Mutations that are *not* delete-shaped
-        // (release_pending, retire_for_group, mark_pending,
-        // bump_attempt, reclaim_expired) must record nothing.
         let store = InMemoryQueueStore::new();
         store.seed_queue("q", vec![1, 2, 3]);
         store.seed_payload("q", 1, Value::text("p1"));
         store.seed_payload("q", 2, Value::text("p2"));
         store.seed_payload("q", 3, Value::text("p3"));
         let t = txn();
-
-        // mark_pending alone does not tombstone.
         let d1 = store
             .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
             .unwrap();
@@ -1411,8 +1137,6 @@ mod tests {
             t.recorded_tombstones().is_empty(),
             "mark_pending must not record tombstones"
         );
-
-        // ack_pending tombstones the underlying message.
         store.ack_pending(&t, &d1).unwrap();
         store.ack_pending(&t, &d2).unwrap();
         assert_eq!(
@@ -1429,9 +1153,6 @@ mod tests {
             ],
             "each ack_pending must record exactly one tombstone, in order",
         );
-
-        // release_pending, bump_attempt, retire_for_group, reclaim_expired
-        // are not delete-shaped — none of them must add tombstones.
         store.release_pending(&t, &d3).unwrap();
         assert_eq!(
             t.recorded_tombstones().len(),
@@ -1481,7 +1202,6 @@ mod tests {
         store.seed_max_attempts("q", 2, 1);
         assert_eq!(store.read_max_attempts("q", 1), 7);
         assert_eq!(store.read_max_attempts("q", 2), 1);
-        // Different queue, same id — not affected by the seed above.
         assert_eq!(
             store.read_max_attempts("other", 1),
             DEFAULT_READ_MAX_ATTEMPTS
@@ -1584,7 +1304,6 @@ mod tests {
 
     #[test]
     fn base32_lower_roundtrip_shape() {
-        // 15 bytes -> ceil(120/5) = 24 chars
         let s = base32_lower(&[0u8; 15]);
         assert_eq!(s.len(), 24);
         assert!(s.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));

@@ -1,6 +1,3 @@
-//! A row policy that reads a masked column tests the stored value, whatever the
-//! caller may see of it.
-
 use super::tests::{as_user, seen, setup_auth_runtime, MASKED, RAW};
 use crate::auth::Role;
 use crate::runtime::RedDBRuntime;
@@ -30,7 +27,6 @@ fn ok(runtime: &RedDBRuntime, name: &str, statement: &str) -> String {
     run(runtime, name, statement).unwrap_or_else(|error| panic!("{name} {statement}: {error}"))
 }
 
-/// What is stored in `t`. Its policies apply to an administrator too.
 fn without_policies(runtime: &RedDBRuntime, statement: &str) -> String {
     ok(runtime, "admin", "ALTER TABLE t DISABLE ROW LEVEL SECURITY");
     let rows = ok(runtime, "admin", statement);
@@ -38,8 +34,6 @@ fn without_policies(runtime: &RedDBRuntime, statement: &str) -> String {
     rows
 }
 
-/// Boss (`n` = 1) and Ana (`n` = 2) in `t`. `trusted` may read `email`,
-/// `writer` may not.
 fn setup(create: &[&str], insert: &str) -> RedDBRuntime {
     let (runtime, auth) = setup_auth_runtime();
     auth.create_user("trusted", "trusted-pw", Role::Write)
@@ -58,7 +52,6 @@ fn setup(create: &[&str], insert: &str) -> RedDBRuntime {
         "CREATE TABLE side (n INT PRIMARY KEY, tag TEXT)",
         "INSERT INTO side (n, tag) VALUES (1, 'one'), (2, 'two')",
         "GRANT UNMASK (email) ON TABLE t TO trusted",
-        // After the first grant, a user without any loses the rights of the role.
         "GRANT UNMASK (tag) ON TABLE side TO writer",
         "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
     ] {
@@ -100,7 +93,6 @@ fn setup_nodes() -> RedDBRuntime {
     )
 }
 
-/// `writer` and `trusted` read Ana and nothing of Boss.
 fn check_reads(runtime: &RedDBRuntime, policies: &[&str], joins: bool) {
     for policy in policies {
         ok(
@@ -163,7 +155,6 @@ fn check_reads(runtime: &RedDBRuntime, policies: &[&str], joins: bool) {
                 );
             }
         }
-        // Only the policy sees the stored value.
         for guess in [RAW, "boss@example.com"] {
             for statement in [
                 format!("SELECT name FROM t WHERE email = '{guess}'"),
@@ -184,7 +175,6 @@ fn check_reads(runtime: &RedDBRuntime, policies: &[&str], joins: bool) {
 fn a_row_policy_on_a_masked_column_of_a_table_tests_the_stored_value() {
     let runtime = setup_rows();
     check_reads(&runtime, &POLICIES, true);
-    // EXISTS needs declared columns, and LIKE is always false in it (B-418).
     for policy in POLICIES.iter().filter(|policy| !policy.contains("LIKE")) {
         let create = format!("CREATE POLICY own ON t USING ({policy})");
         ok(&runtime, "admin", &create);
@@ -215,14 +205,11 @@ fn a_row_policy_on_a_masked_field_of_a_document_tests_the_stored_value() {
         "admin",
         "CREATE POLICY own ON t USING (email <> 'boss@example.com')",
     );
-    // A subquery finds the field `n` of a document. It must not find Boss.
     let exists = "SELECT tag FROM side WHERE EXISTS (SELECT 1 FROM t WHERE t.n = side.n)";
     let answer = run(&runtime, "writer", exists).unwrap_or_else(|error| error);
     assert!(!answer.contains("one"), "{answer}");
 }
 
-/// A query does not find the fields of a plain JSON body by their name yet.
-/// A policy on one may hide too much, never too little.
 #[test]
 fn a_row_policy_on_a_plain_json_document_never_shows_too_much() {
     for field in ["email", "body.email"] {
@@ -250,8 +237,6 @@ fn a_row_policy_on_a_plain_json_document_never_shows_too_much() {
 fn a_row_policy_on_a_masked_property_of_a_node_tests_the_stored_value() {
     let runtime = setup_nodes();
     check_reads(&runtime, &POLICIES, false);
-    // No condition finds a property by this name. Such a policy may hide too
-    // much, never too little.
     ok(
         &runtime,
         "admin",
@@ -306,7 +291,6 @@ fn a_row_policy_on_a_masked_field_of_the_other_models_tests_the_stored_value() {
     }
 }
 
-/// `writer` changes Ana and nothing of Boss.
 fn check_changes(runtime: &RedDBRuntime, policy: &str) {
     ok(
         runtime,
@@ -320,7 +304,6 @@ fn check_changes(runtime: &RedDBRuntime, policy: &str) {
     );
     let tags = ok(runtime, "admin", "SELECT tag FROM side");
     assert!(tags.contains("one") && tags.contains("Ana"), "{tags}");
-    // Whether these are refused or leave the row out, Boss stays as he is.
     for statement in [
         "MERGE INTO t USING side ON t.n = side.n WHEN MATCHED THEN UPDATE SET name = 'merged'",
         "INSERT INTO t (n, name, email) VALUES (1, 'taken', 'x@example.com') ON CONFLICT (n) DO UPDATE SET name = 'taken'",
@@ -337,7 +320,6 @@ fn check_changes(runtime: &RedDBRuntime, policy: &str) {
         "writer",
         "UPDATE t SET name = side.tag || '!' FROM side WHERE t.n = side.n",
     );
-    // A policy on `n` itself refuses the new value.
     let renumber = !policy.starts_with("n ");
     if renumber {
         ok(runtime, "writer", "UPDATE t SET n = n + 10 WHERE n > 0");
@@ -375,8 +357,6 @@ fn a_change_reaches_only_the_rows_that_a_policy_on_a_masked_column_admits() {
     }
 }
 
-/// A policy can look up its rows in another table, by a column that is masked
-/// there.
 #[test]
 fn a_subquery_of_a_row_policy_reads_stored_values() {
     let policies = [
@@ -403,7 +383,6 @@ fn a_subquery_of_a_row_policy_reads_stored_values() {
         mails.contains(MASKED) && !mails.contains(RAW) && !mails.contains("boss@"),
         "{mails}"
     );
-    // The mask is back after the policy, also in the same statement.
     ok(
         &runtime,
         "admin",
@@ -415,7 +394,6 @@ fn a_subquery_of_a_row_policy_reads_stored_values() {
     for policy in policies {
         check_changes(&with_marks(setup_rows()), policy);
     }
-    // An error does not quote what the policy read.
     ok(&runtime, "admin", "DROP POLICY own ON t");
     ok(
         &runtime,
@@ -431,7 +409,6 @@ fn a_subquery_of_a_row_policy_reads_stored_values() {
     }
 }
 
-/// The reads that take another way than a plain `SELECT`.
 #[test]
 fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
     for runtime in [setup_rows(), setup_documents(true)] {
@@ -441,7 +418,6 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
         ] {
             ok(&runtime, "admin", statement);
         }
-        // Twice, as the second one can use what the first one left behind.
         for statement in [
             "SELECT name FROM listed",
             "SELECT name FROM listed WHERE n > 0",
@@ -477,7 +453,6 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
                 "{statement}, {value}: {rows}"
             );
         }
-        // Neither a plan nor a search tells about the policy or the hidden row.
         for statement in [
             "EXPLAIN SELECT name FROM t",
             "EXPLAIN SELECT name FROM t WHERE n > 0",
@@ -496,18 +471,9 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
                 runtime.search_text("boss".into(), None, None, None, None, None, true),
                 runtime.search_context(crate::application::SearchContextInput {
                     query: "example.com".to_string(),
-                    field: None,
-                    vector: None,
-                    collections: None,
-                    graph_depth: None,
-                    graph_max_edges: None,
-                    max_cross_refs: None,
-                    follow_cross_refs: None,
-                    expand_graph: None,
                     global_scan: Some(true),
                     reindex: Some(true),
-                    limit: None,
-                    min_score: None,
+                    ..Default::default()
                 }),
             )
         });
@@ -528,8 +494,6 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
     }
 }
 
-/// B-846: a policy found no value in a document that is saved as text, so
-/// `NOT` and `IS NULL` admitted every row wherever a rule tests a stored row.
 #[test]
 fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
     use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
@@ -542,7 +506,6 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
             ("n NOT IN (1)", true),
             ("COALESCE(n, 2) = 2", true),
             ("n IS NULL", false),
-            // The mask takes these out of the query.
             ("NOT (email = 'boss@example.com')", true),
             ("email IS NULL", false),
         ] {
@@ -598,7 +561,6 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
                     .expect("delete");
                 assert!(!removed.deleted, "delete, {place}");
             });
-            // The same rule decides which documents may be stored.
             let hidden = r#"{"n":1,"name":"Copy","email":"boss@example.com"}"#;
             let insert = format!("INSERT INTO t DOCUMENT VALUES ({hidden})");
             assert!(run(&runtime, "writer", &insert).is_err(), "insert, {place}");
@@ -618,7 +580,6 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
     }
 }
 
-/// A table with a JSON column named `body` is no document.
 #[test]
 fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -628,7 +589,6 @@ fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
         "CREATE POLICY own ON t USING (n = 1)",
         "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
     ] {
-        // Refusing a policy on a column that the table lacks is right too.
         if let Err(error) = run(&runtime, "admin", statement) {
             assert!(
                 statement.starts_with("CREATE POLICY"),
@@ -643,8 +603,6 @@ fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
     });
 }
 
-/// A list or a plain value has no fields, so a field of it is missing. What is
-/// not JSON could hold anything, so no policy admits it.
 #[test]
 fn b846_no_policy_admits_a_document_that_cannot_be_read() {
     use crate::runtime::rls_injection::entity_passes_rls_action;
@@ -689,7 +647,6 @@ fn b846_no_policy_admits_a_document_that_cannot_be_read() {
     }
 }
 
-/// The document after an `UPDATE` has to satisfy the policy as well.
 #[test]
 fn b846_an_update_cannot_store_a_document_that_the_policy_forbids() {
     for binary in [true, false] {
@@ -698,7 +655,6 @@ fn b846_an_update_cannot_store_a_document_that_the_policy_forbids() {
             ("NOT (n = 1)", "n = 1"),
             ("n NOT IN (1)", "n = 1"),
             ("COALESCE(n, 2) = 2", "n = 1"),
-            // The mask takes this one out of the query.
             (
                 "NOT (email = 'boss@example.com')",
                 "email = 'boss@example.com'",
@@ -711,7 +667,6 @@ fn b846_an_update_cannot_store_a_document_that_the_policy_forbids() {
                 "admin",
                 &format!("CREATE POLICY own ON t USING ({policy})"),
             );
-            // The control: this user can change this document.
             ok(
                 &runtime,
                 "trusted",
@@ -730,8 +685,6 @@ fn b846_an_update_cannot_store_a_document_that_the_policy_forbids() {
     }
 }
 
-/// The document that a new one conflicts with can be hidden from the caller.
-/// `DO SELECT` works on tables only.
 #[test]
 fn b846_a_conflict_does_not_change_a_hidden_document() {
     let insert = r#"INSERT INTO t DOCUMENT VALUES ({"n":3,"name":"Boss","email":"new@example.com"}) ON CONFLICT (name) DO UPDATE SET note = 'taken'"#;
@@ -753,7 +706,6 @@ fn b846_a_conflict_does_not_change_a_hidden_document() {
             let answer = run(&runtime, "trusted", insert);
             let stored = without_policies(&runtime, "SELECT n, name, note FROM t");
             assert!(!stored.contains("taken"), "{place}: {answer:?}, {stored}");
-            // The control: without the policy the same statement changes it.
             ok(
                 &runtime,
                 "admin",
@@ -766,8 +718,6 @@ fn b846_a_conflict_does_not_change_a_hidden_document() {
     }
 }
 
-/// A policy whose condition joins a view admits the rows that the condition
-/// names, however the view is written (B-911).
 #[test]
 fn b911_a_policy_that_joins_a_view_admits_only_its_rows() {
     const VIEWS: [(&str, &str); 3] = [

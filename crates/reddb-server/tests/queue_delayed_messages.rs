@@ -1,29 +1,18 @@
-//! Issue #722 — runtime acceptance for per-message delayed availability.
-//!
-//! Producers can attach a per-message `DELAY <duration>` (relative) or
-//! `AVAILABLE AT <unix_ms>` (absolute) clause to `QUEUE PUSH`. Delayed
-//! messages remain durable and inspectable but are skipped by
-//! `QUEUE READ`, `QUEUE POP`, and the legacy `QUEUE PEEK` consumer path
-//! until they become due. `QUEUE READ … WAIT` honours the delay and
-//! delivers the message as soon as it becomes due (capped by the
-//! caller's WAIT budget).
-//!
-//! These tests cover the runtime path under `execute_query` so all four
-//! transports inherit the behaviour by construction.
-
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 #[test]
@@ -32,10 +21,7 @@ fn delayed_message_is_not_returned_by_read_before_due() {
     exec(&rt, "CREATE QUEUE qdelay_read");
     exec(&rt, "QUEUE GROUP CREATE qdelay_read workers");
     exec(&rt, "QUEUE PUSH qdelay_read 'late' DELAY 5s");
-
-    let read = rt
-        .execute_query("QUEUE READ qdelay_read GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qdelay_read GROUP workers CONSUMER c1 COUNT 1");
     assert!(
         read.result.records.is_empty(),
         "delayed message must not be deliverable before its due time, got {:?}",
@@ -49,7 +35,7 @@ fn delayed_message_is_not_returned_by_pop_before_due() {
     exec(&rt, "CREATE QUEUE qdelay_pop");
     exec(&rt, "QUEUE PUSH qdelay_pop 'late' DELAY 5s");
 
-    let pop = rt.execute_query("QUEUE POP qdelay_pop").expect("pop");
+    let pop = rt.exec("QUEUE POP qdelay_pop");
     assert!(
         pop.result.records.is_empty(),
         "delayed message must not be POP-able before due, got {:?}",
@@ -64,10 +50,7 @@ fn immediate_message_is_still_deliverable_alongside_delayed_one() {
     exec(&rt, "QUEUE GROUP CREATE qdelay_mix workers");
     exec(&rt, "QUEUE PUSH qdelay_mix 'now'");
     exec(&rt, "QUEUE PUSH qdelay_mix 'later' DELAY 10s");
-
-    let read = rt
-        .execute_query("QUEUE READ qdelay_mix GROUP workers CONSUMER c1 COUNT 10")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qdelay_mix GROUP workers CONSUMER c1 COUNT 10");
     assert_eq!(
         read.result.records.len(),
         1,
@@ -76,7 +59,6 @@ fn immediate_message_is_still_deliverable_alongside_delayed_one() {
     );
 }
 
-/// A message that is due must not wait for the delayed ones in front of it.
 #[test]
 fn delayed_messages_do_not_hide_the_ones_behind_them() {
     let mut wrong = Vec::new();
@@ -98,11 +80,9 @@ fn delayed_messages_do_not_hide_the_ones_behind_them() {
             }
             let mut read = Vec::new();
             loop {
-                let answer = rt
-                    .execute_query(&format!(
-                        "QUEUE READ q GROUP workers CONSUMER c1 COUNT {count}"
-                    ))
-                    .expect("read");
+                let answer = rt.exec(&format!(
+                    "QUEUE READ q GROUP workers CONSUMER c1 COUNT {count}"
+                ));
                 if answer.result.records.is_empty() {
                     break;
                 }
@@ -131,19 +111,11 @@ fn delayed_message_becomes_deliverable_after_due() {
     exec(&rt, "CREATE QUEUE qdelay_due");
     exec(&rt, "QUEUE GROUP CREATE qdelay_due workers");
     exec(&rt, "QUEUE PUSH qdelay_due 'soon' DELAY 150ms");
-
-    // Before due — empty.
-    let read = rt
-        .execute_query("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1");
     assert!(read.result.records.is_empty());
 
     thread::sleep(Duration::from_millis(220));
-
-    // After due — delivered.
-    let read = rt
-        .execute_query("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(
         read.result.records.len(),
         1,
@@ -157,12 +129,8 @@ fn absolute_available_at_in_the_past_delivers_immediately() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qdelay_past");
     exec(&rt, "QUEUE GROUP CREATE qdelay_past workers");
-    // 1 ms after the unix epoch — well in the past.
     exec(&rt, "QUEUE PUSH qdelay_past 'historic' AVAILABLE AT 1");
-
-    let read = rt
-        .execute_query("QUEUE READ qdelay_past GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qdelay_past GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(
         read.result.records.len(),
         1,
@@ -176,13 +144,10 @@ fn wait_wakes_when_delayed_message_becomes_due() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qdelay_wait");
     exec(&rt, "QUEUE GROUP CREATE qdelay_wait workers");
-    // Push a delayed message BEFORE the waiter parks.
     exec(&rt, "QUEUE PUSH qdelay_wait 'pending' DELAY 200ms");
 
     let started = Instant::now();
-    let read = rt
-        .execute_query("QUEUE READ qdelay_wait GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qdelay_wait GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
 
     assert_eq!(
@@ -206,12 +171,7 @@ fn projection_exposes_available_at_for_delayed_message() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qdelay_proj");
     exec(&rt, "QUEUE PUSH qdelay_proj 'visible' DELAY 30s");
-
-    // SELECT FROM QUEUE <name> exposes the inspection projection — the
-    // row is present even though it is not yet deliverable.
-    let select = rt
-        .execute_query("SELECT id, available_at, enqueued_at FROM QUEUE qdelay_proj")
-        .expect("select");
+    let select = rt.exec("SELECT id, available_at, enqueued_at FROM QUEUE qdelay_proj");
     assert_eq!(
         select.result.records.len(),
         1,

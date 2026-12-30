@@ -1,38 +1,3 @@
-//! LLM-based NER for AskPipeline Stage 1 — issue #123.
-//!
-//! Opt-in replacement for the heuristic `extract_tokens` regex pass in
-//! [`crate::runtime::ask_pipeline`]. Default backend stays heuristic;
-//! when an operator turns on `ai.ner.backend = "llm"` (config knob —
-//! flagged for follow-up wiring), `AskPipeline::extract_tokens` is
-//! routed through [`LlmNer::extract`] instead.
-//!
-//! Design notes
-//! ------------
-//! * **Pure module.** This file imports [`TokenSet`] / [`EffectiveScope`]
-//!   from `runtime::ask_pipeline` and `runtime::statement_frame` via
-//!   `use` only. It never edits those modules — registration is a
-//!   separate orchestrator-batch step.
-//! * **Auth gate.** Mirrors ADR 0008: every LLM call checks
-//!   `ai:ner:read` against an `AuthContext` trait defined locally.
-//!   Production callers will plug the auth store in; tests use
-//!   [`StubAuthContext`].
-//! * **Output sanitization.** LLM responses are JSON-parsed and every
-//!   token is run through the same defenses the rest of the engine
-//!   uses on untrusted strings: control-byte / CRLF / NUL / quote
-//!   injection rejection plus a secret-redactor pattern check (so a
-//!   hallucinated `sk_live_...` or `Bearer ...` never leaks into the
-//!   pipeline as a "literal").
-//! * **Token cap.** Bounded at `max_tokens_returned` per call (default
-//!   32). Excess returns [`NerError::ResponseExceedsTokenLimit`]
-//!   rather than silently truncating, so callers can record a metric.
-//! * **Stub variant.** [`NerProvider::Stub`] never touches the network
-//!   — every test below uses it.
-//!
-//! Inline `#[cfg(test)] mod tests` covers stub Empty/Echo/Canned,
-//! timeout simulation, malformed-response rejection, secret-in-response
-//! rejection, token-cap enforcement, auth-gate denial, and each
-//! [`HeuristicFallback`] variant.
-
 use std::time::Duration;
 
 use crate::serde_json as crate_json;
@@ -41,88 +6,42 @@ use crate::serde_json::Value as JsonValue;
 use crate::runtime::ask_pipeline::{extract_tokens as heuristic_extract_tokens, TokenSet};
 use crate::runtime::statement_frame::EffectiveScope;
 
-/// Default per-call token budget. Anything above this returns
-/// [`NerError::ResponseExceedsTokenLimit`].
 pub const DEFAULT_MAX_TOKENS: usize = 32;
 
-/// Default LLM call timeout, in milliseconds. 5 seconds matches the
-/// AskPipeline budget allocated to Stage 1 in PRD #118.
 pub const DEFAULT_TIMEOUT_MS: u32 = 5_000;
 
-/// Capability string the auth gate looks for.
 pub const NER_CAPABILITY: &str = "ai:ner:read";
 
-/// Provider abstraction. Network-bound variants share the same
-/// request/response shape (chat completions w/ a JSON-mode prompt);
-/// the `Stub` variant exists so tests and `disable_network` deploys
-/// can exercise the surface without going over the wire.
 #[derive(Debug, Clone)]
 pub enum NerProvider {
-    /// Calls an OpenAI-compatible chat endpoint (`/v1/chat/completions`)
-    /// with a prompt that asks for entity extraction in a structured
-    /// JSON shape. Hits the network.
     OpenAiCompat { endpoint: String, model: String },
-    /// Anthropic native messages API (`/v1/messages`). Hits the network.
     AnthropicNative { endpoint: String, model: String },
-    /// In-process stub returning a deterministic response. Used in
-    /// tests and when network calls are administratively disabled.
     Stub(StubBehavior),
 }
 
-/// Behaviors the [`NerProvider::Stub`] variant can simulate.
 #[derive(Debug, Clone)]
 pub enum StubBehavior {
-    /// Always returns an empty [`TokenSet`].
     Empty,
-    /// Returns the input echoed as a single keyword (lowercased,
-    /// trimmed). Useful for round-trip tests.
     Echo,
-    /// Returns a fixed canned response — useful for snapshot tests
-    /// where the caller wants to assert downstream stage output.
     Canned(TokenSet),
-    /// Sleeps `Duration` then returns success — used to drive the
-    /// timeout path under tests without waiting on real network I/O.
     SlowDuration(Duration),
-    /// Returns a hand-crafted JSON string verbatim, pushed through the
-    /// same parse + sanitize pipeline as a real LLM response. Lets
-    /// adversarial-corpus tests stress the response sanitizer without
-    /// a real provider.
     RawJson(String),
 }
 
-/// What [`LlmNer::extract`] should do when the LLM call fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeuristicFallback {
-    /// On LLM error / timeout / disabled, fall through to the existing
-    /// `extract_tokens` heuristic. Recommended default: keeps Stage 1
-    /// answering even if the LLM provider is degraded.
     UseHeuristic,
-    /// Return an empty [`TokenSet`] on failure (strict mode — useful
-    /// when an empty result is preferred over a heuristic guess, e.g.
-    /// for compliance audits).
     EmptyOnFail,
-    /// Bubble the error up to the caller (caller-handles mode).
     Propagate,
 }
 
-/// All the ways [`LlmNer::extract`] can fail. Variants mirror the
-/// metric labels emitted by `runtime/ai_ner_failures_total`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NerError {
-    /// LLM call exceeded `timeout_ms`.
     NetworkTimeout,
-    /// Provider returned a non-2xx status. `body_excerpt` is the first
-    /// 256 bytes of the body, with control bytes stripped — safe to log.
     ProviderRejected { status: u16, body_excerpt: String },
-    /// Response wasn't valid JSON, or didn't match the expected shape.
     ResponseMalformed { reason: String },
-    /// Provider returned more than `max_tokens_returned` tokens.
     ResponseExceedsTokenLimit { count: usize, max: usize },
-    /// A returned token matched a secret-redactor pattern. The
-    /// `pattern` label says which one (`sk_live`, `bearer`, etc.) so
-    /// SOC tooling can alert on hallucinated leaks.
     SecretInResponse { pattern: String },
-    /// Caller does not hold `ai:ner:read`.
     AuthDenied,
 }
 
@@ -149,19 +68,10 @@ impl std::fmt::Display for NerError {
 
 impl std::error::Error for NerError {}
 
-/// Trait the LLM-NER uses to gate calls. Production callers will plug
-/// in the engine's auth store; tests use [`StubAuthContext`].
-///
-/// Defined here (and not in `statement_frame`) on purpose — this
-/// module is the only consumer for now, and the trait is small enough
-/// to inline. If a second consumer emerges, lift it out then.
 pub trait AuthContext: std::fmt::Debug + Send + Sync {
     fn has_capability(&self, capability: &str) -> bool;
 }
 
-/// Test/embedded stub. Carries an explicit allowlist; matches by
-/// exact string. Default-empty means "no capabilities" — the strictest
-/// possible test setup.
 #[derive(Debug, Clone, Default)]
 pub struct StubAuthContext {
     capabilities: Vec<String>,
@@ -189,9 +99,6 @@ impl AuthContext for StubAuthContext {
     }
 }
 
-/// Top-level NER handle. Cheap to clone — providers carry only config
-/// strings; no live HTTP client is held (a fresh blocking client is
-/// built per call so timeout + cancellation are bounded).
 #[derive(Debug, Clone)]
 pub struct LlmNer {
     pub provider: NerProvider,
@@ -201,7 +108,6 @@ pub struct LlmNer {
 }
 
 impl LlmNer {
-    /// Convenience constructor with the documented defaults.
     pub fn new(provider: NerProvider, fallback: HeuristicFallback) -> Self {
         Self {
             provider,
@@ -211,30 +117,15 @@ impl LlmNer {
         }
     }
 
-    /// Stage 1 entrypoint. Mirrors the signature of
-    /// `ask_pipeline::extract_tokens` but returns `Result` so the
-    /// caller can decide whether to honor [`HeuristicFallback`].
-    ///
-    /// `auth` is passed separately rather than read off `scope` so
-    /// embedded callers can plug a different gate without faking an
-    /// `EffectiveScope`.
     pub async fn extract(
         &self,
         question: &str,
         scope: &EffectiveScope,
         auth: &dyn AuthContext,
     ) -> Result<TokenSet, NerError> {
-        // Auth gate first — never even attempt the call without the
-        // capability. This matches ADR 0008's "deny by default, log
-        // every denial" posture.
         if !auth.has_capability(NER_CAPABILITY) {
             return Err(NerError::AuthDenied);
         }
-
-        // `scope` participates in the prompt-construction step (visible
-        // collections become a hint for the LLM). For the stub paths it
-        // doesn't matter; for the network paths we read it via
-        // `build_prompt`.
         let result = match &self.provider {
             NerProvider::Stub(behavior) => self.run_stub(behavior, question),
             NerProvider::OpenAiCompat { endpoint, model } => {
@@ -252,9 +143,7 @@ impl LlmNer {
         }
     }
 
-    /// Apply [`HeuristicFallback`] policy.
     fn handle_failure(&self, err: NerError, question: &str) -> Result<TokenSet, NerError> {
-        // Auth denials never fall back — that would defeat the gate.
         if matches!(err, NerError::AuthDenied) {
             return Err(err);
         }
@@ -265,7 +154,6 @@ impl LlmNer {
         }
     }
 
-    /// Stub dispatcher.
     fn run_stub(&self, behavior: &StubBehavior, question: &str) -> Result<TokenSet, NerError> {
         match behavior {
             StubBehavior::Empty => Ok(TokenSet::default()),
@@ -282,9 +170,6 @@ impl LlmNer {
             }
             StubBehavior::Canned(tokens) => Ok(tokens.clone()),
             StubBehavior::SlowDuration(d) => {
-                // Synthesize the timeout deterministically — never
-                // actually sleeps `d`. We only check whether `d`
-                // exceeds the configured budget.
                 if d.as_millis() as u32 > self.timeout_ms {
                     Err(NerError::NetworkTimeout)
                 } else {
@@ -294,16 +179,6 @@ impl LlmNer {
             StubBehavior::RawJson(raw) => parse_and_sanitize(raw, self.max_tokens_returned),
         }
     }
-
-    // --- Network paths -----------------------------------------------------
-    //
-    // The two network providers are intentionally thin: build a prompt,
-    // ship it, parse + sanitize the JSON body. Any provider-specific
-    // shaping lives in `build_prompt` / `extract_payload`.
-    //
-    // Network bodies stay behind `ai-ner-network` so the default
-    // server build does not pull an HTTP client unless explicitly
-    // requested.
 
     #[cfg(feature = "ai-ner-network")]
     async fn run_openai_compat(
@@ -334,8 +209,6 @@ impl LlmNer {
         _question: &str,
         _scope: &EffectiveScope,
     ) -> Result<TokenSet, NerError> {
-        // Without the network feature, report a NetworkTimeout so the
-        // fallback policy still exercises end-to-end.
         Err(NerError::NetworkTimeout)
     }
 
@@ -372,9 +245,6 @@ impl LlmNer {
     }
 }
 
-/// System prompt the providers share. Kept short on purpose — the
-/// fewer instructions, the fewer ways the model can wander off the
-/// JSON shape we expect.
 const NER_SYSTEM_PROMPT: &str = "\
 You are an entity extraction service for a database query pipeline. \
 Read the user's question and return a JSON object with two fields: \
@@ -382,9 +252,7 @@ Read the user's question and return a JSON object with two fields: \
 'literals' (array of identifier-shaped tokens kept in original case). \
 Return JSON only — no prose, no markdown.";
 
-/// Build the user-message prompt. We pin the visible-collection list
-/// so the LLM doesn't invent table names that aren't in scope.
-#[allow(dead_code)] // used only by network paths; suppress warning when feature off
+#[allow(dead_code)]
 fn build_prompt(question: &str, scope: &EffectiveScope) -> String {
     use crate::runtime::statement_frame::ReadFrame;
     let visible: Vec<&str> = scope
@@ -468,7 +336,7 @@ fn extract_anthropic_payload(raw: &str) -> Result<String, NerError> {
         })
 }
 
-#[allow(dead_code)] // used by `ProviderRejected` excerpt path
+#[allow(dead_code)]
 fn scrub_excerpt(s: &str) -> String {
     let trimmed: String = s
         .chars()
@@ -478,11 +346,6 @@ fn scrub_excerpt(s: &str) -> String {
     trimmed
 }
 
-/// Core sanitizer. Parses `raw` as JSON, expects `{ keywords: [...],
-/// literals: [...] }`, and rejects anything that smells off.
-///
-/// All policy lives here so both the network and stub paths share the
-/// exact same defenses.
 fn parse_and_sanitize(raw: &str, max_tokens: usize) -> Result<TokenSet, NerError> {
     let parsed: JsonValue = crate_json::from_str(raw).map_err(|e| NerError::ResponseMalformed {
         reason: format!("json parse: {e}"),
@@ -511,8 +374,6 @@ fn parse_and_sanitize(raw: &str, max_tokens: usize) -> Result<TokenSet, NerError
     Ok(TokenSet { keywords, literals })
 }
 
-/// Pull a `Vec<String>` out of a JSON value, with structural errors
-/// labeled by `field` so debugging the provider is easier.
 fn collect_string_array(v: Option<&JsonValue>, field: &str) -> Result<Vec<String>, NerError> {
     let arr = match v {
         Some(JsonValue::Array(a)) => a,
@@ -550,9 +411,6 @@ fn json_kind(v: &JsonValue) -> &'static str {
     }
 }
 
-/// Single-token validation. Order matters: secret detection runs
-/// before structural checks so a hallucinated `sk_live_...` always
-/// reports as `SecretInResponse`, not as `ResponseMalformed`.
 fn validate_token(token: &str) -> Result<(), NerError> {
     if let Some(pattern) = match_secret_pattern(token) {
         return Err(NerError::SecretInResponse {
@@ -571,7 +429,6 @@ fn validate_token(token: &str) -> Result<(), NerError> {
     }
     for (i, byte) in token.as_bytes().iter().enumerate() {
         match byte {
-            // NUL, CR, LF — classic injection vectors.
             0x00 => {
                 return Err(NerError::ResponseMalformed {
                     reason: format!("NUL byte at offset {i}"),
@@ -582,13 +439,11 @@ fn validate_token(token: &str) -> Result<(), NerError> {
                     reason: format!("CR/LF at offset {i}"),
                 });
             }
-            // Quote injection — keep the parsing surface simple.
             b'"' | b'\'' | b'`' => {
                 return Err(NerError::ResponseMalformed {
                     reason: format!("quote injection at offset {i}"),
                 });
             }
-            // Other control bytes (anything < 0x20 except \t).
             b if *b < 0x20 && *b != b'\t' => {
                 return Err(NerError::ResponseMalformed {
                     reason: format!("control byte 0x{b:02x} at offset {i}"),
@@ -600,13 +455,7 @@ fn validate_token(token: &str) -> Result<(), NerError> {
     Ok(())
 }
 
-/// Secret-redactor patterns. Mirrors the inline policy used by the
-/// audit / log boundary guards (see `secret_redactor` in the audit
-/// pipeline). Kept here as a const-table so the CI lint can scan a
-/// single canonical list.
 fn match_secret_pattern(token: &str) -> Option<&'static str> {
-    // Constructed at runtime per the secret_fixture_gen pattern — we
-    // never materialize the full secret in source, only the prefix.
     const PATTERNS: &[(&str, &str)] = &[
         ("sk_", "sk_prefix"),
         ("rs_", "rs_prefix"),
@@ -619,14 +468,9 @@ fn match_secret_pattern(token: &str) -> Option<&'static str> {
             return Some(label);
         }
     }
-    // JWT shape: three base64url segments separated by dots, each
-    // segment at least 4 chars. Cheap structural match — good enough
-    // to flag a hallucinated token without false-positiving on real
-    // identifiers.
     if looks_like_jwt(token) {
         return Some("jwt");
     }
-    // Connection-string credentials: `://user:pass@host`.
     if token.contains("://") && token.contains(':') && token.contains('@') {
         if let Some(scheme_end) = token.find("://") {
             let rest = &token[scheme_end + 3..];
@@ -653,21 +497,12 @@ fn looks_like_jwt(token: &str) -> bool {
     })
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ask_pipeline::TokenSet;
 
-    /// Minimal `EffectiveScope` for tests. Built via the public
-    /// `Default`-equivalent path used in `ask_pipeline`'s own tests.
     fn make_scope() -> EffectiveScope {
-        // EffectiveScope's fields are pub(crate), and this module
-        // lives in the same crate, so direct construction is fine.
-        // We mirror the `make_scope` pattern from ask_pipeline tests.
         use crate::storage::transaction::snapshot::Snapshot;
         use std::collections::HashSet;
         EffectiveScope {
@@ -690,8 +525,6 @@ mod tests {
     fn deny() -> StubAuthContext {
         StubAuthContext::deny_all()
     }
-
-    // --- Stub variants -----------------------------------------------------
 
     #[tokio::test]
     async fn stub_empty_returns_empty_token_set() {
@@ -744,8 +577,6 @@ mod tests {
         assert_eq!(out, canned);
     }
 
-    // --- Timeout simulation ------------------------------------------------
-
     #[tokio::test]
     async fn slow_stub_within_budget_succeeds() {
         let mut ner = LlmNer::new(
@@ -769,8 +600,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, NerError::NetworkTimeout);
     }
-
-    // --- Malformed-response rejection -------------------------------------
 
     #[tokio::test]
     async fn malformed_not_json_is_rejected() {
@@ -811,13 +640,7 @@ mod tests {
         assert!(matches!(err, NerError::ResponseMalformed { .. }));
     }
 
-    // --- Adversarial corpus (control / quote / secret patterns) -----------
-
-    /// Build the adversarial corpus at runtime so no real-shaped
-    /// secret ever sits in source. Returns 12 payloads — each one
-    /// must trigger either `ResponseMalformed` or `SecretInResponse`.
     fn adversarial_corpus() -> Vec<(&'static str, String)> {
-        // Constructed prefixes — keeps the lint scanners happy.
         let sk_prefix = format!("{}{}", "sk_", "live_DEADBEEFcafe");
         let rs_prefix = format!("{}{}", "rs_", "test_TOKENtoken");
         let reddb_prefix = format!("{}{}", "reddb_", "internal_secret_X");
@@ -893,11 +716,8 @@ mod tests {
         }
     }
 
-    // --- Token-cap enforcement --------------------------------------------
-
     #[tokio::test]
     async fn token_cap_excess_is_rejected() {
-        // Build a payload with 33 keywords (one over default 32).
         let kws: Vec<String> = (0..33).map(|i| format!("kw{i}")).collect();
         let raw = crate_json::json!({ "keywords": kws }).to_string();
         let ner = LlmNer::new(
@@ -929,8 +749,6 @@ mod tests {
         assert_eq!(out.keywords.len(), DEFAULT_MAX_TOKENS);
     }
 
-    // --- Auth gate ---------------------------------------------------------
-
     #[tokio::test]
     async fn auth_gate_denies_without_capability() {
         let ner = LlmNer::new(
@@ -943,8 +761,6 @@ mod tests {
 
     #[tokio::test]
     async fn auth_gate_denial_does_not_fall_back() {
-        // Even with UseHeuristic, AuthDenied must propagate — falling
-        // back would silently bypass the gate.
         let ner = LlmNer::new(
             NerProvider::Stub(StubBehavior::Empty),
             HeuristicFallback::UseHeuristic,
@@ -956,11 +772,8 @@ mod tests {
         assert_eq!(err, NerError::AuthDenied);
     }
 
-    // --- Fallback semantics ------------------------------------------------
-
     #[tokio::test]
     async fn fallback_use_heuristic_runs_extract_tokens() {
-        // RawJson with malformed payload → triggers failure → fallback.
         let ner = LlmNer::new(
             NerProvider::Stub(StubBehavior::RawJson("not-json".into())),
             HeuristicFallback::UseHeuristic,
@@ -969,7 +782,6 @@ mod tests {
             .extract("show order 987654321 details", &make_scope(), &allow())
             .await
             .unwrap();
-        // Heuristic recognizes long digit run as a literal.
         assert!(out.literals.iter().any(|l| l == "987654321"));
     }
 
@@ -999,14 +811,12 @@ mod tests {
         assert!(matches!(err, NerError::ResponseMalformed { .. }));
     }
 
-    // --- Helpers -----------------------------------------------------------
-
     #[test]
     fn jwt_detector_matches_three_segments() {
         assert!(looks_like_jwt("abcd.efgh.ijkl"));
         assert!(!looks_like_jwt("abcd.efgh"));
         assert!(!looks_like_jwt("abc.def.ghi.jkl"));
-        assert!(!looks_like_jwt("ab.cd.ef")); // segments too short
+        assert!(!looks_like_jwt("ab.cd.ef"));
     }
 
     #[test]

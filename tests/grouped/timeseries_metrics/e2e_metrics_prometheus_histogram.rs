@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -7,11 +8,6 @@ use serde_json::Value as JsonValue;
 use support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
 
 fn histogram_series(le: &str, count: f64) -> TimeSeries {
     TimeSeries {

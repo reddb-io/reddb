@@ -1,7 +1,3 @@
-//! Fluent Builders for Entity Creation
-//!
-//! NodeBuilder, EdgeBuilder, VectorBuilder, RowBuilder, DocumentBuilder for fluent entity creation.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,11 +11,6 @@ use super::{run_preprocessors, SharedPreprocessors};
 use crate::json::{to_vec as json_to_vec, Value as JsonValue};
 use reddb_types::Value;
 
-// ============================================================================
-// Node Builder
-// ============================================================================
-
-/// Fluent builder for graph nodes
 pub struct NodeBuilder {
     runtime: Option<crate::runtime::WeakRuntime>,
     store: Arc<UnifiedStore>,
@@ -29,13 +20,12 @@ pub struct NodeBuilder {
     node_type: String,
     properties: HashMap<String, Value>,
     metadata: HashMap<String, MetadataValue>,
-    embeddings: Vec<(String, Vec<f32>, String)>, // (name, vector, model)
+    embeddings: Vec<(String, Vec<f32>, String)>,
     links: Vec<LinkedEdge>,
-    cross_links: Vec<(EntityId, String, RefType)>, // (target, collection, ref_type)
+    cross_links: Vec<(EntityId, String, RefType)>,
     id: Option<EntityId>,
 }
 
-/// An edge from the new node to another one. It is a row of its own.
 struct LinkedEdge {
     target: EntityId,
     label: String,
@@ -73,25 +63,21 @@ impl NodeBuilder {
         }
     }
 
-    /// Store the node with an id that the store gave out before.
     pub(crate) fn id(mut self, id: EntityId) -> Self {
         self.id = Some(id);
         self
     }
 
-    /// Set node type (defaults to label)
     pub fn node_type(mut self, node_type: impl Into<String>) -> Self {
         self.node_type = node_type.into();
         self
     }
 
-    /// Add a property
     pub fn property(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
     }
 
-    /// Add multiple properties at once
     pub fn properties(
         mut self,
         props: impl IntoIterator<Item = (impl Into<String>, impl Into<Value>)>,
@@ -102,13 +88,11 @@ impl NodeBuilder {
         self
     }
 
-    /// Add metadata
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Add metadata linking to a table row
     pub fn link_to_table(mut self, key: impl Into<String>, table_ref: TableRef) -> Self {
         self.metadata.insert(key.into(), table_ref.to_metadata());
         self.cross_links.push((
@@ -119,20 +103,17 @@ impl NodeBuilder {
         self
     }
 
-    /// Add metadata linking to another node
     pub fn link_to_node(mut self, key: impl Into<String>, node_ref: NodeRef) -> Self {
         self.metadata.insert(key.into(), node_ref.to_metadata());
         self
     }
 
-    /// Add an embedding vector
     pub fn embedding(mut self, name: impl Into<String>, vector: Vec<f32>) -> Self {
         self.embeddings
             .push((name.into(), vector, "default".to_string()));
         self
     }
 
-    /// Add an embedding with model name
     pub fn embedding_with_model(
         mut self,
         name: impl Into<String>,
@@ -143,12 +124,10 @@ impl NodeBuilder {
         self
     }
 
-    /// Link to another node (creates edge)
     pub fn link_to(self, target: EntityId, edge_label: impl Into<String>) -> Self {
         self.link_to_weighted(target, edge_label, 1.0)
     }
 
-    /// Link to another node with weight
     pub fn link_to_weighted(
         self,
         target: EntityId,
@@ -158,7 +137,6 @@ impl NodeBuilder {
         self.link_to_with(target, edge_label, weight, Vec::new(), Vec::new())
     }
 
-    /// Link to another node by an edge with properties and metadata.
     pub(crate) fn link_to_with(
         mut self,
         target: EntityId,
@@ -177,7 +155,6 @@ impl NodeBuilder {
         self
     }
 
-    /// Save the node and return its ID
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_xmin(None)
     }
@@ -220,7 +197,6 @@ impl NodeBuilder {
     }
 
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {
-        // Create the node entity
         let kind = EntityKind::GraphNode(Box::new(GraphNodeKind {
             label: self.label,
             node_type: self.node_type,
@@ -237,8 +213,6 @@ impl NodeBuilder {
         if let Some(epoch) = branch {
             entity.set_branch_origin(epoch);
         }
-
-        // Add embeddings
         for (name, vector, model) in self.embeddings {
             entity.add_embedding(super::super::EmbeddingSlot::new(name, vector, model));
         }
@@ -248,7 +222,6 @@ impl NodeBuilder {
         run_preprocessors(&self.preprocessors, &mut entity)?;
 
         let mut edges = Vec::with_capacity(self.links.len());
-        // Create edges for links
         for link in self.links {
             let target = link.target;
             let edge_kind = EntityKind::GraphEdge(Box::new(GraphEdgeKind {
@@ -270,8 +243,6 @@ impl NodeBuilder {
             if let Some(epoch) = branch {
                 edge_entity.set_branch_origin(epoch);
             }
-
-            // Add cross-refs for fast traversal
             edge_entity.add_cross_ref(CrossRef::new(
                 edge_id,
                 target,
@@ -319,11 +290,6 @@ impl NodeBuilder {
     }
 }
 
-// ============================================================================
-// Edge Builder
-// ============================================================================
-
-/// Fluent builder for graph edges
 pub struct EdgeBuilder {
     runtime: Option<crate::runtime::WeakRuntime>,
     store: Arc<UnifiedStore>,
@@ -363,43 +329,36 @@ impl EdgeBuilder {
         }
     }
 
-    /// Set source node
     pub fn from(mut self, node_id: EntityId) -> Self {
         self.from_node = Some(node_id);
         self
     }
 
-    /// Set target node
     pub fn to(mut self, node_id: EntityId) -> Self {
         self.to_node = Some(node_id);
         self
     }
 
-    /// Set edge weight
     pub fn weight(mut self, weight: f32) -> Self {
         self.weight = weight;
         self
     }
 
-    /// Add a property
     pub fn property(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
     }
 
-    /// Add metadata
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Link metadata to a table row
     pub fn link_to_table(mut self, key: impl Into<String>, table_ref: TableRef) -> Self {
         self.metadata.insert(key.into(), table_ref.to_metadata());
         self
     }
 
-    /// Save the edge
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_xmin(None)
     }
@@ -468,8 +427,6 @@ impl EdgeBuilder {
         if let Some(epoch) = branch {
             entity.set_branch_origin(epoch);
         }
-
-        // Add cross-refs for bidirectional traversal
         entity.add_cross_ref(CrossRef::new(
             id,
             from,
@@ -493,8 +450,6 @@ impl EdgeBuilder {
             .store
             .insert_auto(&self.collection, entity)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
         if !self.metadata.is_empty() {
             let _ = self.store.set_metadata(
                 &self.collection,
@@ -502,10 +457,7 @@ impl EdgeBuilder {
                 Metadata::with_fields(self.metadata.clone()),
             );
         }
-
-        // Historical node versions must remain immutable. Edges carry both endpoints.
         if branch.is_none() && xmin.is_none() {
-            // Update source and target nodes with cross-refs
             let _ = self.store.add_cross_ref(
                 &self.collection,
                 from,
@@ -527,11 +479,6 @@ impl EdgeBuilder {
     }
 }
 
-// ============================================================================
-// Vector Builder
-// ============================================================================
-
-/// Fluent builder for vectors
 pub struct VectorBuilder {
     store: Arc<UnifiedStore>,
     preprocessors: SharedPreprocessors,
@@ -561,31 +508,26 @@ impl VectorBuilder {
         }
     }
 
-    /// Set dense vector
     pub fn dense(mut self, vector: Vec<f32>) -> Self {
         self.dense = Some(vector);
         self
     }
 
-    /// Set sparse vector
     pub fn sparse(mut self, indices_values: Vec<(u32, f32)>) -> Self {
         self.sparse = Some(indices_values);
         self
     }
 
-    /// Set original content
     pub fn content(mut self, content: impl Into<String>) -> Self {
         self.content = Some(content.into());
         self
     }
 
-    /// Add metadata
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Link to a table row
     pub fn link_to_table(mut self, table_ref: TableRef) -> Self {
         self.metadata
             .insert("_source_table".to_string(), table_ref.to_metadata());
@@ -597,19 +539,16 @@ impl VectorBuilder {
         self
     }
 
-    /// Link to a node
     pub fn link_to_node(mut self, node_ref: NodeRef) -> Self {
         self.links
             .push((node_ref.node_id, node_ref.collection, RefType::VectorToNode));
         self
     }
 
-    /// Save the vector.
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_xmin(None)
     }
 
-    /// Stamp a runtime transaction before the vector becomes visible in storage.
     pub(crate) fn save_with_xmin(self, xmin: Option<u64>) -> Result<EntityId, DevXError> {
         self.save_with_mvcc(xmin, None)
     }
@@ -622,8 +561,6 @@ impl VectorBuilder {
         let dense = self
             .dense
             .ok_or_else(|| DevXError::Validation("Vector requires dense data".into()))?;
-
-        // Capture dimension before moving dense
         let dense_len = dense.len();
 
         let kind = EntityKind::Vector {
@@ -634,9 +571,7 @@ impl VectorBuilder {
         vec_data.content = self.content;
 
         if let Some(sparse_data) = self.sparse {
-            // Unzip indices and values from tuples
             let (indices, values): (Vec<u32>, Vec<f32>) = sparse_data.into_iter().unzip();
-            // Dimension is dense length or max sparse index + 1
             let dimension = dense_len.max(
                 indices
                     .iter()
@@ -650,8 +585,6 @@ impl VectorBuilder {
 
         let id = self.store.next_entity_id();
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
-
-        // Add cross-refs
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
@@ -673,11 +606,6 @@ impl VectorBuilder {
     }
 }
 
-// ============================================================================
-// Row Builder
-// ============================================================================
-
-/// Fluent builder for table rows
 pub struct RowBuilder {
     store: Arc<UnifiedStore>,
     preprocessors: SharedPreprocessors,
@@ -714,20 +642,17 @@ impl RowBuilder {
         }
     }
 
-    /// Add metadata
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Link to a node
     pub fn link_to_node(mut self, node_ref: NodeRef) -> Self {
         self.links
             .push((node_ref.node_id, node_ref.collection, RefType::RowToNode));
         self
     }
 
-    /// Link to a vector
     pub fn link_to_vector(mut self, vector_ref: VectorRef) -> Self {
         self.links.push((
             vector_ref.vector_id,
@@ -737,7 +662,6 @@ impl RowBuilder {
         self
     }
 
-    /// Save the row
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_mvcc(None, None)
     }
@@ -748,8 +672,6 @@ impl RowBuilder {
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
         let id = self.store.next_entity_id();
-
-        // Per-table sequential row_id (1, 2, 3... per collection)
         let row_id = self
             .store
             .get_collection(&self.table)
@@ -771,8 +693,6 @@ impl RowBuilder {
         if let Some(branch) = branch {
             entity.set_branch_origin(branch);
         }
-
-        // Add cross-refs
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
@@ -782,8 +702,6 @@ impl RowBuilder {
             .store
             .insert_auto(&self.table, entity)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
         if !self.metadata.is_empty() {
             let _ = self
                 .store
@@ -794,13 +712,6 @@ impl RowBuilder {
     }
 }
 
-// ============================================================================
-// KV Builder
-// ============================================================================
-
-/// Fluent builder for key-value pairs
-///
-/// Stores KV pairs as table rows with named fields `key` (Text) and `value`.
 pub struct KvBuilder {
     store: Arc<UnifiedStore>,
     preprocessors: SharedPreprocessors,
@@ -828,13 +739,11 @@ impl KvBuilder {
         }
     }
 
-    /// Add metadata
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Save the key-value pair as a table row with named fields `key` and `value`
     pub fn save(self) -> Result<EntityId, DevXError> {
         let Self {
             store,
@@ -854,28 +763,6 @@ impl KvBuilder {
     }
 }
 
-// ============================================================================
-// Document Builder
-// ============================================================================
-
-/// Fluent builder for documents stored as enriched table rows.
-///
-/// Documents are stored as `TableRow` entities with:
-/// - A `body` named field containing the full JSON serialized as `Value::Json`
-/// - Flattened top-level keys from the body as additional named fields for filtering
-///
-/// # Example
-/// ```rust
-/// use reddb_server::json::Value;
-/// use reddb_server::storage::RedDB;
-/// let db = RedDB::new();
-/// let doc = db.doc("articles")
-///     .field("title", Value::String("First Post".into()))
-///     .field("views", Value::Integer(42))
-///     .metadata("source", "web")
-///     .save()?;
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 pub struct DocumentBuilder {
     store: Arc<UnifiedStore>,
     preprocessors: SharedPreprocessors,
@@ -901,26 +788,22 @@ impl DocumentBuilder {
         }
     }
 
-    /// Set a document field
     pub fn field(mut self, key: impl Into<String>, value: impl Into<JsonValue>) -> Self {
         self.body.insert(key.into(), value.into());
         self
     }
 
-    /// Add metadata
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Link to a graph node
     pub fn link_to_node(mut self, node_ref: NodeRef) -> Self {
         self.links
             .push((node_ref.node_id, node_ref.collection, RefType::RowToNode));
         self
     }
 
-    /// Link to a vector
     pub fn link_to_vector(mut self, vector_ref: VectorRef) -> Self {
         self.links.push((
             vector_ref.vector_id,
@@ -930,7 +813,6 @@ impl DocumentBuilder {
         self
     }
 
-    /// Save the document and return its ID
     pub fn save(self) -> Result<EntityId, DevXError> {
         let id = self.store.next_entity_id();
 
@@ -938,8 +820,6 @@ impl DocumentBuilder {
             table: Arc::from(self.collection.as_str()),
             row_id: id.0,
         };
-
-        // Build the full JSON body object
         let body_object = JsonValue::Object(
             self.body
                 .iter()
@@ -948,8 +828,6 @@ impl DocumentBuilder {
         );
         let body_bytes = json_to_vec(&body_object)
             .map_err(|e| DevXError::Storage(format!("failed to serialize document body: {e}")))?;
-
-        // Build named fields: "body" (full JSON) + flattened top-level keys
         let mut named = HashMap::new();
         named.insert("body".to_string(), Value::Json(body_bytes));
 
@@ -962,8 +840,6 @@ impl DocumentBuilder {
         row_data.named = Some(Box::new(named));
 
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
-
-        // Add cross-refs
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
@@ -979,7 +855,6 @@ impl DocumentBuilder {
     }
 }
 
-/// Convert a JSON value to a storage value for flattened document fields.
 fn json_value_to_storage_value(value: &JsonValue) -> Value {
     match value {
         JsonValue::Null => Value::Null,

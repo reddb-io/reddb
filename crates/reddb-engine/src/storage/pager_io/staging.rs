@@ -1,8 +1,5 @@
-//! Bounded preparation and recovery of the existing RDDW frame.
 use super::*;
 
-/// One native DWB frame. Only page identities live in RAM; images occupy the
-/// reserved on-disk zone until the complete frame is synchronized.
 #[derive(Default)]
 pub(crate) struct StagedPageBatch {
     pages: Vec<u32>,
@@ -74,8 +71,6 @@ impl StagedPageBatch {
                     return Err(cause.into());
                 }
             }
-            // Capacity admission and logical extension both precede the valid
-            // header that makes recovery responsible for the destination.
             file.set_len(required)?;
         }
         let checksum = checksum(file, self.pages.len())?;

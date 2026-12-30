@@ -1,58 +1,9 @@
-//! Regression coverage for issue #554 — Probabilistic: SQL-read forms
-//! `CARDINALITY`, `FREQ`, `CONTAINS` + alias respect.
-//!
-//! PRD #449 user stories 23 and 24. Pins the three acceptance bullets:
-//!
-//! 1. `select_cardinality_returns_hll_count` — `SELECT CARDINALITY
-//!    FROM <hll>` returns the same count as the `HLL COUNT` command.
-//! 2. `select_freq_returns_sketch_estimate` — `SELECT FREQ('key')
-//!    FROM <sketch>` returns the same estimate as `SKETCH COUNT`.
-//! 3. `select_contains_returns_filter_membership` — `SELECT
-//!    CONTAINS('item') FROM <filter>` returns the same boolean as
-//!    `FILTER CHECK`.
-//! 4. `select_read_forms_preserve_user_alias` — `AS <alias>` is
-//!    preserved in the result envelope for each of the three forms.
-//!
-//! The implementation predates this issue (shipped under #542); the
-//! contract was anchored under `runtime_query_behavior.rs` for the
-//! command layer, but the SQL-read forms + alias round-trip were
-//! not pinned behind a file named after this issue. This slice anchors
-//! the four acceptance bullets so future regressions surface at the
-//! right test boundary.
-
+use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
-    }
-}
 
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {

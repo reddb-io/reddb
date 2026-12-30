@@ -1,13 +1,3 @@
-//! Composite logical partitioning (`LIST -> RANGE -> HASH`), point routing,
-//! query pruning, late-arrival handling, and co-location verification (ADR 0089).
-//!
-//! Logical partition identity ([`LogicalPartitionId`]) is explicitly separate
-//! from physical ownership ranges (`RangeId` / [`PhysicalRangeBinding`]) and
-//! local time-series hypertable chunks. Hashing uses the canonical BLAKE3 slot
-//! map ([`reddb_wire::routing::hash_shard_key_to_slot`] over `0..16_384`).
-//!
-//! This module is pure (no filesystem, clock, or network I/O).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -19,16 +9,12 @@ use super::placement_policy::EffectivePlacementPolicy;
 use super::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
 use super::slot::PRODUCTION_HASH_SLOT_COUNT;
 
-/// Canonical group name for unmapped `LIST` values when `allow_default` is true.
 pub const DEFAULT_LIST_GROUP: &str = "__default__";
 
-/// Wire envelope prefix for `LEG_CUT_V2` pruned/ordered scatter leg cuts (ADR 0089 Step 3).
 pub const LEG_CUT_V2_PREFIX: &str = "__reddb_leg_cut_v2:";
 
-/// Wire version number for [`LegCutV2`].
 pub const LEG_CUT_V2_VERSION: u8 = 2;
 
-/// Maximum recursion depth for untrusted [`ScatterPredicate`] trees (STYLE.md §7).
 pub const SCATTER_PREDICATE_MAX_DEPTH: usize = 64;
 
 const MAX_PARTITION_LEVELS: usize = 3;
@@ -44,7 +30,6 @@ const _: () = assert!(SCATTER_PREDICATE_MAX_DEPTH == 64);
 const _: () = assert!(NULL_PARTITION_TAG < NON_NULL_RANGE_TAG);
 const _: () = assert!(NON_NULL_RANGE_TAG < NON_NULL_RANGE_END_TAG);
 
-/// Logical partition identity, distinct from physical `RangeId` and local chunks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LogicalPartitionId(pub String);
 
@@ -70,7 +55,6 @@ impl fmt::Display for LogicalPartitionId {
     }
 }
 
-/// One level in a [`CompositePartitionScheme`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartitionLevel {
@@ -108,7 +92,6 @@ impl PartitionLevel {
     }
 }
 
-/// Validation failure when constructing a [`CompositePartitionScheme`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionSchemeError {
     InvalidLevelCount(usize),
@@ -137,8 +120,6 @@ impl fmt::Display for PartitionSchemeError {
 
 impl std::error::Error for PartitionSchemeError {}
 
-/// Ordered 1..=3 level composite partition scheme (e.g.
-/// `LIST(source_region) -> RANGE(observed_at) -> HASH(resource_id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositePartitionScheme {
     levels: Vec<PartitionLevel>,
@@ -211,7 +192,6 @@ impl CompositePartitionScheme {
     }
 }
 
-/// Typed key value extracted from a write row or point predicate.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PartitionKeyValue {
     Text(String),
@@ -219,7 +199,6 @@ pub enum PartitionKeyValue {
     Bytes(Vec<u8>),
 }
 
-/// Half-open `[window_start_ns, window_end_ns)` disposition relative to `now_ns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LateArrivalDisposition {
     CurrentWindow {
@@ -236,7 +215,6 @@ pub enum LateArrivalDisposition {
     },
 }
 
-/// Logical partition coordinate prefix across composite levels.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CompositeKeyPrefix {
     pub list_group: Option<String>,
@@ -245,7 +223,6 @@ pub struct CompositeKeyPrefix {
     pub hash_slot: Option<u16>,
 }
 
-/// Physical ownership range backing `[slot_start, slot_end)` of a partition.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PhysicalRangeBinding {
     pub range_id: u64,
@@ -255,7 +232,6 @@ pub struct PhysicalRangeBinding {
     pub slot_end: u16,
 }
 
-/// Catalog entry binding a logical partition to prefix, policy, and ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionEntry {
     pub logical_partition_id: LogicalPartitionId,
@@ -264,7 +240,6 @@ pub struct PartitionEntry {
     pub ranges: Vec<PhysicalRangeBinding>,
 }
 
-/// Resolved write target produced by [`PartitionCatalog::route_point_write`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutedPartitionTarget {
     pub logical_partition_id: LogicalPartitionId,
@@ -277,7 +252,6 @@ pub struct RoutedPartitionTarget {
     pub late_arrival: Option<LateArrivalDisposition>,
 }
 
-/// Query predicates evaluated by [`PartitionCatalog::prune_for_query`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionPredicates {
     pub list_in: Option<BTreeSet<String>>,
@@ -286,7 +260,6 @@ pub struct PartitionPredicates {
     pub hash_eq: Option<Vec<u8>>,
 }
 
-/// One physical range selected by query pruning.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PrunedRangeTarget {
     pub logical_partition_id: LogicalPartitionId,
@@ -297,7 +270,6 @@ pub struct PrunedRangeTarget {
     pub slot_end: u16,
 }
 
-/// Deterministic query pruning plan over a [`PartitionCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrunedPartitionPlan {
     pub targets: Vec<PrunedRangeTarget>,
@@ -309,8 +281,6 @@ pub struct PrunedPartitionPlan {
     pub requires_scatter: bool,
 }
 
-/// Per-collection partitioning specification (`HASH` BLAKE3, `RANGE`, `LIST`, or
-/// multi-level `Composite`) managed by [`PartitionCatalog`] (ADR 0089 Step 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartitionSpec {
@@ -435,7 +405,6 @@ impl PartitionSpec {
     }
 }
 
-/// Physical range mapping bound to one collection inside [`PartitionCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionRangeMapping {
     pub range_id: u64,
@@ -452,7 +421,6 @@ pub struct PartitionRangeMapping {
 }
 
 impl PartitionRangeMapping {
-    /// Construct a `HASH` range mapping from a [`PhysicalRangeBinding`].
     pub fn for_hash_binding(binding: &PhysicalRangeBinding) -> Result<Self, PartitionRouteError> {
         if binding.owner_id.trim().is_empty() || binding.epoch == 0 {
             return Err(PartitionRouteError::InvalidRangeBindings(format!(
@@ -496,8 +464,6 @@ impl PartitionRangeMapping {
         })
     }
 
-    /// Construct an ordered integer/timestamp `RANGE` mapping over
-    /// `[lower_inclusive, upper_exclusive)`.
     pub fn for_int_range(
         range_id: u64,
         logical_partition_id: Option<LogicalPartitionId>,
@@ -541,7 +507,6 @@ impl PartitionRangeMapping {
         })
     }
 
-    /// Construct an ordered UTF-8 text `RANGE` mapping over `[lower_inclusive, upper_exclusive)`.
     pub fn for_text_range(
         range_id: u64,
         logical_partition_id: Option<LogicalPartitionId>,
@@ -585,7 +550,6 @@ impl PartitionRangeMapping {
         })
     }
 
-    /// Construct a `LIST` group range mapping (optionally sub-divided by hash slots).
     pub fn for_list_group(
         range_id: u64,
         logical_partition_id: LogicalPartitionId,
@@ -636,7 +600,6 @@ impl PartitionRangeMapping {
         })
     }
 
-    /// Construct a dedicated `NULL` partition range mapping disjoint from all non-null ranges.
     pub fn for_null_partition(
         range_id: u64,
         logical_partition_id: LogicalPartitionId,
@@ -663,7 +626,6 @@ impl PartitionRangeMapping {
         })
     }
 
-    /// Construct a composite range mapping from a logical partition entry and physical binding.
     pub fn from_composite_binding(
         logical_partition_id: LogicalPartitionId,
         prefix: &CompositeKeyPrefix,
@@ -696,14 +658,12 @@ impl PartitionRangeMapping {
     }
 }
 
-/// Per-collection registration held inside [`PartitionCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionPartitionRegistration {
     pub spec: PartitionSpec,
     pub ranges: Vec<PartitionRangeMapping>,
 }
 
-/// Ordered comparison operator for [`ScatterPredicate::Compare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeCompareOp {
@@ -713,45 +673,38 @@ pub enum RangeCompareOp {
     Le,
 }
 
-/// Depth-bounded predicate tree evaluated by [`PartitionCatalog::plan_pruned_scatter`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScatterPredicate {
-    /// Unfiltered scan — matches all ranges (full scatter).
     Unbounded,
-    /// Point equality `column = value`.
     Eq {
         column: String,
         value: PartitionKeyValue,
     },
-    /// Membership list `column IN (values...)`.
     InList {
         column: String,
         values: Vec<PartitionKeyValue>,
     },
-    /// Ordered comparison `column (>|>=|<|<=) value`.
     Compare {
         column: String,
         op: RangeCompareOp,
         value: PartitionKeyValue,
     },
-    /// Inclusive bounds `column BETWEEN low AND high`.
     Between {
         column: String,
         low: PartitionKeyValue,
         high: PartitionKeyValue,
     },
-    /// Null check `column IS NULL` (prunes only with an explicit null partition).
-    IsNull { column: String },
-    /// Non-prunable filter (non-partition column, `LIKE`, `NOT`, expression) — safe full scatter.
-    NonPrunable { reason: String },
-    /// Conjunction (`AND`) — intersects pruned range sets.
+    IsNull {
+        column: String,
+    },
+    NonPrunable {
+        reason: String,
+    },
     And(Vec<ScatterPredicate>),
-    /// Disjunction (`OR`) — unions range sets; any non-prunable branch degrades to scatter.
     Or(Vec<ScatterPredicate>),
 }
 
-/// One physical range cut inside a `LEG_CUT_V2` scatter leg.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LegCutV2Range {
     pub range_id: u64,
@@ -760,7 +713,6 @@ pub struct LegCutV2Range {
     pub ownership_epoch: u64,
 }
 
-/// Owner-grouped `LEG_CUT_V2` pruned/ordered scatter leg envelope (ADR 0089 Step 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegCutV2 {
     pub version: u8,
@@ -771,7 +723,6 @@ pub struct LegCutV2 {
 }
 
 impl LegCutV2 {
-    /// Deterministically encode a validated `LEG_CUT_V2` scatter leg envelope.
     pub fn encode(&self) -> Result<String, PartitionRouteError> {
         self.validate()?;
         let json = ::serde_json::to_string(self).map_err(|err| {
@@ -780,7 +731,6 @@ impl LegCutV2 {
         Ok(format!("{LEG_CUT_V2_PREFIX}{json}"))
     }
 
-    /// Decode and fail-closed validate a `LEG_CUT_V2` scatter leg envelope.
     pub fn decode(encoded: &str) -> Result<Self, PartitionRouteError> {
         let Some(payload) = encoded.strip_prefix(LEG_CUT_V2_PREFIX) else {
             return Err(PartitionRouteError::InvalidRangeBindings(format!(
@@ -838,7 +788,6 @@ impl LegCutV2 {
     }
 }
 
-/// Complete `LEG_CUT_V2` pruned scatter execution plan with exact [`QueryRangeTrace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunedScatterPlan {
     pub collection: String,
@@ -851,7 +800,6 @@ pub struct PrunedScatterPlan {
     pub is_full_scatter: bool,
 }
 
-/// Errors returned during catalog registration, routing, or pruning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionRouteError {
     InvalidPartition(String),
@@ -926,7 +874,6 @@ impl fmt::Display for PartitionRouteError {
 
 impl std::error::Error for PartitionRouteError {}
 
-/// Typed mismatch explaining why two collections are not co-location compatible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColocationMismatch {
     SchemeMismatch {
@@ -995,8 +942,6 @@ impl fmt::Display for ColocationMismatch {
 
 impl std::error::Error for ColocationMismatch {}
 
-/// Classify a timestamp into half-open `[window_start_ns, window_end_ns)`
-/// relative to `now_ns` and optional `retention_cutoff_ns` using `div_euclid`.
 pub fn classify_time_window(
     observed_at_ns: i64,
     now_ns: i64,
@@ -1033,14 +978,12 @@ pub fn classify_time_window(
     }
 }
 
-/// Canonical BLAKE3 hash-slot mapping over `0..16_384`.
 pub fn hash_key_to_slot(key: &[u8]) -> u16 {
     let slot = hash_shard_key_to_slot(key);
     assert!(slot < PRODUCTION_HASH_SLOT_COUNT);
     slot
 }
 
-/// Deterministically map a canonical `0..16_384` slot to `0..bucket_count`.
 pub fn hash_slot_to_bucket(slot: u16, bucket_count: u16) -> Result<u16, PartitionRouteError> {
     if slot >= PRODUCTION_HASH_SLOT_COUNT {
         return Err(PartitionRouteError::InvalidHashCoordinate(format!(
@@ -1060,7 +1003,6 @@ pub fn hash_slot_to_bucket(slot: u16, bucket_count: u16) -> Result<u16, Partitio
     Ok(bucket)
 }
 
-/// Compute contiguous half-open `[slot_start, slot_end)` over `0..16_384`.
 pub fn hash_bucket_slot_span(
     bucket_index: u16,
     bucket_count: u16,
@@ -1083,7 +1025,6 @@ pub fn hash_bucket_slot_span(
     Ok((lo, hi))
 }
 
-/// Build contiguous physical range bindings covering `0..16_384`.
 pub fn uniform_slot_bindings(
     bucket_count: u16,
     start_range_id: u64,
@@ -1119,15 +1060,11 @@ pub fn uniform_slot_bindings(
         .collect()
 }
 
-/// Sign-flipped big-endian encoding of an `i64` that preserves signed numeric
-/// ordering under unsigned lexicographical byte comparison.
 pub fn encode_ordered_i64(value: i64) -> [u8; 8] {
     let ordered = u64::from_be_bytes(value.to_be_bytes()) ^ (1u64 << 63);
     ordered.to_be_bytes()
 }
 
-/// Canonical order-preserving byte-prefix encoding:
-/// `LIST` (null-escaped UTF-8) -> `RANGE` (sign-flipped BE `i64`) -> `HASH` (BE `u16`).
 pub fn encode_partition_key_prefix(
     list_group: Option<&str>,
     window_start_ns: Option<i64>,
@@ -1153,7 +1090,6 @@ pub fn encode_partition_key_prefix(
     out
 }
 
-/// Order-preserving half-open [`RangeBounds`] for one physical range binding.
 pub fn range_bounds_for_binding(
     prefix: &CompositeKeyPrefix,
     binding: &PhysicalRangeBinding,
@@ -1171,8 +1107,6 @@ pub fn range_bounds_for_binding(
     RangeBounds::new(lo, hi)
 }
 
-/// Catalog mapping logical partitions and per-collection [`PartitionSpec`]s
-/// to byte [`RangeBounds`], placement policy, and physical ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionCatalog {
     scheme: CompositePartitionScheme,
@@ -1199,9 +1133,6 @@ impl PartitionCatalog {
         }
     }
 
-    /// Construct an empty multi-collection partition catalog for registering
-    /// per-collection [`PartitionSpec`] (`HASH`, `RANGE`, `LIST`, `Composite`)
-    /// and running `LEG_CUT_V2` pruned scatter planning.
     pub fn multi_collection() -> Self {
         let default_scheme = CompositePartitionScheme {
             levels: vec![PartitionLevel::Hash {
@@ -1212,7 +1143,6 @@ impl PartitionCatalog {
         Self::new(default_scheme)
     }
 
-    /// Register a collection's [`PartitionSpec`] and physical [`PartitionRangeMapping`]s.
     pub fn register_collection(
         &mut self,
         collection: impl Into<String>,
@@ -1241,20 +1171,16 @@ impl PartitionCatalog {
         Ok(())
     }
 
-    /// Declared [`PartitionSpec`] for `collection`, if registered.
     pub fn collection_spec(&self, collection: &str) -> Option<&PartitionSpec> {
         self.collections.get(collection).map(|entry| &entry.spec)
     }
 
-    /// Canonically ordered [`PartitionRangeMapping`] entries for `collection`.
     pub fn collection_ranges(&self, collection: &str) -> Option<&[PartitionRangeMapping]> {
         self.collections
             .get(collection)
             .map(|entry| entry.ranges.as_slice())
     }
 
-    /// Route a row write for a registered collection (`HASH`, `RANGE`, `LIST`, or `Composite`),
-    /// supporting `None` values for SQL `NULL` routing when a dedicated null partition exists.
     pub fn route_collection_write(
         &self,
         collection: &str,
@@ -1269,9 +1195,6 @@ impl PartitionCatalog {
         route_registered_collection_write(reg, key_values, now_ns)
     }
 
-    /// Plan a `LEG_CUT_V2` pruned scatter over `collection` for `predicate`, producing
-    /// exact target range IDs, owner-grouped `LEG_CUT_V2` cuts, and a deterministic
-    /// [`QueryRangeTrace`]. Falls back safely to full scatter on non-prunable predicates.
     pub fn plan_pruned_scatter(
         &self,
         collection: &str,
@@ -1333,7 +1256,6 @@ impl PartitionCatalog {
         self.partitions.values()
     }
 
-    /// Register one logical partition and its contiguous `[0, 16_384)` ranges.
     pub fn register_partition(
         &mut self,
         logical_partition_id: LogicalPartitionId,
@@ -1386,7 +1308,6 @@ impl PartitionCatalog {
         Ok(())
     }
 
-    /// Route a point write to its exact logical partition and physical range.
     pub fn route_point_write(
         &self,
         key_values: &BTreeMap<String, PartitionKeyValue>,
@@ -1442,7 +1363,6 @@ impl PartitionCatalog {
         })
     }
 
-    /// Prune logical partitions and physical ranges for query predicates.
     pub fn prune_for_query(
         &self,
         predicates: &PartitionPredicates,
@@ -1501,8 +1421,6 @@ impl PartitionCatalog {
     }
 }
 
-/// Verify two collections (e.g. `orders` and `payments`) share compatible
-/// partition structure, slot boundaries, and identical owner placement per range.
 pub fn verify_colocation_compatible(
     left: &CompositePartitionScheme,
     right: &CompositePartitionScheme,
@@ -3133,7 +3051,6 @@ mod tests {
             "pruned scatter diverged from unpartitioned full-scan oracle for {}",
             plan.collection
         );
-        // Verify every emitted LEG_CUT_V2 round-trips deterministically.
         for leg in &plan.legs {
             let encoded = leg.encode().expect("invariant: valid LEG_CUT_V2 encodes");
             let decoded = LegCutV2::decode(&encoded).expect("invariant: LEG_CUT_V2 decodes");
@@ -3162,8 +3079,6 @@ mod tests {
 
     fn build_oracle_catalog() -> PartitionCatalog {
         let mut catalog = PartitionCatalog::multi_collection();
-
-        // 1. HASH (BLAKE3) table: 4 contiguous buckets across 2 owners.
         let hash_bindings = uniform_slot_bindings(4, 100, &["n1".to_owned(), "n2".to_owned()], 3)
             .expect("invariant: hash bindings");
         let hash_ranges: Vec<PartitionRangeMapping> = hash_bindings
@@ -3180,8 +3095,6 @@ mod tests {
                 hash_ranges,
             )
             .expect("invariant: register hash_accounts");
-
-        // 2. RANGE tables: without null partition and with explicit null partition.
         let range_no_null = vec![
             PartitionRangeMapping::for_int_range(
                 200,
@@ -3246,8 +3159,6 @@ mod tests {
                 range_with_null,
             )
             .expect("invariant: register range_events_nullable");
-
-        // 3. LIST table with EU, US, and default groups.
         let list_ranges = vec![
             PartitionRangeMapping::for_list_group(
                 300,
@@ -3289,8 +3200,6 @@ mod tests {
                 list_ranges,
             )
             .expect("invariant: register list_customers");
-
-        // 4. Composite LIST(region) -> RANGE(ts) -> HASH(tenant) table.
         let comp_scheme = CompositePartitionScheme::new(vec![
             PartitionLevel::List {
                 column: "region".to_owned(),
@@ -3810,8 +3719,6 @@ mod tests {
             }],
         };
         assert!(zero_epoch.encode().is_err());
-
-        // Single-collection PartitionCatalog also supports plan_pruned_scatter directly.
         let single_catalog = build_metrics_catalog(Some(0));
         let mut deep = ScatterPredicate::Unbounded;
         for _ in 0..=SCATTER_PREDICATE_MAX_DEPTH {

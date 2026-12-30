@@ -14,10 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from compare import ProtocolError, RedClient, payload, percentile
 
-
 def query(connection, sql):
     return connection.request("POST", "/query", {"query": sql})
-
 
 def statement(case, index, args):
     if case == "kv":
@@ -26,7 +24,6 @@ def statement(case, index, args):
         return f"SELECT seq, item FROM query_perf WHERE seq = {index % args.keys}"
     count = int(case.split("-")[1])
     return f"SELECT seq, item FROM query_perf ORDER BY seq LIMIT {count}"
-
 
 def validate(result, case, index, args):
     records = result["result"]["records"]
@@ -43,12 +40,9 @@ def validate(result, case, index, args):
         if values.get("seq") != expected_index or values.get("item") != payload(expected_index, args.value_bytes):
             raise ProtocolError("wrong SQL row value or ordering")
 
-
 def setup(args):
     connection = RedClient(args.host, args.port, args.kv_collection)
     try:
-        # The KV dataset is seeded by bench/kv/local_matrix.py. Refuse an
-        # accidental empty/wrong dataset before collecting any observations.
         for index in [0, args.keys // 2, args.keys - 1]:
             validate(query(connection, statement("kv", index, args)), "kv", index, args)
         query(connection, "CREATE TABLE query_perf (seq INTEGER, item TEXT, unused TEXT)")
@@ -57,13 +51,11 @@ def setup(args):
                             for index in range(start, min(start + 500, args.keys)))
             query(connection, "INSERT INTO query_perf (seq, item, unused) VALUES " + rows)
         query(connection, "CREATE INDEX query_perf_seq ON query_perf (seq) USING HASH")
-        # Save the actual planner output instead of assuming the index is used.
         plan = query(connection, "EXPLAIN SELECT seq, item FROM query_perf WHERE seq = 42")
         verify_table(connection, args)
         return plan
     finally:
         connection.close()
-
 
 def verify_table(connection, args):
     result = query(connection, f"SELECT seq, item FROM query_perf ORDER BY seq LIMIT {args.keys}")
@@ -73,7 +65,6 @@ def verify_table(connection, args):
     for index, record in enumerate(records):
         if record["values"].get("seq") != index or record["values"].get("item") != payload(index, args.value_bytes):
             raise ProtocolError("wrong full SQL dataset")
-
 
 def sample(args, case, round_index):
     ready = threading.Barrier(args.workers + 1)
@@ -114,7 +105,6 @@ def sample(args, case, round_index):
     return {"queries": len(latencies), "seconds": elapsed, "queries_s": len(latencies) / elapsed,
             "p50_us": percentile(latencies, .5), "p95_us": percentile(latencies, .95),
             "p99_us": percentile(latencies, .99), "errors": 0}
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -169,7 +159,6 @@ def main():
         result["finished_unix_ms"] = int(time.time() * 1000)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_bytes((json.dumps(result, indent=2) + "\n").encode())
-
 
 if __name__ == "__main__":
     main()

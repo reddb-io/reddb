@@ -6,10 +6,6 @@ import { once } from 'node:events'
 import { normalizeQueryResult } from '../src/core/result.js'
 import { HttpRpcClient } from '../src/http.js'
 
-// Replies below are trimmed copies of what a 1.23.4 server returns for
-// `POST /query` (and for RedWire QueryWithParams, which carries the same
-// envelope). They are the contract the client has to turn into
-// `{ statement, affected, columns, rows }`.
 const META = { collection: 't', created_at: 1791254412, kind: 'row', rid: 1027, tenant: null, updated_at: 1791254412 }
 
 const SELECT_ENVELOPE = {
@@ -125,8 +121,6 @@ test('values that are not a query reply are left alone', () => {
   assert.equal(normalizeQueryResult(null), null)
   assert.equal(normalizeQueryResult('x'), 'x')
 })
-
-// ---- HTTP transport: query normalization and the insert request body ----
 
 async function withHttpServer(handler, fn) {
   const requests = []

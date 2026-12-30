@@ -1,7 +1,3 @@
-//! Graph traversal query builder
-//!
-//! Builder for graph pattern matching and traversal queries.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,7 +10,6 @@ use super::super::execution::execute_graph_query;
 use super::super::filters::{Filter, FilterAcceptor, WhereClause};
 use super::super::types::QueryResult;
 
-/// Builder for graph traversal queries
 #[derive(Debug, Clone)]
 pub struct GraphQueryBuilder {
     pub(crate) start: GraphStartPoint,
@@ -75,7 +70,6 @@ impl GraphQueryBuilder {
         }
     }
 
-    /// Traverse outgoing edges with given label
     pub fn traverse(mut self, edge_label: impl Into<String>) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: Some(edge_label.into()),
@@ -85,7 +79,6 @@ impl GraphQueryBuilder {
         self
     }
 
-    /// Traverse outgoing edges (any label)
     pub fn out(mut self) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: None,
@@ -95,7 +88,6 @@ impl GraphQueryBuilder {
         self
     }
 
-    /// Traverse incoming edges (any label)
     pub fn in_(mut self) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: None,
@@ -105,7 +97,6 @@ impl GraphQueryBuilder {
         self
     }
 
-    /// Traverse in both directions
     pub fn both(mut self) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: None,
@@ -115,30 +106,25 @@ impl GraphQueryBuilder {
         self
     }
 
-    /// Set maximum traversal depth
     pub fn depth(mut self, depth: u32) -> Self {
         self.max_depth = depth;
         self
     }
 
-    /// Add a filter condition
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
 
-    /// Rank results by vector similarity
     pub fn ranked_by(mut self, vector: &[f32]) -> Self {
         self.ranking_vector = Some(vector.to_vec());
         self
     }
 
-    /// Limit results
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
 
-    /// Execute the query
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_graph_query(self, store)
     }

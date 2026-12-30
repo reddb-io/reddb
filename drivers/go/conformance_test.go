@@ -1,23 +1,5 @@
 package reddb
 
-// SDK Helper Spec — conformance harness (Go driver).
-//
-// Spec: `docs/spec/sdk-helpers.md` (v1.0). Case IDs in §12 are ported as Go
-// test function names (with dots → underscores) so cross-driver dashboards
-// line up.
-//
-// This harness needs a real RedDB server: the Go driver does not embed the
-// engine. The harness is opt-in, gated on the same env contract as
-// `internal/redserver/` so CI policy is uniform across the Go driver:
-//
-//   - skipped by default,
-//   - skipped when RED_SKIP_SMOKE=1,
-//   - runs only when RED_SMOKE=1 *and* RED_BIN=/path/to/red are set.
-//
-// The harness spawns one engine for the whole package, then runs every case
-// against a fresh `red://` connection. Cases are written to be independent
-// (no shared collections) so failures isolate cleanly.
-
 import (
 	"bytes"
 	"context"
@@ -31,8 +13,6 @@ import (
 	"testing"
 	"time"
 )
-
-// --- harness wiring ---------------------------------------------------
 
 type confEngine struct {
 	uri  string
@@ -91,7 +71,6 @@ func startConfEngine(t *testing.T) *confEngine {
 		}
 		uri := fmt.Sprintf("red://127.0.0.1:%d", port)
 
-		// Wait for the engine to accept connections.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		c, err := waitForConfConnect(ctx, uri)
@@ -110,7 +89,6 @@ func startConfEngine(t *testing.T) *confEngine {
 	return confEng
 }
 
-// dial returns a fresh client against the shared engine.
 func (e *confEngine) dial(t *testing.T) (Conn, *Helpers) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -123,8 +101,6 @@ func (e *confEngine) dial(t *testing.T) (Conn, *Helpers) {
 	return c, NewHelpers(c)
 }
 
-// uniq returns a per-test unique suffix so cases don't collide on the shared
-// engine state.
 func uniq(t *testing.T) string {
 	t.Helper()
 	name := strings.ReplaceAll(t.Name(), "/", "_")
@@ -164,9 +140,6 @@ func waitForConfConnect(ctx context.Context, uri string) (Conn, error) {
 	}
 }
 
-// --- case ID: generic.* -----------------------------------------------
-
-// Case ID: generic.query.quoted_identifiers
 func TestConformance_generic_query_quoted_identifiers(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -190,7 +163,6 @@ func TestConformance_generic_query_quoted_identifiers(t *testing.T) {
 	}
 }
 
-// Case ID: generic.query.no_params
 func TestConformance_generic_query_no_params(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -211,7 +183,6 @@ func TestConformance_generic_query_no_params(t *testing.T) {
 	}
 }
 
-// Case ID: generic.query_with.params
 func TestConformance_generic_query_with_params(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -236,15 +207,11 @@ func TestConformance_generic_query_with_params(t *testing.T) {
 	}
 }
 
-// Case ID: generic.insert.rid
 func TestConformance_generic_insert_rid(t *testing.T) {
 	e := startConfEngine(t)
 	c, h := e.dial(t)
 	ctx := context.Background()
 	coll := "conf_ins_" + uniq(t)
-	// Ensure collection exists by going through documents helper (the generic
-	// `Insert(collection, payload)` wire path on Go is row-shaped and does
-	// not return a rid; spec §3.3 wraps to `documents.insert` semantically).
 	r, err := h.Documents().Insert(ctx, coll, map[string]any{"name": "eve"})
 	if err != nil {
 		t.Fatalf("insert: %v", err)
@@ -258,13 +225,11 @@ func TestConformance_generic_insert_rid(t *testing.T) {
 	_ = c
 }
 
-// Case ID: generic.bulk_insert.rids
 func TestConformance_generic_bulk_insert_rids(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
 	ctx := context.Background()
 	coll := "conf_bulk_" + uniq(t)
-	// Touch the collection.
 	if err := c.Insert(ctx, coll, map[string]any{"seed": true}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -301,7 +266,6 @@ func TestConformance_generic_bulk_insert_rids(t *testing.T) {
 	}
 }
 
-// Case ID: generic.delete
 func TestConformance_generic_delete(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -320,9 +284,6 @@ func TestConformance_generic_delete(t *testing.T) {
 	}
 }
 
-// --- case ID: documents.* ---------------------------------------------
-
-// Case ID: documents.crud_nested_patch
 func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -362,7 +323,6 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("patch: %v", err)
 	}
-	// Spec §4.4: top-level merge MUST preserve unrelated fields.
 	if patched["event_type"] != "login" {
 		t.Fatalf("patch dropped event_type: %+v", patched)
 	}
@@ -376,13 +336,11 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	}
 }
 
-// Case ID: documents.delete_missing_no_error
 func TestConformance_documents_delete_missing_no_error(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
 	ctx := context.Background()
 	coll := "conf_doc_miss_" + uniq(t)
-	// Touch the collection.
 	ins, err := h.Documents().Insert(ctx, coll, map[string]any{"k": "v"})
 	if err != nil {
 		t.Fatalf("insert: %v", err)
@@ -399,7 +357,6 @@ func TestConformance_documents_delete_missing_no_error(t *testing.T) {
 	}
 }
 
-// Case ID: documents.patch_empty_rejects
 func TestConformance_documents_patch_empty_rejects(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -415,9 +372,6 @@ func TestConformance_documents_patch_empty_rejects(t *testing.T) {
 	}
 }
 
-// --- case ID: kv.* ----------------------------------------------------
-
-// Case ID: kv.exact_key_round_trip
 func TestConformance_kv_exact_key_round_trip(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -437,7 +391,6 @@ func TestConformance_kv_exact_key_round_trip(t *testing.T) {
 	}
 }
 
-// Case ID: kv.missing_get_returns_none
 func TestConformance_kv_missing_get_returns_none(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -456,7 +409,6 @@ func TestConformance_kv_missing_get_returns_none(t *testing.T) {
 	}
 }
 
-// Case ID: kv.delete_returns_envelope
 func TestConformance_kv_delete_returns_envelope(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -482,9 +434,6 @@ func TestConformance_kv_delete_returns_envelope(t *testing.T) {
 	}
 }
 
-// --- case ID: queues.* ------------------------------------------------
-
-// Case ID: queues.fifo_peek_pop_len
 func TestConformance_queues_fifo_peek_pop_len(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -511,7 +460,6 @@ func TestConformance_queues_fifo_peek_pop_len(t *testing.T) {
 	if len(peeked) != 1 {
 		t.Fatalf("peek items: %+v", peeked)
 	}
-	// peek MUST NOT decrement length.
 	if n, _ := q.Len(ctx, name); n != 2 {
 		t.Fatalf("len after peek: %d", n)
 	}
@@ -524,7 +472,6 @@ func TestConformance_queues_fifo_peek_pop_len(t *testing.T) {
 	}
 }
 
-// Case ID: queues.empty_pop_returns_empty
 func TestConformance_queues_empty_pop_returns_empty(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -543,7 +490,6 @@ func TestConformance_queues_empty_pop_returns_empty(t *testing.T) {
 	}
 }
 
-// Case ID: queues.purge_resets_len
 func TestConformance_queues_purge_resets_len(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -569,9 +515,6 @@ func TestConformance_queues_purge_resets_len(t *testing.T) {
 	}
 }
 
-// --- case ID: tx.* ----------------------------------------------------
-
-// Case ID: tx.commit_persists
 func TestConformance_tx_commit_persists(t *testing.T) {
 	e := startConfEngine(t)
 	c, h := e.dial(t)
@@ -600,7 +543,6 @@ func TestConformance_tx_commit_persists(t *testing.T) {
 	}
 }
 
-// Case ID: tx.rollback_discards
 func TestConformance_tx_rollback_discards(t *testing.T) {
 	e := startConfEngine(t)
 	c, h := e.dial(t)
@@ -629,9 +571,6 @@ func TestConformance_tx_rollback_discards(t *testing.T) {
 	}
 }
 
-// --- case ID: errors.* ------------------------------------------------
-
-// Case ID: errors.not_found.document_get
 func TestConformance_errors_not_found_document_get(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -650,9 +589,6 @@ func TestConformance_errors_not_found_document_get(t *testing.T) {
 	}
 }
 
-// --- case ID: wire.* (provisional namespaces — SQL only in v1.0) -----
-
-// Case ID: wire.probabilistic.hll_round_trip
 func TestConformance_wire_probabilistic_hll_round_trip(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -668,7 +604,6 @@ func TestConformance_wire_probabilistic_hll_round_trip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hll count: %v", err)
 	}
-	// Spec accepts either `count` or `cardinality` as the projected column.
 	s := string(body)
 	if !strings.Contains(s, "count") && !strings.Contains(s, "cardinality") {
 		t.Fatalf("expected count/cardinality column in: %s", s)

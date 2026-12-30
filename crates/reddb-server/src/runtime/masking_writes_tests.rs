@@ -28,7 +28,6 @@ fn refused(runtime: &RedDBRuntime, user: User, statement: &str, reason: &str) {
     }
 }
 
-/// `people` and `others` with a masked `email`, and `copies` without a mask.
 fn setup_tables(runtime: &RedDBRuntime) {
     for statement in [
         "CREATE TABLE people (n INT PRIMARY KEY, email TEXT MASKED WITH EMAIL, note TEXT, total INT)",
@@ -43,7 +42,6 @@ fn setup_tables(runtime: &RedDBRuntime) {
     }
 }
 
-/// What is stored, as an administrator reads it.
 fn stored(runtime: &RedDBRuntime, tables: &[&str]) -> Vec<String> {
     let mut rows = Vec::new();
     for table in tables {
@@ -94,7 +92,6 @@ const COPIES: &[&str] = &[
     "INSERT INTO people (n, email) SELECT n, email FROM people_view ON CONFLICT (n) DO UPDATE SET email = EXCLUDED.email",
 ];
 
-/// Statements that read no masked column, or read one as every query does.
 const PLAIN_WRITES: &[&str] = &[
     "UPDATE people SET note = 'x' WHERE n = 1",
     "UPDATE people SET note = UPPER(note), total = total + 1",
@@ -114,7 +111,6 @@ fn a_write_does_not_copy_a_masked_column() {
         refused(&runtime, WRITER, statement, "masked for you");
         assert_eq!(stored(&runtime, &tables), before, "{statement}");
     }
-    // The engine cannot run these yet. Whoever adds them must keep the mask.
     for statement in [
         "UPDATE people SET note = (SELECT email FROM people WHERE n = 2) WHERE n = 1",
         "UPDATE copies SET note = (SELECT email FROM people WHERE n = 2) WHERE n = 1",
@@ -144,7 +140,6 @@ fn a_write_does_not_copy_a_masked_column() {
         "{people}"
     );
     assert!(!people.contains("***"), "{people}");
-    // Copying what the caller sees anyway stays allowed.
     ok(
         &runtime,
         WRITER,
@@ -152,8 +147,6 @@ fn a_write_does_not_copy_a_masked_column() {
     );
     let copies = stored(&runtime, &["copies"]).join("\n");
     assert!(copies.contains(MASKED) && !copies.contains(RAW), "{copies}");
-
-    // Administrators and holders of UNMASK write as before.
     ok(
         &runtime,
         ADMIN,
@@ -171,7 +164,6 @@ fn a_write_does_not_copy_a_masked_column() {
     );
 }
 
-/// How many rows such a write changes would confirm a guess.
 #[test]
 fn a_write_does_not_choose_rows_by_a_masked_column() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -231,8 +223,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
         );
         assert_eq!(stored(&runtime, &tables), before, "{statement}");
     }
-
-    // Only `EXISTS` can take a column from the row that is deleted.
     for condition in [
         "people.email = 'alice@example.com'",
         "people.email = 'nobody'",
@@ -246,8 +236,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
             assert_eq!(stored(&runtime, &tables), before, "{statement}");
         }
     }
-
-    // A subquery sees the masked text, so it confirms nothing.
     let affected = |user: User, statement: &str| {
         as_user(user.0, user.1, || runtime.execute_query(statement))
             .unwrap_or_else(|error| panic!("{} {statement}: {error}", user.0))
@@ -256,7 +244,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
     let nested =
         "UPDATE copies SET note = 'x' WHERE n IN (SELECT n FROM people WHERE email LIKE 'al%')";
     assert_eq!(affected(WRITER, nested), 0);
-    // A policy may use the column: the user did not write it.
     for statement in [
         "CREATE POLICY own_mail ON people USING (email IS NOT NULL)",
         "ALTER TABLE people ENABLE ROW LEVEL SECURITY",
@@ -270,7 +257,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
         ADMIN,
         "ALTER TABLE people DISABLE ROW LEVEL SECURITY",
     );
-    // Without a mask, or with UNMASK, the column selects rows as before.
     ok(
         &runtime,
         WRITER,
@@ -293,7 +279,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
     );
 }
 
-/// `FOR UPDATE` needs the right to change the table, not to read its columns.
 #[test]
 fn a_row_with_a_masked_first_column_can_be_locked() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -321,7 +306,6 @@ fn a_write_does_not_choose_rows_by_a_masked_field_of_a_document() {
     for binary in [true, false] {
         let (runtime, _auth) = setup_auth_runtime();
         setup_documents(&runtime, binary);
-        // The fields of a row come in any order.
         let bodies = || {
             let rows = ok(&runtime, ADMIN, "SELECT body FROM docs");
             let mut fields: Vec<_> = rows.split_whitespace().map(str::to_string).collect();
@@ -445,7 +429,6 @@ fn events_do_not_carry_a_masked_column() {
             "{statement}: {events}"
         );
     }
-    // Nor can the redaction be taken away afterwards.
     ok(
         &runtime,
         ADMIN,
@@ -470,7 +453,6 @@ fn events_do_not_carry_a_masked_column() {
     );
 }
 
-/// `REDACT` takes the value out of the event, however the field is named.
 #[test]
 fn redact_removes_the_value() {
     const ROW: &str =
@@ -531,7 +513,6 @@ fn redact_removes_the_value() {
     }
 }
 
-/// The value stays in the rows, so nothing but UNMASK lifts its mask.
 #[test]
 fn only_unmask_lifts_a_mask() {
     for policies in [false, true] {
@@ -574,7 +555,6 @@ fn only_unmask_lifts_a_mask() {
                 refused(&runtime, WRITER, &statement, "needs UNMASK");
                 masked();
             }
-            // Not even an administrator leaves the value behind by accident.
             for change in ["DROP COLUMN email", "RENAME COLUMN email TO contact"] {
                 let statement = format!("ALTER TABLE {table} {change}");
                 refused(&runtime, ADMIN, &statement, "first remove the mask");
@@ -618,8 +598,6 @@ fn only_unmask_lifts_a_mask() {
     }
 }
 
-/// A materialized view keeps what its owner could read. Who may not see it
-/// all is refused, also when the mask is newer than the view.
 #[test]
 fn a_view_does_not_show_a_masked_column() {
     const READER: User = ("analyst", Role::Read);
@@ -721,7 +699,6 @@ fn a_view_does_not_show_a_masked_column() {
         let rows = ok(&runtime, user, "SELECT * FROM any");
         assert!(!rows.to_ascii_lowercase().contains(RAW), "{rows}");
     }
-    // A search over everything leaves these views out, whatever it looks for.
     let finds_view = |(user, role): User| {
         let found = as_user(user, role, || {
             runtime.search_text("one".to_string(), None, None, None, None, Some(100), false)
@@ -732,8 +709,6 @@ fn a_view_does_not_show_a_masked_column() {
     };
     assert!(finds_view(ADMIN), "the view holds the word");
     assert!(!finds_view(READER) && !finds_view(WRITER));
-
-    // A later mask covers the rows that the view already has.
     ok(
         &runtime,
         ADMIN,
@@ -746,8 +721,6 @@ fn a_view_does_not_show_a_masked_column() {
         "ALTER TABLE copies ALTER COLUMN note DROP MASKED",
     );
     ok(&runtime, READER, "SELECT * FROM v_copied");
-
-    // Nothing may take away what the check depends on.
     for statement in [
         "DROP TABLE people",
         "DROP DOCUMENT docs",
@@ -772,7 +745,6 @@ fn a_view_does_not_show_a_masked_column() {
     );
     let rows = ok(&runtime, WRITER, "SELECT * FROM v_star");
     assert!(rows.contains(RAW), "{rows}");
-    // The first grant to anyone ends the default right to read.
     ok(&runtime, ADMIN, "GRANT SELECT ON TABLE v_star TO analyst");
     refused(&runtime, READER, "SELECT * FROM v_star", "needs UNMASK");
     for (name, _) in holding.iter().chain(&free) {
@@ -781,7 +753,6 @@ fn a_view_does_not_show_a_masked_column() {
     ok(&runtime, ADMIN, "DROP TABLE people");
 }
 
-/// A generated column keeps what it was computed from.
 #[test]
 fn a_generated_column_does_not_show_a_masked_column() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -838,9 +809,6 @@ fn a_generated_column_does_not_show_a_masked_column() {
     assert!(rows.contains(RAW), "{rows}");
 }
 
-/// Run `statement` while an administrator changes a definition between its
-/// checks and its lock. For the statement that is the same as a wait for that
-/// change.
 fn run_beside(
     runtime: &RedDBRuntime,
     statement: &str,
@@ -875,7 +843,6 @@ fn run_beside(
     result
 }
 
-/// A table that shows everything, and a policy that nothing uses yet.
 fn setup_plain_table() -> RedDBRuntime {
     let (runtime, _auth) = setup_auth_runtime();
     for statement in [
@@ -920,7 +887,6 @@ fn a_mask_that_goes_while_a_statement_waits_still_counts_for_it() {
     let read = "SELECT n, email FROM plain";
     for change in [
         "ALTER TABLE plain ALTER COLUMN email DROP MASKED",
-        // Another mask comes, and the scope is not empty.
         "ALTER TABLE plain ALTER COLUMN email DROP MASKED, ALTER COLUMN note SET MASKED WITH NULL",
     ] {
         let runtime = setup_plain_table();
@@ -954,7 +920,6 @@ fn a_write_that_waited_for_a_mask_does_not_copy_the_column() {
 
 const SET_POLICIES: &str = "ALTER TABLE plain ENABLE ROW LEVEL SECURITY";
 
-/// Every row of `plain`: the policies count for an administrator too.
 fn stored_without_policies(runtime: &RedDBRuntime) -> Vec<String> {
     ok(
         runtime,
@@ -1012,7 +977,6 @@ fn a_change_of_a_table_that_waited_for_row_policies_is_refused() {
     }
 }
 
-/// A join computes a VIRTUAL column from a row that already holds the masks.
 #[test]
 fn a_join_hides_a_virtual_column_of_a_masked_one() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -1042,7 +1006,6 @@ fn a_join_hides_a_virtual_column_of_a_masked_one() {
     assert!(ok(&runtime, ADMIN, all).contains("8642"));
 }
 
-/// A mask can also be on a VIRTUAL column, whose sources are not masked.
 #[test]
 fn a_mask_on_a_virtual_column_holds() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -1097,8 +1060,6 @@ fn a_mask_on_a_virtual_column_holds() {
     ] {
         assert!(rows.contains(shown), "{shown}: {rows}");
     }
-
-    // A condition only sees what the caller sees.
     for condition in [
         "low = 'id-alice@example.com'",
         "NOT (low <> 'id-alice@example.com')",
@@ -1122,8 +1083,6 @@ fn a_mask_on_a_virtual_column_holds() {
     let joined = "SELECT cards.size FROM cards JOIN names ON names.word = cards.low";
     assert!(ok(&runtime, ADMIN, joined).contains("size=2"));
     assert!(!ok(&runtime, WRITER, joined).contains("size=2"));
-
-    // The rows of a materialized view were computed for its owner.
     for (name, columns) in [
         ("low", "n, low"),
         ("gone", "n, gone"),
@@ -1144,8 +1103,6 @@ fn a_mask_on_a_virtual_column_holds() {
             refused(&runtime, WRITER, &statement, "needs UNMASK");
         }
     }
-
-    // A write neither copies the value nor stores the mask in place of it.
     for statement in [
         "UPDATE cards SET note = low",
         "UPDATE cards SET note = 'x' WHERE low LIKE 'id-a%'",
@@ -1160,8 +1117,6 @@ fn a_mask_on_a_virtual_column_holds() {
         refused(&runtime, WRITER, statement, "needs UNMASK");
     }
     assert!(ok(&runtime, ADMIN, "SELECT low FROM copies").contains("kept"));
-
-    // A row policy tests the value, not the mask, also in a subquery.
     for statement in [
         "INSERT INTO copies (n, low) VALUES (2, 'no card')",
         "CREATE POLICY carded ON copies USING (n IN (SELECT n FROM cards WHERE EXISTS (SELECT 1 FROM names WHERE names.word = cards.low)))",
@@ -1195,7 +1150,6 @@ fn a_mask_on_a_virtual_column_holds() {
     );
 }
 
-/// A `VIRTUAL` column that was added later can fail for an old row.
 #[test]
 fn a_virtual_column_that_fails_is_null_where_the_caller_sees_masks() {
     for returning in ["*", "flag"] {
@@ -1224,8 +1178,6 @@ fn a_virtual_column_that_fails_is_null_where_the_caller_sees_masks() {
     }
 }
 
-/// An UPDATE computes the VIRTUAL columns and checks of the whole row. Its error
-/// names the column, never the value.
 #[test]
 fn an_expression_that_fails_does_not_show_the_value() {
     let (runtime, _auth) = setup_auth_runtime();

@@ -1,115 +1,18 @@
-//! Cloudflare D1 Storage Backend
-//!
-//! Stores RedDB database snapshots as base64-encoded BLOBs in a Cloudflare D1
-//! database via the REST API.
-//!
-//! # Schema
-//!
-//! The backend automatically creates a table (default `reddb_snapshots`) with:
-//!
-//! ```sql
-//! CREATE TABLE IF NOT EXISTS reddb_snapshots (
-//!     key        TEXT PRIMARY KEY,
-//!     data       BLOB,
-//!     size       INTEGER,
-//!     updated_at INTEGER
-//! )
-//! ```
-//!
-//! # Transport
-//!
-//! Uses `curl` via `std::process::Command` for HTTP transport, consistent with
-//! the S3 backend approach. No TLS library dependency required.
-//!
-//! # API Reference
-//!
-//! Cloudflare D1 REST API:
-//! `POST https://api.cloudflare.com/client/v4/accounts/{account_id}/d1/database/{database_id}/query`
-//!
-//! # Example
-//! ```ignore
-//! use reddb::storage::backend::d1::{D1Backend, D1Config};
-//!
-//! let backend = D1Backend::new(D1Config::new(
-//!     "account-id-here",
-//!     "database-id-here",
-//!     "cf-api-token-here",
-//! ));
-//! ```
-
-use super::{curl, BackendError, RemoteBackend};
+use super::{base64_decode, curl, BackendError, RemoteBackend};
 use reddb_types::encoding::base64_encode;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// ---------------------------------------------------------------------------
-// Base64 encode / decode
-// ---------------------------------------------------------------------------
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
-    let input = input.trim_end_matches('=');
-    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
-
-    let lookup = |c: u8| -> Result<u32, BackendError> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(BackendError::Internal(format!(
-                "invalid base64 character: {}",
-                c as char,
-            ))),
-        }
-    };
-
-    let bytes: Vec<u8> = input.bytes().collect();
-    let chunks = bytes.chunks(4);
-
-    for chunk in chunks {
-        let vals: Vec<u32> = chunk
-            .iter()
-            .map(|&b| lookup(b))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let n = vals
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &v)| acc | (v << (6 * (3 - i))));
-
-        buf.push((n >> 16) as u8);
-        if vals.len() > 2 {
-            buf.push((n >> 8) as u8);
-        }
-        if vals.len() > 3 {
-            buf.push(n as u8);
-        }
-    }
-
-    Ok(buf)
-}
-
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-/// Configuration for Cloudflare D1 HTTP backend.
 #[derive(Debug, Clone)]
 pub struct D1Config {
-    /// Cloudflare account ID.
     pub account_id: String,
-    /// D1 database ID.
     pub database_id: String,
-    /// Cloudflare API token (Bearer token).
     pub api_token: String,
-    /// Table name for storing database snapshots (default: `"reddb_snapshots"`).
     pub table_name: String,
 }
 
 impl D1Config {
-    /// Create a new D1 config with default table name.
     pub fn new(
         account_id: impl Into<String>,
         database_id: impl Into<String>,
@@ -123,32 +26,21 @@ impl D1Config {
         }
     }
 
-    /// Override the table name used for snapshot storage.
     pub fn with_table(mut self, table: impl Into<String>) -> Self {
         self.table_name = table.into();
         self
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backend
-// ---------------------------------------------------------------------------
-
-/// Cloudflare D1 storage backend.
-///
-/// Stores database snapshots as BLOBs in a Cloudflare D1 SQLite database
-/// via the REST API. Uses `curl(1)` for HTTP transport.
 pub struct D1Backend {
     config: D1Config,
 }
 
 impl D1Backend {
-    /// Create a new D1 backend with the given configuration.
     pub fn new(config: D1Config) -> Self {
         Self { config }
     }
 
-    /// D1 query API endpoint URL.
     fn query_url(&self) -> String {
         format!(
             "https://api.cloudflare.com/client/v4/accounts/{}/d1/database/{}/query",
@@ -156,7 +48,6 @@ impl D1Backend {
         )
     }
 
-    /// Execute a D1 query via curl. Returns the raw JSON response body.
     fn exec_query(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.query_url();
 
@@ -186,7 +77,6 @@ impl D1Backend {
             .map_err(|e| BackendError::Internal(format!("d1 response is not valid UTF-8: {e}")))
     }
 
-    /// Ensure the snapshot table exists.
     fn ensure_table(&self) -> Result<(), BackendError> {
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (key TEXT PRIMARY KEY, data BLOB, size INTEGER, updated_at INTEGER)",
@@ -197,7 +87,6 @@ impl D1Backend {
         Ok(())
     }
 
-    /// Build a D1 query request body with parameters.
     fn build_query(sql: &str, params: &[&str]) -> String {
         if params.is_empty() {
             return format!(r#"{{"sql":"{}"}}"#, sql);
@@ -209,24 +98,7 @@ impl D1Backend {
         format!(r#"{{"sql":"{}","params":[{}]}}"#, sql, params_str)
     }
 
-    /// Extract a string value from the first row, first column of a D1
-    /// query response. Returns `None` if there are no rows.
-    ///
-    /// The D1 response shape (simplified):
-    /// ```json
-    /// {
-    ///   "result": [{
-    ///     "results": [{ "data": "<base64>" }],
-    ///     "success": true
-    ///   }],
-    ///   "success": true
-    /// }
-    /// ```
-    ///
-    /// We use a minimal JSON scanner rather than pulling in serde.
     fn extract_first_value(response: &str, field: &str) -> Result<Option<String>, BackendError> {
-        // D1 wraps results in "result":[{"results":[...]}]
-        // Look for the inner "results" array.
         let results_key = "\"results\"";
         let results_start = match response.find(results_key) {
             Some(pos) => pos,
@@ -238,8 +110,6 @@ impl D1Backend {
         };
 
         let after_results = &response[results_start + results_key.len()..];
-
-        // Find the opening bracket of results array.
         let arr_start = match after_results.find('[') {
             Some(pos) => pos,
             None => {
@@ -250,34 +120,25 @@ impl D1Backend {
         };
 
         let arr_content = &after_results[arr_start + 1..].trim_start();
-
-        // Empty results array?
         if arr_content.starts_with(']') {
             return Ok(None);
         }
-
-        // Look for the field name in the first result object.
         let field_key = format!("\"{}\"", field);
         let field_start = match arr_content.find(&field_key) {
             Some(pos) => pos,
-            None => return Ok(None), // Field not present in results
+            None => return Ok(None),
         };
 
         let after_field = &arr_content[field_start + field_key.len()..];
-
-        // Skip past : and whitespace to find the value.
         let after_colon = match after_field.find(':') {
             Some(pos) => &after_field[pos + 1..],
             None => return Ok(None),
         };
 
         let trimmed = after_colon.trim_start();
-
-        // Value could be a string (quoted) or null.
         if trimmed.starts_with('"') {
             let value_start = 1;
             let rest = &trimmed[value_start..];
-            // Find the closing quote, handling escaped quotes.
             let mut end = 0;
             let bytes = rest.as_bytes();
             while end < bytes.len() {
@@ -293,7 +154,6 @@ impl D1Backend {
         } else if trimmed.starts_with("null") {
             Ok(None)
         } else {
-            // Numeric or boolean -- read until comma/bracket/brace.
             let end = trimmed.find([',', '}', ']']).unwrap_or(trimmed.len());
             let val = trimmed[..end].trim();
             if val.is_empty() || val == "null" {
@@ -304,9 +164,7 @@ impl D1Backend {
         }
     }
 
-    /// Check if the D1 response contains any result rows.
     fn has_results(response: &str) -> bool {
-        // D1 returns `"results":[]` when no rows match.
         let results_key = "\"results\"";
         if let Some(pos) = response.find(results_key) {
             let after = &response[pos + results_key.len()..];
@@ -352,10 +210,6 @@ impl D1Backend {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RemoteBackend implementation
-// ---------------------------------------------------------------------------
-
 impl RemoteBackend for D1Backend {
     fn name(&self) -> &str {
         "d1"
@@ -393,13 +247,6 @@ impl RemoteBackend for D1Backend {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| BackendError::Internal(format!("clock error: {e}")))?
             .as_secs();
-
-        // D1 does not support blob base64 syntax directly in params the way
-        // Turso does. We pass the base64 string and use a CAST or store as text.
-        // However, D1 *does* accept raw blob hex via X'...' in SQL, but that
-        // requires inlining. Instead, we use the standard parameter binding
-        // approach -- D1 will store the blob as a base64 text string, and we
-        // decode it on download.
         let sql = format!(
             "INSERT OR REPLACE INTO {} (key, data, size, updated_at) VALUES (?1, ?2, ?3, ?4)",
             self.config.table_name
@@ -451,10 +298,6 @@ impl RemoteBackend for D1Backend {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,7 +306,6 @@ mod tests {
     #[test]
     fn no_argument_of_curl_holds_a_secret() {
         let backend = D1Backend::new(D1Config::new("account", "database", "made-up"));
-        // More than Linux allows in one argument.
         let body = format!("{{\"sql\":\"{}\"}}", "private ".repeat(100_000));
         let (answer, seen) = curl::tests::with_stand_in("{}", || backend.exec_query(&body));
         assert_eq!(answer.expect("answer"), "{}");

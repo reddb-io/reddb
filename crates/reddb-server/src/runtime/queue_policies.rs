@@ -1,11 +1,3 @@
-//! Row policies and tenancy of queues.
-//!
-//! A message is protected like a row of a table. A caller reads the messages
-//! that SELECT admits, removes those that DELETE admits as well, and adds those
-//! that INSERT admits. A message that the caller may not see stays in the queue,
-//! and a command that names it answers as if it did not exist. Queues without
-//! policies or tenancy, and callers whom no policy limits, skip every check.
-
 use reddb_rql::ast::{PolicyAction, QueueCommand};
 use reddb_types::Value;
 
@@ -20,11 +12,8 @@ use crate::storage::unified::entity::QueueMessageData;
 use crate::storage::{EntityData, EntityId, EntityKind, UnifiedEntity, UnifiedStore};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 
-/// What a caller needs on a message to take it out of the queue.
 pub(super) const TAKE_MESSAGE: &[PolicyAction] = &[PolicyAction::Select, PolicyAction::Delete];
 
-/// Run work that the server does on its own behalf, which the row policies of
-/// the caller don't limit. The tenant stays, because it selects who is woken.
 pub(super) fn as_server<R>(run: impl FnOnce() -> R) -> R {
     let server = SnapshotBundle {
         auth: None,
@@ -40,8 +29,6 @@ impl RedDBRuntime {
         self.is_rls_enabled(queue) && row_policies_limit_caller()
     }
 
-    /// Resolve the policies that `cmd` checks, before it takes a lock. A READ
-    /// does this for each probe, see `group_read_arbitrated`.
     pub(super) fn prepare_queue_policies(
         &self,
         cmd: &QueueCommand,
@@ -78,8 +65,6 @@ impl RedDBRuntime {
         Ok(scope)
     }
 
-    /// Add the tenant of the caller to pushed objects that lack it, as INSERT
-    /// does for the rows of a table. `None` when there is nothing to add.
     pub(super) fn fill_message_tenant(&self, cmd: &QueueCommand) -> Option<QueueCommand> {
         let (QueueCommand::Push { queue, .. } | QueueCommand::PushBatch { queue, .. }) = cmd else {
             return None;
@@ -101,7 +86,6 @@ impl RedDBRuntime {
         };
         for message in messages {
             if matches!(message, Value::Json(_)) && !dotted_tail_already_set(message, path) {
-                // Not an object: the policy check refuses it.
                 if let Ok(merged) = merge_dotted_tenant(message.clone(), path, &tenant) {
                     *message = merged;
                 }
@@ -110,7 +94,6 @@ impl RedDBRuntime {
         Some(filled)
     }
 
-    /// `None` when the message is no longer in the queue.
     fn queue_message_access(
         &self,
         queue: &str,
@@ -129,8 +112,6 @@ impl RedDBRuntime {
         Ok(Some(true))
     }
 
-    /// Whether the policies admit the message for every one of `actions`. One
-    /// that is gone has nothing to hide, and the command handles it as always.
     pub(super) fn queue_message_admitted(
         &self,
         queue: &str,
@@ -150,8 +131,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse a delivery whose message the caller may not see, with the answer
-    /// for a delivery that does not exist.
     pub(super) fn check_queue_delivery(
         &self,
         queue: &str,
@@ -173,7 +152,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Refuse to acknowledge a message that the caller sees but may not remove.
     pub(super) fn check_queue_ack(&self, queue: &str, message_id: EntityId) -> RedDBResult<()> {
         if self.queue_message_admitted(queue, message_id, &[PolicyAction::Select])
             && !self.queue_message_admitted(queue, message_id, &[PolicyAction::Delete])
@@ -185,8 +163,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse all `messages` (payload and priority) when the policies of
-    /// `queue` don't admit one of them. Call it before the first one is stored.
     pub(super) fn check_queue_push<'a>(
         &self,
         queue: &str,
@@ -224,9 +200,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The message that makes a push with this key a duplicate. A key that
-    /// belongs to a message the caller may not see counts as free: the push goes
-    /// through, and nothing says that the key exists.
     pub(super) fn find_queue_duplicate(
         &self,
         store: &UnifiedStore,
@@ -251,7 +224,6 @@ impl RedDBRuntime {
             };
             let known = match self.queue_message_access(queue, message, &[PolicyAction::Select])? {
                 Some(admitted) => admitted,
-                // Already consumed, so only the tenant of the push is left.
                 None => {
                     let row = store.try_get(QUEUE_META_COLLECTION, row, usize::MAX)?;
                     row.as_ref()
@@ -267,7 +239,6 @@ impl RedDBRuntime {
         Ok(None)
     }
 
-    /// The tenant to store with a key, for [`Self::find_queue_duplicate`].
     pub(super) fn queue_dedup_tenant(&self, queue: &str) -> Option<String> {
         self.checks_queue_messages(queue)
             .then(current_tenant)

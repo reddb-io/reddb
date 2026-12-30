@@ -1,6 +1,3 @@
-//! Version two publishes a small head after syncing append-only change records.
-//! Bytes beyond the committed head are never replayed. A retry overwrites that
-//! unpublished tail; a failed head replacement leaves the old prefix intact.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +74,6 @@ enum Record {
     Generation(u64),
 }
 
-/// Holds only the current record's encoded bytes, never the whole journal.
 pub(super) struct Replay<F: VfsFile> {
     file: F,
     remaining: u64,
@@ -343,8 +339,6 @@ fn append_changes(file: &mut impl VfsFile, old: &Manifest, new: &Manifest) -> io
 impl<V: Vfs> OperationalManifest<V> {
     pub(super) fn publish_journal(&self, manifest: &Manifest) -> io::Result<()> {
         self.ensure_dirs()?;
-        // Writers are fenced by the host. Every mutator first loads the head
-        // (or validates its pinned snapshot), which populates this baseline.
         let cached = self
             .cache
             .lock()
@@ -370,7 +364,6 @@ impl<V: Vfs> OperationalManifest<V> {
         append_changes(&mut file, old, manifest)?;
         let length = file.seek(SeekFrom::Current(0))?;
         file.sync_all()?;
-        // Make a newly created journal durable before publishing its head.
         self.vfs.sync_dir(&self.root)?;
         let epoch = match old_head {
             Some(head) => head.epoch,

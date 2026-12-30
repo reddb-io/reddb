@@ -1,9 +1,5 @@
-//! Row policies on a server whose login is on but not required. A request
-//! without a login has no role and no tenant, and the policies limit it like
-//! any user, over every way to read and write. They don't limit a server
-//! without login.
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -29,8 +25,6 @@ const READS: &[&str] = &[
     "SELECT KV('store', 'old') AS v",
     "QUEUE PEEK q 10",
 ];
-/// The collection that each statement changes. In this order, every statement
-/// has something to change.
 const WRITES: &[(&str, &str)] = &[
     ("t", "INSERT INTO t (id, v) VALUES (2, 'new')"),
     ("d", "INSERT INTO d DOCUMENT VALUES ({v:'new'})"),
@@ -49,14 +43,11 @@ const WRITES: &[(&str, &str)] = &[
 struct Server {
     runtime: RedDBRuntime,
     address: SocketAddr,
-    /// `Authorization` line of the request, or nothing.
     login: String,
 }
 
-/// Runs `setup` as the embedder, whom no policy limits. `role` is the role of
-/// the user who sends the requests; `None` sends them without a login.
 fn server(login_on: bool, role: Option<Role>, setup: &[&str]) -> Server {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in setup {
         runtime.execute_query(sql).expect(sql);
     }
@@ -68,7 +59,6 @@ fn server(login_on: bool, role: Option<Role>, setup: &[&str]) -> Server {
             require_auth: false,
             ..AuthConfig::default()
         }));
-        // Sessions are kept in the database that the store is attached to.
         runtime.set_auth_store(Arc::clone(&store));
         if let Some(role) = role {
             store.create_user("user", "password", role).expect("user");
@@ -122,7 +112,6 @@ impl Server {
         )
     }
 
-    /// Everything stored in `collection`, as the embedder sees it.
     fn stored(&self, collection: &str) -> Vec<String> {
         self.runtime
             .scan_collection(collection, None, 100)
@@ -134,7 +123,6 @@ impl Server {
     }
 }
 
-/// One policy per collection, for administrators only.
 fn check_admin_policies(login_on: bool, role: Option<Role>, limited: bool) {
     let who = format!("login on: {login_on}, role: {role:?}");
     let mut setup: Vec<String> = CREATE.iter().map(|sql| sql.to_string()).collect();
@@ -218,7 +206,6 @@ fn a_policy_for_everyone_admits_a_request_without_a_login() {
     assert_eq!(server.stored("t").len(), 3, "{refused}");
 }
 
-/// `TO PUBLIC` is everyone, with and without a login.
 #[test]
 fn a_policy_to_public_is_a_policy_for_everyone() {
     let setup = |words: &str| {
@@ -268,7 +255,6 @@ fn a_request_without_a_login_cannot_choose_a_tenant() {
     assert!(!scan.contains("hidden"), "{scan}");
     let refused = limited.query("INSERT INTO bills (id, org, v) VALUES (2, 'acme', 'new')");
     assert_eq!(limited.stored("bills").len(), 1, "{refused}");
-    // It may still say that it has none.
     let none = limited.query("WITHIN TENANT NULL SELECT * FROM bills");
     assert!(
         none.starts_with("HTTP/1.1 200") && !none.contains("hidden"),

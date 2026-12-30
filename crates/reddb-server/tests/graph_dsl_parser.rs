@@ -1,72 +1,19 @@
-//! Parser hardening test suite for the Graph DSL (issue #99).
-//!
-//! Reuses the `tests/support/parser_hardening` harness from #87 to
-//! cover the `MATCH` pattern surface, multi-hop pattern paths, the
-//! optional `WHERE` slot inside `MATCH`, the `PATH FROM ... TO ...`
-//! query, and the `GRAPH ...` traversal commands. The Graph DSL is
-//! reached through the same `parser::parse` entry point as SQL —
-//! `MATCH` / `PATH` / `GRAPH` are dispatched in
-//! `parse_frontend_statement` — so `ParserLimits` cascade
-//! automatically. This file pins the contract.
-//!
-//! Phase A constraint (issue #99): tests-only. If a property test
-//! flushes out a parser bug, pin the broken behaviour with a
-//! `// FIXME:` comment and file a follow-up — do *not* modify
-//! `lexer.rs` / `parser/` to "fix" it from inside this PR.
-
 mod support {
     pub mod parser_hardening;
 }
 
 use proptest::prelude::*;
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::{self, ParserLimits};
 use support::parser_hardening::{
-    self as harness, assert_no_panic_on, corpus::graph_dsl_adversarial_inputs, graph_dsl_grammar,
-    HardenedParser,
+    self as harness, corpus::graph_dsl_adversarial_inputs, graph_dsl_grammar, HardenedParser,
 };
 
-/// `HardenedParser` shim around the Graph DSL surface. The graph
-/// parser shares the top-level entry point with the rest of the
-/// SQL-flavoured grammar, so the shim simply funnels into
-/// `parser::parse` — what makes this distinct from the SQL shim is
-/// the property + snapshot suites below, which only feed graph-
-/// shaped inputs.
-pub struct GraphDslParser;
-
-impl HardenedParser for GraphDslParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
-
-// ---- panic-safety on adversarial corpus -------------------------
+type GraphDslParser = harness::RqlHardenedParser;
 
 #[test]
 fn graph_dsl_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in graph_dsl_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<GraphDslParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("graph DSL adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("graph DSL", graph_dsl_adversarial_inputs());
 }
-
-// ---- property tests ---------------------------------------------
 
 proptest! {
     #![proptest_config(ProptestConfig {
@@ -75,8 +22,6 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Generated single-hop `MATCH (a)-[r]->(b) RETURN a` shapes
-    /// parse cleanly.
     #[test]
     fn proptest_match_simple_roundtrips(s in graph_dsl_grammar::match_simple_stmt()) {
         harness::roundtrip_property::<GraphDslParser>(&s);
@@ -86,8 +31,6 @@ proptest! {
         );
     }
 
-    /// Generated multi-hop pattern paths
-    /// `(a)-[]->(b)-[]->(c)…` parse cleanly.
     #[test]
     fn proptest_match_pattern_path_roundtrips(
         s in graph_dsl_grammar::match_pattern_path_stmt(),
@@ -99,7 +42,6 @@ proptest! {
         );
     }
 
-    /// Generated `MATCH … WHERE … RETURN …` shapes parse cleanly.
     #[test]
     fn proptest_match_with_where_roundtrips(
         s in graph_dsl_grammar::match_with_where_stmt(),
@@ -111,8 +53,6 @@ proptest! {
         );
     }
 
-    /// Generated `PATH FROM host('x') TO host('y') …` shapes parse
-    /// cleanly.
     #[test]
     fn proptest_path_query_roundtrips(s in graph_dsl_grammar::path_query_stmt()) {
         harness::roundtrip_property::<GraphDslParser>(&s);
@@ -122,8 +62,6 @@ proptest! {
         );
     }
 
-    /// Generated `GRAPH NEIGHBORHOOD/TRAVERSE/SHORTEST_PATH/CENTRALITY`
-    /// shapes parse cleanly.
     #[test]
     fn proptest_graph_traversal_roundtrips(
         s in graph_dsl_grammar::graph_traversal_stmt(),
@@ -135,9 +73,6 @@ proptest! {
         );
     }
 
-    /// Arbitrary bytes prefixed with a graph DSL keyword never panic.
-    /// `Err` is the expected outcome; only an unwind panic is a
-    /// regression.
     #[test]
     fn proptest_graph_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -151,9 +86,6 @@ proptest! {
         harness::roundtrip_property::<GraphDslParser>(&s);
     }
 
-    /// `CREATE NODE …` shapes are not part of the SQL-side graph
-    /// grammar (the operation lives behind API entry points). The
-    /// parser must Err but never panic.
     #[test]
     fn proptest_create_node_attempt_no_panic(
         s in graph_dsl_grammar::create_node_attempt_stmt(),
@@ -161,9 +93,6 @@ proptest! {
         harness::roundtrip_property::<GraphDslParser>(&s);
     }
 
-    /// `CREATE EDGE …` shapes are not part of the SQL-side graph
-    /// grammar — same caveat as `CREATE NODE`. Must Err, must not
-    /// panic.
     #[test]
     fn proptest_create_edge_attempt_no_panic(
         s in graph_dsl_grammar::create_edge_attempt_stmt(),
@@ -171,7 +100,6 @@ proptest! {
         harness::roundtrip_property::<GraphDslParser>(&s);
     }
 
-    /// Tighter limits always refuse oversized graph DSL inputs.
     #[test]
     fn proptest_graph_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -184,13 +112,6 @@ proptest! {
         prop_assert!(r.is_err(), "oversized graph input must error");
     }
 }
-
-// ---- happy-path regression tests --------------------------------
-//
-// Each test below pins a concrete user-visible Graph DSL shape so
-// future grammar tweaks that silently break a documented example
-// surface as a test failure (with the exact AST shape printed),
-// not a runtime regression three layers deep.
 
 use reddb_rql::ast::{EdgeDirection, GraphCommand, GraphCommandOrderBy, NodeSelector, QueryExpr};
 
@@ -384,8 +305,6 @@ fn graph_traverse_edges_in_filter_parses() {
     }
 }
 
-// Issue #417: docs↔parser drift — documented `GRAPH TRAVERSE FROM '<id>'
-// STRATEGY bfs MAX_DEPTH n` form must parse identically to the bare form.
 #[test]
 fn graph_traverse_from_strategy_max_depth_form_parses() {
     let q = parse_query("GRAPH TRAVERSE FROM 'alice' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 3");
@@ -499,7 +418,6 @@ fn graph_community_return_assignments_parses() {
 
 #[test]
 fn graph_community_return_requires_assignments_keyword() {
-    // RETURN must be followed by ASSIGNMENTS — anything else is a parse error.
     assert!(
         parser::parse("GRAPH COMMUNITY ALGORITHM louvain RETURN MEMBERS").is_err(),
         "RETURN <other> must not parse"

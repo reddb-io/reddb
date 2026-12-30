@@ -1,66 +1,32 @@
-//! Filter Steps
-//!
-//! Steps that filter traversers based on predicates.
-//!
-//! # Steps
-//!
-//! - `has()`: Property filter
-//! - `where()`: Traversal-based filter
-//! - `dedup()`: Deduplicate
-//! - `range()`: Offset + limit
-//! - `limit()`: Limit results
-//! - `is()`: Value comparison
-//! - `and()`, `or()`, `not()`: Logical connectives
-
 use super::{Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
 use crate::serde_json::Value;
 use std::any::Any;
 
-/// Trait for filter steps
 pub trait FilterStep: Step {
-    /// Test if traverser passes filter
     fn test(&self, traverser: &Traverser) -> bool;
 }
 
-/// Predicate for comparisons
 #[derive(Debug, Clone, PartialEq)]
 pub enum Predicate {
-    /// Equal
     Eq(Value),
-    /// Not equal
     Neq(Value),
-    /// Less than
     Lt(Value),
-    /// Less than or equal
     Lte(Value),
-    /// Greater than
     Gt(Value),
-    /// Greater than or equal
     Gte(Value),
-    /// Within set of values
     Within(Vec<Value>),
-    /// Without (not in set)
     Without(Vec<Value>),
-    /// Between (inclusive)
     Between(Value, Value),
-    /// Inside (exclusive)
     Inside(Value, Value),
-    /// Outside
     Outside(Value, Value),
-    /// Starts with
     StartingWith(String),
-    /// Ends with
     EndingWith(String),
-    /// Contains
     Containing(String),
-    /// Regex match
     Regex(String),
-    /// Not predicate
     Not(Box<Predicate>),
 }
 
 impl Predicate {
-    /// Test value against predicate
     pub fn test(&self, value: &Value) -> bool {
         match self {
             Predicate::Eq(expected) => value == expected,
@@ -124,7 +90,6 @@ impl Predicate {
                 }
             }
             Predicate::Regex(pattern) => {
-                // Simple regex support without external crate
                 if let Value::String(s) = value {
                     simple_regex_match(s, pattern)
                 } else {
@@ -135,26 +100,24 @@ impl Predicate {
         }
     }
 
-    /// Get ranking for filter optimization (lower = more selective)
     pub fn ranking(&self) -> u32 {
         match self {
-            Predicate::Eq(_) => 1, // Equality is most selective
+            Predicate::Eq(_) => 1,
             Predicate::Within(v) if v.len() == 1 => 1,
-            Predicate::Neq(_) => 8, // Not equal is least selective
+            Predicate::Neq(_) => 8,
             Predicate::Within(v) => 2 + (v.len() as u32).min(5),
             Predicate::Without(_) => 7,
             Predicate::Between(_, _) | Predicate::Inside(_, _) => 3,
             Predicate::Lt(_) | Predicate::Lte(_) | Predicate::Gt(_) | Predicate::Gte(_) => 4,
-            Predicate::StartingWith(_) => 2, // Prefix is often indexed
+            Predicate::StartingWith(_) => 2,
             Predicate::EndingWith(_) | Predicate::Containing(_) => 5,
             Predicate::Regex(_) => 6,
             Predicate::Outside(_, _) => 7,
-            Predicate::Not(inner) => 10 - inner.ranking().min(9), // Inverse selectivity
+            Predicate::Not(inner) => 10 - inner.ranking().min(9),
         }
     }
 }
 
-/// Compare two JSON values
 fn compare_json(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Value::Number(na), Value::Number(nb)) => na.partial_cmp(nb),
@@ -163,9 +126,7 @@ fn compare_json(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// Simple regex matching without external dependencies
 fn simple_regex_match(s: &str, pattern: &str) -> bool {
-    // Very basic pattern matching: * for wildcard, ^ for start, $ for end
     if pattern == "*" {
         return true;
     }
@@ -181,19 +142,15 @@ fn simple_regex_match(s: &str, pattern: &str) -> bool {
     s.contains(pattern)
 }
 
-/// Has step - property-based filtering
 #[derive(Debug, Clone)]
 pub struct HasStep {
     id: String,
     labels: Vec<String>,
-    /// Property key
     key: String,
-    /// Predicate to test
     predicate: Option<Predicate>,
 }
 
 impl HasStep {
-    /// Create has(key) step - tests property exists
     pub fn new(key: String) -> Self {
         Self {
             id: format!("has_{}", key),
@@ -203,7 +160,6 @@ impl HasStep {
         }
     }
 
-    /// Create has(key, value) step - tests property equals value
     pub fn eq(key: String, value: Value) -> Self {
         Self {
             id: format!("has_{}_{}", key, value),
@@ -213,7 +169,6 @@ impl HasStep {
         }
     }
 
-    /// Create has(key, predicate) step
     pub fn with_predicate(key: String, predicate: Predicate) -> Self {
         Self {
             id: format!("has_{}_{:?}", key, predicate),
@@ -223,17 +178,14 @@ impl HasStep {
         }
     }
 
-    /// Get property key
     pub fn key(&self) -> &str {
         &self.key
     }
 
-    /// Get predicate
     pub fn predicate(&self) -> Option<&Predicate> {
         self.predicate.as_ref()
     }
 
-    /// Set step ID
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
@@ -241,26 +193,10 @@ impl HasStep {
 }
 
 impl Step for HasStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "HasStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("HasStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
-        &[] // No special requirements
+        &[]
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
@@ -271,31 +207,14 @@ impl Step for HasStep {
         }
     }
 
-    fn reset(&mut self) {
-        // No state
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    fn reset(&mut self) {}
 }
 
 impl FilterStep for HasStep {
     fn test(&self, traverser: &Traverser) -> bool {
-        // Get property value from traverser
         let value = match traverser.value() {
             TraverserValue::Map(map) => map.get(&self.key).cloned(),
             TraverserValue::Vertex(id) => {
-                // For vertices, we'd need to look up properties from graph store
-                // For now, treat ID as special property
                 if self.key == "id" || self.key == "@id" {
                     Some(Value::String(id.clone()))
                 } else {
@@ -307,25 +226,21 @@ impl FilterStep for HasStep {
 
         match (&value, &self.predicate) {
             (Some(v), Some(pred)) => pred.test(v),
-            (Some(_), None) => true, // Property exists
-            (None, _) => false,      // Property doesn't exist
+            (Some(_), None) => true,
+            (None, _) => false,
         }
     }
 }
 
-/// Where step - traversal-based filtering
 #[derive(Debug, Clone)]
 pub struct WhereStep {
     id: String,
     labels: Vec<String>,
-    /// Label to compare with
     compare_label: Option<String>,
-    /// Predicate for comparison
     predicate: Option<Predicate>,
 }
 
 impl WhereStep {
-    /// Create where() step with label comparison
     pub fn compare(label: String) -> Self {
         Self {
             id: format!("where_{}", label),
@@ -335,7 +250,6 @@ impl WhereStep {
         }
     }
 
-    /// Create where() step with predicate
     pub fn with_predicate(label: String, predicate: Predicate) -> Self {
         Self {
             id: format!("where_{}_{:?}", label, predicate),
@@ -347,26 +261,9 @@ impl WhereStep {
 }
 
 impl Step for WhereStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "WhereStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("WhereStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
-        // Where step often needs path for label lookup
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::Path, TraverserRequirement::Labels];
         REQS
@@ -381,23 +278,10 @@ impl Step for WhereStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FilterStep for WhereStep {
     fn test(&self, traverser: &Traverser) -> bool {
-        // Look up labeled value in path
         if let Some(label) = &self.compare_label {
             if let Some(path) = traverser.path() {
                 if let Some(labeled_value) = path.get(label) {
@@ -405,7 +289,6 @@ impl FilterStep for WhereStep {
                     if let Some(pred) = &self.predicate {
                         return pred.test(&json_value);
                     }
-                    // Just check labeled value exists
                     return true;
                 }
             }
@@ -414,17 +297,14 @@ impl FilterStep for WhereStep {
     }
 }
 
-/// Dedup step - removes duplicates
 #[derive(Debug, Clone)]
 pub struct DedupStep {
     id: String,
     labels: Vec<String>,
-    /// Dedup scope (labels to dedup on)
     by_labels: Vec<String>,
 }
 
 impl DedupStep {
-    /// Create dedup() step
     pub fn new() -> Self {
         Self {
             id: "dedup_0".to_string(),
@@ -433,7 +313,6 @@ impl DedupStep {
         }
     }
 
-    /// Create dedup(label) step
     pub fn by_labels(by_labels: Vec<String>) -> Self {
         Self {
             id: format!("dedup_{}", by_labels.join("_")),
@@ -450,23 +329,7 @@ impl Default for DedupStep {
 }
 
 impl Step for DedupStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "DedupStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("DedupStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         if self.by_labels.is_empty() {
@@ -479,47 +342,28 @@ impl Step for DedupStep {
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
-        // For now, just emit (actual dedup would be in barrier)
         StepResult::emit_one(traverser)
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FilterStep for DedupStep {
     fn test(&self, _traverser: &Traverser) -> bool {
-        // Dedup is stateful - can't test without modifying state
         true
     }
 }
 
-/// Range step - offset and limit
 #[derive(Debug, Clone)]
 pub struct RangeStep {
     id: String,
     labels: Vec<String>,
-    /// Start offset (inclusive)
     low: u64,
-    /// End offset (exclusive)
     high: u64,
-    /// Counter (state)
     count: u64,
 }
 
 impl RangeStep {
-    /// Create range(low, high) step
     pub fn new(low: u64, high: u64) -> Self {
         Self {
             id: format!("range_{}_{}", low, high),
@@ -530,83 +374,46 @@ impl RangeStep {
         }
     }
 
-    /// Get low bound
     pub fn low(&self) -> u64 {
         self.low
     }
 
-    /// Get high bound
     pub fn high(&self) -> u64 {
         self.high
     }
 }
 
 impl Step for RangeStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "RangeStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("RangeStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
-        // Note: This needs mutable access to count
-        // Would use interior mutability in real impl
         StepResult::emit_one(traverser)
     }
 
     fn reset(&mut self) {
         self.count = 0;
     }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FilterStep for RangeStep {
     fn test(&self, _traverser: &Traverser) -> bool {
-        // Range is stateful
         true
     }
 }
 
-/// Limit step - shorthand for range(0, limit)
 #[derive(Debug, Clone)]
 pub struct LimitStep {
     id: String,
     labels: Vec<String>,
-    /// Maximum count
     limit: u64,
-    /// Current count (state)
     count: u64,
 }
 
 impl LimitStep {
-    /// Create limit(n) step
     pub fn new(limit: u64) -> Self {
         Self {
             id: format!("limit_{}", limit),
@@ -616,30 +423,13 @@ impl LimitStep {
         }
     }
 
-    /// Get limit
     pub fn limit(&self) -> u64 {
         self.limit
     }
 }
 
 impl Step for LimitStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "LimitStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("LimitStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -651,18 +441,6 @@ impl Step for LimitStep {
 
     fn reset(&mut self) {
         self.count = 0;
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -695,8 +473,8 @@ mod tests {
     fn test_predicate_between() {
         let pred = Predicate::Between(json!(10), json!(20));
         assert!(pred.test(&json!(15)));
-        assert!(pred.test(&json!(10))); // Inclusive
-        assert!(pred.test(&json!(20))); // Inclusive
+        assert!(pred.test(&json!(10)));
+        assert!(pred.test(&json!(20)));
         assert!(!pred.test(&json!(9)));
         assert!(!pred.test(&json!(21)));
     }

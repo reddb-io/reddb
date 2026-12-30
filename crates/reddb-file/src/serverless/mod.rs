@@ -1,10 +1,3 @@
-//! Serverless file planning and boot artifact codecs.
-//!
-//! Serverless storage optimizes for cold start, hot restart, and object-store
-//! friendliness. The planner in this module deliberately returns deterministic
-//! artifact names so a runtime can fetch only the bytes required to boot, then
-//! lazily hydrate heavier packs.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1161,10 +1154,6 @@ mod tests {
         let err = plan
             .read_current_pointer_verified()
             .expect_err("verified pointer must reject missing required pack");
-        // Assert the error *kind*, not the OS message: the prose is
-        // platform-specific (POSIX says "No such file or directory",
-        // Windows says "The system cannot find the file specified") and
-        // localised. The kind is the thing the caller actually branches on.
         assert!(
             matches!(&err, RdbFileError::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
             "{err}"

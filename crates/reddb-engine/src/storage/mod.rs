@@ -1,10 +1,3 @@
-//! Storage primitives shared by native and browser runtimes.
-//!
-//! The native pager uses these exact page, freelist, cache and byte-I/O
-//! implementations, including pager orchestration and allocation fences.
-//! WAL implementation and encryption remain host/runtime policy.
-
-// The bounded pager also runs on dual-core MCUs without native 64-bit atomics.
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 #[cfg(target_has_atomic = "64")]
@@ -27,7 +20,6 @@ pub mod pager;
 pub mod pager_io;
 pub mod scan_metrics;
 
-// Canonical resident collection storage used by native and browser hosts.
 #[cfg(feature = "full")]
 #[doc(hidden)]
 pub mod memory_size;

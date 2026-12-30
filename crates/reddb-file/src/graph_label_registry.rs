@@ -1,8 +1,3 @@
-//! Persisted graph label-registry frame.
-//!
-//! The storage engine owns label allocation, legacy seeds, and namespace
-//! semantics. This module owns only the durable byte contract.
-
 pub const GRAPH_LABEL_REGISTRY_MAX_LABEL_LEN: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

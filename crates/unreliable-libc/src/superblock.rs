@@ -1,18 +1,7 @@
-//! Dual-superblock checkpoint contract.
-//!
-//! Mirrors the engine's embedded `.rdb` two-slot superblock (see
-//! `reddb_file::embedded`): two fixed-size slots, each carrying a generation,
-//! the highest durably-committed LSN at that checkpoint, and a CRC. Checkpoints
-//! alternate slots and fsync, so at most one slot is ever mid-write — recovery
-//! always finds at least one intact slot once any checkpoint has completed.
-
-/// Bytes per superblock slot (fixed; the rest is zero padding).
 pub const SLOT_BYTES: usize = 64;
-/// Two slots back to back.
 pub const SUPERBLOCK_BYTES: usize = SLOT_BYTES * 2;
 const MAGIC: &[u8; 8] = b"DSTSBLK1";
 
-/// A decoded superblock slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Superblock {
     pub generation: u64,
@@ -20,7 +9,6 @@ pub struct Superblock {
 }
 
 impl Superblock {
-    /// Encode this slot into its fixed-size byte form (magic, fields, CRC, pad).
     pub fn encode(&self) -> [u8; SLOT_BYTES] {
         let mut slot = [0u8; SLOT_BYTES];
         slot[0..8].copy_from_slice(MAGIC);
@@ -31,8 +19,6 @@ impl Superblock {
         slot
     }
 
-    /// Decode a slot, returning `None` if the magic or CRC do not match (a torn
-    /// or never-written slot).
     pub fn decode(slot: &[u8]) -> Option<Self> {
         if slot.len() < 28 || &slot[0..8] != MAGIC {
             return None;
@@ -50,14 +36,10 @@ impl Superblock {
     }
 }
 
-/// The byte offset of the slot used by the given generation (alternating).
 pub fn slot_offset(generation: u64) -> u64 {
     (generation % 2) * SLOT_BYTES as u64
 }
 
-/// Recover the authoritative superblock from the two raw slot regions: the
-/// highest-generation slot whose CRC is intact. `None` means neither slot is
-/// valid (no checkpoint has completed yet).
 pub fn recover(bytes: &[u8]) -> Option<Superblock> {
     let mut best: Option<Superblock> = None;
     for slot in 0..2usize {
@@ -102,7 +84,7 @@ mod tests {
             committed_lsn: 1,
         };
         let mut bytes = sb.encode();
-        bytes[20] ^= 0xFF; // corrupt the committed_lsn field
+        bytes[20] ^= 0xFF;
         assert_eq!(Superblock::decode(&bytes), None);
     }
 
@@ -128,8 +110,6 @@ mod tests {
         img[0..SLOT_BYTES].copy_from_slice(&gen0.encode());
         img[SLOT_BYTES..].copy_from_slice(&gen1.encode());
         assert_eq!(recover(&img), Some(gen1));
-
-        // Corrupt the newer slot: recovery falls back to the older intact one.
         img[SLOT_BYTES + 18] ^= 0xFF;
         assert_eq!(recover(&img), Some(gen0));
     }

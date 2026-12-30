@@ -43,11 +43,9 @@ fn open_with_budget(path: &Path, bytes: u64) -> RedDBRuntime {
 fn checkpoint_publishes_data_and_metadata_in_one_catalog() {
     let directory = tempfile::tempdir().expect("temporary database");
     let db = open(&directory.path().join("catalog-count.rdb"));
-    db.execute_query("CREATE TABLE catalog_count (v INTEGER)")
-        .expect("create table");
+    db.exec("CREATE TABLE catalog_count (v INTEGER)");
     db.checkpoint().expect("initialize data and metadata");
-    db.execute_query("INSERT INTO catalog_count (v) VALUES (42)")
-        .expect("commit row");
+    db.exec("INSERT INTO catalog_count (v) VALUES (42)");
     let store = db.db().store();
     let _publication = store.vault_publication_lock.lock();
     let before = store
@@ -69,8 +67,7 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
     const CHILD: &str = "REDDB_TEST_COLD_PRIMARY_CUT_PATH";
     const CHECKPOINT: &str = "REDDB_TEST_COLD_PRIMARY_CUT_FINISH";
     let values = |db: &RedDBRuntime| -> Vec<_> {
-        db.execute_query("SELECT v FROM cut_rows ORDER BY v")
-            .unwrap()
+        db.exec("SELECT v FROM cut_rows ORDER BY v")
             .result
             .records
             .iter()
@@ -100,7 +97,7 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
             "UPDATE cut_rows SET v = 20 WHERE v = 2",
             "DELETE FROM cut_rows WHERE v = 1",
         ] {
-            assert_eq!(db.execute_query(sql).unwrap().affected_rows, 1);
+            assert_eq!(db.exec(sql).affected_rows, 1);
         }
         {
             let _publication = store.vault_publication_lock.lock();
@@ -129,10 +126,8 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
         let path = directory.path().join("cut.rdb");
         {
             let db = open(&path);
-            db.execute_query("CREATE TABLE cut_rows (v INTEGER)")
-                .unwrap();
-            db.execute_query("INSERT INTO cut_rows (v) VALUES (1),(2)")
-                .unwrap();
+            db.exec("CREATE TABLE cut_rows (v INTEGER)");
+            db.exec("INSERT INTO cut_rows (v) VALUES (1),(2)");
             db.checkpoint().unwrap();
         }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -172,16 +167,13 @@ fn checkpoint_keeps_the_read_source_of_an_untouched_cold_table() {
         "INSERT INTO changed_table (v) VALUES (1)",
         "INSERT INTO untouched_table (v) VALUES (42)",
     ] {
-        db.execute_query(sql).unwrap();
+        db.exec(sql);
     }
     db.checkpoint().unwrap();
     let manager = db.db().store().get_collection("untouched_table").unwrap();
     let (before, overlay) = manager.current_backing_overlay().unwrap();
     assert!(overlay.is_empty());
-    db.execute_query("UPDATE changed_table SET v = 2 WHERE v = 1")
-        .unwrap();
-    // Hold B's base read guard on an actual row until A finishes. A regression
-    // reaches the timeout, then releases the reader so the threads can join.
+    db.exec("UPDATE changed_table SET v = 2 WHERE v = 1");
     thread::scope(|scope| {
         let (ready, reading) = mpsc::channel();
         let (resume, released) = mpsc::channel();
@@ -214,11 +206,7 @@ fn checkpoint_keeps_the_read_source_of_an_untouched_cold_table() {
     drop((before, after, manager, db));
     let db = open(&path);
     for (table, expected) in [("untouched_table", 42), ("changed_table", 2)] {
-        let rows = db
-            .execute_query(&format!("SELECT v FROM {table}"))
-            .unwrap()
-            .result
-            .records;
+        let rows = db.exec(&format!("SELECT v FROM {table}")).result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("v"),
@@ -232,8 +220,6 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
     const CHILD: &str = "REDDB_TEST_PAUSED_PRIMARY_DATABASE";
     const ACKNOWLEDGED: i32 = 72;
     const BLOCKED: i32 = 73;
-    // More rows than a delta takes, so the checkpoint copies table A in
-    // staged batches, and a budget whose staging share holds them.
     const ROWS: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX + 1024;
     let open = |path: &Path| open_with_budget(path, 256 * 1024 * 1024);
     if let Some(path) = std::env::var_os(CHILD) {
@@ -241,11 +227,10 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
         let mode = std::env::var("REDDB_TEST_PAUSED_PRIMARY_MODE").unwrap();
         let values = (0..ROWS).map(|i| format!("({i})")).collect::<Vec<_>>();
         for chunk in values.chunks(1024) {
-            db.execute_query(&format!(
+            db.exec(&format!(
                 "INSERT INTO checkpoint_a (v) VALUES {}",
                 chunk.join(",")
-            ))
-            .unwrap();
+            ));
         }
         let (ready, paused) = mpsc::channel();
         let (resume, can_resume) = mpsc::channel();
@@ -261,14 +246,11 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
         let (committed, ack) = mpsc::channel();
         let mutate_a = mode == "changed";
         thread::spawn(move || {
-            let result = db
-                .execute_query("INSERT INTO checkpoint_b (v) VALUES (42)")
-                .unwrap();
+            let result = db.exec("INSERT INTO checkpoint_b (v) VALUES (42)");
             assert_eq!(result.affected_rows, 1);
             if mutate_a {
                 assert_eq!(
-                    db.execute_query("UPDATE checkpoint_a SET v = -2 WHERE v = -1")
-                        .unwrap()
+                    db.exec("UPDATE checkpoint_a SET v = -2 WHERE v = -1")
                         .affected_rows,
                     1
                 );
@@ -292,13 +274,10 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
         let path = dir.path().join("concurrent.rdb");
         {
             let db = open(&path);
-            db.execute_query("CREATE TABLE checkpoint_a (v INTEGER)")
-                .unwrap();
-            db.execute_query("CREATE TABLE checkpoint_b (v INTEGER)")
-                .unwrap();
+            db.exec("CREATE TABLE checkpoint_a (v INTEGER)");
+            db.exec("CREATE TABLE checkpoint_b (v INTEGER)");
             if mode != "interrupted" {
-                db.execute_query("INSERT INTO checkpoint_a (v) VALUES (-1)")
-                    .unwrap();
+                db.exec("INSERT INTO checkpoint_a (v) VALUES (-1)");
             }
             db.checkpoint().unwrap();
         }
@@ -327,11 +306,7 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             String::from_utf8_lossy(&child.stderr)
         );
         let db = open(&path);
-        let rows = db
-            .execute_query("SELECT v FROM checkpoint_b")
-            .unwrap()
-            .result
-            .records;
+        let rows = db.exec("SELECT v FROM checkpoint_b").result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&reddb_types::Value::Integer(42)));
         let mut expected: Vec<i64> = (0..ROWS as i64).collect();
@@ -339,8 +314,7 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             expected.insert(0, if mode == "changed" { -2 } else { -1 });
         }
         let rows = db
-            .execute_query("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000")
-            .unwrap()
+            .exec("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000")
             .result
             .records;
         let actual: Vec<_> = rows
@@ -384,18 +358,13 @@ pub(super) fn pause_catalog_publication() {
     });
 }
 
-/// An SQL statement is admitted after a checkpoint and appends under its
-/// publication fence: with the publication paused it waits, and a process
-/// that dies then recovers without its row.
 #[test]
 fn an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it() {
     sparse_catalog_recovery(
         "an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it",
         true,
         |db| {
-            let result = db
-                .execute_query("INSERT INTO sparse_b (v) VALUES (42)")
-                .unwrap();
+            let result = db.exec("INSERT INTO sparse_b (v) VALUES (42)");
             assert_eq!(result.affected_rows, 1);
         },
     );
@@ -409,8 +378,6 @@ fn unrelated_wal_commit_recovers_while_sparse_catalog_publication_is_paused() {
         |db| {
             use super::{EntityId, StoreWalAction, UnifiedEntity};
             let store = db.db().store();
-            // Exercise the actual strict WAL barrier independently of SQL admission.
-            // Only recovery can make this row visible to the subsequent SQL SELECT.
             let row = UnifiedEntity::table_row(
                 EntityId::new(4_000_000),
                 "sparse_b",
@@ -438,9 +405,7 @@ fn sparse_catalog_recovery(
     if let Some(path) = std::env::var_os(CHILD) {
         let db = Arc::new(open(Path::new(&path)));
         for i in 0..8 {
-            let updated = db
-                .execute_query(&format!("UPDATE sparse_a SET v = v + 100 WHERE v = {i}"))
-                .unwrap();
+            let updated = db.exec(&format!("UPDATE sparse_a SET v = v + 100 WHERE v = {i}"));
             assert_eq!(updated.affected_rows, 1);
         }
         let (ready, paused) = mpsc::channel();
@@ -467,12 +432,9 @@ fn sparse_catalog_recovery(
     let path = dir.path().join("sparse.rdb");
     {
         let db = open(&path);
-        db.execute_query("CREATE TABLE sparse_a (v INTEGER)")
-            .unwrap();
-        db.execute_query("CREATE TABLE sparse_b (v INTEGER)")
-            .unwrap();
-        db.execute_query("INSERT INTO sparse_a (v) VALUES (0),(1),(2),(3),(4),(5),(6),(7)")
-            .unwrap();
+        db.exec("CREATE TABLE sparse_a (v INTEGER)");
+        db.exec("CREATE TABLE sparse_b (v INTEGER)");
+        db.exec("INSERT INTO sparse_a (v) VALUES (0),(1),(2),(3),(4),(5),(6),(7)");
         db.checkpoint().unwrap();
     }
     let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -487,12 +449,6 @@ fn sparse_catalog_recovery(
         .env(CHILD, &path)
         .output()
         .unwrap();
-    // A strict WAL append does not wait for the publication; an SQL
-    // statement does, by design: it is admitted after the checkpoint
-    // (`admit_checkpoint`) and appends under the publication fence
-    // (`insert_auto`). What matters here is recovery after the process dies
-    // with the publication half done: the row is there if and only if its
-    // statement returned.
     let committed = match child.status.code() {
         Some(72) if !sql_waits_for_publication => true,
         Some(73) if sql_waits_for_publication => false,
@@ -503,11 +459,7 @@ fn sparse_catalog_recovery(
         ),
     };
     let db = open(&path);
-    let written = db
-        .execute_query("SELECT v FROM sparse_b")
-        .unwrap()
-        .result
-        .records;
+    let written = db.exec("SELECT v FROM sparse_b").result.records;
     if committed {
         assert_eq!(
             written.first().and_then(|row| row.get("v")),
@@ -519,11 +471,7 @@ fn sparse_catalog_recovery(
             "{test_name}: an unreturned write recovered"
         );
     }
-    let rows = db
-        .execute_query("SELECT v FROM sparse_a ORDER BY v")
-        .unwrap()
-        .result
-        .records;
+    let rows = db.exec("SELECT v FROM sparse_a ORDER BY v").result.records;
     let actual: Vec<_> = rows
         .iter()
         .map(|row| row.get("v").unwrap().clone())

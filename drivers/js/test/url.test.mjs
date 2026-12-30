@@ -1,10 +1,3 @@
-/**
- * Connection-string parser tests. Guards the legacy `reds://`/`grpc(s)://`
- * branch against the userinfo regression: `reds://user:pass@host:5050` must
- * parse host/port/credentials (a naive `split(':')` made host become `user`
- * and port NaN, so the RedDB Cloud conn string never reached the server).
- */
-
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -66,7 +59,6 @@ test('file:///C:/ drops the slash before the drive letter on Windows only', () =
     ['file:///C:\\data\\db.rdb', 'C:\\data\\db.rdb'],
   ]) {
     assert.equal(parseLegacyUrl(uri, 'win32').path, expected)
-    // `/C:/data` is an ordinary absolute path outside Windows.
     assert.equal(parseLegacyUrl(uri, 'linux').path, uri.slice('file://'.length))
   }
 })

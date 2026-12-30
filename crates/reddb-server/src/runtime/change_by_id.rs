@@ -1,7 +1,3 @@
-//! What SQL refuses about the columns of an `UPDATE`, for a call that names the
-//! row by its id (HTTP, gRPC, MCP). `check_change_by_id` has the rules about the
-//! whole collection.
-
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -13,8 +9,6 @@ use crate::runtime::authz::denied_columns::{add_fields, add_fields_and_texts};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 
 impl RedDBRuntime {
-    /// Call it before the row is looked up: the refusal must not tell whether
-    /// the row exists.
     pub(crate) fn check_patch_by_id(&self, input: &PatchEntityInput) -> RedDBResult<()> {
         self.check_change_by_id(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
         let contract = self.db().collection_contract_arc(&input.collection);
@@ -28,7 +22,6 @@ impl RedDBRuntime {
         let replaced = replaced_fields(input, model == Some(CollectionModel::Document));
         self.check_fields_replaced(&input.collection, &replaced)?;
         if model == Some(CollectionModel::Document) && input.operations.is_empty() {
-            // What such a name means depends on the document, and so does the answer.
             self.check_columns_read(&input.collection, fields_or_orders(&input.payload))?;
         }
         if model == Some(CollectionModel::KV)
@@ -59,9 +52,6 @@ impl RedDBRuntime {
     }
 }
 
-/// The columns and nested fields that a patch names, as a policy names them:
-/// `salary`, `address`, `address.city`. A field of a document is also
-/// `body.salary`.
 fn patched_columns(input: &PatchEntityInput, document: bool) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for operation in &input.operations {
@@ -88,7 +78,6 @@ fn patched_columns(input: &PatchEntityInput, document: bool) -> BTreeSet<String>
         add_fields(&mut names, "", fields);
     }
     if document {
-        // Without operations the whole payload is a merge patch.
         if input.operations.is_empty() {
             match &input.payload {
                 JsonValue::Object(_) => add_fields(&mut names, "", &input.payload),
@@ -109,7 +98,6 @@ fn patched_columns(input: &PatchEntityInput, document: bool) -> BTreeSet<String>
     names
 }
 
-/// `path` and everything above it, then the fields inside `value`.
 fn add_path(names: &mut BTreeSet<String>, path: &[String], value: Option<&JsonValue>) {
     let mut name = String::new();
     for part in path {
@@ -124,9 +112,6 @@ fn add_path(names: &mut BTreeSet<String>, path: &[String], value: Option<&JsonVa
     }
 }
 
-/// The fields that a patch gives a new value, with all that is inside. Unlike
-/// in [`patched_columns`], a field that only holds the changed one is left out:
-/// `home.zip` in a merge patch leaves `home.city` alone.
 fn replaced_fields(input: &PatchEntityInput, document: bool) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut replace = |path: String, value: Option<&JsonValue>| {
@@ -168,7 +153,6 @@ fn replaced_fields(input: &PatchEntityInput, document: bool) -> BTreeSet<String>
     names
 }
 
-/// A merge patch goes into the objects that are there and replaces the rest.
 fn add_merged(names: &mut BTreeSet<String>, above: &str, patch: &JsonValue) {
     match patch {
         JsonValue::Object(fields) if above.is_empty() || !fields.is_empty() => {
@@ -226,12 +210,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(replaced(r#"{"body":{"a":{"b":1}}}"#), ["a.b"]);
-        // The lifetime beside `body` leaves the fields where they are.
         for lifetime in [r#""ttl":"30m""#, r#""ttl_ms":5,"expires_at":9"#] {
             let names = replaced(&format!(r#"{{"body":{{"a":{{"b":1}}}},{lifetime}}}"#));
             assert!(names.contains(&"a.b".to_string()), "{lifetime}: {names:?}");
         }
-        // A document can have a field of that name.
         assert_eq!(replaced(r#"{"a":1,"ttl":5}"#), ["a", "ttl"]);
         assert!(replaced(r#"{"body":5,"ttl":5}"#).contains(&"body".to_string()));
     }
@@ -244,7 +226,6 @@ mod tests {
             ["a"]
         );
         assert_eq!(names("{}", &[("weight", "1")], false), ["weight"]);
-        // The rest of the payload writes no column of a table.
         assert!(names(r#"{"a":1,"metadata":{"b":1}}"#, &[], false).is_empty());
         assert_eq!(
             names(

@@ -1,4 +1,3 @@
-//! RQL projection/WHERE/ORDER BY over recovered records, without a public dispatcher.
 use reddb_engine::catalog::{
     codec::*, enforcement::CollectionContractEnforcer, CollectionContract,
 };

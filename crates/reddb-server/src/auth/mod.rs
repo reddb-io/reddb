@@ -1,16 +1,3 @@
-//! Authentication & Authorization
-//!
-//! Provides user management, RBAC, and token-based auth for RedDB.
-//!
-//! # Roles
-//! - `admin`: Full access (user management, index ops, read, write)
-//! - `write`: Read + write data
-//! - `read`: Read-only access
-//!
-//! # Auth Methods
-//! - User/Password login -> session token
-//! - API key -> direct auth with assigned role
-
 pub(crate) mod account_changes;
 pub mod action_catalog;
 #[cfg(not(target_family = "wasm"))]
@@ -61,13 +48,6 @@ pub use store::AuthStore;
 
 use std::fmt;
 
-// ---------------------------------------------------------------------------
-// Role
-// ---------------------------------------------------------------------------
-
-/// Access role within the RedDB authorization model.
-///
-/// Roles form an ordered hierarchy: `Read < Write < Admin`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
 )]
@@ -114,27 +94,11 @@ impl fmt::Display for Role {
     }
 }
 
-// ---------------------------------------------------------------------------
-// User
-// ---------------------------------------------------------------------------
-
-/// A registered user in the RedDB auth system.
-///
-/// Stores both the legacy bcrypt-style `password_hash` (used by
-/// HTTP `/auth/login` for token minting) and the SCRAM-SHA-256
-/// verifier (used by the v2 wire handshake). Both derive from the
-/// same plaintext at user creation; the SCRAM path never sees
-/// plaintext or the salted password again.
 #[derive(Clone)]
 pub struct User {
     pub username: String,
-    /// Tenant scope. `None` = platform-wide (the bootstrap admin and any
-    /// platform-level operators); `Some("acme")` = scoped to a SaaS
-    /// tenant. `(tenant_id, username)` is the unique identity key.
     pub tenant_id: Option<String>,
     pub password_hash: String,
-    /// SCRAM-SHA-256 verifier — `{ salt, iter, stored_key, server_key }`.
-    /// Populated alongside `password_hash` on user creation.
     pub scram_verifier: Option<scram::ScramVerifier>,
     pub role: Role,
     pub api_keys: Vec<ApiKey>,
@@ -143,20 +107,6 @@ pub struct User {
     pub enabled: bool,
 }
 
-// ---------------------------------------------------------------------------
-// UserId
-// ---------------------------------------------------------------------------
-
-/// Composite identity key: `(tenant_id, username)`.
-///
-/// `tenant_id == None` means the platform/system tenant (the bootstrap
-/// admin lives there). `tenant_id == Some("acme")` scopes the user to
-/// the `acme` tenant: `alice@acme` and `alice@globex` are two distinct
-/// identities with their own credentials and roles.
-///
-/// Display format is `tenant/username` for scoped users and just
-/// `username` for platform users so audit logs can be parsed back into
-/// the same shape.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct UserId {
     pub tenant: Option<String>,
@@ -164,7 +114,6 @@ pub struct UserId {
 }
 
 impl UserId {
-    /// Platform / system-tenant user (no tenant scoping).
     pub fn platform(name: impl Into<String>) -> Self {
         Self {
             tenant: None,
@@ -172,7 +121,6 @@ impl UserId {
         }
     }
 
-    /// Tenant-scoped user.
     pub fn scoped(tenant: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             tenant: Some(tenant.into()),
@@ -180,8 +128,6 @@ impl UserId {
         }
     }
 
-    /// Build a `UserId` from an optional tenant + username pair (the
-    /// shape most call-sites already have).
     pub fn from_parts(tenant: Option<&str>, username: &str) -> Self {
         Self {
             tenant: tenant.map(|t| t.to_string()),
@@ -199,73 +145,33 @@ impl fmt::Display for UserId {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ApiKey
-// ---------------------------------------------------------------------------
-
-/// A persistent API key bound to a user.
 #[derive(Debug, Clone)]
 pub struct ApiKey {
-    /// Credential id: `"rkh_<sha256 hex of the secret>"`.
-    ///
-    /// The secret itself (`"rk_<hex64>"`) exists only in the value that
-    /// `create_api_key*` returns — the store, its index and the vault hold
-    /// the id, so a dumped vault or a heap snapshot yields nothing a client
-    /// can present.
     pub key: String,
-    /// Human-readable label.
     pub name: String,
-    /// Role granted by this key (cannot exceed user's role).
     pub role: Role,
     pub created_at: u128,
-    /// Absolute expiry (ms since epoch); `None` never expires.
     pub expires_at: Option<u128>,
 }
 
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
-
-/// A bearer session created by login.
 #[derive(Clone)]
 pub struct Session {
-    /// Token value: `"rs_<hex32>"`
     pub token: String,
     pub username: String,
-    /// Tenant the session is scoped to. Mirrors the `User.tenant_id`
-    /// at login time and is what `CURRENT_TENANT()` should default to.
     pub tenant_id: Option<String>,
     pub role: Role,
     pub created_at: u128,
-    /// Absolute expiry (ms since epoch).
     pub expires_at: u128,
 }
 
-// ---------------------------------------------------------------------------
-// AuthConfig
-// ---------------------------------------------------------------------------
-
-/// Configuration knobs for the auth subsystem.
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
-    /// Master switch -- when `false` auth is completely bypassed.
     pub enabled: bool,
-    /// Session time-to-live in seconds (default 3600 = 1 h).
     pub session_ttl_secs: u64,
-    /// When `true`, unauthenticated requests are rejected even for reads.
     pub require_auth: bool,
-    /// When `true`, storage files are encrypted when auth is active.
     pub auto_encrypt_storage: bool,
-    /// When `true`, auth state (users, api keys, bootstrap flag) is persisted
-    /// to reserved vault pages inside the main `.rdb` database file using
-    /// AES-256-GCM encryption.  The encryption key is derived from the
-    /// certificate supplied by `REDDB_CERTIFICATE` / `REDDB_CERTIFICATE_FILE`.
     pub vault_enabled: bool,
-    /// Optional mTLS client-certificate auth policy (Phase 3.4 PG parity).
-    /// Disabled by default; TLS listeners opt-in per config.
     pub cert: CertAuthConfig,
-    /// Optional OAuth/OIDC Bearer-token validator (Phase 3.4 PG parity).
-    /// Disabled by default.
     pub oauth: OAuthConfig,
 }
 
@@ -283,39 +189,22 @@ impl Default for AuthConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AuthError
-// ---------------------------------------------------------------------------
-
-/// Errors produced by auth operations.
 #[derive(Debug, Clone)]
 pub enum AuthError {
     UserExists(String),
     UserNotFound(String),
     InvalidCredentials,
     KeyNotFound(String),
-    RoleExceeded {
-        requested: Role,
-        ceiling: Role,
-    },
+    RoleExceeded { requested: Role, ceiling: Role },
     Disabled,
     Forbidden(String),
     Internal(String),
-    /// A replica takes users, rights and secrets from its primary.
     OnReplica,
-    /// Replicas get users, rights and secrets as one record, and this change
-    /// would make it too large to send. The change was not made.
-    VaultFull {
-        needed: usize,
-        limit: usize,
-    },
-    /// A password login refused by the login token bucket before any
-    /// credential was checked. See [`login_rate_limit`].
+    VaultFull { needed: usize, limit: usize },
     RateLimited(login_rate_limit::LoginRateLimited),
 }
 
 impl AuthError {
-    /// The change itself was fine, but this server could not make it.
     pub(crate) fn is_unsaved_change(&self) -> bool {
         matches!(
             self,
@@ -360,21 +249,12 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-// ---------------------------------------------------------------------------
-// Helpers -- timestamp
-// ---------------------------------------------------------------------------
-
-/// Current time in milliseconds since the UNIX epoch.
 pub(crate) fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -428,9 +308,6 @@ mod tests {
     }
 }
 
-// Credential-bearing structs print their secrets redacted. A derived
-// `Debug` would put the password hash, the SCRAM verifier and live
-// session tokens into any `{:?}` log line or panic message.
 impl std::fmt::Debug for User {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("User")

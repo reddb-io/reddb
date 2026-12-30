@@ -32,7 +32,6 @@ from .routing import RoutingClient, endpoint
 
 __all__ = ["connect", "Reddb", "KvClient", "DocumentClient", "QueueClient", "SecretsClient"]
 
-
 async def connect(uri: str, **opts: Any) -> "Reddb":
     """Connect to a RedDB instance.
 
@@ -81,14 +80,12 @@ async def connect(uri: str, **opts: Any) -> "Reddb":
         await router.close()
         raise
 
-
 async def _connect_direct(parsed: ParsedUri, **opts: Any) -> "Reddb":
     if parsed.kind in ("redwire", "redwire-tls"):
         return await _connect_redwire(parsed, **opts)
     if parsed.kind in ("http", "https"):
         return await _connect_http(parsed, **opts)
     raise UnsupportedScheme(f"unhandled URI kind: {parsed.kind!r}")
-
 
 async def _connect_redwire(parsed: ParsedUri, **opts: Any) -> "Reddb":
     auth_choice = opts.get("auth") or parsed.auth or _default_auth_for(parsed, opts)
@@ -109,7 +106,6 @@ async def _connect_redwire(parsed: ParsedUri, **opts: Any) -> "Reddb":
     )
     client = await RedwireClient.connect(rw_opts)
     return Reddb(_RedwireAdapter(client))
-
 
 async def _connect_http(parsed: ParsedUri, **opts: Any) -> "Reddb":
     host = f"[{parsed.host}]" if ":" in (parsed.host or "") else parsed.host
@@ -135,7 +131,6 @@ async def _connect_http(parsed: ParsedUri, **opts: Any) -> "Reddb":
         )
     return Reddb(client)
 
-
 def _default_auth_for(parsed: ParsedUri, opts: dict[str, Any]) -> str:
     if opts.get("token") or parsed.token:
         return "bearer"
@@ -144,12 +139,6 @@ def _default_auth_for(parsed: ParsedUri, opts: dict[str, Any]) -> str:
     ):
         return "scram"
     return "anonymous"
-
-
-# ---------------------------------------------------------------------------
-# Adapter to give RedwireClient the same method names HttpClient already has.
-# ---------------------------------------------------------------------------
-
 
 class _RedwireAdapter:
     """Wraps :class:`RedwireClient` so :class:`Reddb` can speak to either."""
@@ -188,12 +177,6 @@ class _RedwireAdapter:
     @property
     def session(self) -> dict[str, Any]:
         return self._client.session
-
-
-# ---------------------------------------------------------------------------
-# Reddb facade.
-# ---------------------------------------------------------------------------
-
 
 class Reddb:
     """Transport-agnostic handle returned by :func:`connect`.
@@ -302,7 +285,6 @@ class Reddb:
         """Underlying transport handle (RedwireClient / HttpClient)."""
         return self._t
 
-
 def _normalize_insert(result: Any) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise RedDBError(
@@ -320,7 +302,6 @@ def _normalize_insert(result: Any) -> dict[str, Any]:
     out.setdefault("id", rid)
     out.setdefault("affected", 1)
     return out
-
 
 def _normalize_bulk_insert(result: Any, expected: int) -> dict[str, Any]:
     if not isinstance(result, dict):

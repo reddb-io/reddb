@@ -1,10 +1,3 @@
-//! Derived index damage must never turn an authoritative table row into a miss.
-//!
-//! This reproduces the production failure mode rather than only testing index
-//! helpers: a physical posting is first rewired to an obsolete MVCC version,
-//! then to that same version after VACUUM has reclaimed it.  The first query in
-//! each phase is the indexed query, so a table scan cannot warm or repair it.
-
 use std::path::Path;
 
 use reddb_server::storage::EntityId;
@@ -15,7 +8,6 @@ const TABLE: &str = "platform_databases";
 const KEY: &[u8] = b"org-a";
 
 fn open(path: &Path) -> RedDBRuntime {
-    // Posting corruption below targets the in-memory hash and B-tree implementations.
     RedDBRuntime::with_options(RedDBOptions::persistent(path).with_bounded_disk_residency(false))
         .expect("open persistent runtime")
 }

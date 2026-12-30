@@ -1,4 +1,3 @@
-// Retire only the standalone demo's cache. Leave open tabs and OPFS files alone.
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()))
 self.addEventListener('activate', event => event.waitUntil((async () => {
   const prefix = 'reddb-browser-example:' + self.registration.scope + ':'

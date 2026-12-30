@@ -1,5 +1,3 @@
-//! RedWire legacy cursor payload codec.
-
 use crate::legacy::{encode_column_name, encode_value, WireValue};
 use std::fmt;
 

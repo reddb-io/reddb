@@ -1,17 +1,3 @@
-//! RedWire Express Binary Queue frames (`M-11` Wave 3).
-//!
-//! Compact little-endian V1 binary codecs for zero-SQL-parser queue data-plane
-//! operations and credit-based server-push prefetch streaming:
-//!
-//! - [`QueuePushRequest`] (`MessageKind::QueuePush`, `0x36`): push 1..=256 messages
-//!   in one WAL group commit without RQL lexing/parsing or JSON escaping.
-//! - [`QueueAckRequest`] (`MessageKind::QueueAck`, `0x35`): batch-ACK 1..=256
-//!   message IDs in one WAL group commit, optionally auto-replenishing prefetch
-//!   credits on the matching `stream_id` subscription.
-//! - [`QueueSubscribeRequest`] (`MessageKind::QueueSubscribe`, `0x34`): open a
-//!   persistent credit-based push/prefetch subscription over `stream_id` that
-//!   delivers compact binary [`QueuePushBatchEvent`] batches on `QueueEventPush`.
-
 use std::fmt;
 
 pub const FEATURE_QUEUE_STREAM: u32 = 0x0000_0010;
@@ -19,7 +5,6 @@ pub const QUEUE_BINARY_VERSION: u8 = 1;
 pub const QUEUE_BINARY_MAX_BATCH: usize = 256;
 pub const QUEUE_SUBSCRIBE_MAX_PREFETCH: u32 = 4096;
 
-/// `QueueAck` flag bit 0: replenish `message_ids.len()` credits on `frame.stream_id`.
 pub const QUEUE_ACK_FLAG_AUTO_REFILL_CREDITS: u8 = 0x01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +18,6 @@ pub enum BinaryQueueSide {
 pub enum BinaryQueuePayload {
     Text(String),
     Bytes(Vec<u8>),
-    /// Non-text/non-bytes RedDB `Value` serialized as compact JSON.
     Json(String),
 }
 
@@ -278,7 +262,7 @@ pub fn encode_queue_subscribe(req: &QueueSubscribeRequest) -> Result<Vec<u8>, Qu
 
     let mut out = Vec::with_capacity(14 + req.queue.len() + req.group.len() + req.consumer.len());
     out.push(QUEUE_BINARY_VERSION);
-    out.push(0); // reserved flags
+    out.push(0);
     out.extend_from_slice(&qlen.to_le_bytes());
     out.extend_from_slice(req.queue.as_bytes());
     out.extend_from_slice(&glen.to_le_bytes());

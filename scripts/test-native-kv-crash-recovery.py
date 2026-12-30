@@ -18,10 +18,8 @@ import time
 import urllib.error
 import urllib.request
 
-
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
-
 
 class Engine:
     def __init__(self, binary, root):
@@ -67,8 +65,6 @@ class Engine:
         raise RuntimeError('Owned engine did not become ready within 45 seconds')
 
     def query(self, sql, expect_failure=False, rows=True):
-        # --bind with an explicit red:// URI selects the published Rust driver;
-        # `red connect` is a legacy gRPC REPL and would test another transport.
         result = subprocess.run([self.binary, 'query', '--bind', self.uri,
                                  sql, '--format', 'json'], env=self.environment,
                                 capture_output=True, text=True, timeout=20)
@@ -105,7 +101,6 @@ class Engine:
                 process.kill()
             process.wait(timeout=20)
 
-
 def verify(engine, expected, padding):
     models = {row['name']: row['model'] for row in engine.query('SHOW COLLECTIONS')}
     assert models['financial_fixture'] == 'table', models
@@ -121,11 +116,9 @@ def verify(engine, expected, padding):
             assert len(rows) == 1 and rows[0]['kind'] == 'kv', f'{name}.{key}: missing KV row'
             actual = rows[0]['value']
             if isinstance(value, dict):
-                # The Rust row formatter exposes native JSON as JSON text.
                 assert isinstance(actual, str), 'Native JSON row representation changed'
                 actual = json.loads(actual)
             assert actual == value, f'{name}.{key}: acknowledged value changed'
-
 
 def process_counters(process):
     counters = {'peakRssBytes': None, 'readBytes': None, 'readSyscallBytes': None}
@@ -143,7 +136,6 @@ def process_counters(process):
         pass  # Counters are optional and unavailable on some hosts.
     return counters
 
-
 def reopen_and_measure(engine, preset):
     started, ready = engine.start(preset)
     rows = engine.query('SELECT id, balance FROM financial_fixture WHERE balance = 1100')
@@ -152,7 +144,6 @@ def reopen_and_measure(engine, preset):
     return {'readySeconds': ready - started, 'firstQuerySeconds': first_result - ready,
             'startToFirstResultSeconds': first_result - started,
             **process_counters(engine.process)}
-
 
 def run_case(binary, output, name, preset, existing_paged, catalog_entries=0):
     root = output / name
@@ -174,8 +165,6 @@ def run_case(binary, output, name, preset, existing_paged, catalog_entries=0):
         if padding:
             assert sum(len(collection.encode()) for collection in padding) > 16_384, 'Catalog did not exceed one page'
         if existing_paged or padding:
-            # Prepare an existing paged/overflow catalog before native KV DDL.
-            # No checkpoint follows that later KV initialization before its kills.
             engine.checkpoint()
             engine.kill()
             receipt['kills'] += 1
@@ -196,12 +185,10 @@ def run_case(binary, output, name, preset, existing_paged, catalog_entries=0):
                 expected['native_accounts_0']['sequence'] = 4
             engine.kill()  # Kill immediately after the last write acknowledgement.
             receipt['kills'] += 1
-            # Negative control: never fall back to an embedded/in-memory client.
             engine.query('KV GET native_accounts_0.funded', expect_failure=True)
             receipt['reopenTimings'].append(reopen_and_measure(engine, preset))
             verify(engine, expected, padding)
             receipt['verifiedReopens'] += 1
-        # Re-check the same models and values after an explicit checkpoint too.
         engine.checkpoint()
         engine.kill()
         receipt['kills'] += 1
@@ -218,7 +205,6 @@ def run_case(binary, output, name, preset, existing_paged, catalog_entries=0):
         write_json(root / 'receipt.json', receipt)
         print(json.dumps(receipt), flush=True)
     return receipt
-
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -250,7 +236,6 @@ def run():
     finally:
         write_json(args.output / 'receipt.json', receipt)
     return 0
-
 
 if __name__ == '__main__':
     raise SystemExit(run())

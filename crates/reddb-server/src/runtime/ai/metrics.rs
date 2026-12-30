@@ -1,8 +1,3 @@
-//! AI metrics — issue #280.
-//!
-//! Global metric stores for the AI embedding path, rendered via
-//! `render_ai_metrics()` into the `/metrics` Prometheus endpoint.
-
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -12,7 +7,6 @@ const DURATION_BOUNDS_MS: &[u64] = &[50, 100, 250, 500, 1_000, 2_500, 5_000, 10_
 const BATCH_SIZE_BOUNDS: &[u64] = &[1, 4, 16, 64, 256, 512, 1_024, 2_048];
 
 struct Hist {
-    // counts[i] = observations <= BOUNDS[i]; last slot = +Inf
     counts: Vec<u64>,
     sum: u64,
     count: u64,
@@ -102,10 +96,6 @@ pub fn record_tokens(provider: &str, model: &str, count: u64) {
     *tokens_total().lock().entry(key).or_insert(0) += count;
 }
 
-/// Render all AI metrics into a Prometheus text body.
-///
-/// Called from `handle_metrics()`. Includes the dedup/chunked counters that
-/// previously lived inline in the handler.
 pub fn render_ai_metrics(body: &mut String) {
     use crate::runtime::ai::dedup_cache::{DEDUP_HITS_TOTAL, DEDUP_MISSES_TOTAL};
     use crate::runtime::ai::text_chunker::chunked_total;
@@ -133,8 +123,6 @@ pub fn render_ai_metrics(body: &mut String) {
     );
     let _ = writeln!(body, "# TYPE reddb_ai_embedding_chunked_total counter");
     let _ = writeln!(body, "reddb_ai_embedding_chunked_total {chunked}");
-
-    // Provider request counters
     {
         let m = provider_requests().lock();
         if !m.is_empty() {
@@ -153,8 +141,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
-    // Request duration histograms
     {
         let m = provider_duration().lock();
         if !m.is_empty() {
@@ -201,8 +187,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
-    // Retry counters
     {
         let m = provider_retries().lock();
         if !m.is_empty() {
@@ -223,8 +207,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
-    // Batch size histograms
     {
         let m = batch_size_hist().lock();
         if !m.is_empty() {
@@ -266,8 +248,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
-    // Token counters
     {
         let m = tokens_total().lock();
         if !m.is_empty() {
@@ -308,17 +288,16 @@ mod tests {
     fn hist_observe_correct_buckets() {
         let bounds = &[100u64, 500, 1000];
         let mut h = Hist::new(bounds.len());
-        h.observe(50, bounds); // le=100, le=500, le=1000, +Inf
-        h.observe(200, bounds); // le=500, le=1000, +Inf
-        h.observe(2000, bounds); // +Inf only
-        assert_eq!(h.counts, vec![1, 2, 2, 3]); // cumulative
+        h.observe(50, bounds);
+        h.observe(200, bounds);
+        h.observe(2000, bounds);
+        assert_eq!(h.counts, vec![1, 2, 2, 3]);
         assert_eq!(h.sum, 2250);
         assert_eq!(h.count, 3);
     }
 
     #[test]
     fn record_and_render_roundtrip() {
-        // Use unique provider names to avoid cross-test pollution from global state
         record_provider_request("test_prov_rnd", "model-x", "ok", 120);
         record_provider_retry("test_prov_rnd", "rate_limited");
         record_batch_size("test_prov_rnd", 32);
@@ -354,7 +333,6 @@ mod tests {
         record_tokens("test_zero_tok", "m", 0);
         let mut body = String::new();
         render_ai_metrics(&mut body);
-        // zero-count should not appear
         assert!(!body.contains("test_zero_tok"));
     }
 }

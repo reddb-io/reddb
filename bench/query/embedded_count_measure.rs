@@ -1,16 +1,3 @@
-//! Cross-revision qualification for plain embedded COUNT(*).
-//!
-//! Copy this file to crates/reddb-server/tests/pure_count_measure.rs in each
-//! checkout. Build with the same release profile. Set PURE_ROOT to an existing
-//! scratch directory and PURE_ROWS to the fixture size (2750000 for PR #3155).
-//! Run the ignored pure_count_benchmark once with PURE_SEED=1 to create the
-//! shared seed. Unset PURE_SEED, set PURE_APPEND=1 and run it in alternating
-//! processes to measure reads, full-table appends and rollback. Each run uses
-//! a disposable copy. pure_write_benchmark measures writes to an empty table,
-//! and pure_count_full_crash terminates child processes during an explicit
-//! commit. Remove the seed when all revisions have finished.
-//!
-//! cargo test --release -p reddb-io-server --test pure_count_measure pure_count_benchmark -- --exact --ignored --nocapture
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::{path::Path, time::Instant};
@@ -20,7 +7,6 @@ fn process_read_bytes() -> Option<u64> {
         GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     };
     let mut counters = IO_COUNTERS::default();
-    // The pseudo-handle refers to this process and the output points to a live struct.
     assert_ne!(
         unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) },
         0
@@ -293,9 +279,6 @@ fn pure_count_full_crash() {
     }
 }
 
-/// Measure one writer on a fresh copy of the 2.75M-row seed; the first four
-/// commits warm the caches. INSERT lines report latency (ns) and process read
-/// bytes, including OS-cached reads. SQL construction is outside the timer.
 #[cfg(windows)]
 #[test]
 #[ignore]
@@ -335,8 +318,6 @@ fn win_insert_cost() {
     );
 }
 
-/// Compare durable SQL inserts on a disposable seed copy at GROUP_INSERT_PATH.
-/// Run again with GROUP_INSERT_VERIFY=1 to verify recovery in a fresh process.
 #[cfg(windows)]
 #[test]
 #[ignore]
@@ -352,7 +333,6 @@ fn win_grouped_insert_cost() {
         assert!(!path.exists(), "seed path must be fresh");
         let bytes = benchmark_snapshot_bytes(&path, BASE, false).expect("snapshot");
         EmbeddedRdbArtifact::create(&path).expect("new artifact");
-        // Reserve space for all four workloads so none pays for a checkpoint.
         EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, &bytes, 512 * 1024)
             .expect("seed with WAL headroom");
         return;
@@ -442,6 +422,5 @@ fn win_grouped_insert_cost() {
         );
         next += ROWS;
     }
-    // A separate process validates the durable WAL, without a shutdown checkpoint.
     std::mem::forget(rt);
 }

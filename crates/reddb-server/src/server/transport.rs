@@ -114,38 +114,6 @@ impl HttpRequest {
     }
 }
 
-/// Canonical permissive CORS posture for the HTTP edge (ADR 0010, issue
-/// #931 / PRD #930). RedDB is an API, not a website: it authenticates by
-/// `Authorization` header / API key, never cookies, so a wildcard
-/// `Access-Control-Allow-Origin: *` is the correct, credential-safe
-/// posture (the browser only forbids `*` paired with
-/// `Access-Control-Allow-Credentials: true`, which we never send).
-///
-/// This is the **single source of truth** for the CORS header set. Every
-/// response serializer emits exactly these pairs so the posture cannot
-/// drift per-path: [`HttpResponse::write_to`] (buffered responses),
-/// [`super::output_stream::write_chunked_response_header`] (streaming
-/// NDJSON), and the async axum edge ([`super::axum_edge`], buffered
-/// responses). Streaming/SSE heads carry these inline and the axum edge
-/// forwards them verbatim, so the choke point stays singular.
-/// CORS response headers, resolved from `RED_HTTP_CORS_ORIGINS`.
-///
-/// `Access-Control-Allow-Origin` used to be a hardcoded `*`. No
-/// `Allow-Credentials` rides with it, so a browser cannot replay a cookie —
-/// but a token-authenticated (or, on a default install, unauthenticated)
-/// database was still readable and writable cross-origin by any page the
-/// operator's browser happened to load. The value is now operator-controlled:
-///
-///   * unset — `*`, preserving today's behaviour for local development and
-///     for deployments that front RedDB with their own CORS policy;
-///   * `none` — omit the CORS headers entirely, so browsers refuse
-///     cross-origin reads;
-///   * a single origin — emit exactly that origin.
-///
-/// A comma-separated allowlist would need the request's `Origin` echoed back
-/// per response, which these serialization choke points do not see; rather
-/// than silently accept a value it cannot honour, a multi-origin setting
-/// fails closed (no CORS headers) and warns once.
 pub(crate) fn cors_header_pairs() -> Vec<(&'static str, String)> {
     let Some(origin) = cors_allow_origin() else {
         return Vec::new();
@@ -161,8 +129,6 @@ pub(crate) fn cors_header_pairs() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Resolve the configured `Access-Control-Allow-Origin`, or `None` to send no
-/// CORS headers at all. See [`cors_header_pairs`].
 fn cors_allow_origin() -> Option<String> {
     #[cfg(not(test))]
     {
@@ -215,14 +181,7 @@ impl HttpResponse {
         bytes
     }
 
-    /// Write framing and the owned body directly, without duplicating the body
-    /// into an unaccounted transport allocation.
     pub(crate) fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        // Permissive CORS rides on every response through this single
-        // serialization choke point (see `cors_header_pairs`) so browser
-        // clients can call the HTTP API cross-origin without a reverse
-        // proxy. The OPTIONS preflight is answered in `routing::route`
-        // before auth.
         let mut header = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.status,
@@ -244,8 +203,6 @@ impl HttpResponse {
             header.extend_from_slice(b"\r\n");
         }
         header.extend_from_slice(b"\r\n");
-        // TCP can send both slices in one syscall. Handle writers that accept
-        // only a prefix without copying the body or losing its budget owner.
         let mut buffers = [io::IoSlice::new(&header), io::IoSlice::new(&self.body)];
         let mut pending = &mut buffers[..];
         while !pending.is_empty() {
@@ -263,11 +220,6 @@ impl HttpResponse {
 pub(crate) fn json_ok(message: impl Into<String>) -> HttpResponse {
     let mut object = Map::new();
     object.insert("ok".to_string(), JsonValue::Bool(true));
-    // `message` is caller-influenced in many call sites (it surfaces
-    // request-derived strings back to the client). Route through the
-    // JSON-boundary guard so the field round-trips through the
-    // canonical encoder rather than being string-concatenated. See
-    // ADR 0010 §3 / issue #178.
     let message = message.into();
     object.insert(
         "message".to_string(),
@@ -297,12 +249,6 @@ pub(crate) fn json_error_code(
     json_response(status, JsonValue::Object(object))
 }
 
-/// Run a use-case closure and format the result.
-///
-/// Collapses the `parse → run → match → present` boilerplate scattered
-/// across handler files into one Adapter. Cross-cutting concerns
-/// (status mapping, latency tracing, audit hooks) live here, not
-/// duplicated 14 ways.
 pub(crate) fn run_use_case<O, F, P>(run: F, present: P) -> HttpResponse
 where
     F: FnOnce() -> crate::api::RedDBResult<O>,
@@ -324,7 +270,6 @@ mod transport_tests {
 
     #[test]
     fn map_runtime_error_covers_each_variant() {
-        // Spot-check: status code is the contract, not the message.
         assert_eq!(map_runtime_error(&RedDBError::NotFound("x".into())).0, 404);
         assert_eq!(map_runtime_error(&RedDBError::ReadOnly("x".into())).0, 403);
         assert_eq!(
@@ -418,7 +363,6 @@ mod transport_tests {
         assert_eq!(map_runtime_error(&RedDBError::Engine("x".into())).0, 500);
         assert_eq!(map_runtime_error(&RedDBError::Catalog("x".into())).0, 500);
         assert_eq!(map_runtime_error(&RedDBError::VersionUnavailable).0, 500);
-        // Issue #769 — materialization ceiling maps to 507.
         assert_eq!(
             map_runtime_error(&RedDBError::MaterializationLimitExceeded {
                 executor: "aggregation",
@@ -508,11 +452,6 @@ mod transport_tests {
 
     #[test]
     fn to_http_bytes_emits_extra_header_after_hardcoded_trio() {
-        // The wire-format check: a guard-validated header lands on
-        // the response between the Connection line and the body
-        // separator, framed with `Name: value\r\n`. This test
-        // pins the *byte sequence* so a future refactor that
-        // reorders the framing surfaces here.
         use super::super::header_escape_guard::HeaderEscapeGuard;
 
         let value = HeaderEscapeGuard::header_value("max-age=31536000").unwrap();
@@ -523,22 +462,15 @@ mod transport_tests {
             head.contains("\r\nStrict-Transport-Security: max-age=31536000\r\n"),
             "expected guard-validated header in wire output, got: {head}"
         );
-        // The canonical hardcoded headers still appear and the
-        // header / body boundary is still a single double-CRLF.
         assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
 
     #[test]
     fn to_http_bytes_with_no_extra_headers_matches_legacy_framing() {
-        // Regression guard: empty extra_headers must not emit
-        // a stray blank line — the legacy callers all default to
-        // `Vec::new()` and must produce byte-identical output to
-        // the pre-#176 framing.
         let resp = json_ok("hi");
         let bytes = resp.to_http_bytes();
         let head = String::from_utf8_lossy(&bytes);
-        // Exactly one CRLFCRLF separator between headers and body.
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
         assert!(head
             .starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "));
@@ -546,12 +478,6 @@ mod transport_tests {
 
     #[test]
     fn to_http_bytes_always_emits_permissive_cors() {
-        // RedDB is an API authenticated by header / API key, never
-        // cookies — so a wildcard CORS posture is correct and rides on
-        // *every* response so browser clients reach the HTTP API
-        // cross-origin without a reverse proxy. Wildcard origin must
-        // never be paired with Allow-Credentials (the browser rejects
-        // that combination), so this also pins its absence.
         let head = String::from_utf8_lossy(&json_ok("hi").to_http_bytes()).into_owned();
         assert!(
             head.contains("\r\nAccess-Control-Allow-Origin: *\r\n"),
@@ -564,7 +490,6 @@ mod transport_tests {
         assert!(!head
             .to_ascii_lowercase()
             .contains("access-control-allow-credentials"));
-        // Framing invariant survives: still exactly one header/body split.
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
 }

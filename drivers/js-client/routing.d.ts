@@ -1,4 +1,3 @@
-/** Shared connection lifecycle for runtime-specific transports. */
 export type ConnectionMode = 'read-write' | 'read-only'
 export type RoutingMode = 'auto' | 'direct' | 'single-endpoint'
 

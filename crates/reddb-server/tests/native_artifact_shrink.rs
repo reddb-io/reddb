@@ -1,5 +1,7 @@
-//! Ordinary table churn must publish exact native index blobs after VACUUM.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 
 fn fulltext_artifact(runtime: &RedDBRuntime) -> (u32, Vec<u8>) {
     let store = runtime.db().store();
@@ -37,23 +39,17 @@ fn qualify_shrink(reopen_with_default_profile: bool) {
             .expect("paged profile")
     };
     let runtime = RedDBRuntime::with_options(options()).expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-        .expect("deterministic explicit vacuum");
-    runtime
-        .execute_query("CREATE TABLE artifact_rows (id INT, payload TEXT)")
-        .expect("table");
+    runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+    runtime.exec("CREATE TABLE artifact_rows (id INT, payload TEXT)");
     let payload = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
     for batch in 0..16 {
         let rows = (batch * 128..(batch + 1) * 128)
             .map(|id| format!("({id},'{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO artifact_rows (id,payload) VALUES {rows}"
-            ))
-            .expect("seed indexed rows");
+        runtime.exec(&format!(
+            "INSERT INTO artifact_rows (id,payload) VALUES {rows}"
+        ));
     }
     runtime.checkpoint().expect("large native artifact");
     let (pages_before, _) = fulltext_artifact(&runtime);
@@ -70,12 +66,8 @@ fn qualify_shrink(reopen_with_default_profile: bool) {
         runtime
     };
 
-    runtime
-        .execute_query("DELETE FROM artifact_rows WHERE id >= 8")
-        .expect("remove indexed rows");
-    runtime
-        .execute_query("VACUUM artifact_rows")
-        .expect("reclaim physical history");
+    runtime.exec("DELETE FROM artifact_rows WHERE id >= 8");
+    runtime.exec("VACUUM artifact_rows");
     runtime.checkpoint().expect("smaller native artifact");
     let (pages_after, expected_artifact) = fulltext_artifact(&runtime);
     assert!(pages_after < pages_before);
@@ -89,8 +81,7 @@ fn qualify_shrink(reopen_with_default_profile: bool) {
     .expect("cold reopen");
     assert_eq!(fulltext_artifact(&recovered).1, expected_artifact);
     let rows = recovered
-        .execute_query("SELECT id,payload FROM artifact_rows ORDER BY id")
-        .expect("current rows after reopen")
+        .exec("SELECT id,payload FROM artifact_rows ORDER BY id")
         .result
         .records;
     assert_eq!(rows.len(), 8);

@@ -2,11 +2,7 @@ use super::*;
 use crate::application::ttl_payload::{format_ttl_ms, parse_collection_default_ttl_ms};
 use reddb_rql::ast::{AlterTableQuery, CreateCollectionQuery, QueryExpr};
 
-/// Collection lifecycle and index maintenance shared by the HTTP and gRPC
-/// endpoints. Every entry point authorizes the caller the same way the
-/// equivalent statement does.
 impl RedDBRuntime {
-    /// Create a collection with no declared model.
     pub(crate) fn create_untyped_collection(
         &self,
         name: &str,
@@ -20,12 +16,7 @@ impl RedDBRuntime {
         }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
-            description: None,
-            kind: String::new(),
-            if_not_exists: false,
-            vector_dimension: None,
-            vector_metric: None,
-            allowed_signers: Vec::new(),
+            ..Default::default()
         }))?;
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if crate::runtime::is_system_schema_name(name) {
@@ -46,14 +37,9 @@ impl RedDBRuntime {
         self.publish_definition(name)
     }
 
-    /// Run `DROP COLLECTION` for a collection of any model, so authorization,
-    /// locking, auditing, protected names and dependent objects are handled by
-    /// the statement itself.
     pub(crate) fn drop_named_collection(&self, name: &str) -> RedDBResult<()> {
         let quoted = name.replace('\\', "\\\\").replace('"', "\"\"");
         let statement = format!("DROP COLLECTION \"{quoted}\"");
-        // The name is caller input. Run the statement only if it parses back to
-        // a drop of exactly this collection.
         let parsed = reddb_rql::parser::parse(&statement)
             .map_err(|error| RedDBError::Query(error.to_string()))?;
         if !matches!(&parsed.query, QueryExpr::DropCollection(drop) if drop.name == name) {
@@ -68,10 +54,6 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))
     }
 
-    /// Index maintenance alters the collection. Without a name it covers every
-    /// collection, so the caller needs the privilege on all of them.
-    /// The system collections exist in every database and nobody may alter
-    /// them, so they do not decide that case.
     pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
         let collections = match collection {
             Some(collection) => vec![collection.to_string()],
@@ -90,8 +72,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Same as [`Self::authorize_index_maintenance`], for the collections that
-    /// own an index called `index`.
     pub(crate) fn authorize_named_index_maintenance(&self, index: &str) -> RedDBResult<()> {
         for state in self.declared_indexes() {
             if state.name == index {
@@ -115,9 +95,6 @@ impl RedDBServer {
         if name.trim().is_empty() {
             return json_error(400, "field 'name' cannot be empty");
         }
-
-        // TODO(cluster-5-sweep): explicit 400 disagrees with map_runtime_error
-        // (Engine/Io/Internal → 500). Migrate after auditing wire contract.
         match self.native_use_cases().create_export(name.to_string()) {
             Ok(export) => json_response(
                 200,
@@ -227,9 +204,6 @@ impl RedDBServer {
                 "missing".to_string(),
                 JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
             );
-            // `missing` comes from the request — the joined string
-            // can carry user-controlled bytes. Route through the
-            // JSON-boundary guard. ADR 0010 §3 / #178.
             let error_msg = format!("warmup precondition not met: {}", missing.join(", "));
             object.insert(
                 "error".to_string(),
@@ -667,9 +641,6 @@ impl RedDBServer {
             let (status, message) = map_runtime_error(&err);
             return json_error(status, message);
         }
-
-        // TODO(cluster-5-sweep): explicit 400 disagrees with map_runtime_error
-        // (Engine/Io → 500). Migrate after auditing wire contract.
         match self
             .admin_use_cases()
             .rebuild_indexes(collection.as_deref())
@@ -681,10 +652,6 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
-    // ------------------------------------------------------------------
-    // DDL: Create / Drop / Describe Collection
-    // ------------------------------------------------------------------
 
     pub(crate) fn handle_create_collection(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
@@ -749,16 +716,6 @@ impl RedDBServer {
         }
     }
 
-    /// `GET /catalog/collections/{name}` — Red UI collection metadata
-    /// contract (issue #736, PRD #735). Returns the model kind,
-    /// capability tags, schema + system-column summary, indexes,
-    /// retention/TTL, tenant scope, entity count, and the current
-    /// principal's action affordances in one payload so the UI can
-    /// specialize empty and non-empty collections without probing
-    /// data rows. The action envelope is partial today: actions the
-    /// backend can prove with the existing coarse `Role` get a
-    /// boolean; fine-grained ones return `"allowed":"unknown"` with a
-    /// pointer at the deferred security slices (#740/#741).
     pub(crate) fn handle_collection_ui_metadata(
         &self,
         name: &str,
@@ -772,12 +729,6 @@ impl RedDBServer {
         let descriptor = match snapshot.collections.iter().find(|c| c.name == name) {
             Some(d) => d,
             None => {
-                // Distinct, authorization-safe behavior: 404 with a
-                // body that is identical for "absent" and
-                // "not-visible-to-this-principal" so a non-admin
-                // probe cannot use the endpoint to enumerate
-                // collections. Real tenant-aware visibility lands
-                // in #740/#741.
                 let mut object = crate::json::Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(false));
                 object.insert(
@@ -899,7 +850,6 @@ mod b146_tests {
             .expect("fixture");
     }
 
-    /// One request over a real socket.
     fn call(
         server: &RedDBServer,
         token: &str,
@@ -938,18 +888,14 @@ mod b146_tests {
 
     struct Fixture {
         server: RedDBServer,
-        /// (label, token) of every caller that must be refused.
         refused: Vec<(&'static str, String)>,
         writer: String,
         admin: String,
-        // Last, so the server closes its files before the directory goes.
         _dir: tempfile::TempDir,
     }
 
     fn sql(runtime: &RedDBRuntime, statement: &str) {
-        runtime
-            .execute_query(statement)
-            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        runtime.exec(statement);
     }
 
     fn fixture() -> Fixture {
@@ -1092,7 +1038,6 @@ mod b146_tests {
                     ),
                 ] {
                     let (status, text) = call(&f.server, token, method, path, body);
-                    // For a statement the engine checks the role.
                     let by_role = path == "/query"
                         && status == 400
                         && text.contains("permission denied: principal=");
@@ -1109,8 +1054,6 @@ mod b146_tests {
             assert_eq!(rows("b146_t"), table_rows, "no refused call may write");
             assert_eq!(rows("b146_v"), vector_rows, "no refused call may drop");
             assert!(rows("b146_new").is_none(), "no refused call may create");
-
-            // The same routes keep working for a caller that holds the privilege.
             for token in [&f.writer, &f.admin] {
                 for (method, path, body, canary) in [
                     (
@@ -1171,14 +1114,9 @@ mod b146_tests {
                     assert_eq!(status, 403, "{name}: {text}");
                 }
             }
-
-            // Reading a log that does not exist must not create it.
             let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_absent/query", "");
             assert_eq!(status, 200, "{text}");
             assert!(store.get_collection("b146_absent").is_none());
-
-            // Raw rows cannot honor row policies, so the route refuses them;
-            // clustering applies the policy and returns only permitted rows.
             sql(
                 &f.server.runtime,
                 "ALTER TABLE b146_t ENABLE ROW LEVEL SECURITY",
@@ -1198,7 +1136,7 @@ mod b146_tests {
     #[test]
     fn b146_drop_by_name_targets_only_that_collection() {
         on_large_stack(|| {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
             let store = runtime.db().store();
             store.create_collection("keep").expect("collection");
             for name in [

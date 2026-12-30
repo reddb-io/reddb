@@ -1,5 +1,3 @@
-//! The browser owner supplies a private publication, never an HTTP client.
-//! No listener, credentials, server configuration or visitor access is involved.
 use super::*;
 
 pub(crate) fn request(rt: &RedDBRuntime, params: &JsonValue) -> JsonValue {

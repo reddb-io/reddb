@@ -1,52 +1,21 @@
-//! Overflow chain storage
-//!
-//! Owns chains of dedicated overflow pages (PageType::Overflow), independent of
-//! B-tree semantics and MVCC. Backs the large-value spill path from ADR 0023
-//! (slice B of PRD #662).
-//!
-//! Each overflow page lays a small chain-local header at the start of its
-//! content area:
-//!
-//! ```text
-//! Offset  Size  Field
-//! ------  ----  -----
-//!   0      4    next_page_id (u32 LE, 0 = tail sentinel)
-//!   4      4    payload_len  (u32 LE, payload bytes on this page)
-//!   8     ..    payload bytes
-//! ```
-//!
-//! `version` (per ADR 0025) is added in slice C (#700); this slice only owns
-//! the chain mechanics — allocate, link, walk, free.
-//!
-//! Whole-value materialisation only — no streaming reads.
-
 use super::page::{Page, PageType, CONTENT_SIZE, HEADER_SIZE, PAGE_SIZE};
 use super::page_store::PageStore;
 use super::pager::PagerError;
 use std::collections::HashSet;
 
-/// Bytes consumed by the per-page chain header (next + payload_len).
 pub const OVERFLOW_PAGE_HEADER: usize = 8;
 
-/// Payload bytes that fit on a single overflow page.
 pub const OVERFLOW_PAYLOAD_PER_PAGE: usize = CONTENT_SIZE - OVERFLOW_PAGE_HEADER;
 
 const _: () = assert!(OVERFLOW_PAYLOAD_PER_PAGE == PAGE_SIZE - HEADER_SIZE - OVERFLOW_PAGE_HEADER);
 
-/// Errors returned by overflow-chain operations.
 #[derive(Debug)]
 pub enum OverflowError {
-    /// Underlying pager call failed.
     Pager(PagerError),
-    /// A page reached while walking the chain is not an Overflow page.
     NotOverflowPage { page_id: u32 },
-    /// A page declared a payload longer than the per-page capacity.
     PayloadTooLarge { page_id: u32, len: u32 },
-    /// The advertised `total_len` disagrees with what the chain actually holds.
     LengthMismatch { expected: u64, actual: u64 },
-    /// Caller asked to free a non-overflow page as a chain head.
     InvalidHead { page_id: u32 },
-    /// A page points back to an already visited member of the same chain.
     CycleDetected { page_id: u32 },
 }
 
@@ -87,7 +56,6 @@ impl From<PagerError> for OverflowError {
     }
 }
 
-/// Number of overflow pages required to hold `len` bytes.
 pub fn pages_needed(len: usize) -> usize {
     if len == 0 {
         1
@@ -120,17 +88,10 @@ fn write_chain_header(page: &mut Page, next: u32, payload_len: u32) {
     content[4..8].copy_from_slice(&payload_len.to_le_bytes());
 }
 
-/// Chain operations over a pager.
-///
-/// Held by value rather than as `impl Pager` methods to keep overflow concerns
-/// out of `engine::pager`. Slice E will hold one of these from inside the
-/// B-tree write path.
 pub struct OverflowChain<'p, P: PageStore> {
     pager: &'p P,
 }
 
-/// Stack-inline cycle detector for overflow chains (`<= 8` pages = `~130 KiB`
-/// with zero heap allocation, spilling to `HashSet<u32>` for huge chains).
 struct VisitedOverflowPages {
     inline: [u32; 8],
     len: usize,
@@ -176,11 +137,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         Self { pager }
     }
 
-    /// Allocate enough overflow pages to hold `bytes`, link them, and return
-    /// the head page id together with the total length.
-    ///
-    /// Empty input still produces a single zero-length head page so that the
-    /// leaf-side pointer is always valid.
     pub fn store(&self, bytes: &[u8]) -> Result<(u32, u64), OverflowError> {
         let total_len = bytes.len() as u64;
         let n_pages = pages_needed(bytes.len());
@@ -204,10 +160,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         Ok((page_ids[0], total_len))
     }
 
-    /// Store multiple overflow payloads in bounded contiguous batches
-    /// (`<= 256` pages = `4 MiB` per batch), returning `(head_page_id, total_len)`
-    /// for each payload plus every written `(page_id, image_digest)` when
-    /// `collect_digests` is requested (`B-114b`).
     pub fn store_batch_with_digests(
         &self,
         payloads: &[&[u8]],
@@ -277,15 +229,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         Ok((results, all_digests))
     }
 
-    /// Walk the chain and return the concatenated payload.
-    ///
-    /// Uses zero-clone borrowed page reads (`PageStore::with_read_page`) so
-    /// authoritative cached pages retain their warmed `OnceLock` BLAKE3 proof
-    /// digest across warm reads without cloning 16 KiB pages or re-hashing.
-    ///
-    /// `total_len` must match the actual bytes carried by the chain; if it
-    /// does not, a `LengthMismatch` error is returned (no truncation, no
-    /// silent extension).
     pub fn read(&self, head_page_id: u32, total_len: u64) -> Result<Vec<u8>, OverflowError> {
         let expected = total_len as usize;
         let mut out = Vec::with_capacity(expected);
@@ -331,8 +274,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         Ok(out)
     }
 
-    /// Walk the chain starting at `head_page_id` and return every page to the
-    /// free list.
     pub fn free(&self, head_page_id: u32) -> Result<(), OverflowError> {
         let mut current = head_page_id;
         let mut first = true;
@@ -416,15 +357,10 @@ mod tests {
     fn overflow_read_uses_borrowed_pages_with_zero_hot_clones_and_exact_payloads() {
         let (_guard, pager) = make_pager("borrowed-read");
         let chain = OverflowChain::new(&pager);
-
-        // Single-page (~8 KiB), multi-page (~40 KiB), and spill-path (>8 pages = ~160 KiB).
         for size in [0usize, 1, 8_192, 40_000, 160_000] {
             let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
             let (head, total_len) = chain.store(&payload).expect("store overflow chain");
             assert_eq!(total_len, size as u64);
-
-            // Warm read once, then verify 16 repeated reads perform 0 16 KiB Page::clones,
-            // record borrowed page hits, and return byte-identical payloads.
             assert_eq!(chain.read(head, total_len).expect("warm read"), payload);
             let clones_before = owned_page_clone_hits_total();
             let borrowed_before = borrowed_page_stats_snapshot();
@@ -443,8 +379,6 @@ mod tests {
                 borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total,
                 "overflow read of {size} B must record zero-copy borrowed page hits"
             );
-
-            // Length mismatch errors preserved identically (short and long).
             if total_len > 0 {
                 assert!(matches!(
                     chain.read(head, total_len - 1),
@@ -464,8 +398,6 @@ mod tests {
     fn overflow_read_and_free_preserve_cycle_and_type_validation() {
         let (_guard, pager) = make_pager("cycle-type");
         let chain = OverflowChain::new(&pager);
-
-        // Non-overflow page rejected on both read and free.
         let non_ovf = pager.allocate_page(PageType::BTreeLeaf).expect("alloc");
         let non_ovf_id = non_ovf.page_id();
         pager.write_page(non_ovf_id, non_ovf).expect("write");
@@ -477,8 +409,6 @@ mod tests {
             chain.free(non_ovf_id),
             Err(OverflowError::InvalidHead { page_id }) if page_id == non_ovf_id
         ));
-
-        // Self-cycle rejected on both read and free.
         let mut cyc = pager.allocate_page(PageType::Overflow).expect("alloc ovf");
         let cyc_id = cyc.page_id();
         write_chain_header(&mut cyc, cyc_id, 16);

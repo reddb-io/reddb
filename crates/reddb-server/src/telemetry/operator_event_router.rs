@@ -1,16 +1,3 @@
-//! Config-driven per-variant routing for [`OperatorEvent`].
-//!
-//! See `docs/operations/logging.md` § "Operator event routing" for the TOML
-//! config schema and examples.
-//!
-//! # Routing resolution order
-//!
-//! 1. Per-variant block (`variant_routes["AuthBypass"]`) — most specific.
-//! 2. `default_handlers` in config — user-supplied default.
-//! 3. Code default `["audit_log", "tracing"]` — zero upgrade burden.
-//!
-//! Empty config = identical to the current `OperatorEvent::emit()` behaviour.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,10 +6,6 @@ use std::time::{Duration, Instant};
 
 use super::operator_event::OperatorEvent;
 use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditLogger, Outcome};
-
-// ---------------------------------------------------------------------------
-// Validation helpers
-// ---------------------------------------------------------------------------
 
 const KNOWN_HANDLERS: &[&str] = &[
     "audit_log",
@@ -50,45 +33,26 @@ fn validate_handler_names(names: &[String]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Config types
-// ---------------------------------------------------------------------------
-
-/// Token-bucket rate limit for a webhook handler.
 #[derive(Debug, Clone, Default)]
 pub struct RateLimitConfig {
-    /// Number of requests allowed per `window_sec`.
     pub requests: u32,
     pub window_sec: u64,
 }
 
-/// Config for a webhook handler (PagerDuty or generic).
 #[derive(Debug, Clone)]
 pub struct WebhookHandlerConfig {
     pub url: String,
-    /// Name of the environment variable holding the bearer token.
-    /// Resolved at router construction time; boot fails if unset.
     pub auth_env: String,
     pub rate_limit: Option<RateLimitConfig>,
 }
 
-/// Full router configuration (`[telemetry.operator_event]` in TOML).
 #[derive(Debug, Default)]
 pub struct RouterConfig {
-    /// Handler list applied when no per-variant route matches.
-    /// `None` → code default `["audit_log", "tracing"]`.
     pub default_handlers: Option<Vec<String>>,
-    /// Per-variant overrides. Keys are CamelCase variant names.
     pub variant_routes: HashMap<String, Vec<String>>,
-    /// PagerDuty webhook — referenced as `"pagerduty"` in handler lists.
     pub pagerduty: Option<WebhookHandlerConfig>,
-    /// Generic webhook — referenced as `"generic_webhook"` in handler lists.
     pub generic_webhook: Option<WebhookHandlerConfig>,
 }
-
-// ---------------------------------------------------------------------------
-// Config error
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -130,10 +94,6 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-// ---------------------------------------------------------------------------
-// Token bucket (per-handler rate limit)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug)]
 struct TokenBucket {
     tokens: f64,
@@ -172,10 +132,6 @@ impl TokenBucket {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Webhook queue (bounded, drop-oldest on saturation)
-// ---------------------------------------------------------------------------
-
 const QUEUE_CAPACITY: usize = 1_000;
 
 #[derive(Debug)]
@@ -203,7 +159,7 @@ impl WebhookQueue {
     fn push(&self, payload: WebhookPayload) {
         let mut q = self.inner.lock().expect("webhook queue mutex");
         if q.len() >= QUEUE_CAPACITY {
-            q.pop_front(); // drop oldest
+            q.pop_front();
             self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
         }
         q.push_back(payload);
@@ -222,10 +178,6 @@ impl WebhookQueue {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Webhook payload
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug)]
 struct WebhookPayload {
     action: String,
@@ -235,8 +187,6 @@ struct WebhookPayload {
 
 impl WebhookPayload {
     fn to_json_body(&self) -> String {
-        // Build JSON via the serde_json encoder so special chars in event/summary
-        // are escaped correctly (RFC 8259 §7 per ADR 0010).
         use crate::serde_json::Value;
         let event_json = Value::String(self.action.clone()).to_string_compact();
         let summary_json = Value::String(self.summary.clone()).to_string_compact();
@@ -246,10 +196,6 @@ impl WebhookPayload {
         )
     }
 }
-
-// ---------------------------------------------------------------------------
-// Background webhook worker
-// ---------------------------------------------------------------------------
 
 fn spawn_webhook_worker(
     name: &str,
@@ -308,10 +254,6 @@ fn spawn_webhook_worker(
         .expect("spawn webhook worker thread")
 }
 
-// ---------------------------------------------------------------------------
-// Effective handler (runtime form)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug)]
 enum EffectiveHandler {
     AuditLog,
@@ -335,55 +277,27 @@ impl EffectiveHandler {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Metrics snapshot
-// ---------------------------------------------------------------------------
-
-/// Prometheus-style counters snapshot for external scraping.
 #[derive(Debug, Default)]
 pub struct RouterMetricsSnapshot {
-    /// `(handler_name, dropped_count)` — aggregated across all drop reasons.
     pub dropped: Vec<(String, u64)>,
-    /// `(handler_name, sent_count)` for webhook handlers.
     pub sent: Vec<(String, u64)>,
 }
 
-// ---------------------------------------------------------------------------
-// OperatorEventRouter
-// ---------------------------------------------------------------------------
-
-/// Config-driven dispatcher for [`OperatorEvent`].
-///
-/// Build with [`OperatorEventRouter::new`]; the construction validates the
-/// config strictly (unknown variant names / handler names / missing env vars
-/// all return `Err`). With an empty config the router behaves identically to
-/// the current `OperatorEvent::emit()`.
 #[derive(Debug)]
 pub struct OperatorEventRouter {
     audit_logger: Option<Arc<AuditLogger>>,
     default_route: Vec<Arc<EffectiveHandler>>,
     variant_routes: HashMap<&'static str, Vec<Arc<EffectiveHandler>>>,
     webhook_queues: HashMap<String, Arc<WebhookQueue>>,
-    // Mutex makes the field Sync (JoinHandle is Send but !Sync); the workers
-    // run until process exit and are never joined during normal operation.
     _workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl OperatorEventRouter {
-    /// Build a router.
-    ///
-    /// Validation order (boot fail-fast on any error):
-    /// 1. Parse → struct (caller's responsibility for TOML).
-    /// 2. Strict variant name check with Levenshtein suggestion.
-    /// 3. Strict handler name check (closed set).
-    /// 4. Webhook env-var presence check.
     pub fn new(
         config: RouterConfig,
         audit_logger: Option<Arc<AuditLogger>>,
     ) -> Result<Self, ConfigError> {
         let known_variants = OperatorEvent::all_variant_names();
-
-        // --- Validate variant names ---
         for key in config.variant_routes.keys() {
             if !known_variants.contains(&key.as_str()) {
                 let suggestion = closest_match(key, known_variants);
@@ -393,16 +307,12 @@ impl OperatorEventRouter {
                 });
             }
         }
-
-        // --- Validate handler names ---
         for names in config.variant_routes.values() {
             validate_handler_names(names)?;
         }
         if let Some(ref dh) = config.default_handlers {
             validate_handler_names(dh)?;
         }
-
-        // --- Build webhook handlers (env-var check happens here) ---
         let mut webhook_queues: HashMap<String, Arc<WebhookQueue>> = HashMap::new();
         let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
@@ -463,10 +373,6 @@ impl OperatorEventRouter {
                 }))
             })
             .transpose()?;
-
-        // Helper: resolve handler name list → runtime handler vec.
-        // Webhook handlers reference shared Arcs so the queue counters are
-        // shared between the router and the worker threads.
         let resolve = |names: &[String]| -> Vec<Arc<EffectiveHandler>> {
             names
                 .iter()
@@ -501,10 +407,6 @@ impl OperatorEventRouter {
         })
     }
 
-    /// Dispatch `event` through the configured handlers.
-    ///
-    /// Always synchronous — safe to call from `Drop` impls, signal handlers,
-    /// and crash paths.
     pub fn route(&self, event: OperatorEvent) {
         let variant = event.variant_name();
         let handlers = self
@@ -560,7 +462,6 @@ impl OperatorEventRouter {
         }
     }
 
-    /// Prometheus-style metrics snapshot.
     pub fn metrics(&self) -> RouterMetricsSnapshot {
         let mut snap = RouterMetricsSnapshot::default();
         for (name, q) in &self.webhook_queues {
@@ -574,10 +475,6 @@ impl OperatorEventRouter {
         snap
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -616,10 +513,6 @@ mod tests {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string())
     }
-
-    // -----------------------------------------------------------------------
-    // Default routing: empty config = audit_log + tracing
-    // -----------------------------------------------------------------------
 
     #[test]
     fn empty_config_routes_all_variants_to_audit_and_tracing() {
@@ -708,23 +601,17 @@ mod tests {
                 lsn: 42,
             },
         ];
-
-        // Verify count matches all_variant_names minus DanglingAdminIntent
-        // (which requires crypto types — tested separately).
         for event in variants {
-            // Clone variant_name before routing (event is consumed by route).
             let vname = event.variant_name();
             router.route(clone_event(event));
-            let _ = vname; // just ensure it compiled
+            let _ = vname;
         }
 
         drain(&audit);
-        // At least one line written: the last event.
         let action = last_audit_action(&path).expect("at least one audit line");
         assert!(action.starts_with("operator/"), "action={action}");
     }
 
-    // Clone helper for test variants that don't use crypto types.
     fn clone_event(e: &OperatorEvent) -> OperatorEvent {
         match e {
             OperatorEvent::ReplicationBroken { peer, reason } => OperatorEvent::ReplicationBroken {
@@ -836,12 +723,9 @@ mod tests {
                 commit_watermark: *commit_watermark,
                 target_lsn: *target_lsn,
             },
-            OperatorEvent::DanglingAdminIntent { .. } => {
-                // Not cloneable without crypto type impls; skip.
-                OperatorEvent::ShutdownForced {
-                    reason: "clone_placeholder".into(),
-                }
-            }
+            OperatorEvent::DanglingAdminIntent { .. } => OperatorEvent::ShutdownForced {
+                reason: "clone_placeholder".into(),
+            },
             OperatorEvent::SubscriptionSchemaChange {
                 collection,
                 subscription_names,
@@ -921,14 +805,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Config validation: unknown variant name → Levenshtein suggestion
-    // -----------------------------------------------------------------------
-
     #[test]
     fn unknown_variant_gives_suggestion() {
         let mut config = RouterConfig::default();
-        // "AuthBypas" is one edit away from "AuthBypass" (missing 's').
         config
             .variant_routes
             .insert("AuthBypas".into(), vec!["audit_log".into()]);
@@ -936,7 +815,6 @@ mod tests {
         match err {
             ConfigError::UnknownVariant { key, suggestion } => {
                 assert_eq!(key, "AuthBypas");
-                // strsim should suggest "AuthBypass" (levenshtein distance 1)
                 assert_eq!(suggestion.as_deref(), Some("AuthBypass"));
             }
             other => panic!("expected UnknownVariant, got: {other}"),
@@ -946,43 +824,32 @@ mod tests {
     #[test]
     fn unknown_handler_name_is_rejected() {
         let mut config = RouterConfig::default();
-        config.variant_routes.insert(
-            "AuthBypass".into(),
-            vec!["slack".into()], // not a known handler
-        );
+        config
+            .variant_routes
+            .insert("AuthBypass".into(), vec!["slack".into()]);
         let err = OperatorEventRouter::new(config, None).unwrap_err();
         assert!(matches!(err, ConfigError::UnknownHandler { .. }));
     }
-
-    // -----------------------------------------------------------------------
-    // Per-variant route override
-    // -----------------------------------------------------------------------
 
     #[test]
     fn per_variant_route_overrides_default() {
         let (audit, path) = make_audit_logger();
         let mut config = RouterConfig::default();
-        // Route AuthBypass to stderr-only (no audit log for this test variant).
         config
             .variant_routes
             .insert("AuthBypass".into(), vec!["stderr".into()]);
         let router = OperatorEventRouter::new(config, Some(Arc::clone(&audit))).unwrap();
-
-        // Emit AuthBypass — should NOT go to audit (only stderr per config).
         router.route(OperatorEvent::AuthBypass {
             principal: "test".into(),
             resource: "/secret".into(),
             detail: "test override".into(),
         });
         drain(&audit);
-        // Audit log should still be empty (or unchanged from no lines).
         let body = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             body.lines().all(|l| !l.contains("auth_bypass")),
             "auth_bypass should not appear in audit (stderr-only route)"
         );
-
-        // Emit a different variant — should still go to default (audit+tracing).
         router.route(OperatorEvent::ShutdownForced {
             reason: "test".into(),
         });
@@ -991,20 +858,13 @@ mod tests {
         assert_eq!(action, "operator/shutdown_forced");
     }
 
-    // -----------------------------------------------------------------------
-    // Token bucket rate limit
-    // -----------------------------------------------------------------------
-
     #[test]
     fn token_bucket_throttles_after_burst() {
         let mut bucket = TokenBucket::new(&RateLimitConfig {
             requests: 3,
             window_sec: 60,
         });
-        // rate = 3/60 = 0.05 t/s, burst = max(0.05, 1.0) = 1.0
-        // First consume should succeed.
         assert!(bucket.try_consume(), "first consume should succeed");
-        // Second should fail (burst exhausted, no time passed).
         assert!(!bucket.try_consume(), "second consume should be throttled");
     }
 
@@ -1014,19 +874,13 @@ mod tests {
             requests: 100,
             window_sec: 1,
         });
-        // rate = 100/s, burst = 100
         for _ in 0..100 {
             assert!(bucket.try_consume());
         }
         assert!(!bucket.try_consume(), "burst exhausted");
         thread::sleep(Duration::from_millis(20));
-        // After 20ms at 100/s we get ~2 tokens.
         assert!(bucket.try_consume(), "should refill after sleep");
     }
-
-    // -----------------------------------------------------------------------
-    // Webhook queue: drop oldest on saturation
-    // -----------------------------------------------------------------------
 
     #[test]
     fn queue_drops_oldest_on_saturation() {
@@ -1039,32 +893,21 @@ mod tests {
             });
         }
         assert_eq!(queue.dropped_queue_full.load(Ordering::Relaxed), 0);
-
-        // One more push → drops oldest (ev/0).
         queue.push(WebhookPayload {
             action: "ev/overflow".into(),
             summary: "overflow".into(),
             ts_ms: QUEUE_CAPACITY as u64,
         });
         assert_eq!(queue.dropped_queue_full.load(Ordering::Relaxed), 1);
-
-        // Oldest item in queue should now be ev/1 (ev/0 was dropped).
         let first = queue.pop_blocking();
         assert_eq!(first.action, "ev/1");
     }
 
-    // -----------------------------------------------------------------------
-    // Integration: mock webhook server receives payload
-    // -----------------------------------------------------------------------
-
     #[test]
     fn webhook_delivers_payload_to_mock_server() {
-        // Bind a local TCP server to act as the webhook endpoint.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/webhook");
-
-        // Accept one connection in a background thread.
         let server_thread = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -1095,8 +938,6 @@ mod tests {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
             String::from_utf8_lossy(&buf).to_string()
         });
-
-        // Set up env var for auth.
         std::env::set_var("TEST_WEBHOOK_TOKEN_ROUTER", "test-token-42");
 
         let config = RouterConfig {
@@ -1120,7 +961,6 @@ mod tests {
         });
 
         let raw = server_thread.join().expect("server thread");
-        // The request should contain our auth header and JSON body.
         assert!(raw.contains("Bearer test-token-42"), "missing auth header");
         assert!(raw.contains("shutdown_forced"), "missing event in body");
     }
@@ -1142,10 +982,6 @@ mod tests {
         buf.len().saturating_sub(header_end + 4) >= content_length
     }
 
-    // -----------------------------------------------------------------------
-    // Race: concurrent route() calls don't corrupt rate limiter
-    // -----------------------------------------------------------------------
-
     #[test]
     fn concurrent_route_calls_safe() {
         let router = Arc::new(OperatorEventRouter::new(RouterConfig::default(), None).unwrap());
@@ -1164,12 +1000,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        // No panic = pass.
     }
-
-    // -----------------------------------------------------------------------
-    // Missing env var → boot fail-fast
-    // -----------------------------------------------------------------------
 
     #[test]
     fn missing_env_var_fails_at_construction() {

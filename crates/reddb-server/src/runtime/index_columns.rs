@@ -1,8 +1,3 @@
-//! The columns of an index whose name is a keyword.
-//!
-//! Without quotes, a condition reads `level` in lower case, however it is
-//! written. An index must have the same name: under another one no query finds
-//! it, and `UNIQUE` refuses nothing. Up to v1.62.26 it was stored as `LEVEL`.
 use super::index_store::{
     index_field_value_from_entity, unique_index_key, IndexMethodKind, RegisteredIndex,
 };
@@ -15,18 +10,14 @@ use reddb_types::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-/// What the rows say about an index with a column name in capitals.
 enum Found {
     Nothing,
-    /// Rows have the name in lower case only.
     Name,
-    /// A row has the name in capitals.
     Capitals,
     Duplicate(EntityId, EntityId),
 }
 
 impl RedDBRuntime {
-    /// The statement with the names under which its columns are stored.
     pub(super) fn name_index_columns<'a>(
         &self,
         query: &'a CreateIndexQuery,
@@ -56,23 +47,15 @@ impl RedDBRuntime {
         Ok(Cow::Owned(named))
     }
 
-    /// Build the indexes again that an older version stored under a keyword in
-    /// capitals. Runs once when the database opens, before the first request.
-    ///
-    /// An index that can't be repaired stays as it is, with a line in the log:
-    /// the database must open. The next start tries again.
     pub(super) fn repair_keyword_indexes(&self) {
         if self.db().options().read_only
             || self.write_gate().is_read_only()
-            // The primary sends its repaired index.
             || self.write_gate().is_replica()
         {
             return;
         }
         for index in self.index_store_ref().list_all_indices() {
             let columns: Vec<String> = index.columns.iter().map(|name| read_name(name)).collect();
-            // An index of the server, such as the one of a tenant column, has
-            // the name of its rule.
             if columns == index.columns || index.name.starts_with("__") {
                 continue;
             }
@@ -90,7 +73,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Whether the last start left `index` under a wrong column name.
     pub(super) fn is_unrepaired_index(&self, index: &RegisteredIndex) -> bool {
         let unrepaired = self.index_store_ref().unrepaired.read();
         unrepaired.iter().any(|other| {
@@ -115,7 +97,6 @@ impl RedDBRuntime {
         let is_table = contract.declared_model.is_table();
         for (column, stored) in columns.iter_mut().zip(&index.columns) {
             if is_declared(&contract, split_root(stored).0) {
-                // `"LEVEL"` in quotes, in the table and in the index.
                 column.clone_from(stored);
             } else if column != stored {
                 *column = column_name(&contract, column)?;
@@ -124,8 +105,6 @@ impl RedDBRuntime {
         if columns == index.columns {
             return Ok(());
         }
-        // The declaration of a table says which column is right. Which field
-        // of a document is right, only the rows say.
         let by_rows: Vec<(&String, &String)> = index
             .columns
             .iter()
@@ -187,7 +166,6 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         drop(seen);
         match found {
-            // Somebody named the field `"LEVEL"` on purpose.
             Found::Capitals => return Ok(()),
             Found::Nothing if !by_rows.is_empty() => {
                 return Err(RedDBError::Query(format!(
@@ -224,7 +202,6 @@ impl RedDBRuntime {
         if let Err(error) = self.create_index("CREATE INDEX", &query, true) {
             let indexes = self.index_store_ref().list_indices(&index.collection);
             if !indexes.iter().any(|other| other.name == index.name) {
-                // The failed build removed it. The next start needs it.
                 self.append_runtime_index_descriptor(index)?;
             }
             return Err(error);
@@ -238,11 +215,8 @@ fn is_declared(contract: &CollectionContract, name: &str) -> bool {
     columns.iter().any(|column| column.name == name)
 }
 
-/// The name under which `contract` stores `column`, which starts with a keyword
-/// without quotes and is in lower case.
 fn column_name(contract: &CollectionContract, column: &str) -> RedDBResult<String> {
     let (root, path) = split_root(column);
-    // Two columns of a table can't differ only in case.
     let mut columns = contract.declared_columns.iter();
     match columns.find(|declared| declared.name.eq_ignore_ascii_case(root)) {
         Some(declared) => Ok(format!("{}{path}", declared.name)),
@@ -255,7 +229,6 @@ fn column_name(contract: &CollectionContract, column: &str) -> RedDBResult<Strin
     }
 }
 
-/// The server opens the database before it starts its log.
 fn say(message: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!("{message}");
@@ -264,22 +237,16 @@ fn say(message: &str) {
     }
 }
 
-/// The first name of a path, and the rest with its dot.
 pub(super) fn split_root(column: &str) -> (&str, &str) {
     column.split_at(column.find('.').unwrap_or(column.len()))
 }
 
-/// Whether the parser can have given `name` for a keyword without quotes.
 pub(super) fn is_keyword_in_capitals(name: &str) -> bool {
     name.bytes().any(|byte| byte.is_ascii_uppercase())
         && !name.bytes().any(|byte| byte.is_ascii_lowercase())
         && reddb_rql::lexer::is_keyword_or_special_token(name)
 }
 
-/// The name that a condition reads for `column` as an older version stored it.
-///
-/// Only the first name of a path counts: the lookup of the others ignores case,
-/// so `meta.LEVEL` has the right values.
 fn read_name(column: &str) -> String {
     let (root, _) = split_root(column);
     if !is_keyword_in_capitals(root) {

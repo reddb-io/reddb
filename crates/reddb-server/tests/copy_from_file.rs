@@ -1,26 +1,21 @@
-//! `COPY <table> FROM '<file>'` stores what `INSERT` stores, and refuses what
-//! `INSERT` refuses.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const CHILD_PATH: &str = "REDDB_TEST_COPY_FROM_FILE";
-/// Rows that `COPY` commits together.
 const BATCH: usize = 2_000;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn select(runtime: &RedDBRuntime, sql: &str) -> Vec<Vec<Option<Value>>> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .result;
+    let result = runtime.exec(sql).result;
     result
         .records
         .iter()
@@ -51,9 +46,6 @@ fn copy(runtime: &RedDBRuntime, table: &str, header: bool, csv: &str) -> Result<
         .map_err(|error| error.to_string())
 }
 
-/// Runs both ways on an own database each and compares whether the rows were
-/// taken, what the queries answer, and how many changes readers of the change
-/// stream and replicas see.
 fn same_as_insert(name: &str, setup: &[&str], columns: &str, rows: &[&[&str]], selects: &[&str]) {
     let outcome = |with_copy: bool| {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -98,7 +90,6 @@ fn same_as_insert(name: &str, setup: &[&str], columns: &str, rows: &[&[&str]], s
         (taken, changes, answers)
     };
     let inserted = outcome(false);
-    // The case shows something: rows were stored, or INSERT refused them.
     assert_ne!(inserted.0, inserted.2.iter().all(Vec::is_empty), "{name}");
     assert_eq!(outcome(true), inserted, "{name}");
 }

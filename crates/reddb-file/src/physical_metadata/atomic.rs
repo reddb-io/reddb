@@ -5,9 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{RdbFileError, RdbFileResult};
 
-/// Publish a complete document, then persist the directory entry. The caller
-/// serializes read-modify-write operations; unique siblings protect readers
-/// from partial bytes even when independent publishers use this file API.
 pub(super) fn write_physical_metadata_bytes_atomically(
     path: &Path,
     bytes: &[u8],
@@ -28,8 +25,6 @@ pub(super) fn write_physical_metadata_bytes_atomically(
         NEXT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let temp_path = path.with_file_name(name);
-    // Only clean up a sibling this call successfully created. A stale sibling
-    // (for example after PID reuse) belongs to an earlier publication.
     let file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)

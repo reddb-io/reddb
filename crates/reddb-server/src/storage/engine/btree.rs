@@ -1,4 +1,3 @@
-//! Native compatibility paths for the shared B-tree implementation.
 use super::pager::Pager;
 pub use reddb_engine::storage::btree::{
     lehman_yao, BTreeError, BTreeResult, MAX_KEY_SIZE, MAX_VALUE_SIZE, MIN_FILL_FACTOR,
@@ -15,12 +14,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// RAII temp DB path: removes the `.db` and every pager sidecar
-    /// (`.db-dwb`, `.db-hdr`, `.db-wal`, …) on drop so nothing is left in
-    /// TMPDIR for the leak guard (scripts/check-temp-residue.sh). The existing
-    /// tests only call `cleanup` at the START (a no-op for unique paths), so
-    /// without this the sidecars created during the test leaked. Derefs to
-    /// `PathBuf` so every `&path` / `cleanup(&path)` call site keeps working.
     struct TempDbPath(PathBuf);
     impl std::ops::Deref for TempDbPath {
         type Target = PathBuf;
@@ -49,9 +42,6 @@ mod tests {
     }
 
     fn cleanup(path: &PathBuf) {
-        // Remove the `.db` AND every sidecar the pager writes next to it
-        // (`.db-dwb`, `.db-hdr`, `.db-wal`, …) so nothing is left in TMPDIR for
-        // the leak guard (scripts/check-temp-residue.sh) to flag.
         if let (Some(dir), Some(name)) = (
             path.parent(),
             path.file_name().and_then(|name| name.to_str()),
@@ -201,8 +191,6 @@ mod tests {
             tree.insert(key.as_bytes(), &value)
                 .expect("insert() should succeed");
         }
-
-        // Preserve small end ranges while emptying all interior leaves.
         let keys: Vec<_> = (10..290u32)
             .map(|id| format!("key{id:03}").into_bytes())
             .collect();
@@ -320,16 +308,12 @@ mod tests {
 
         let pager = Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
         let tree = BTree::new(pager);
-
-        // Insert enough entries to force splits
         for i in 0..100u32 {
             let key = format!("key{:08}", i);
             let value = format!("value{:08}", i);
             tree.insert(key.as_bytes(), value.as_bytes())
                 .expect("insert() should succeed");
         }
-
-        // Verify all entries
         for i in 0..100u32 {
             let key = format!("key{:08}", i);
             let expected = format!("value{:08}", i);
@@ -376,22 +360,11 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Property test for `BTree::upsert_batch_sorted` (#159).
-    ///
-    /// Generates random batches of (key, value) updates and applies them to
-    /// two independently-built trees: the baseline uses the existing
-    /// loop-of-`upsert` path, and the candidate uses `upsert_batch_sorted`
-    /// after the caller-side sort.  Both trees must end up with identical
-    /// key→value contents (verified via per-key `get` and a full cursor
-    /// scan), proving the new path is observationally equivalent for
-    /// arbitrary batches up to 200 entries.
     mod prop_upsert_batch_sorted {
         use super::*;
         use proptest::prelude::*;
         use std::collections::BTreeMap;
 
-        /// Build a tree pre-populated with `seed` and return the path so
-        /// the caller can clean it up.
         fn populate_tree(seed: &[(Vec<u8>, Vec<u8>)]) -> (BTree, TempDbPath, Arc<Pager>) {
             let path = temp_db_path();
             cleanup(&path);
@@ -405,16 +378,10 @@ mod tests {
         }
 
         fn key_strategy() -> impl Strategy<Value = Vec<u8>> {
-            // Short keys keep many entries per leaf so a single batch
-            // hits multiple keys in the same leaf — the path the new
-            // method optimises.  1..=4 bytes from a small alphabet.
             prop::collection::vec(0u8..16u8, 1..=4)
         }
 
         fn value_strategy() -> impl Strategy<Value = Vec<u8>> {
-            // Tiny values — same-or-shrink fits the in-place overwrite
-            // fast path; growing values fall back to the generic
-            // single-key `upsert`, exercising both branches.
             prop::collection::vec(0u8..255u8, 0..=8)
         }
 
@@ -433,29 +400,19 @@ mod tests {
                 seed in prop::collection::vec(pair_strategy(), 0..50),
                 batch in prop::collection::vec(pair_strategy(), 1..200),
             ) {
-                // Dedup the seed by key (last write wins) so both trees
-                // start from the same well-defined state.
                 let mut seed_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
                 for (k, v) in seed {
                     seed_map.insert(k, v);
                 }
                 let seed: Vec<(Vec<u8>, Vec<u8>)> = seed_map.into_iter().collect();
-
-                // Baseline: loop-of-upsert.
                 let (baseline, baseline_path, _baseline_pager) = populate_tree(&seed);
                 for (k, v) in &batch {
                     baseline.upsert(k, v).expect("upsert() should succeed");
                 }
-
-                // Candidate: upsert_batch_sorted after caller-side sort
-                // (matches the contract documented on the method).
                 let (candidate, candidate_path, _candidate_pager) = populate_tree(&seed);
                 let mut sorted = batch.clone();
                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
                 candidate.upsert_batch_sorted(&sorted).expect("upsert_batch_sorted() should succeed");
-
-                // Compute the expected end state from BTreeMap (last
-                // write wins), independent of insertion order.
                 let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
                 for (k, v) in &seed {
                     expected.insert(k.clone(), v.clone());
@@ -463,16 +420,12 @@ mod tests {
                 for (k, v) in &batch {
                     expected.insert(k.clone(), v.clone());
                 }
-
-                // Per-key get matches expected on both trees.
                 for (k, v) in &expected {
                     let baseline_got = baseline.get(k).expect("get() should succeed");
                     let candidate_got = candidate.get(k).expect("get() should succeed");
                     prop_assert_eq!(baseline_got.as_ref(), Some(v));
                     prop_assert_eq!(candidate_got.as_ref(), Some(v));
                 }
-
-                // Full cursor scan yields identical sorted contents.
                 let collect = |t: &BTree| -> Vec<(Vec<u8>, Vec<u8>)> {
                     let mut out = Vec::new();
                     let mut cur = t.cursor_first().expect("cursor_first() should succeed");
@@ -484,19 +437,9 @@ mod tests {
                 let baseline_contents = collect(&baseline);
                 let candidate_contents = collect(&candidate);
                 prop_assert_eq!(&baseline_contents, &candidate_contents);
-
-                // And both equal the BTreeMap-derived expectation.
                 let expected_contents: Vec<(Vec<u8>, Vec<u8>)> =
                     expected.into_iter().collect();
                 prop_assert_eq!(&candidate_contents, &expected_contents);
-
-                // Drop the trees and pagers BEFORE cleanup. The pager flushes
-                // its header (`.db-hdr`) on drop, so cleaning up while an
-                // `Arc<Pager>` is still alive lets the final drop re-create the
-                // sidecar AFTER removal — exactly the leak the guard
-                // (scripts/check-temp-residue.sh) flags (128 `.db-hdr` files,
-                // one per tree per proptest case). Explicit drops make cleanup
-                // the last thing to touch these paths.
                 drop(baseline);
                 drop(candidate);
                 drop(_baseline_pager);
@@ -514,16 +457,12 @@ mod tests {
 
         let pager = Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
         let tree = BTree::new(pager);
-
-        // Insert in random order
         let keys = vec![50, 25, 75, 10, 30, 60, 80, 5, 15, 27, 35, 55, 65, 77, 90];
         for k in &keys {
             let key = format!("{:03}", k);
             tree.insert(key.as_bytes(), key.as_bytes())
                 .expect("insert() should succeed");
         }
-
-        // Should iterate in sorted order
         let mut cursor = tree.cursor_first().expect("cursor_first() should succeed");
         let mut prev: Option<Vec<u8>> = None;
 
@@ -537,10 +476,6 @@ mod tests {
         cleanup(&path);
     }
 
-    /// #2376: several threads writing one tree (the shape of concurrent
-    /// DDL emitting `red.control_events` rows) must not lose keys or tear
-    /// the tree through a racing copy-modify-write of the same leaf or a
-    /// racing split.
     #[test]
     fn concurrent_writers_on_one_tree_keep_every_key() {
         const WRITER_COUNT: u32 = 4;
@@ -558,10 +493,8 @@ mod tests {
                 let value = value.clone();
                 std::thread::spawn(move || {
                     for i in 0..KEY_COUNT_PER_WRITER {
-                        // Interleave the writers' key spaces so they share leaves.
                         let key = (i * WRITER_COUNT + writer).to_be_bytes();
                         tree.insert(&key, &value).expect("insert() should succeed");
-                        // Churn: delete and re-insert every fourth key.
                         if i % 4 == 0 {
                             assert!(tree.delete(&key).expect("delete() should succeed"));
                             tree.upsert(&key, &value).expect("upsert() should succeed");
@@ -597,10 +530,6 @@ mod tests {
     }
 }
 
-/// Acceptance tests for slice E of PRD #662 — spill pipeline that wires
-/// the per-cell value layout (`value_layout`), the LZ4 codec
-/// (`vector_btree::value_codec`), and the overflow chain (`overflow`)
-/// into the B-tree's `insert` / `bulk_insert_sorted` / `get` paths.
 #[cfg(test)]
 mod overflow_pipeline_tests {
     use super::value_layout::{MAX_VALUE_SIZE, OVERFLOW_THRESHOLD};
@@ -628,10 +557,6 @@ mod overflow_pipeline_tests {
         }
     }
 
-    /// AC #1: a value at `OVERFLOW_THRESHOLD - 1` stores inline (raw or
-    /// compressed) and **no overflow pages are allocated**. We count
-    /// the file's pages before and after; the only growth should be the
-    /// leaf page itself.
     #[test]
     fn inline_path_allocates_no_overflow_pages() {
         let path = temp_db_path("inline_no_overflow");
@@ -646,8 +571,6 @@ mod overflow_pipeline_tests {
             tree.insert(b"k", &value).expect("insert() should succeed");
 
             let after = pager.page_count().expect("page_count() should succeed");
-            // Exactly one new page (the root leaf). An overflow path
-            // would have allocated ≥ 2 pages (leaf + chain head).
             assert_eq!(
                 after - before,
                 1,
@@ -658,9 +581,6 @@ mod overflow_pipeline_tests {
         cleanup(&path);
     }
 
-    /// AC #2: a 44 KB highly-compressible markdown payload stores via
-    /// the compressed-inline path (or via overflow if it still exceeds
-    /// the threshold after LZ4) and `get` returns byte-identical bytes.
     #[test]
     fn compressible_44kb_round_trips() {
         let path = temp_db_path("compressible_44kb");
@@ -669,8 +589,6 @@ mod overflow_pipeline_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager);
-
-            // Repeating markdown chunk — compresses far below threshold.
             let snippet = "# heading\n- bullet line that says the same thing over and over\n";
             let mut value = Vec::with_capacity(44 * 1024);
             while value.len() < 44 * 1024 {
@@ -685,8 +603,6 @@ mod overflow_pipeline_tests {
         cleanup(&path);
     }
 
-    /// AC #3: a 5 MB incompressible payload spills via overflow chain
-    /// and `get` returns byte-identical bytes.
     #[test]
     fn incompressible_5mb_spills_and_round_trips() {
         let path = temp_db_path("incompressible_5mb");
@@ -695,9 +611,6 @@ mod overflow_pipeline_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
-            // xorshift produces incompressible bytes deterministically
-            // so the test never flakes on the codec's heuristic.
             let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
             let value: Vec<u8> = (0..5 * 1024 * 1024)
                 .map(|_| {
@@ -712,8 +625,6 @@ mod overflow_pipeline_tests {
             tree.insert(b"blob", &value)
                 .expect("insert() should succeed");
             let after = pager.page_count().expect("page_count() should succeed");
-            // 5 MB / overflow-page payload ≈ many pages — the leaf
-            // alone could not absorb this.
             assert!(
                 after - before > 2,
                 "5 MB spill must allocate overflow pages (alloc'd {} pages)",
@@ -728,9 +639,6 @@ mod overflow_pipeline_tests {
         cleanup(&path);
     }
 
-    /// AC #4: a value just above `MAX_VALUE_SIZE` is rejected with
-    /// `ValueTooLarge`; nothing is allocated (no LZ4 work, no overflow
-    /// pages, no leaf page).
     #[test]
     fn value_above_ceiling_rejected_without_allocation() {
         let path = temp_db_path("ceiling_reject");
@@ -750,16 +658,11 @@ mod overflow_pipeline_tests {
                 before,
                 "rejected value must not allocate pages"
             );
-            // Tree stays empty — no root leaf was created.
             assert!(tree.is_empty());
         }
         cleanup(&path);
     }
 
-    /// AC #5: `bulk_insert_sorted` with mixed value sizes inserts all
-    /// valid rows; an oversized row in the middle is rejected but the
-    /// rest land. The function still surfaces the violation in its
-    /// return value so callers do not silently lose data.
     #[test]
     fn bulk_insert_skips_oversized_row_keeps_rest() {
         let path = temp_db_path("bulk_mixed");
@@ -770,21 +673,16 @@ mod overflow_pipeline_tests {
             let tree = BTree::new(pager);
 
             let mut items: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            // Five small rows ...
             for i in 0..5u32 {
                 items.push((format!("k{:04}", i).into_bytes(), vec![b'a' + i as u8; 64]));
             }
-            // ... one oversize row in the middle ...
             items.push((b"k0005_huge".to_vec(), vec![0u8; MAX_VALUE_SIZE + 1]));
-            // ... and five more small rows after it. Keys stay sorted.
             for i in 6..11u32 {
                 items.push((format!("k{:04}", i).into_bytes(), vec![b'z' - i as u8; 32]));
             }
 
             let res = tree.bulk_insert_sorted(&items);
             assert!(matches!(res, Err(BTreeError::ValueTooLarge(_))));
-
-            // All valid rows persisted.
             for (k, v) in items.iter().filter(|(_, v)| v.len() <= MAX_VALUE_SIZE) {
                 assert_eq!(
                     tree.get(k).expect("get() should succeed").as_deref(),
@@ -793,15 +691,11 @@ mod overflow_pipeline_tests {
                     k
                 );
             }
-            // The oversize row did not land.
             assert_eq!(tree.get(b"k0005_huge").expect("get() should succeed"), None);
         }
         cleanup(&path);
     }
 
-    /// AC #6: values that used to fail (≥ 1024 bytes) now persist
-    /// transparently. Walk a handful of sizes that straddle the
-    /// threshold and the compressed-inline / spill boundaries.
     #[test]
     fn large_values_persist_transparently() {
         let path = temp_db_path("large_transparent");
@@ -810,11 +704,6 @@ mod overflow_pipeline_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager);
-
-            // Sizes hit: just over threshold, well over threshold,
-            // and several MB. Bytes pattern is the index — so the
-            // values differ across keys and are incompressible enough
-            // that LZ4 falls back to raw on the largest entries.
             for (i, size) in [
                 OVERFLOW_THRESHOLD + 1,
                 OVERFLOW_THRESHOLD * 2,
@@ -839,8 +728,6 @@ mod overflow_pipeline_tests {
     }
 }
 
-/// Acceptance tests for slice F of PRD #662 — freeing overflow chains
-/// on delete and shrinking update so storage does not leak.
 #[cfg(test)]
 mod overflow_free_tests {
     use super::value_layout::OVERFLOW_THRESHOLD;
@@ -880,11 +767,6 @@ mod overflow_free_tests {
             .collect()
     }
 
-    /// AC #1: deleting a row whose value spilled returns every overflow
-    /// page to the free list. Observable signal: page_count stays
-    /// constant when we insert a same-size row right after the delete
-    /// (no file growth on the second insert), and `tree.get` returns
-    /// the new value.
     #[test]
     fn delete_spilled_value_frees_overflow_chain() {
         let path = temp_db_path("delete_frees");
@@ -893,17 +775,10 @@ mod overflow_free_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
-            // First spilled insert grows the file.
             let v1 = incompressible(0xA11CE, 2 * 1024 * 1024);
             tree.insert(b"k", &v1).expect("insert() should succeed");
             let after_first = pager.page_count().expect("page_count() should succeed");
-
-            // Delete: every overflow page returned to the free list.
             assert!(tree.delete(b"k").expect("delete() should succeed"));
-
-            // Re-insert the same size. With a working free list, the
-            // pager reuses the freed pages and the file does not grow.
             let v2 = incompressible(0xB0B, 2 * 1024 * 1024);
             tree.insert(b"k", &v2).expect("insert() should succeed");
             let after_second = pager.page_count().expect("page_count() should succeed");
@@ -920,10 +795,6 @@ mod overflow_free_tests {
         cleanup(&path);
     }
 
-    /// AC #2: updating a spilled value to a small inline value frees
-    /// the old chain in full. Same observability trick: insert another
-    /// spilled value of the original size, see that the file does not
-    /// grow beyond the original high-water mark.
     #[test]
     fn shrinking_update_to_inline_frees_chain() {
         let path = temp_db_path("shrink_to_inline");
@@ -936,18 +807,12 @@ mod overflow_free_tests {
             let big = incompressible(0xDEAD, 2 * 1024 * 1024);
             tree.insert(b"k", &big).expect("insert() should succeed");
             let hwm = pager.page_count().expect("page_count() should succeed");
-
-            // Shrink to inline raw (fits well under the threshold).
             let small = b"tiny".to_vec();
             tree.upsert(b"k", &small).expect("upsert() should succeed");
             assert_eq!(
                 tree.get(b"k").expect("get() should succeed").as_deref(),
                 Some(small.as_slice())
             );
-
-            // If the chain was not freed, this insert would push the
-            // page count past `hwm`. If it was, the pager reuses freed
-            // pages and we stay at the high-water mark.
             let big2 = incompressible(0xBEEF, 2 * 1024 * 1024);
             tree.insert(b"k2", &big2).expect("insert() should succeed");
             assert_eq!(
@@ -963,10 +828,6 @@ mod overflow_free_tests {
         cleanup(&path);
     }
 
-    /// AC #3: updating a spilled value to a shorter (still spilled)
-    /// value frees the old chain in full. The new chain is independent
-    /// — no in-place reuse — so the freed pages must show up in the
-    /// allocator before any new growth happens.
     #[test]
     fn shrinking_update_to_shorter_spill_frees_old_chain() {
         let path = temp_db_path("shrink_spill_to_spill");
@@ -975,24 +836,9 @@ mod overflow_free_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
-            // Two spilled values, the second clearly shorter than the
-            // first. Both encode through the pointer path because the
-            // bytes are incompressible.
             let big = incompressible(0xF00D, 3 * 1024 * 1024);
             tree.insert(b"k", &big).expect("insert() should succeed");
             let hwm_after_big = pager.page_count().expect("page_count() should succeed");
-
-            // Per slice F's acceptance the new chain is *independent*
-            // of the old — i.e. no in-place page reuse — so the
-            // upsert allocates fresh pages for the smaller chain
-            // before freeing the old one. The file may grow during
-            // this window; what we care about is that the freed pages
-            // re-enter the allocator. We measure that by dropping the
-            // row entirely (which frees the new chain too) and
-            // re-inserting at the original size: if both chains were
-            // freed, the pager reuses freed pages and we do not exceed
-            // the high-water mark observed during the transient.
             let smaller = incompressible(0xCAFE, 1 * 1024 * 1024);
             tree.upsert(b"k", &smaller)
                 .expect("upsert() should succeed");
@@ -1023,8 +869,6 @@ mod overflow_free_tests {
         cleanup(&path);
     }
 
-    /// AC #5 regression: insert large → delete → insert same-size large
-    /// → file does not grow on the second insert.
     #[test]
     fn insert_delete_reinsert_does_not_grow_file() {
         let path = temp_db_path("reinsert_no_grow");
@@ -1056,10 +900,6 @@ mod overflow_free_tests {
         cleanup(&path);
     }
 
-    /// Belt-and-braces: an in-place shrink via `upsert_batch_sorted`
-    /// — same in-place fast path as single-key `upsert` — must also
-    /// free the old chain. Without this hook the batch path would
-    /// silently leak on every `bulk_update` over spilled rows.
     #[test]
     fn upsert_batch_in_place_shrink_frees_chain() {
         let path = temp_db_path("batch_shrink");
@@ -1068,9 +908,6 @@ mod overflow_free_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
-            // Seed two spilled rows so the batch update lands in-place
-            // on the same leaf.
             let big_a = incompressible(0x1111, 2 * 1024 * 1024);
             let big_b = incompressible(0x2222, 2 * 1024 * 1024);
             tree.insert(b"a", &big_a).expect("insert() should succeed");
@@ -1091,9 +928,6 @@ mod overflow_free_tests {
                 tree.get(b"b").expect("get() should succeed").as_deref(),
                 Some(b"shrunk-b".as_slice())
             );
-
-            // Both chains must be freed: a fresh pair of spilled
-            // inserts re-uses them instead of growing the file.
             let again_a = incompressible(0xAAAA, 2 * 1024 * 1024);
             let again_b = incompressible(0xBBBB, 2 * 1024 * 1024);
             tree.insert(b"c", &again_a)

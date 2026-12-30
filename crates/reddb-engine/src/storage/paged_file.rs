@@ -1,5 +1,3 @@
-//! Exclusive-owner table storage over the canonical pager, B-tree and paged record codec.
-//! Schemas use the canonical physical metadata document; SQL stays above this layer.
 use super::{
     btree::BTree,
     collection_read::{CollectionCursor, PagedCollection},
@@ -246,8 +244,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         if document.len() > RECORD_BYTES_MAX - 1024 {
             return Err(error("catalog document exceeds resource budget"));
         }
-        // The catalog row itself has named key/value fields. Its RER2 leaf can
-        // require a dictionary even when all user columns are plain numbers.
         let required_capabilities =
             crate::storage::entity_codec::required_file_capabilities_for_contract(&contract)
                 | reddb_file::FILE_CAPABILITY_COMPACT_VALUES;
@@ -278,8 +274,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         result
     }
 
-    /// Records are canonical serialized entities admitted before any I/O.
-    /// One prepared native DWB frame commits rows and catalog roots together.
     pub fn insert_records(
         &mut self,
         name: &str,
@@ -296,8 +290,6 @@ impl<F: VfsFile> PagedFileStore<F> {
             {
                 return Err(error("native record admission failed"));
             }
-            // A database created by a pre-dictionary writer may still lack the
-            // bit. Publish it before the first named record enters the batch.
             if record.starts_with(b"RER2") {
                 required_capabilities |= reddb_file::FILE_CAPABILITY_COMPACT_VALUES;
             }

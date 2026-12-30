@@ -1,6 +1,3 @@
-//! Bulk inserts over gRPC need the INSERT permission, for one row and for
-//! several, and a user who has it must still be able to insert both.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,9 +55,7 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         require_auth: true,
         ..AuthConfig::default()
     }));
-    // As on a new server: without a policy, the role allows nothing.
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
-    // gRPC checks two rights: `write` on the command, then `insert` on the table.
     for policy in [
         r#"{"id":"may_call","version":1,"statements":[{"effect":"allow","actions":["write"],"resources":["command:*"]}]}"#,
         r#"{"id":"may_insert","version":1,"statements":[{"effect":"allow","actions":["insert","select"],"resources":["collection:*","table:*"]}]}"#,

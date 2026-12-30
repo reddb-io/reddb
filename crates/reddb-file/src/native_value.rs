@@ -1,5 +1,3 @@
-//! Native entity-value bytes, relocated from the server without changing tags,
-//! little-endian fields, varints, compression threshold or compression level.
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::native_store::write_native_varu32 as write_varu32;
 use reddb_types::Value;
@@ -31,10 +29,6 @@ fn write_compressed_native_bytes_oneshot(
     false
 }
 
-/// Compress `src` at Zstd level 3 using a reusable thread-local `Compressor`
-/// and bounded scratch buffer on native targets, avoiding per-value `ZSTD_CCtx`
-/// allocation/free overhead while producing byte-for-byte identical frames to
-/// `zstd::bulk::compress(src, 3)`.
 #[cfg(not(target_family = "wasm"))]
 fn write_compressed_native_bytes(buf: &mut Vec<u8>, compressed_tag: u8, src: &[u8]) -> bool {
     use std::cell::RefCell;
@@ -98,8 +92,6 @@ fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
 
-/// Conservative accounting of allocations retained during one native decode.
-/// Hosts reserve this allowance in their global scratch pool before decoding.
 #[derive(Debug)]
 pub struct DecodeBudget {
     pub limit_bytes: usize,
@@ -144,8 +136,6 @@ impl DecodeBudget {
         if count == 0 {
             return Ok(());
         }
-        // Hash table capacity, controls, alignment and growth overlap. Admission
-        // precedes allocation; count alone underestimates small/null values.
         let bytes = count
             .max(2)
             .checked_next_power_of_two()
@@ -160,8 +150,6 @@ impl DecodeBudget {
     }
 }
 
-/// Zero-allocation borrowed scalar group key decoded straight from a B-tree
-/// leaf slice for streaming `GROUP BY` projection (`B-35c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorrowedGroupValue<'a> {
     Null,
@@ -174,18 +162,15 @@ pub enum BorrowedGroupValue<'a> {
     Unsupported,
 }
 
-/// A stored number with its own type, read without heap allocation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BorrowedNumber {
     Null,
     Int(i64),
     BigInt(i64),
     Float(f64),
-    /// Anything else, including unsigned integers and decimals.
     Other,
 }
 
-/// Checked cursor shared by value decoding and the logical entity adapter.
 pub struct NativeReader<'a, 'p> {
     data: &'a [u8],
     reference_names: &'a [u8],
@@ -248,7 +233,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         } else {
             self.owned_bytes()?
         };
-        // Text's shared owned representation may coexist with this Vec/String.
         self.reserve_bytes(bytes.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
         Ok(Value::text(String::from_utf8(bytes).map_err(invalid)?))
     }
@@ -314,8 +298,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn string(&mut self) -> RdbFileResult<String> {
         String::from_utf8(self.owned_bytes()?).map_err(invalid)
     }
-    /// Read a name interned in the record's `RER2` reference vocabulary via a
-    /// varu32 byte offset, charging `DecodeBudget` identically to an inline string.
     pub fn reference_name(&mut self) -> RdbFileResult<&'a str> {
         let mut at = self.variable_u32()? as usize;
         let bytes = NativeReader::new(self.reference_names, &mut at).bytes()?;
@@ -328,25 +310,17 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn str_slice(&mut self) -> RdbFileResult<&'a str> {
         std::str::from_utf8(self.bytes()?).map_err(invalid)
     }
-    /// Skip one native value in place without allocating or decompressing
-    /// unused columns during projected streaming scans.
     #[inline]
     pub fn skip_value(&mut self) -> RdbFileResult<()> {
         let tag = self.byte()?;
         self.skip_value_after_tag(tag)
     }
-    /// Skip one native value in place without allocating or decompressing and
-    /// return its leading wire type tag so projected row decoders can preserve
-    /// document/blob capability classification without decoding skipped values.
     #[inline]
     pub fn skip_value_and_tag(&mut self) -> RdbFileResult<u8> {
         let tag = self.byte()?;
         self.skip_value_after_tag(tag)?;
         Ok(tag)
     }
-    /// Read a native value directly as the `f64` consumed by `SUM`/`AVG`
-    /// (`aggregate_value_to_f64`), skipping non-numeric values with zero heap
-    /// allocations.
     #[inline]
     pub fn read_aggregate_f64(&mut self) -> RdbFileResult<Option<f64>> {
         let tag = self.byte()?;
@@ -370,7 +344,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
             }
         }
     }
-    /// Read a native integer or float without losing its type.
     #[inline]
     pub fn read_number(&mut self) -> RdbFileResult<BorrowedNumber> {
         let tag = self.byte()?;
@@ -394,10 +367,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
             }
         }
     }
-    /// Read a native value directly into a borrowed group key without heap
-    /// allocation. Compressed text (`0x85`) and non-scalar types are skipped
-    /// and returned as [`BorrowedGroupValue::Unsupported`] so callers fall back
-    /// to full decoding seamlessly.
     #[inline]
     pub fn read_borrowed_group_value(&mut self) -> RdbFileResult<BorrowedGroupValue<'a>> {
         let tag = self.byte()?;
@@ -623,8 +592,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     }
 }
 
-/// Read one native value. Arrays use an explicit stack, retaining the same bytes
-/// without consuming the host call stack on deeply nested persisted values.
 pub fn read_native_value(data: &[u8], position: &mut usize) -> RdbFileResult<Value> {
     read_native_value_from_reader(&mut NativeReader::new(data, position))
 }
@@ -770,7 +737,6 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
     })
 }
 
-/// Append a value using the native writer's original byte layout and TOAST policy.
 pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
     use std::net::IpAddr;
 
@@ -793,9 +759,6 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(&f.to_le_bytes());
         }
         Value::Text(s) => {
-            // C3 TOAST: compress Text values >= 2 KiB with zstd level 3.
-            // Type 0x85 = compressed Text; type 5 = uncompressed (existing).
-            // Layout for 0x85: [0x85][orig_len: varuint][comp_len: varuint][compressed bytes]
             if s.len() >= NATIVE_COMPRESS_THRESHOLD
                 && write_compressed_native_bytes(buf, 0x85, s.as_bytes())
             {
@@ -806,8 +769,6 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(s.as_bytes());
         }
         Value::Blob(bytes) => {
-            // C3 TOAST: compress Blob values >= 2 KiB with zstd level 3.
-            // Type 0x86 = compressed Blob; type 6 = uncompressed (existing).
             if bytes.len() >= NATIVE_COMPRESS_THRESHOLD
                 && write_compressed_native_bytes(buf, 0x86, bytes.as_slice())
             {
@@ -1056,7 +1017,6 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
     }
 }
 
-/// Mandatory paged-file capabilities needed to decode this declared type.
 pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType) -> u64 {
     match data_type {
         reddb_types::DataType::Temperature => crate::FILE_CAPABILITY_TEMPERATURE,
@@ -1069,7 +1029,6 @@ pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType
     }
 }
 
-/// Mandatory paged-file capabilities needed to decode this value.
 pub fn required_file_capabilities(value: &Value) -> u64 {
     match value {
         Value::Cron(_) => required_file_capabilities_for_data_type(reddb_types::DataType::Cron),
@@ -1087,7 +1046,6 @@ pub fn required_file_capabilities(value: &Value) -> u64 {
     }
 }
 
-/// Decode under an explicit allowance for expanded native values.
 pub fn read_native_value_with_budget(
     data: &[u8],
     position: &mut usize,
@@ -1347,7 +1305,7 @@ mod skip_and_project_tests {
         fn build_payload(seed: usize) -> Value {
             let sizes = [0, 32, 2047, 2048, 2049, 4096, 8192, 16384];
             let len = if seed == 777 {
-                300 * 1024 // exercises scratch cap shrink (> 256 KiB)
+                300 * 1024
             } else {
                 sizes[seed % sizes.len()] + (seed % 19)
             };
@@ -1362,7 +1320,6 @@ mod skip_and_project_tests {
             };
             match seed % 5 {
                 0 => {
-                    // Structured repetitive ASCII JSON-like text (highly compressible).
                     let pattern = format!("{{\"row\":{seed},\"region\":\"us-east-1\",\"payload\":\"abcdefghij0123456789\"}}");
                     let mut s = String::with_capacity(len);
                     while s.len() < len {
@@ -1372,7 +1329,6 @@ mod skip_and_project_tests {
                     Value::text(s)
                 }
                 1 => {
-                    // Multi-byte UTF-8 text (compressible).
                     let pattern = format!("row-{seed}-café-東京-🚀-");
                     let mut s = String::with_capacity(len + 16);
                     while s.len() < len {
@@ -1381,7 +1337,6 @@ mod skip_and_project_tests {
                     Value::text(s)
                 }
                 2 => {
-                    // High-entropy printable ASCII text (incompressible / borderline).
                     let mut s = String::with_capacity(len);
                     for _ in 0..len {
                         s.push((0x20 + (next_byte() % 95)) as char);
@@ -1389,7 +1344,6 @@ mod skip_and_project_tests {
                     Value::text(s)
                 }
                 3 => {
-                    // Structured binary blob (compressible).
                     let mut b = Vec::with_capacity(len);
                     for i in 0..len {
                         b.push(((i / 4 + seed) & 0x3F) as u8);
@@ -1397,7 +1351,6 @@ mod skip_and_project_tests {
                     Value::Blob(b)
                 }
                 _ => {
-                    // Incompressible random PRNG blob (must take uncompressed fallback).
                     let mut b = Vec::with_capacity(len);
                     for _ in 0..len {
                         b.push(next_byte());
@@ -1432,8 +1385,6 @@ mod skip_and_project_tests {
         }
         assert!(compressed_hits > 400, "expected compressed payloads");
         assert!(uncompressed_hits > 200, "expected uncompressed payloads");
-
-        // Multi-threaded isolation check: 4 concurrent threads compressing independently.
         std::thread::scope(|scope| {
             for tid in 0..4usize {
                 scope.spawn(move || {
@@ -1457,8 +1408,6 @@ mod skip_and_project_tests {
                 .map(|i| u8::try_from((i / 8) & 0x3F).expect("invariant: masked byte fits u8"))
                 .collect(),
         );
-
-        // Confirm both large values actually encode with Zstd tags 0x85 and 0x86.
         let mut text_wire = Vec::new();
         write_native_value(&mut text_wire, &large_text);
         assert_eq!(
@@ -1473,8 +1422,6 @@ mod skip_and_project_tests {
             Some(0x86),
             "expected >= 4 KiB blob to encode with Zstd tag 0x86"
         );
-
-        // Deeply nested array (> 16 levels) exercises heap_stack spill in skip_value_after_tag.
         let mut deep_array = Value::Array(vec![
             large_text.clone(),
             large_blob.clone(),
@@ -1484,8 +1431,6 @@ mod skip_and_project_tests {
         for _ in 0..24 {
             deep_array = Value::Array(vec![deep_array, Value::Null]);
         }
-
-        // Homogeneous arrays covering all four compact array tags (0xdc..=0xdf).
         let compact_signed_varint = Value::Array(vec![
             Value::Integer(-5),
             Value::Integer(0),
@@ -1506,8 +1451,6 @@ mod skip_and_project_tests {
             Value::UnsignedInteger(u64::MAX - 1),
             Value::UnsignedInteger(u64::MAX - 2),
         ]);
-
-        // Verify compact array writer emits every tag in 0xdc..=0xdf.
         let mut tag_check_writer = StorageValueWriter::default();
         for (value, expected_tag) in [
             (&compact_signed_varint, 0xdc_u8),
@@ -1519,9 +1462,6 @@ mod skip_and_project_tests {
             tag_check_writer.write(&mut probe, value);
             assert_eq!(probe.first().copied(), Some(expected_tag));
         }
-
-        // Compact references covering both interned (0xd0..=0xd5) and inline (0xd6..=0xd8)
-        // when the vocabulary exceeds u16::MAX.
         let samples = vec![
             large_text,
             large_blob,
@@ -1618,13 +1558,9 @@ mod skip_and_project_tests {
 
     #[test]
     fn skip_value_never_decompresses_zstd_payloads() {
-        // Craft synthetic 0x85 (compressed Text) and 0x86 (compressed Blob) frames
-        // containing intentionally corrupt Zstd bytes followed by a sentinel integer.
-        // Full decode MUST fail on the corrupt Zstd frame; skip_value MUST succeed
-        // and land directly on the sentinel integer.
         for compressed_tag in [0x85_u8, 0x86_u8] {
             let mut buf = vec![compressed_tag];
-            write_varu32(&mut buf, 8192); // claimed original length
+            write_varu32(&mut buf, 8192);
             let garbage = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
             write_varu32(
                 &mut buf,
@@ -1659,14 +1595,12 @@ mod skip_and_project_tests {
     fn skip_value_enforces_nesting_limit_and_rejects_truncation() {
         let max_depth = usize::try_from(reddb_types::utils::json::JSON_MAX_NESTING_DEPTH)
             .expect("invariant: nesting depth fits in usize");
-
-        // Exactly max_depth nested arrays (max_depth - 1 outer wrappers + 1 leaf array): valid.
         let mut valid_nested = Vec::with_capacity(max_depth * 2 + 1);
         for _ in 0..max_depth {
             valid_nested.push(28);
             valid_nested.push(1);
         }
-        valid_nested.push(0); // Null leaf
+        valid_nested.push(0);
         let mut read_pos = 0usize;
         let mut skip_pos = 0usize;
         let _ = NativeReader::new(&valid_nested, &mut read_pos)
@@ -1676,8 +1610,6 @@ mod skip_and_project_tests {
             .skip_value()
             .expect("invariant: nesting at exact max depth skips");
         assert_eq!(skip_pos, read_pos);
-
-        // max_depth + 1 nested arrays: rejected by both read and skip.
         let mut too_deep = Vec::with_capacity((max_depth + 1) * 2 + 1);
         for _ in 0..=max_depth {
             too_deep.push(28);
@@ -1686,8 +1618,6 @@ mod skip_and_project_tests {
         too_deep.push(0);
         assert!(NativeReader::new(&too_deep, &mut 0).value().is_err());
         assert!(NativeReader::new(&too_deep, &mut 0).skip_value().is_err());
-
-        // Truncated Zstd frame and unknown tag fail cleanly.
         let mut trunc_zstd = vec![0x85];
         write_varu32(&mut trunc_zstd, 4096);
         write_varu32(&mut trunc_zstd, 32);

@@ -3,10 +3,6 @@ use std::collections::HashMap;
 use crate::storage::unified::entity::{EntityId, EntityKind, UnifiedEntity};
 use crate::storage::unified::UnifiedStore;
 
-/// Table-row-only MVCC read resolver for the current statement.
-///
-/// Candidate discovery stays with each caller. This resolver owns the
-/// table-row visibility decision before a candidate is materialized.
 #[derive(Clone)]
 pub(crate) struct TableRowMvccReadResolver {
     snapshot: TableRowReadSnapshot,
@@ -78,10 +74,6 @@ impl TableRowMvccReadResolver {
         Ok(selected)
     }
 
-    /// [`Self::try_resolve_logical_id`] for a caller that knows a physical
-    /// version of the row. While that one is live and visible, no later
-    /// version is, and the row is found without a hint. Without the hint, the
-    /// search by logical id walks the table.
     pub(crate) fn try_resolve_version(
         &self,
         store: &UnifiedStore,
@@ -122,20 +114,12 @@ impl TableRowMvccReadResolver {
     }
 }
 
-/// Finds the visible version of rows whose index entry names another one.
-///
-/// A deleted row has no visible version, and only a walk of the whole table
-/// can tell. After a start the index also has the entries of deleted rows, so
-/// one walk answers for all of them instead of one walk for each (B-931).
 pub(crate) struct OtherRowVersions<'a> {
     resolver: &'a TableRowMvccReadResolver,
     store: &'a UnifiedStore,
     collection: &'a str,
     walks: u32,
-    /// Rows a walk has looked for.
     walked: roaring::RoaringTreemap,
-    /// The version it found for them, with the transaction that wrote it. A
-    /// row that isn't here has no visible version.
     found: HashMap<EntityId, (u64, EntityId)>,
 }
 
@@ -155,16 +139,12 @@ impl<'a> OtherRowVersions<'a> {
         }
     }
 
-    /// `more_rows` names the rows the caller may ask for next. It is called
-    /// before a walk, with the number of walks so far.
     pub(crate) fn resolve(
         &mut self,
         logical_id: EntityId,
         more_rows: impl FnOnce(u32) -> crate::RedDBResult<roaring::RoaringTreemap>,
     ) -> crate::RedDBResult<Option<UnifiedEntity>> {
         if !self.walked.contains(logical_id.raw()) {
-            // See `try_resolve_logical_id`: who sees the live version sees no
-            // other version of the row.
             if let Some(head) = self
                 .store
                 .try_live_table_row_head(self.collection, logical_id)?
@@ -186,7 +166,6 @@ impl<'a> OtherRowVersions<'a> {
         {
             return Ok(Some(self.with_schema(entity)));
         }
-        // Without a snapshot, a writer can have replaced it since the walk.
         self.resolver
             .try_resolve_logical_id(self.store, self.collection, logical_id)
     }
@@ -199,8 +178,6 @@ impl<'a> OtherRowVersions<'a> {
         };
         let has_snapshot = snapshot.is_some();
         let resolver = match snapshot {
-            // The statement may not read all of these rows. `resolve` records
-            // the ones it does for a serializable transaction.
             Some(mut snapshot) => {
                 snapshot.serializable_reader = None;
                 TableRowMvccReadResolver::captured(Some(snapshot))

@@ -1,8 +1,4 @@
-//! Exercise a torn home-page write with its durable in-file DWB image intact.
-//! Corruption after a completed checkpoint has no recovery image and must fail
-//! closed. Select a live payload page rather than the file tail, which may be
-//! free after tree replacement or live after sparse checkpoint reuse.
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -20,7 +16,6 @@ use std::sync::Mutex;
 
 const ROWS: usize = 25;
 
-// Serialise tests that flip the process-global fold-DWB toggle.
 static POLICY_GUARD: Mutex<()> = Mutex::new(());
 
 fn operational_options(path: &Path) -> RedDBOptions {
@@ -29,22 +24,17 @@ fn operational_options(path: &Path) -> RedDBOptions {
         .expect("primary-replica operational profile")
 }
 
-/// Populate a fresh DB with `ROWS` rows in its own table and run a
-/// checkpoint so the pages reach the main data file. Returns the
-/// auto-cleaning guard for the caller to keep alive while corrupting.
 fn populate(prefix: &str) -> support::TempDbFile {
     let db = support::temp_db_file(prefix);
     let path = db.path();
 
     let rt =
         RedDBRuntime::with_options(operational_options(path)).expect("persistent runtime opens");
-    rt.execute_query("CREATE TABLE crash_rows (n INTEGER, label TEXT)")
-        .expect("ddl");
+    rt.exec("CREATE TABLE crash_rows (n INTEGER, label TEXT)");
     for i in 0..ROWS {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO crash_rows (n, label) VALUES ({i}, 'row-{i}')"
-        ))
-        .expect("insert");
+        ));
     }
     rt.checkpoint().expect("flush");
     drop(rt);
@@ -77,8 +67,6 @@ fn publish_recovery_frame(file: &mut std::fs::File, bytes: &[u8], frame: &[u8]) 
     }
 }
 
-/// Select the page containing an acknowledged row and optionally stage its
-/// checked image exactly where the pager stages a batch before home writes.
 fn corrupt_live_page(path: &Path, stage_recovery_image: bool) -> u32 {
     let bytes = std::fs::read(path).expect("read populated file");
     let needle = b"row-24";
@@ -117,13 +105,10 @@ fn corrupt_live_page(path: &Path, stage_recovery_image: bool) -> u32 {
 }
 
 fn reopen_and_verify(path: &Path) {
-    // Repeat the reopen to check that consuming the recovery frame stays durable.
     for _ in 0..2 {
         let rt = RedDBRuntime::with_options(operational_options(path))
             .expect("runtime reopens after torn write");
-        let result = rt
-            .execute_query("SELECT n, label FROM crash_rows ORDER BY n")
-            .expect("select after recovery");
+        let result = rt.exec("SELECT n, label FROM crash_rows ORDER BY n");
         assert_eq!(result.result.records.len(), ROWS);
         for (index, record) in result.result.records.iter().enumerate() {
             assert_eq!(

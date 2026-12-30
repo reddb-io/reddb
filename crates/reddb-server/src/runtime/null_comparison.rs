@@ -1,21 +1,9 @@
-//! Refuse a write whose condition compares with NULL through `<>` or `NOT`.
-//!
-//! SQL calls such a comparison unknown, and it matches no row. A row filter has
-//! no third value, so `n <> NULL` and `NOT (n = NULL)` match every row that has
-//! a value in `n`, and a DELETE removes them all (B-382). Until filters follow
-//! ADR 0075, these writes stop before they change a row.
-//!
-//! Only the statement's own condition is read. The values of `$1` are already
-//! in it, the row policies of the table are not.
-
 use crate::RedDBError;
 use reddb_rql::ast::{BinOp, Expr, Filter, OnConflictAction, QueryExpr, UnaryOp};
 use reddb_rql::sql_lowering::filter_to_expr;
 
 pub(super) fn matches_through_null(statement: &QueryExpr) -> bool {
     match statement {
-        // With another table in the statement, the expression evaluator tests
-        // the rows. It knows the unknown value.
         QueryExpr::Update(update) if update.source.is_none() => {
             condition(update.where_expr.as_ref(), update.filter.as_ref())
         }
@@ -49,7 +37,6 @@ fn condition(expr: Option<&Expr>, filter: Option<&Filter>) -> bool {
     }
 }
 
-/// `negated` tells whether the expression is inside a NOT.
 fn accepts(expr: &Expr, negated: bool) -> bool {
     match expr {
         Expr::BinaryOp { op, lhs, rhs, .. } => {
@@ -59,8 +46,6 @@ fn accepts(expr: &Expr, negated: bool) -> bool {
                 || accepts(rhs, negated)
         }
         Expr::UnaryOp { op, operand, .. } => accepts(operand, negated || *op == UnaryOp::Not),
-        // `n NOT IN (1, NULL)` is a list of its own and matches no row, as it
-        // should. Only a NOT around a list with NULL matches.
         Expr::InList { target, values, .. } => {
             (negated && values.iter().any(is_null))
                 || accepts(target, negated)
@@ -85,7 +70,6 @@ fn accepts(expr: &Expr, negated: bool) -> bool {
                 .any(|(when, then)| accepts(when, negated) || accepts(then, negated))
                 || else_.as_deref().is_some_and(|expr| accepts(expr, negated))
         }
-        // The rows of a subquery are read, not written.
         Expr::Literal { .. }
         | Expr::Column { .. }
         | Expr::Parameter { .. }
@@ -101,7 +85,6 @@ fn is_comparison(op: BinOp) -> bool {
     )
 }
 
-/// NULL itself, or a calculation with it.
 fn is_null(expr: &Expr) -> bool {
     match expr {
         Expr::Literal { value, .. } => value.is_null(),

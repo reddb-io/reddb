@@ -1,4 +1,3 @@
-//! The canonical native table planner runs unchanged on native and WASM hosts.
 use reddb_engine::query::{
     logical_plan::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate},
     planning::{build_table_plan_with_host, helpers::filter_summary, TablePlanningHost},
@@ -173,8 +172,6 @@ fn document_and_universal_routes() {
         operators(&build_table_plan_with_host(&host, &alias)),
         ["projection", "sort", "index_seek"]
     );
-    // Universal selection must not consult a table-only index, and pagination
-    // without ORDER BY keeps the native deterministic ranked ordering.
     let mut universal = query("SELECT rid FROM orders WHERE total >= 10 LIMIT 2 OFFSET 1");
     for source in [
         "any",

@@ -1,20 +1,3 @@
-//! Issue "Tier-wiring meta-slice": `RedDBOptions::with_layout(...)` must
-//! flip the tier-flag global toggles at open time, materialise the
-//! support directories the layout demands, and expose the resolved
-//! audit / slow log destinations via `tier_wiring::current_log_destinations`.
-//!
-//! Verifies the *defaults per tier* table from `apply_tier_defaults`'s
-//! doc comment (`fold_pager_meta` left the table — ADR 0038 §4 phase 1
-//! made folding unconditional):
-//!
-//! | toggle                     | minimal | standard | performance | max  |
-//! |----------------------------|:-------:|:--------:|:-----------:|:----:|
-//! | `.meta.json` sidecar       |   off   |    off   |     off     |  on  |
-//! | seq-N catalog journal      |   off   |    off   |     off     |  on  |
-//! | `-shm` provisioning        |   off   | **on**   |   **on**    | on   |
-//! | `fold_dwb_into_wal`        |   off   |    off   |     off     |  on  |
-//! | audit/slow log destination | stderr  |  stderr  |    file     | file |
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -85,8 +68,6 @@ fn performance_tier_routes_logs_to_file() {
     let slow_path = slow.file_path().expect("performance slow -> file");
     assert!(audit_path.ends_with("logs/audit.log"));
     assert!(slow_path.ends_with("logs/slow.log"));
-
-    // ensure_dirs was called — the parent of audit_path must exist.
     let logs_dir = audit_path.parent().unwrap();
     assert!(logs_dir.exists(), "logs dir {} created", logs_dir.display());
 }

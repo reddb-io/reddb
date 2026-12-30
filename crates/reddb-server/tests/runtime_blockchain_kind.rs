@@ -1,21 +1,15 @@
-//! Issue #523 — runtime-level coverage for `KIND blockchain` collections.
-//!
-//! Exercises kind persistence, auto-genesis at creation, reserved-column
-//! auto-fill on INSERT, mutate-gate rejection on UPDATE/DELETE, and the
-//! "other kinds unaffected" invariant. Hash semantics live in
-//! `storage::blockchain` and `runtime::blockchain_kind` unit tests — this
-//! file is the integration glue.
-
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::{RedDBError, RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn select_all(rt: &RedDBRuntime, name: &str) -> RuntimeQueryResult {
-    rt.execute_query(&format!("SELECT * FROM {name}"))
-        .expect("select")
+    rt.exec(&format!("SELECT * FROM {name}"))
 }
 
 fn height_at(res: &RuntimeQueryResult, row: usize) -> u64 {
@@ -46,8 +40,7 @@ fn sort_by_height(res: &mut RuntimeQueryResult) {
 #[test]
 fn create_collection_kind_blockchain_persists_kind_and_inserts_genesis() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create blockchain collection");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
 
     let res = select_all(&rt, "audit_log");
     assert_eq!(res.result.records.len(), 1, "genesis row auto-inserted");
@@ -59,12 +52,9 @@ fn create_collection_kind_blockchain_persists_kind_and_inserts_genesis() {
 #[test]
 fn insert_into_blockchain_appends_and_chains_hashes() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
-    rt.execute_query("INSERT INTO audit_log (actor, action) VALUES ('alice', 'login')")
-        .expect("insert 1");
-    rt.execute_query("INSERT INTO audit_log (actor, action) VALUES ('bob', 'logout')")
-        .expect("insert 2");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
+    rt.exec("INSERT INTO audit_log (actor, action) VALUES ('alice', 'login')");
+    rt.exec("INSERT INTO audit_log (actor, action) VALUES ('bob', 'logout')");
 
     let mut res = select_all(&rt, "audit_log");
     sort_by_height(&mut res);
@@ -83,14 +73,10 @@ fn insert_into_blockchain_appends_and_chains_hashes() {
 #[test]
 fn update_on_blockchain_returns_immutable_error() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
-    rt.execute_query("INSERT INTO audit_log (actor) VALUES ('alice')")
-        .expect("insert");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
+    rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
 
-    let err = rt
-        .execute_query("UPDATE audit_log SET actor = 'mallory' WHERE actor = 'alice'")
-        .expect_err("update must be rejected");
+    let err = rt.exec_err("UPDATE audit_log SET actor = 'mallory' WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(
@@ -105,14 +91,10 @@ fn update_on_blockchain_returns_immutable_error() {
 #[test]
 fn delete_on_blockchain_returns_immutable_error() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
-    rt.execute_query("INSERT INTO audit_log (actor) VALUES ('alice')")
-        .expect("insert");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
+    rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
 
-    let err = rt
-        .execute_query("DELETE FROM audit_log WHERE actor = 'alice'")
-        .expect_err("delete must be rejected");
+    let err = rt.exec_err("DELETE FROM audit_log WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(
@@ -126,15 +108,9 @@ fn delete_on_blockchain_returns_immutable_error() {
 
 #[test]
 fn user_supplied_reserved_columns_without_full_set_rejected_with_conflict() {
-    // Issue #524 — once #523's silent-overwrite contract evolved into chain
-    // protocol enforcement, supplying a single reserved column without the
-    // full (prev_hash, block_height, timestamp) triple is a 409.
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
-    let err = rt
-        .execute_query("INSERT INTO audit_log (actor, block_height) VALUES ('alice', 9999)")
-        .expect_err("partial reserved-col supply must be rejected");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
+    let err = rt.exec_err("INSERT INTO audit_log (actor, block_height) VALUES ('alice', 9999)");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(
@@ -149,12 +125,8 @@ fn user_supplied_reserved_columns_without_full_set_rejected_with_conflict() {
 #[test]
 fn non_blockchain_kinds_allow_update_and_delete() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'alice')")
-        .expect("insert");
-    rt.execute_query("UPDATE users SET name = 'mallory' WHERE id = 1")
-        .expect("update on non-blockchain table must succeed");
-    rt.execute_query("DELETE FROM users WHERE id = 1")
-        .expect("delete on non-blockchain table must succeed");
+    rt.exec("CREATE TABLE users (id INT, name TEXT)");
+    rt.exec("INSERT INTO users (id, name) VALUES (1, 'alice')");
+    rt.exec("UPDATE users SET name = 'mallory' WHERE id = 1");
+    rt.exec("DELETE FROM users WHERE id = 1");
 }

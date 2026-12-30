@@ -20,7 +20,6 @@ from stage_nano import stage
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 
-
 class RunnerPolicy(unittest.TestCase):
     def test_release_builds_only_save_rust_caches_on_main(self):
         for job in ('build', 'build-static', 'build-addon', 'verify-cargo-packages'):
@@ -665,7 +664,6 @@ npm() {
             page = root / 'dist/docs/index.html'
             self.assertEqual(page.read_text(), 'release site')
             page.unlink()
-            # A delayed release retry must not overwrite newer docs from main.
             result = prepare('v1.2.3', sha='newer-main')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(page.exists())
@@ -701,7 +699,6 @@ npm() {
             self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
             self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
 
-            # The first published firmware (1.57.1) used the shared SHA256SUMS.
             dest = root / 'dist/docs/guide/nano-esp32'
             dest.mkdir(parents=True)
             (dest / 'index.html').touch()
@@ -771,7 +768,6 @@ npm() {
                 self.assertIn('publish-github', jobs[publisher]['needs'])
         self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])
         self.assertIn('publish-js-client', jobs['publish-bun-client']['needs'])
-
 
 if __name__ == '__main__':
     unittest.main()

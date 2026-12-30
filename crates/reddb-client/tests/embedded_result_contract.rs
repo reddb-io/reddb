@@ -72,8 +72,6 @@ fn conversion_supplies_null_for_absent_selected_legacy_field() {
     let mut query = runtime
         .execute_query("SELECT id FROM legacy")
         .expect("read legacy shape");
-    // Historical engines can declare a selected nullable column in the result
-    // schema without materializing that field in an older row's record.
     query.result.columns.push("revision".to_owned());
     let result = reddb_client::embedded::query_result_from_runtime(&query);
     assert_eq!(

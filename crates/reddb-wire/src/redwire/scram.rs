@@ -1,8 +1,3 @@
-//! SCRAM-SHA-256 primitives and sans-I/O client/server handshake drivers.
-//!
-//! The drivers own SCRAM message sequencing and proof validation. Transport I/O,
-//! credential lookup, session creation, and authorization policy remain adapter concerns.
-
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
@@ -12,13 +7,10 @@ use super::handshake::{
 };
 use super::MessageKind;
 
-/// Default iteration count for newly-created RedDB SCRAM verifiers.
 pub const DEFAULT_ITER: u32 = 16_384;
 
-/// Minimum accepted iteration count for persisted SCRAM verifiers.
 pub const MIN_ITER: u32 = 4096;
 
-/// Persisted SCRAM verifier. It never contains the plaintext password or salted password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScramVerifier {
     pub salt: Vec<u8>,
@@ -42,14 +34,12 @@ impl ScramVerifier {
     }
 }
 
-/// One adapter action produced by a [`ScramClientHandshake`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScramClientOutput {
     Response(Vec<u8>),
     Authenticated(AuthOk),
 }
 
-/// Terminal client-side SCRAM failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScramClientError {
     Refused(String),
@@ -67,7 +57,6 @@ impl std::fmt::Display for ScramClientError {
 
 impl std::error::Error for ScramClientError {}
 
-/// Transport-independent SCRAM-SHA-256 client exchange.
 pub struct ScramClientHandshake {
     state: ScramClientState,
 }
@@ -90,7 +79,6 @@ enum ScramClientState {
 }
 
 impl ScramClientHandshake {
-    /// Create a client driver with adapter-supplied randomness.
     pub fn new(
         username: impl Into<String>,
         password: impl Into<String>,
@@ -117,7 +105,6 @@ impl ScramClientHandshake {
         })
     }
 
-    /// Start the exchange by producing the client-first-message.
     pub fn start(&mut self) -> Result<ScramClientOutput, ScramClientError> {
         let state = std::mem::replace(&mut self.state, ScramClientState::Complete);
         let ScramClientState::Ready {
@@ -138,7 +125,6 @@ impl ScramClientHandshake {
         Ok(ScramClientOutput::Response(response))
     }
 
-    /// Consume one server frame and produce the next adapter action.
     pub fn step(
         &mut self,
         kind: MessageKind,
@@ -304,7 +290,6 @@ fn unexpected_client_state() -> ScramClientError {
     ScramClientError::Protocol("unexpected SCRAM client message".to_string())
 }
 
-/// One external event consumed by [`ScramServerHandshake::step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScramServerInput {
     ClientMessage {
@@ -315,7 +300,6 @@ pub enum ScramServerInput {
     Verifier(Option<ScramVerifier>),
 }
 
-/// One adapter action produced by [`ScramServerHandshake::step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScramServerOutput {
     NeedVerifier {
@@ -336,7 +320,6 @@ pub enum ScramServerOutput {
     },
 }
 
-/// Transport-independent SCRAM-SHA-256 server exchange.
 #[derive(Debug)]
 pub struct ScramServerHandshake {
     server_nonce: String,
@@ -368,10 +351,6 @@ struct ScramClientFinalState {
 }
 
 impl ScramServerHandshake {
-    /// Create a driver with adapter-supplied randomness.
-    ///
-    /// `unknown_user_salt` is sent with a dummy verifier so unknown users follow the same
-    /// challenge/response shape as known users.
     pub fn new(server_nonce: impl Into<String>, unknown_user_salt: Vec<u8>) -> Self {
         Self {
             server_nonce: server_nonce.into(),
@@ -538,7 +517,6 @@ fn failure(correlation_id: u64, reason: String) -> ScramServerOutput {
     }
 }
 
-/// Compute `SaltedPassword` using PBKDF2-HMAC-SHA256.
 pub fn salted_password(password: &[u8], salt: &[u8], iter: u32) -> [u8; 32] {
     let mut salt_with_block = Vec::with_capacity(salt.len() + 4);
     salt_with_block.extend_from_slice(salt);
@@ -628,8 +606,6 @@ pub fn verify_server_signature(
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    // No early return on a length mismatch: the loop covers the longer
-    // input and the length difference is folded into the result.
     let len = left.len().max(right.len());
     let mut difference = u8::from(left.len() != right.len());
     for i in 0..len {

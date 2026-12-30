@@ -18,7 +18,6 @@ abstract interface class TopologySource {
   Future<Map<String, dynamic>?> topology(String protocol);
 }
 
-// Authority: reddb-wire::topology. Shared fixtures pin every field and u64.
 const topologyKind = 0x32;
 const topologyFeature = 2;
 Map<String, dynamic>? decodeTopology(Uint8List bytes) {

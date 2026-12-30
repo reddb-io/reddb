@@ -1,5 +1,3 @@
-//! Transaction-manager commit-path fault-injection campaign (#1651).
-
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
@@ -10,7 +8,6 @@ use unreliable_libc::{
     TmCommitPathScenario,
 };
 
-/// How many seeds to enumerate when `SEED` is not pinned.
 const SEED_COUNT: u64 = 16;
 const SIM_DIR: &str = "/db";
 
@@ -128,8 +125,6 @@ fn power_cut_budget(scenario: TmCommitPathScenario, seed: u64) -> u64 {
     }
 }
 
-/// Seeds to enumerate: a single pinned seed when `SEED` is set (reproduction),
-/// otherwise the documented sweep.
 fn seeds() -> Vec<u64> {
     match std::env::var("SEED") {
         Ok(raw) => match raw.parse::<u64>() {
@@ -144,16 +139,11 @@ fn documented_seeds() -> Vec<u64> {
     (0..SEED_COUNT).collect()
 }
 
-// ----- Real power-cut under the LD_PRELOAD shim (Linux/glibc only) ---------
-
 #[cfg(target_os = "linux")]
 mod powercut {
     use super::*;
     use std::process::{Command, Stdio};
-
-    /// Absolute path to the shim `.so`, baked in by `build.rs`.
     const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
-    /// The TM commit-path workload binary, provided by cargo.
     const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_tm_commit_path_workload");
 
     #[test]

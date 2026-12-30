@@ -8,8 +8,6 @@ fn parse(sql: &str) -> QueryExpr {
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-// Render expression-bearing statements to ignore source positions, which
-// change with quoting. Other commands in this matrix contain no expressions.
 fn semantic_ast(query: &QueryExpr) -> String {
     let rendered = reddb_rql::renderer::render(query);
     if rendered.is_empty() {

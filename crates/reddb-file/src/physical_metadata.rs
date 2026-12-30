@@ -1,9 +1,3 @@
-//! Physical metadata document file contract.
-//!
-//! Runtime crates own the domain model that becomes physical metadata. This
-//! module owns the persisted document envelope: JSON validation, byte encoding,
-//! and path I/O for the JSON sidecar and compact binary sidecar.
-
 use crate::{RdbFileError, RdbFileResult};
 use std::collections::BTreeMap;
 use std::fs;
@@ -86,9 +80,6 @@ pub fn encode_physical_metadata_document_root_json(
         .map_err(|err| invalid(format!("encode physical metadata document root: {err}")))
 }
 
-/// Writes the root object around parts that are JSON already. Those are checked
-/// and copied, not decoded: a catalog of many tables is written whole for every
-/// change of a definition.
 #[derive(Default)]
 struct RootWriter {
     json: String,
@@ -441,12 +432,6 @@ pub fn write_physical_metadata_binary_document(
     write_physical_metadata_bytes_atomically(path, &bytes)
 }
 
-/// Publish a metadata document so a concurrent reader or a crash sees the
-/// old document or the new one, never a truncated one (#2376): write a
-/// temporary sibling, fsync it, rename it over `path`, fsync the directory.
-///
-/// The temporary name is unique per call so two unserialised writers can
-/// never interleave inside one temporary file.
 #[path = "physical_metadata/atomic.rs"]
 #[cfg(feature = "full")]
 mod atomic;
@@ -473,8 +458,6 @@ pub fn list_physical_metadata_journal_paths(data_path: &Path) -> RdbFileResult<V
     let Some(parent) = data_path.parent() else {
         return Ok(Vec::new());
     };
-    // A bare file name is in the current folder, but its parent is empty and
-    // an empty path cannot be listed.
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -1320,8 +1303,6 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         contract.retention_column.as_ref(),
         contract.retention_duration_ms,
     ) {
-        // Older readers ignore this policy. An inferred fallback could delete
-        // rows based on a different column.
         object.insert(
             "retention_on".to_string(),
             serde_json::json!({ "column": column, "duration_ms": duration_ms }),

@@ -1,7 +1,7 @@
 use reddb_server::runtime::{
     reset_timeseries_tag_index_observability, timeseries_tag_index_observed_points,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn run(db: &RedDBRuntime, sql: &str) {
@@ -17,7 +17,7 @@ fn sample(db: &RedDBRuntime, tail: &str) -> Value {
 #[test]
 fn latest_tagged_point_checks_revisions_visibility_and_ties() {
     let open = || {
-        let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let db = RedDBRuntime::in_memory().unwrap();
         run(&db, "SET CONFIG runtime.result_cache.enabled = false");
         run(&db, "CREATE TIMESERIES ticks");
         db

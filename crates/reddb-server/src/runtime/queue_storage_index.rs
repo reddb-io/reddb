@@ -1,5 +1,3 @@
-//! Durable internal queue postings. Source rows remain authoritative.
-
 use super::RedDBRuntime;
 use crate::catalog::CollectionModel;
 use crate::storage::unified::store::secondary_index::{
@@ -635,8 +633,6 @@ pub(super) fn deadline_rows(
     Ok(Some(out))
 }
 
-/// At most `limit` matching source rows leave this function. A missing old
-/// disk projection uses the fallible source visitor until its first checkpoint.
 pub(super) fn dedup_rows(
     store: &UnifiedStore,
     queue: &str,
@@ -710,8 +706,6 @@ pub(super) fn dedup_rows(
                 }
             }
         } else {
-            // Include the physical ID in the projection so equal deadlines
-            // can resume without rescanning their prefix or skipping siblings.
             let mut upper = lower.clone();
             upper.extend_from_slice(&now.to_be_bytes());
             upper.extend_from_slice(&u64::MAX.to_be_bytes());
@@ -743,7 +737,6 @@ pub(super) fn dedup_rows(
                 } else {
                     manager.try_get(id, read_limit(&manager))?
                 };
-                // Cap cursor memory independently of the number/name sizes of queues.
                 if cursors.len() >= 256 && !cursors.contains_key(&queue_hash) {
                     if let Some(victim) = cursors.keys().next().copied() {
                         cursors.remove(&victim);
@@ -765,8 +758,6 @@ pub(super) fn dedup_rows(
     Ok(out)
 }
 
-/// Capacity checks need visibility, never message bodies or ordering metadata.
-/// Policy/SSI callers retain their source-row checks instead of using this path.
 pub(super) fn capacity_reached(
     runtime: &RedDBRuntime,
     queue: &str,
@@ -824,7 +815,6 @@ pub(super) fn capacity_reached(
     Ok(Some(count >= limit))
 }
 
-/// The visible messages in queue order: id, position and `xmax`.
 pub(super) fn ordered_messages(
     runtime: &RedDBRuntime,
     queue: &str,

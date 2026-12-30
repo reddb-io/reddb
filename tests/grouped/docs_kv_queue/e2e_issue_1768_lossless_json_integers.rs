@@ -1,13 +1,11 @@
+use crate::runtime_ext::rt as runtime;
+use crate::runtime_ext::RuntimeTestExt;
 use proptest::prelude::*;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
 fn select_one(rt: &RedDBRuntime, sql: &str, alias: &str) -> Value {
-    let page = rt.execute_query(sql).expect("SELECT should succeed");
+    let page = rt.exec(sql);
     let record = page
         .result
         .records
@@ -20,8 +18,7 @@ fn select_one(rt: &RedDBRuntime, sql: &str, alias: &str) -> Value {
 }
 
 fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    rt.exec(sql)
         .result
         .records
         .iter()
@@ -33,8 +30,7 @@ fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
 }
 
 fn explain_ops(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(&format!("EXPLAIN {sql}"))
-        .unwrap_or_else(|err| panic!("EXPLAIN {sql}: {err:?}"))
+    rt.exec(&format!("EXPLAIN {sql}"))
         .result
         .records
         .iter()
@@ -49,15 +45,13 @@ fn explain_ops(rt: &RedDBRuntime, sql: &str) -> String {
 #[test]
 fn large_integer_round_trips_exactly_through_document_body() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT issue1768_big")
-        .expect("CREATE DOCUMENT");
+    rt.exec("CREATE DOCUMENT issue1768_big");
 
     let big = 9_007_199_254_740_993_i64;
     let max = i64::MAX;
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO issue1768_big DOCUMENT VALUES ({{\"big\":{big},\"edge\":{max}}})"
-    ))
-    .expect("INSERT DOCUMENT");
+    ));
 
     assert_eq!(
         select_one(
@@ -80,10 +74,8 @@ fn large_integer_round_trips_exactly_through_document_body() {
 #[test]
 fn genuine_float_keeps_float_behaviour() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT issue1768_float")
-        .expect("CREATE DOCUMENT");
-    rt.execute_query("INSERT INTO issue1768_float DOCUMENT VALUES ({\"ratio\":3.5,\"exp\":5e-1})")
-        .expect("INSERT DOCUMENT");
+    rt.exec("CREATE DOCUMENT issue1768_float");
+    rt.exec("INSERT INTO issue1768_float DOCUMENT VALUES ({\"ratio\":3.5,\"exp\":5e-1})");
 
     assert_eq!(
         select_one(
@@ -106,36 +98,21 @@ fn genuine_float_keeps_float_behaviour() {
 #[test]
 fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
     let rt = runtime();
-    rt.execute_query("CREATE TABLE issue1782_rows (name TEXT, n INT)")
-        .expect("CREATE TABLE");
-    rt.execute_query("CREATE INDEX idx_issue1782_rows_n ON issue1782_rows (n)")
-        .expect("CREATE row index");
-    rt.execute_query(
-        "INSERT INTO issue1782_rows (name, n) VALUES ('low', 9), ('same', 10), ('high', 11)",
-    )
-    .expect("INSERT rows");
+    rt.exec("CREATE TABLE issue1782_rows (name TEXT, n INT)");
+    rt.exec("CREATE INDEX idx_issue1782_rows_n ON issue1782_rows (n)");
+    rt.exec("INSERT INTO issue1782_rows (name, n) VALUES ('low', 9), ('same', 10), ('high', 11)");
 
-    rt.execute_query("CREATE KV issue1782_kv")
-        .expect("CREATE KV");
-    rt.execute_query("CREATE INDEX idx_issue1782_kv_value ON issue1782_kv (value)")
-        .expect("CREATE kv index");
-    rt.execute_query("INSERT INTO issue1782_kv KV (key, value) VALUES ('low', 9)")
-        .expect("INSERT low kv");
-    rt.execute_query("INSERT INTO issue1782_kv KV (key, value) VALUES ('same', 10)")
-        .expect("INSERT same kv");
-    rt.execute_query("INSERT INTO issue1782_kv KV (key, value) VALUES ('high', 11)")
-        .expect("INSERT high kv");
+    rt.exec("CREATE KV issue1782_kv");
+    rt.exec("CREATE INDEX idx_issue1782_kv_value ON issue1782_kv (value)");
+    rt.exec("INSERT INTO issue1782_kv KV (key, value) VALUES ('low', 9)");
+    rt.exec("INSERT INTO issue1782_kv KV (key, value) VALUES ('same', 10)");
+    rt.exec("INSERT INTO issue1782_kv KV (key, value) VALUES ('high', 11)");
 
-    rt.execute_query("CREATE DOCUMENT issue1782_docs")
-        .expect("CREATE DOCUMENT");
-    rt.execute_query("CREATE INDEX idx_issue1782_docs_n ON issue1782_docs (body.n)")
-        .expect("CREATE document index");
-    rt.execute_query(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"low","n":9})"#)
-        .expect("INSERT low doc");
-    rt.execute_query(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"same","n":10})"#)
-        .expect("INSERT same doc");
-    rt.execute_query(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"high","n":11})"#)
-        .expect("INSERT high doc");
+    rt.exec("CREATE DOCUMENT issue1782_docs");
+    rt.exec("CREATE INDEX idx_issue1782_docs_n ON issue1782_docs (body.n)");
+    rt.exec(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"low","n":9})"#);
+    rt.exec(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"same","n":10})"#);
+    rt.exec(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"high","n":11})"#);
 
     assert_eq!(
         select_texts(
@@ -203,7 +180,6 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
 
     for sql in [
         "SELECT name FROM issue1782_rows WHERE n = 10",
-        // The INT column binds 10.0 losslessly to the integer index key.
         "SELECT name FROM issue1782_rows WHERE n = 10.0",
         "SELECT key FROM issue1782_kv WHERE value = 10",
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10",
@@ -219,7 +195,6 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
     }
 
     for sql in [
-        // Fractional values and untyped fields keep the cross-family fallback.
         "SELECT name FROM issue1782_rows WHERE n = 10.5",
         "SELECT key FROM issue1782_kv WHERE value = 10.0",
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10.0",
@@ -288,12 +263,10 @@ proptest! {
         any::<i64>(),
     ]) {
         let rt = runtime();
-        rt.execute_query("CREATE DOCUMENT issue1768_prop")
-            .expect("CREATE DOCUMENT");
-        rt.execute_query(&format!(
+        rt.exec("CREATE DOCUMENT issue1768_prop");
+        rt.exec(&format!(
             "INSERT INTO issue1768_prop DOCUMENT VALUES ({{\"n\":{n}}})"
-        ))
-        .expect("INSERT DOCUMENT");
+        ));
 
         let got = select_one(
             &rt,

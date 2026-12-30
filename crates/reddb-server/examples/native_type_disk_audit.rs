@@ -83,7 +83,6 @@ fn main() {
                 String::new()
             }
             ("phc", "PASSWORD") => {
-                // Use the very same salted hashes produced by the native writer.
                 let source = open(
                     profile,
                     &path

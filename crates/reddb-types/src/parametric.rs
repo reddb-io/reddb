@@ -1,56 +1,26 @@
-//! Parametric type validators — Phase 4 partial drop.
-//!
-//! The full Fase 3 plan calls for `DataType::Varchar { max_len }`
-//! and `DataType::Decimal { precision, scale }` baked into the
-//! `DataType` enum. That migration cascades into hundreds of
-//! pattern-match sites and requires cargo verification to land
-//! safely. Until that session runs, this module ships the
-//! **validators** as standalone functions so the rest of the
-//! codebase can use them today via `coerce::coerce_via_catalog`
-//! without touching `DataType`.
-//!
-//! Once the enum migration lands, these functions become the
-//! body of the cast-catalog entries for the parametric variants.
-//!
-//! ## Coverage
-//!
-//! - `validate_varchar(s, max_len)` — Postgres-strict (rejects
-//!   strings longer than `max_len`). Configurable via
-//!   `VarcharMode::Truncate` for SQL Server-style behavior.
-//! - `validate_decimal(value, precision, scale)` — verifies the
-//!   value fits in `precision` total digits with `scale` digits
-//!   after the decimal point.
-//! - `parse_varchar_modifier`, `parse_decimal_modifier` — pull
-//!   `(n)` / `(p, s)` out of the legacy `SqlTypeName` modifiers
-//!   so callers don't reinvent the parsing.
-
 use crate::types::{SqlTypeName, TypeModifier, Value};
 
-/// VARCHAR length-check policy. Postgres rejects; SQL Server
-/// silently truncates. reddb defaults to Postgres-strict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarcharMode {
     Reject,
     Truncate,
 }
 
-/// Errors raised by the parametric validators.
 #[derive(Debug, Clone)]
 pub enum ParametricError {
-    /// Input string exceeds VARCHAR's declared `max_len`.
-    VarcharOverflow { actual: usize, max: u32 },
-    /// Decimal exceeds declared total precision.
-    DecimalPrecisionOverflow { precision: u8, actual_digits: usize },
-    /// Decimal scale doesn't match the declared scale (rounded
-    /// would lose information).
+    VarcharOverflow {
+        actual: usize,
+        max: u32,
+    },
+    DecimalPrecisionOverflow {
+        precision: u8,
+        actual_digits: usize,
+    },
     DecimalScaleOverflow {
         scale: u8,
         actual_fraction_digits: usize,
     },
-    /// Input is not a parsable decimal at all.
     NotADecimal(String),
-    /// SqlTypeName modifier list doesn't match the expected
-    /// shape for VARCHAR(n) / DECIMAL(p,s).
     BadModifier(String),
 }
 
@@ -86,9 +56,6 @@ impl std::fmt::Display for ParametricError {
 
 impl std::error::Error for ParametricError {}
 
-/// Validate a `Value::Text` against a declared VARCHAR length
-/// limit. Returns the value unchanged on success, or a coerced
-/// truncated copy when `mode == Truncate`.
 pub fn validate_varchar(
     value: &Value,
     max_len: u32,
@@ -96,9 +63,6 @@ pub fn validate_varchar(
 ) -> Result<Value, ParametricError> {
     let s = match value {
         Value::Text(s) => s,
-        // Non-text values are coerced to text via display first
-        // then re-checked. Caller can avoid the round-trip by
-        // pre-coercing.
         other => {
             return validate_varchar(&Value::text(other.display_string()), max_len, mode);
         }
@@ -119,15 +83,6 @@ pub fn validate_varchar(
     }
 }
 
-/// Validate a `Value::Decimal` against declared (precision, scale).
-/// `precision` is the maximum total digit count (both sides of the
-/// decimal point); `scale` is the maximum fractional digit count.
-///
-/// reddb's `Value::Decimal` stores a fixed-point i64 with implicit
-/// scale = 4 (4 digits of fraction). We round-trip via
-/// `display_string()` to count the actual digits, which is the
-/// most correct path until `DataType::Decimal { p, s }` lands and
-/// we can carry the scale on the value itself.
 pub fn validate_decimal(value: &Value, precision: u8, scale: u8) -> Result<Value, ParametricError> {
     let s = value.display_string();
     let trimmed = s.trim();
@@ -159,14 +114,8 @@ pub fn validate_decimal(value: &Value, precision: u8, scale: u8) -> Result<Value
     Ok(value.clone())
 }
 
-/// Pull `(n)` out of `VARCHAR(n)`'s SqlTypeName modifiers. Returns
-/// `Err` if the modifier list is empty, has more than one element,
-/// or the single element isn't a `Number`.
 pub fn parse_varchar_modifier(sql_type: &SqlTypeName) -> Result<u32, ParametricError> {
     if sql_type.modifiers.is_empty() {
-        // VARCHAR with no length is valid in Postgres (treated as
-        // unbounded text). Return a sentinel max so callers know
-        // not to enforce a length.
         return Ok(u32::MAX);
     }
     if sql_type.modifiers.len() > 1 {
@@ -183,12 +132,9 @@ pub fn parse_varchar_modifier(sql_type: &SqlTypeName) -> Result<u32, ParametricE
     }
 }
 
-/// Pull `(p, s)` out of `DECIMAL(p, s)`'s SqlTypeName modifiers.
-/// Returns `(precision, scale)` on success.
 pub fn parse_decimal_modifier(sql_type: &SqlTypeName) -> Result<(u8, u8), ParametricError> {
     let mods = &sql_type.modifiers;
     if mods.is_empty() {
-        // DECIMAL with no params defaults to (38, 0) per SQL standard.
         return Ok((38, 0));
     }
     if mods.len() > 2 {

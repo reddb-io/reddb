@@ -1,4 +1,3 @@
-//! Shared native aggregate kernels exercised on native and browser WASM.
 use reddb_engine::query::{
     evaluator,
     runtime::{aggregation::*, values::runtime_partial_cmp},

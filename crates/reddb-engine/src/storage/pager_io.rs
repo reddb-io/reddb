@@ -1,9 +1,3 @@
-//! Byte I/O shared by the native pager and exclusively owned browser handles.
-//!
-//! The owner supplies locking, read-only policy, WAL-first ordering, allocation
-//! fences and encryption. It must stop using a handle after failed I/O and
-//! reopen/recover before resuming. These functions do not form a database API.
-
 #![deny(
     clippy::unwrap_used,
     clippy::too_many_lines,
@@ -69,9 +63,7 @@ impl From<PageError> for PagerIoError {
     }
 }
 
-/// Check a page that was read from the file.
 pub fn check_page(page: Page, page_id: u32, verify_checksum: bool) -> Result<Page, PagerIoError> {
-    // Page 0 contains independently sealed superblocks, not a page checksum.
     if verify_checksum && page_id != 0 {
         page.verify_checksum()?;
         check_page_identity(&page, page_id)?;
@@ -79,9 +71,6 @@ pub fn check_page(page: Page, page_id: u32, verify_checksum: bool) -> Result<Pag
     Ok(page)
 }
 
-/// Attempt a shared-handle positional page read without relying on the file's
-/// implicit cursor. Returns `None` if `file` does not support positional I/O,
-/// allowing callers to fall back to exclusive `seek` + `read_exact`.
 pub fn try_read_page_image_at<F: VfsFile>(
     file: &F,
     page_id: u32,
@@ -94,8 +83,6 @@ pub fn try_read_page_image_at<F: VfsFile>(
     }
 }
 
-/// Attempt a shared-handle positional page read and optional CRC32/identity
-/// verification. Returns `None` if `file` does not support positional I/O.
 pub fn try_read_page_at<F: VfsFile>(
     file: &F,
     page_id: u32,
@@ -118,7 +105,6 @@ pub fn read_page<F: VfsFile>(
     check_page(page, page_id, verify_checksum)
 }
 
-/// Check plaintext identity only; encrypted envelopes are authenticated by the host.
 pub fn check_page_identity(page: &Page, expected: u32) -> Result<(), PagerIoError> {
     if expected != 0 && page.page_id() != expected {
         return Err(PagerIoError::InvalidDatabase(format!(
@@ -129,19 +115,12 @@ pub fn check_page_identity(page: &Page, expected: u32) -> Result<(), PagerIoErro
     Ok(())
 }
 
-/// Raw write, without a durability barrier. The owner controls publication.
 pub fn write_page<F: VfsFile>(file: &mut F, page_id: u32, page: &Page) -> Result<(), PagerIoError> {
     file.seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
     file.write_all(page.as_bytes())?;
     Ok(())
 }
 
-/// Only homes covered by an unpublished reservation or a durable before-image.
-/// Leave gaps, DWB frames and all publication barriers to the caller.
-///
-/// Reuses a caller-owned scratch buffer across chunks so multi-megabyte
-/// checkpoint flushes avoid repeated `1 MiB` buffer allocations and page
-/// faults (`B-114b`).
 pub(super) fn write_unpublished_pages_with_buf<F: VfsFile>(
     file: &mut F,
     pages: &[(u32, &Page)],
@@ -170,8 +149,6 @@ pub(super) fn write_unpublished_pages_with_buf<F: VfsFile>(
     Ok(())
 }
 
-/// Repeats a read that the disk did not answer three times more, within 0.4 s.
-/// For reads whose failure stops all later writes.
 pub(super) fn ask_again<T, E>(
     mut read: impl FnMut() -> Result<T, E>,
     io_error: impl Fn(&E) -> Option<&io::Error>,
@@ -191,8 +168,6 @@ pub(super) fn ask_again<T, E>(
     result
 }
 
-/// Every write of a superblock or of the double-write zone reads this first, so
-/// it asks a disk that does not answer again.
 pub fn read_superblock_zone<F: VfsFile>(
     file: &mut F,
 ) -> Result<[u8; PAGED_SUPERBLOCK_ZONE_SIZE], PagerIoError> {
@@ -219,7 +194,6 @@ fn read_superblock_zone_once<F: VfsFile>(
     Ok(zone)
 }
 
-/// Seal and sync only the stale slot; the owner selects it and its generation.
 pub fn write_superblock_slot<F: VfsFile>(
     file: &mut F,
     slot: &mut [u8; PAGED_SUPERBLOCK_SLOT_SIZE],
@@ -240,7 +214,6 @@ pub fn dwb_zone_offset() -> u64 {
     u64::from(DWB_ZONE_START_PAGE) * PAGE_SIZE as u64
 }
 
-/// Clear the in-file DWB zone with valid reserved pages and sync it.
 pub fn clear_dwb_zone<F: VfsFile>(file: &mut F) -> Result<(), PagerIoError> {
     clear_dwb_prefix(file, DWB_ZONE_PAGES)
 }
@@ -276,10 +249,6 @@ pub fn dwb_zone_is_clear(buffer: &[u8]) -> bool {
     true
 }
 
-/// The caller must make the batch's WAL durable before entering this function.
-/// With DWB enabled: stage+sync and home pages+sync for each bounded frame,
-/// then clear+sync once. With DWB disabled, the caller's proven atomic-write
-/// policy applies.
 pub fn write_pages<F: VfsFile, P: std::borrow::Borrow<Page>>(
     file: &mut F,
     pages: &[(u32, P)],
@@ -332,19 +301,12 @@ pub fn write_pages<F: VfsFile, P: std::borrow::Borrow<Page>>(
         }
         file.sync_all()?;
         if let (Some(auth), Some(publication)) = (authority.as_mut(), publication) {
-            // A live writer started with a recovered zone and overwrote only
-            // this prefix. Include the last partial page when restoring it.
             let dirty_pages = publication
                 .frame_bytes
                 .div_ceil(u32::try_from(PAGE_SIZE).expect("page size fits u32"));
             auth.consume(file, publication, dirty_pages)?;
         }
     }
-    // Legacy frames' home pages are durable before the next frame replaces their
-    // staging image. An interrupted replacement can replay the old frame or
-    // discard an incomplete new one: neither can lose those durable homes.
-    // Only the final legacy frame needs clearing before returning to the owner.
-    // Guarded frames fence Consumed and clear before the next Preparing phase.
     if !protected {
         clear_dwb_zone(file)?;
     }
@@ -355,8 +317,6 @@ fn has_complete_dwb_zone<F: VfsFile>(file: &mut F) -> Result<bool, PagerIoError>
     if file.file_len()? >= dwb_zone_offset() + DWB_ZONE_BYTES as u64 {
         return Ok(true);
     }
-    // The complete reserved zone precedes the guarded capability fence. A
-    // shorter file lost durable bytes; it is not an interrupted stage/clear.
     if dwb_publication::enabled(file)? {
         return Err(PagerIoError::InvalidDatabase(
             "DWB generation authority: reserved zone is truncated".into(),
@@ -365,9 +325,6 @@ fn has_complete_dwb_zone<F: VfsFile>(file: &mut F) -> Result<bool, PagerIoError>
     Ok(false)
 }
 
-/// Replay a complete staged DWB frame before allowing page access. Incomplete
-/// staging is discarded as on the native path: home writes start only after
-/// the complete frame crossed its barrier. No database root is recreated.
 pub fn recover_from_dwb<F: VfsFile>(file: &mut F) -> Result<(), PagerIoError> {
     if !has_complete_dwb_zone(file)? {
         return Ok(());
@@ -383,9 +340,6 @@ pub fn recover_from_dwb<F: VfsFile>(file: &mut F) -> Result<(), PagerIoError> {
         dwb_publication::Recovery::Unchanged => return Ok(()),
         dwb_publication::Recovery::Discard(authority) => authority,
         dwb_publication::Recovery::Apply(authority) => {
-            // Validate the independent digest and every address before the
-            // first home write. Repeat both Ready fences even when recovery
-            // selected a Preparing fallback after an interrupted publication.
             let mut ready = authority;
             ready.phase = reddb_file::file_format::DwbPhase::Ready;
             dwb_publication::publish(file, ready)?;
@@ -401,9 +355,6 @@ pub fn recover_from_dwb<F: VfsFile>(file: &mut F) -> Result<(), PagerIoError> {
     dwb_publication::consume(file, authority, DWB_ZONE_PAGES)
 }
 
-/// Read a complete staged frame without consuming or repairing the source.
-/// Incomplete staging cannot have reached home pages and is ignored, just as
-/// in writer recovery. The frame decoder bounds the number of pages.
 pub fn read_dwb_pages<F: VfsFile>(file: &mut F) -> Result<Vec<(u32, Page)>, PagerIoError> {
     if !has_complete_dwb_zone(file)? {
         return Ok(Vec::new());

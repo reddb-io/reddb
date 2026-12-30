@@ -261,7 +261,6 @@ for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').sp
     const result = await page.evaluate(async ({ prefix, name }) => {
       const { connect } = await import(prefix + 'index.js')
       const endpoint = `SET CONFIG ai.providers.ollama.base_url = '${location.origin}/provider/${name}'`
-      // An implicit collection admits both the input rows and their vectors.
       const seed = "INSERT INTO docs (id,body) VALUES (0,'existing')"
       const insert = "INSERT INTO docs (id,body) VALUES (1,'first'),(2,'second') WITH AUTO EMBED (body) USING ollama MODEL 'browser-test'"
       const offline = await connect('memory://')
@@ -615,7 +614,6 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
       await db.invoke('insert', { collection: 'items', payload: { id: 8, label: 'discarded' } })
       await db.invoke('tx.rollback')
       const projected = await db.query('SELECT b.label, a.id FROM items a JOIN items b ON a.id = b.id')
-      // Simulate losing the owner before its close-time checkpoint.
       worker.terminate()
       await navigator.locks.request('reddb-browser:' + options.name, () => {})
       const next = await openEmbedded(options)
@@ -645,7 +643,6 @@ for (const name of selected) test(`${name}: embedded GROUP BY at the native radi
       const db = await openEmbedded({ memoryBudgetBytes: 512 * 1024 * 1024 })
       try {
         await db.query('CREATE TABLE events (bucket INTEGER, amount INTEGER)')
-        // At 65,536 rows the native ordered and unordered plans both spawn workers.
         const values = Array(512).fill('(1,3),(2,5)').join(',')
         for (let i = 0; i < 64; i++) await db.query('INSERT INTO events (bucket, amount) VALUES ' + values)
         const sql = 'SELECT bucket, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY bucket'
@@ -752,7 +749,6 @@ for (const name of selected) test(`${name}: embedded initialization runs only wh
         'CREATE TABLE items (id INTEGER PRIMARY KEY)',
         'INSERT INTO items (id) VALUES (1), (2)',
       ] }
-      // A failed initializer must release ownership and let the next open retry.
       let rejected = false
       try { await openEmbedded({ ...options, initialSql: [...options.initialSql, 'SELECT FROM WHERE'] }) }
       catch { rejected = true }
@@ -812,7 +808,6 @@ for (const name of selected) test(`${name}: edited fares reopen offline and the 
     await page.goto(origin)
     await page.evaluate(async prefix => {
       const { connect } = await import(prefix + 'index.js')
-      // Firefox reports the supplied worker's relative URL to Playwright.
       const worker = new Worker(prefix + 'worker.js', { type: 'module' })
       window.fares = await connect('file:///fare-lab.rdb', { worker })
       const cache = fares.cache('fares')

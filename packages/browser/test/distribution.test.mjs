@@ -210,7 +210,6 @@ test('installed package matches the native embedded SDK across collection models
   const suffix = process.platform === 'win32' ? '.exe' : ''
   let binary = resolve(target, 'debug/red' + suffix)
   if (process.platform === 'win32') {
-    // A running Windows executable cannot be replaced by another Cargo build.
     const copy = resolve(temporary, 'red.exe')
     await copyFile(binary, copy)
     binary = copy

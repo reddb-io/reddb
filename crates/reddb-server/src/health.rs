@@ -1,5 +1,3 @@
-//! Health and diagnostics types for RedDB services.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +19,6 @@ pub struct HealthIssue {
 pub struct HealthReport {
     pub state: HealthState,
     pub issues: Vec<HealthIssue>,
-    /// Worth a look, but the server works: these never change the state.
     pub warnings: Vec<HealthIssue>,
     pub diagnostics: BTreeMap<String, String>,
     pub checked_at_unix_ms: u128,

@@ -4,10 +4,6 @@ use crate::Value;
 const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 impl Value {
-    /// Render this value using RedDB's canonical JSON representation.
-    ///
-    /// Integers outside JavaScript's exactly representable range and fixed-point
-    /// decimals use tagged objects so no precision is lost at a JSON boundary.
     pub fn to_json(&self) -> JsonValue {
         match self {
             Value::Null => JsonValue::Null,
@@ -163,11 +159,6 @@ impl Value {
 }
 
 impl Value {
-    /// The JSON that gives this value back when it is stored again.
-    ///
-    /// `to_json` is for answers: there a number with many digits is an object
-    /// such as `{"$decimal": "..."}`, so that no client rounds it. Stored, that
-    /// object would take the place of the number.
     pub fn to_stored_json(&self) -> JsonValue {
         match self {
             Value::Integer(value)
@@ -193,8 +184,6 @@ impl Value {
     }
 }
 
-/// A text that is no JSON number would make the whole document unwritable. It
-/// keeps the form of an answer.
 fn stored_decimal(digits: String, value: &Value) -> JsonValue {
     if crate::utils::json::valid_number(&digits) {
         JsonValue::Decimal(digits)
@@ -227,8 +216,6 @@ fn single_key_object(key: &str, value: JsonValue) -> JsonValue {
     JsonValue::Object([(key.to_string(), value)].into_iter().collect())
 }
 
-/// Decode a stored JSON payload into a JSON value, mirroring
-/// `Value::Json` rendering for callers that hold raw bytes.
 pub fn json_bytes_to_json(bytes: &[u8]) -> JsonValue {
     if bytes.starts_with(crate::document_body_codec::MAGIC) {
         if let Ok(fields) = crate::document_body_codec::decode(bytes) {

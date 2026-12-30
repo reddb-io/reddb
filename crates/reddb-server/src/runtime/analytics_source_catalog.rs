@@ -1,8 +1,3 @@
-//! Analytics source profile catalog persisted in `red.config`.
-//!
-//! Source profiles describe how ordinary table/document collections represent
-//! event-shaped facts. They do not create or redirect raw event storage.
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
@@ -37,12 +32,7 @@ pub struct CreateAnalyticsSourceProfile {
     pub properties_field: Option<String>,
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+use crate::auth::now_ms;
 
 pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
     if !super::red_schema::may_start_with_keyword(sql, b"CREATE") {
@@ -63,12 +53,6 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
         return Ok(None);
     }
     if !tokens[2].eq_ignore_ascii_case("SOURCE") {
-        // Issue #789 — Analytics v0 explicitly excludes generic
-        // `CREATE ANALYTICS …` objects (PRD #782 non-goal). The only
-        // supported form starting with `CREATE ANALYTICS` is the
-        // source-profile path `CREATE ANALYTICS SOURCE …` over an
-        // ordinary backing collection. Surface the v0 boundary in the
-        // message so accidental use does not look like a syntax glitch.
         return Err(RedDBError::Query(
             "CREATE ANALYTICS is not supported in Analytics v0 — \
              use CREATE METRIC <dotted.path> for the metric-centric \
@@ -408,12 +392,9 @@ mod tests {
     #[test]
     fn b184_unclosed_comments_cannot_register_a_catalog_entry() {
         let rt = crate::RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(
-            "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
-        )
-        .unwrap();
+        rt.exec("CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)");
         for prefix in ["/*", "/* outer /* inner */ "] {
-            let err = rt.execute_query(&format!("{prefix}{CREATE}")).unwrap_err();
+            let err = rt.exec_err(&format!("{prefix}{CREATE}"));
             assert!(
                 err.to_string().contains("Unterminated block comment"),
                 "{err}"
@@ -421,7 +402,7 @@ mod tests {
         }
         assert!(parse_create_statement("-- note").unwrap().is_none());
         assert!(list(&rt.db().store()).is_empty());
-        rt.execute_query(CREATE).unwrap();
+        rt.exec(CREATE);
     }
 
     #[test]
@@ -465,27 +446,22 @@ mod tests {
         let registry;
         {
             let rt = open();
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
-            )
-            .unwrap();
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO visits (id, ts, visit_kind, actor_id) VALUES (1, 20, 'open', 'a')",
-            )
-            .unwrap();
-            let duplicate = rt.execute_query(
+            );
+            let duplicate = rt.exec(
                 "INSERT INTO visits (id, ts, visit_kind, actor_id) VALUES (1, 30, 'close', 'b') \
                  ON CONFLICT (id) DO NOTHING",
-            ).unwrap();
+            );
             assert_eq!(duplicate.affected_rows, 0);
-            rt.execute_query(CREATE).unwrap();
+            rt.exec(CREATE);
             registry = rt.db().store().get_config(REGISTRY_KEY).unwrap();
             assert!(matches!(&registry, Value::Text(raw) if raw.contains("\"clicks\"")));
-            rt.execute_query("CREATE RANKING recent ON visits (ts DESC) TOP 10")
-                .unwrap();
-            let live = rt
-                .execute_query("SELECT name FROM ReD.analytics.sources")
-                .unwrap();
+            rt.exec("CREATE RANKING recent ON visits (ts DESC) TOP 10");
+            let live = rt.exec("SELECT name FROM ReD.analytics.sources");
             assert_eq!(live.result.records.len(), 1);
             assert_eq!(
                 live.result.records[0].get("name"),
@@ -504,7 +480,7 @@ mod tests {
             ),
             ("sHoW RaNkInGs;", "name", "recent"),
         ] {
-            let result = rt.execute_query(sql).unwrap();
+            let result = rt.exec(sql);
             assert_eq!(result.result.records.len(), 1, "{sql}");
             assert_eq!(
                 result.result.records[0].get(column),
@@ -521,7 +497,7 @@ mod tests {
             "SELECT name FROM red.analytics.sources",
             "SELECT name FROM ReD.analytics.sources",
         ] {
-            let rows = rt.execute_query(sql).unwrap().result.records;
+            let rows = rt.exec(sql).result.records;
             let mut names: Vec<_> = rows
                 .iter()
                 .map(|row| match row.get("name") {
@@ -541,20 +517,18 @@ mod tests {
         let open = || crate::RedDBRuntime::with_options(options.clone()).unwrap();
         {
             let rt = open();
-            rt.execute_query("CREATE TABLE visits (ts INT, visit_kind TEXT, actor_id TEXT)")
-                .unwrap();
+            rt.exec("CREATE TABLE visits (ts INT, visit_kind TEXT, actor_id TEXT)");
             assert_sources(&rt, &[]);
-            rt.execute_query(CREATE).unwrap();
+            rt.exec(CREATE);
             assert_sources(&rt, &["clicks"]);
             rt.checkpoint().unwrap();
         }
         {
             let rt = open();
             assert_sources(&rt, &["clicks"]);
-            let err = rt.execute_query(CREATE).unwrap_err();
+            let err = rt.exec_err(CREATE);
             assert!(err.to_string().contains("already exists"), "{err}");
-            rt.execute_query(&CREATE.replace("clicks", "views"))
-                .unwrap();
+            rt.exec(&CREATE.replace("clicks", "views"));
             assert_sources(&rt, &["clicks", "views"]);
             rt.checkpoint().unwrap();
         }
@@ -570,8 +544,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let options = crate::RedDBOptions::persistent(dir.path().join("scoped.rdb"));
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
-        // The statement gate checks the view itself before the catalog
-        // filters individual profiles by SELECT on their backing tables.
         let grant = |tenant: Option<&str>, table: &str| {
             auth.grant(
                 &UserId::platform("admin"),
@@ -614,18 +586,16 @@ mod tests {
         {
             let rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
             for table in ["visits", "orders"] {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "CREATE TABLE {table} (ts INT, visit_kind TEXT, actor_id TEXT)"
-                ))
-                .unwrap();
+                ));
             }
-            rt.execute_query(CREATE).unwrap();
-            rt.execute_query(
+            rt.exec(CREATE);
+            rt.exec(
                 &CREATE
                     .replace("clicks", "purchases")
                     .replace("visits", "orders"),
-            )
-            .unwrap();
+            );
             assert_sources(&rt, &["clicks", "purchases"]);
             check(&rt);
             rt.checkpoint().unwrap();

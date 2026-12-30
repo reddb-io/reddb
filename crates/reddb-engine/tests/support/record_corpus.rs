@@ -1,4 +1,3 @@
-//! Deterministic entity shapes for the original native materialization oracle.
 use reddb_engine::storage::entity::*;
 use reddb_types::Value;
 use std::{collections::HashMap, sync::Arc};

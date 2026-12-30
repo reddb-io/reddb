@@ -1,4 +1,3 @@
-//! Candidate-only seeks over an immutable collection and its paired key index.
 use super::collection_read::{read_error, CollectionCursor, EncodedRecord};
 use crate::storage::btree::{BTree, BTreeCursor};
 use crate::storage::entity::EntityId;
@@ -11,17 +10,12 @@ use std::sync::Arc;
 type Fingerprint = [u8; native_key_index::FINGERPRINT_BYTES];
 
 pub(super) struct KeyCursor<P: PageStore> {
-    /// Also keeps a checkpoint from changing the two trees in place while the
-    /// rows found in the key index are still being read.
     records: Arc<BTree<P>>,
     candidates: Candidates<P>,
 }
 
 enum Candidates<P: PageStore> {
-    /// Every row of the key. Most keys have one row or none, and finding them
-    /// borrows the pages of the index; a streaming cursor copies its leaf.
     Found(std::vec::IntoIter<EntityId>),
-    /// The rows of the key fill more leaves than a borrowed visit reads.
     Streamed {
         cursor: BTreeCursor<P>,
         fingerprint: Fingerprint,
@@ -118,7 +112,6 @@ impl<P: PageStore> CollectionCursor for KeyCursor<P> {
                     "candidate references a missing physical record",
                 ))
             })?;
-        // Read/limit failures above preserve the candidate for a bounded retry.
         self.skip_candidate()?;
         Ok(Some(EncodedRecord { id, bytes }))
     }
@@ -140,8 +133,6 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
-
-    /// Lends its pages like the page cache does, and counts the copies.
     #[derive(Default)]
     pub(crate) struct Pages {
         pages: Mutex<BTreeMap<u32, Arc<Page>>>,
@@ -196,7 +187,6 @@ pub(crate) mod tests {
             keys.extend(std::iter::repeat_n(key.to_string(), rows));
         }
         for n in 0..keys.len() {
-            // Every key once, in an order that mixes them.
             let key = &keys[n * 3571 % keys.len()];
             let id = n as u64 + 1;
             records.insert(&id.to_be_bytes(), key.as_bytes()).unwrap();
@@ -222,7 +212,6 @@ pub(crate) mod tests {
                     assert!(cursor.skip_record().unwrap(), "{key}");
                     continue;
                 }
-                // A read that fails keeps its place.
                 assert!(cursor.next_record(1).is_err(), "{key}");
                 let record = cursor.next_record(1024).unwrap().expect("record");
                 assert_eq!((record.id.raw(), record.bytes), (*id, key.clone().into()));

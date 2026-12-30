@@ -1,36 +1,10 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
-    }
-}
 
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
@@ -100,9 +74,7 @@ fn runtime_error_message_for_star_select_names_correct_command_forms() {
     let rt = runtime();
     exec(&rt, "CREATE HLL visitors");
 
-    let err = rt
-        .execute_query("SELECT * FROM visitors")
-        .expect_err("SELECT * from an HLL should fail with guided error");
+    let err = rt.exec_err("SELECT * FROM visitors");
     let message = format!("{err:?}");
     assert!(
         message.contains(

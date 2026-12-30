@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-// ValueTag mirrors `reddb_wire::value::ValueTag`. Numeric values are part of
-// the wire spec.
 type ValueTag uint8
 
 const (
@@ -27,29 +25,16 @@ const (
 	TagUUID      ValueTag = 0x09
 )
 
-// MaxParamCount caps the params slice size on QueryWithParams. Mirrors the
-// Rust + JS codecs.
 const MaxParamCount = 65_536
 
-// MaxValuePayloadLen caps a single length-prefixed value's bytes. Mirrors the
-// frame-level cap so a misbehaving caller can't slip through with a single
-// 100 MiB Json blob.
 const MaxValuePayloadLen = int(MaxFrameSize)
 
-// ErrUnsupportedParam is returned by EncodeValue when the Go value can't be
-// coerced into a wire Value.
 var ErrUnsupportedParam = errors.New("redwire: unsupported param type")
 
-// UUID is the typed wrapper callers pass when they want a parameter encoded
-// with `TagUUID` rather than as Bytes/Text.
 type UUID [16]byte
 
-// Timestamp is the typed wrapper callers pass when they need the full i64
-// timestamp domain. time.Time remains the ergonomic mapping for normal dates.
 type Timestamp int64
 
-// UUIDFromString parses a canonical RFC 4122 hyphenated UUID. Hyphens
-// elsewhere are tolerated; case is folded.
 func UUIDFromString(s string) (UUID, error) {
 	var out UUID
 	hex := make([]byte, 0, 32)
@@ -76,24 +61,6 @@ func UUIDFromString(s string) (UUID, error) {
 	return out, nil
 }
 
-// EncodeValue serialises one parameter for the `QueryWithParams` payload.
-// Mirrors `reddb_wire::value::encode` and `drivers/js/src/redwire.js`'s
-// `encodeValue`.
-//
-// Native Go type mapping:
-//
-//	nil                            -> Null
-//	bool                           -> Bool
-//	int / int8..64 / uint8..uint32 -> Int (i64)
-//	uint / uint64 (<= MaxInt64)    -> Int (i64)
-//	float32, float64               -> Float (f64)
-//	string                         -> Text
-//	[]byte                         -> Bytes
-//	[]float32 / []float64          -> Vector (f32)
-//	time.Time                      -> Timestamp (unix seconds)
-//	UUID                           -> Uuid
-//	json.RawMessage / map / []any  -> Json (canonical bytes)
-//	*T                             -> recurse (nil pointer -> Null)
 func EncodeValue(v any) ([]byte, error) {
 	switch x := v.(type) {
 	case nil:
@@ -236,9 +203,6 @@ func encodeVector(f32 []float32) ([]byte, error) {
 	return out, nil
 }
 
-// canonicalJSON serialises v with byte-for-byte parity against the server's
-// canonical JSON (sorted object keys, no extra whitespace). Mirrors
-// `crate::json::canonical` and the JS `canonicalJson`.
 func canonicalJSON(v any) ([]byte, error) {
 	return appendCanonical(nil, v)
 }
@@ -309,9 +273,6 @@ func appendCanonical(dst []byte, v any) ([]byte, error) {
 	return nil, fmt.Errorf("redwire: canonicalJSON: unsupported type %T", v)
 }
 
-// EncodeQueryWithParams builds the `QueryWithParams` payload body. Layout:
-//
-//	u32 sql_len LE | utf-8 sql | u32 param_count LE | N encoded values
 func EncodeQueryWithParams(sql string, params []any) ([]byte, error) {
 	if len(params) > MaxParamCount {
 		return nil, fmt.Errorf("redwire: param_count %d > MaxParamCount %d",

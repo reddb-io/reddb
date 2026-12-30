@@ -1,94 +1,18 @@
-//! `ExplainPlanBuilder` — pure JSON plan synthesis for `EXPLAIN ASK '...'`.
-//!
-//! Issue #411 (PRD #391): operators want to see the retrieval plan,
-//! the source budget allocation, the provider/model the failover ladder
-//! would pick, and an estimated prompt-token cost — *without* paying for
-//! the LLM call. This module owns the shape of that plan output. It is
-//! a deep module by the same pattern as [`super::sse_frame_encoder`],
-//! [`super::audit_record_builder`], and friends:
-//!
-//! - No I/O, no clock, no LLM. The caller assembles inputs from the
-//!   real retrieval/determinism/provider layers and hands them in.
-//! - The output is a [`crate::serde_json::Value`] with a pinned key
-//!   set so the wiring slice (parser → `execute_ask` → response) and
-//!   downstream tests can rely on byte-stable JSON.
-//! - The `EXPLAIN` path is read-only: AC says no LLM call is made
-//!   and no audit row is written. Keeping this module side-effect free
-//!   is what makes that guarantee enforceable by inspection.
-//!
-//! ## Output shape
-//!
-//! Top-level object, keys alphabetised (BTreeMap-backed):
-//!
-//! ```json
-//! {
-//!   "depth": 2,
-//!   "determinism": { "seed": 12345, "temperature": 0.0 },
-//!   "estimated_cost": {
-//!       "max_completion_tokens": 1024,
-//!       "prompt_tokens": 1500
-//!   },
-//!   "fusion": { "algorithm": "rrf", "k_constant": 60, "limit": 20 },
-//!   "mode": "strict",
-//!   "provider": {
-//!       "model": "gpt-4o-mini",
-//!       "name": "openai",
-//!       "supports_citations": true,
-//!       "supports_seed": true
-//!   },
-//!   "question": "what changed last week?",
-//!   "retrieval": [
-//!       { "bucket": "bm25",   "min_score": 0.0, "top_k": 20 },
-//!       { "bucket": "vector", "min_score": 0.7, "top_k": 20 },
-//!       { "bucket": "graph",  "min_score": 0.0, "top_k": 20 }
-//!   ],
-//!   "sources": [
-//!       { "rank": 1, "rrf_score": 0.0327, "urn": "urn:reddb:row:42" },
-//!       { "rank": 2, "rrf_score": 0.0322, "urn": "urn:reddb:row:17" }
-//!   ]
-//! }
-//! ```
-//!
-//! `determinism.seed` and `determinism.temperature` are omitted when the
-//! provider does not support that knob — the audit-record convention
-//! from #402 (only record what the provider actually got). `sources` is
-//! whatever the retrieval+fusion stages would have produced; an empty
-//! list is well-formed (an honest "we'd retrieve nothing").
-//!
-//! ## Why a separate module
-//!
-//! The EXPLAIN output is part of the public surface — a debugging tool
-//! that operators script against — so the shape needs to be stable
-//! enough that adding a future field can't accidentally rename or shift
-//! an existing one. Centralising the build, with key-set and float-
-//! format tests, gives that stability cheaply.
-
 use crate::serde_json::{Map, Value};
 
-/// One bucket entry in the retrieval section. Mirrors the per-bucket
-/// settings RRF (#398) consumes: `top_k` is the per-ranker cap, and
-/// `min_score` is the per-bucket floor applied before fusion.
 #[derive(Debug, Clone)]
 pub struct BucketPlan {
-    /// Stable bucket name. The wiring layer uses `"bm25"`, `"vector"`,
-    /// `"graph"`; tests pin these.
     pub bucket: String,
     pub top_k: u32,
     pub min_score: f32,
 }
 
-/// One source row in the projected `sources` list. The EXPLAIN path
-/// stops short of materialising payloads (no LLM call), so only the
-/// URN and the fused RRF score are reported.
 #[derive(Debug, Clone)]
 pub struct PlannedSource {
     pub urn: String,
     pub rrf_score: f64,
 }
 
-/// Provider/model selection plus the relevant capability flags so a
-/// reader can tell at a glance whether `STRICT` or `SEED` will take
-/// effect.
 #[derive(Debug, Clone)]
 pub struct ProviderSelection {
     pub name: String,
@@ -97,9 +21,6 @@ pub struct ProviderSelection {
     pub supports_seed: bool,
 }
 
-/// Effective mode after `ProviderCapabilityRegistry::evaluate_mode`
-/// (#396). The EXPLAIN row reports what would *actually* run, not what
-/// was requested — same convention as the audit row (#402).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Strict,
@@ -115,28 +36,18 @@ impl Mode {
     }
 }
 
-/// Determinism knobs as they will be sent to the provider. `None` means
-/// the provider has no such knob (Anthropic seed, Local temperature) —
-/// the key is omitted from the JSON in that case.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Determinism {
     pub temperature: Option<f32>,
     pub seed: Option<u64>,
 }
 
-/// Token-budget estimates the RRF + prompt-assembly stages can produce
-/// without calling the LLM. `prompt_tokens` is the assembler's best
-/// guess; `max_completion_tokens` is the cap from settings (#401), not
-/// a guess.
 #[derive(Debug, Clone, Copy)]
 pub struct EstimatedCost {
     pub prompt_tokens: u32,
     pub max_completion_tokens: u32,
 }
 
-/// All inputs the builder needs. Caller is responsible for assembling
-/// these from the real retrieval/determinism/provider layers; the
-/// builder does not call into them.
 #[derive(Debug, Clone)]
 pub struct Inputs<'a> {
     pub question: &'a str,
@@ -213,9 +124,6 @@ fn fusion_value(limit: u32, k: u32) -> Value {
     ])
 }
 
-/// Build the plan JSON. Pure: same inputs → identical [`Value`] bytes.
-/// The wiring layer serializes with `value.to_string_compact()` and
-/// ships it as the response body.
 pub fn build(inputs: &Inputs<'_>) -> Value {
     obj(vec![
         ("depth", Value::Number(inputs.depth as f64)),
@@ -367,10 +275,6 @@ mod tests {
 
     #[test]
     fn determinism_omits_seed_when_provider_does_not_support_it() {
-        // Anthropic-style: temperature only, no seed. The audit row
-        // (#402) records only what the provider got — EXPLAIN does the
-        // same, so an operator reading the plan can immediately see
-        // that SEED has no effect on this provider.
         let p = provider_anthropic();
         let b = default_buckets();
         let d = Determinism {
@@ -385,9 +289,6 @@ mod tests {
 
     #[test]
     fn determinism_omits_temperature_for_local_class_providers() {
-        // Local endpoints take no temperature at all (per #396). The
-        // EXPLAIN row must reflect that — a present `temperature: 0.0`
-        // would be a lie.
         let p = ProviderSelection {
             name: "local".to_string(),
             model: "ggml".to_string(),
@@ -406,8 +307,6 @@ mod tests {
 
     #[test]
     fn seed_zero_is_preserved_distinct_from_none() {
-        // Same guard `DeterminismDecider` and `AnswerCacheKey` pin:
-        // `Some(0)` is a real value, not a "no seed" sentinel.
         let p = provider_openai();
         let b = default_buckets();
         let d = Determinism {
@@ -422,9 +321,6 @@ mod tests {
 
     #[test]
     fn retrieval_preserves_input_order_per_bucket() {
-        // Bucket order is meaningful — RRF doesn't care, but a reader
-        // scanning the plan expects bm25, vector, graph in the order
-        // the wiring layer hands them in.
         let p = provider_openai();
         let b = default_buckets();
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
@@ -438,18 +334,12 @@ mod tests {
 
     #[test]
     fn retrieval_carries_per_bucket_min_score() {
-        // BM25 0.4 and cosine 0.7 are different scales — RRF (#398)
-        // applies the floor per-bucket. EXPLAIN must surface the same
-        // per-bucket floor or it would mislead a reader debugging
-        // `MIN_SCORE`.
         let p = provider_openai();
         let b = default_buckets();
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
         let buckets = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
         let vector = &buckets[1];
         let v_score = vector.get("min_score").and_then(|x| x.as_f64()).unwrap();
-        // f32 → f64 widening is lossy below the decimal — compare with
-        // an epsilon rather than pinning the widened bit pattern.
         assert!((v_score - 0.7).abs() < 1e-6, "got {v_score}");
         let bm25 = &buckets[0];
         assert_eq!(bm25.get("min_score").and_then(|x| x.as_f64()), Some(0.0));
@@ -484,9 +374,6 @@ mod tests {
 
     #[test]
     fn sources_preserve_input_order() {
-        // The caller passes sources in their post-RRF rank order;
-        // EXPLAIN must not re-sort them. Pinning here keeps the wiring
-        // slice free to assume `inputs.sources[0]` is rank 1.
         let p = provider_openai();
         let b = default_buckets();
         let s = vec![
@@ -510,7 +397,6 @@ mod tests {
 
     #[test]
     fn empty_sources_is_well_formed() {
-        // No retrieval matches → empty array, not missing key.
         let p = provider_openai();
         let b = default_buckets();
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
@@ -520,8 +406,6 @@ mod tests {
 
     #[test]
     fn empty_retrieval_is_well_formed() {
-        // A future single-bucket variant (e.g. text-only) might pass
-        // zero buckets in some path — empty is still valid JSON.
         let p = provider_openai();
         let v = build(&fixture(&p, &[], &[], Determinism::default()));
         let arr = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
@@ -530,8 +414,6 @@ mod tests {
 
     #[test]
     fn fusion_section_pins_rrf_and_k_constant() {
-        // RRF k=60 is the Cormack 2009 baseline #398 already pins;
-        // EXPLAIN surfaces it so an operator can confirm what's used.
         let p = provider_openai();
         let b = default_buckets();
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
@@ -578,9 +460,6 @@ mod tests {
 
     #[test]
     fn question_is_passed_through_verbatim() {
-        // No truncation, no normalisation. Operators paste questions
-        // back into the next ASK call from EXPLAIN output, so byte
-        // equality is the contract.
         let p = provider_openai();
         let b = default_buckets();
         let mut inp = fixture(&p, &b, &[], Determinism::default());

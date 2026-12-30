@@ -1,14 +1,3 @@
-//! Pluggable protocol detection for the TCP router.
-//!
-//! Each detector inspects an inbound peek buffer and returns one of:
-//! - `Match(Protocol)` — definite identification, router routes immediately.
-//! - `Pending` — buffer is a prefix of this detector's signature; need more bytes.
-//! - `NoMatch` — definitely not this protocol.
-//!
-//! The router composes detectors in a fixed order and the first `Match` wins.
-//! Adding a new protocol means writing a new struct, not editing a centralized
-//! `match` in the router.
-
 pub(crate) const HTTP_2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 pub(crate) const HTTP_METHOD_PREFIXES: [&[u8]; 9] = [
@@ -41,18 +30,10 @@ pub trait ProtocolDetector: Send + Sync {
     fn detect(&self, peek: &[u8]) -> DetectOutcome;
 }
 
-/// RedWire detector — keys off the `0xFE` magic byte every
-/// RedWire client sends as its first byte. The router uses Wire as
-/// the fallback protocol; this detector is provided for callers that
-/// want to compose a custom router with explicit RedWire matching
-/// (e.g. when they need `Pending` semantics).
 pub struct RedWireDetector;
 
 impl ProtocolDetector for RedWireDetector {
     fn detect(&self, peek: &[u8]) -> DetectOutcome {
-        // The `0xFE` magic match is owned by reddb-wire (issue #1055);
-        // this detector only maps the pure classifier onto the router's
-        // protocol-tagged outcome.
         use reddb_wire::redwire::RedWireMagicMatch;
         match reddb_wire::redwire::redwire_magic_match(peek) {
             RedWireMagicMatch::Pending => DetectOutcome::Pending,

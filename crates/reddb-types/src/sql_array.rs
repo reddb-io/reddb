@@ -1,5 +1,3 @@
-//! Scalar operations on one-dimensional SQL arrays.
-
 use crate::conditional::common_expression_type;
 use crate::{DataType, Value};
 

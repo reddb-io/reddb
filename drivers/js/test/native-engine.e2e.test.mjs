@@ -1,7 +1,3 @@
-// Integration test for the in-process addon. Needs a built `reddb.node`:
-//   cd drivers/node && cargo build && cp <target>/libreddb_node.so /path/reddb.node
-//   REDDB_NATIVE_ADDON=/path/reddb.node node --test test/native-engine.e2e.test.mjs
-// Skips (does not fail) when no addon is available.
 import assert from 'node:assert/strict'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -151,7 +147,6 @@ test('file:// persists across close/open and holds the single-writer lock', opts
   }
 })
 
-/** `file:///C:/x` and `file://C:/x` on Windows; `file:///tmp/x` elsewhere. */
 async function checkFileUriForms(options) {
   const dir = await mkdtemp(path.join(tmpdir(), 'reddb-file-uri-'))
   const file = path.join(dir, 'data.rdb').replaceAll('\\', '/')
@@ -177,7 +172,6 @@ test('stdio file URI forms open the same database',
   { skip: binary ? false : 'no red binary (set REDDB_BINARY_PATH)' }, () =>
     checkFileUriForms({ binary }))
 
-/** Run `fn` with env vars set, restoring them afterwards. */
 async function withEnv(vars, fn) {
   const saved = {}
   for (const k of Object.keys(vars)) saved[k] = process.env[k]
@@ -195,11 +189,9 @@ async function withEnv(vars, fn) {
 test('file:// honours REDDB_STORAGE_PROFILE like `red rpc --stdio --path` did', opts, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'reddb-native-env-'))
   try {
-    // An invalid profile fails the open, as it does for the CLI, instead of being ignored.
     await withEnv({ REDDB_STORAGE_PROFILE: 'definitely-not-a-profile' }, async () => {
       await assert.rejects(connect(`file://${path.join(dir, 'bad.rdb')}`), /storage profile.*not recognised/i)
     })
-    // A valid one is accepted and the database works.
     await withEnv({ REDDB_STORAGE_PROFILE: 'embedded' }, async () => {
       const db = await connect(`file://${path.join(dir, 'ok.rdb')}`)
       try {

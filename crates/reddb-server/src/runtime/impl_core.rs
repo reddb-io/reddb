@@ -1,5 +1,5 @@
+pub(crate) use super::authz::policy_columns::*;
 use super::*;
-use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
@@ -7,45 +7,19 @@ use crate::storage::query::nesting;
 use crate::storage::unified::store::publication_fence;
 use crate::utils::contains_ascii_ci;
 use reddb_rql::ast::TableSource;
-// Authorization surface moved to `super::authz` (issue #1622). Re-export the
-// free IAM/policy-column helpers so this module's remaining dispatch code
-// (and the `impl_core::decision_to_strings` path used by
-// `server::handlers_iam_policy`) keeps calling them unqualified.
-pub(crate) use super::authz::policy_columns::*;
 
-// Graph inline-TVF/analytics moved to `super::graph_tvf` (issue #1625) and the
-// RLS injection family to `super::rls_injection`. Re-export the free fns still
-// referenced from this module (and via `crate::runtime::impl_core::…` paths by
-// sibling files) so those call sites need no edits.
 pub(crate) use super::graph_tvf::{abstract_degree_centrality, is_graph_tvf_name};
 pub(crate) use super::rls_injection::{
     apply_foreign_table_filters, inject_rls_filters, inject_rls_into_join, rls_is_enabled,
     rls_policy_filter, rls_policy_filter_for_kind,
 };
-// VCS command parse/execute moved to `super::vcs_command` (issue #1626). The
-// execute methods are inherent `pub(crate)` methods resolved via `self`; the
-// free parse helpers still called from the central dispatch (and by
-// `collections_referenced` here) are re-exported so those call sites need no
-// edits.
 pub(crate) use super::vcs_command::{
     parse_runtime_vcs_command, strip_explain_prefix, walk_collections,
 };
 
-// Ranking / metrics / SLO / analytics-source DDL moved to
-// `super::impl_ranking` (issue #1627). Execute methods are inherent
-// `pub(crate)` methods resolved via `self`; no call-site edits needed.
-
-// Config / secret / KV resolution moved to `super::impl_config_secret` and the
-// query-audit + control-event families to `super::impl_audit_control`
-// (issue #1628). Methods are inherent `pub(crate)` methods resolved via `self`;
-// the one free fn still called via a `crate::runtime::impl_core::…` path
-// (`control_event_outcome_for_error`, from `impl_backup`) is re-exported so that
-// call site needs no edit. The dispatch here also still calls the three
-// audit-planning free fns, so they are pulled back into scope unqualified.
 pub(crate) use super::impl_audit_control::{
     control_event_outcome_for_error, query_audit_plan, query_control_event_specs,
 };
-// Config/secret free helpers still called unqualified from the dispatch here.
 pub(crate) use super::impl_config_secret::{
     config_sql_value_to_json, insert_config_json_path, secret_sql_value_to_string,
     seed_storage_deploy_config, show_config_json_result,
@@ -56,14 +30,7 @@ pub(super) use super::impl_core_outer_scope::{
 pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
 
-// Bootstrap / constructor / handle accessors moved to `super::impl_lifecycle`,
-// telemetry / gates / limits / shutdown to `super::impl_telemetry_accessors`,
-// and catalog / stats / maintenance to `super::impl_catalog_accessors`
-// (issue #1629). Methods are inherent `pub(crate)`/`pub` methods resolved via
-// `self`; the two moved free fns still called unqualified from the dispatch
-// here (`view_records_to_entities`) and the runtime-index rehydration paths
-// (`table_row_index_fields`) are re-exported so those call sites need no edit.
-pub(crate) use super::impl_lifecycle::{table_row_index_fields, view_records_to_entities};
+pub(crate) use super::impl_lifecycle::view_records_to_entities;
 
 #[cfg(test)]
 thread_local! {
@@ -97,10 +64,6 @@ pub(crate) use super::execution_context::{
     ScopeOverrideGuard, SecretStoreGuard, TxLocalTenantGuard,
 };
 
-/// Cheap prefix check for a leading `WITH` keyword. Used to gate the
-/// CTE-aware parse in `execute_query` without paying for a full
-/// lexer pass on every statement. Treats `WITHIN` as not-a-CTE so
-/// `WITHIN TENANT '...' SELECT ...` doesn't mis-route.
 fn recursive_cte_values(
     result: UnifiedResult,
     width: usize,
@@ -127,7 +90,6 @@ fn recursive_cte_values(
 
 pub(super) use reddb_rql::modes::detect::has_with_prefix;
 
-/// Preserve the CTE definitions when preparing a statement for binding.
 pub(super) fn parse_for_binding(
     sql: &str,
 ) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
@@ -143,8 +105,6 @@ pub(super) fn parse_for_binding(
     }
 }
 
-/// Whether `sql` has the words `AS OF`, with any space or comment between them.
-/// Only such a statement is worth parsing for an `AS OF`.
 fn may_have_as_of(sql: &str) -> bool {
     let text = sql.as_bytes();
     (2..text.len()).any(|at| {
@@ -163,7 +123,6 @@ fn may_have_as_of(sql: &str) -> bool {
         let space = &text[before.len()..at];
         let word = before.len().saturating_sub(2);
         (!space.is_empty() && before[word..].eq_ignore_ascii_case(b"as"))
-            // A comment can end the line before.
             || (space.contains(&b'\n')
                 && before
                     .rsplit(|byte| *byte == b'\n')
@@ -172,22 +131,16 @@ fn may_have_as_of(sql: &str) -> bool {
     })
 }
 
-/// Refuse a statement with an `AS OF` that would have no effect (B-478).
 pub(super) fn refuse_nested_as_of(sql: &str) -> RedDBResult<()> {
     if !may_have_as_of(sql) {
         return Ok(());
     }
-    // The run of the statement reports its syntax errors.
     let Ok(parsed) = reddb_rql::parser::parse(sql) else {
         return Ok(());
     };
     nesting::check_versions(&parsed).map_err(RedDBError::Query)
 }
 
-/// Same as `peek_top_level_as_of` but also returns the table name
-/// targeted by the AS OF clause (when the FROM clause names a
-/// concrete table). `None` for the table slot means scalar SELECT
-/// or a subquery source — callers treat those as "no enforcement".
 pub(super) fn peek_top_level_as_of_with_table(
     sql: &str,
 ) -> Option<(crate::application::vcs::AsOfSpec, Option<String>)> {
@@ -217,8 +170,6 @@ pub(super) fn peek_top_level_as_of_with_table(
 }
 
 pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
-    // Zero-allocation ASCII case-insensitive substring scan (replaces
-    // full-SQL `to_ascii_lowercase()` heap allocation on every statement).
     const VOLATILE_TOKENS: &[&[u8]] = &[
         b"pg_advisory_lock",
         b"pg_try_advisory_lock",
@@ -227,15 +178,10 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         b"uuidv7(",
         b"uuid_v7(",
         b"gen_random_uuid(",
-        // `$config.<path>` / `$secret.<path>` resolve mutable runtime config /
-        // vault state at execution time (#1370). A cached result would serve a
-        // stale value after a later `SET CONFIG` / `SET SECRET`, so treat any
-        // query referencing them as volatile (never result-cache it).
         b"$config",
         b"$secret",
         b"$red.secret",
         b"$kv",
-        // Another statement can store an answer at any time.
         b"semantic_cache_",
     ];
     let bytes = sql.as_bytes();
@@ -284,15 +230,6 @@ pub(super) fn query_is_ask_statement(sql: &str) -> bool {
     trimmed[..head_end].eq_ignore_ascii_case("ASK")
 }
 
-/// Pick the `(global_mode, collection_mode)` pair for an expression,
-/// or `None` for variants that opt out of intent-locking entirely
-/// (admin statements like `SHOW CONFIG`, transaction control, tenant
-/// toggles).
-///
-/// Phase-1 contract:
-/// - Reads  — `(IX-compatible) (Global, IS) → (Collection, IS)`
-/// - Writes — `(IX-compatible) (Global, IX) → (Collection, IX)`
-/// - DDL    — `(strong)        (Global, IX) → (Collection, X)`
 pub(super) fn intent_lock_modes_for(
     expr: &QueryExpr,
 ) -> Option<(
@@ -302,7 +239,6 @@ pub(super) fn intent_lock_modes_for(
     use crate::runtime::lock_manager::LockMode::{Exclusive, IntentExclusive, IntentShared};
 
     match expr {
-        // Reads — IS / IS.
         QueryExpr::Table(_)
         | QueryExpr::Join(_)
         | QueryExpr::Vector(_)
@@ -316,14 +252,6 @@ pub(super) fn intent_lock_modes_for(
         | QueryExpr::ApproxRankOf(_)
         | QueryExpr::RankRange(_)
         | QueryExpr::QueueSelect(_) => Some((IntentShared, IntentShared)),
-
-        // Writes — IX / IX. Non-tabular mutations (vector insert,
-        // graph node insert, queue push, timeseries point insert)
-        // don't carry their own dispatch arm here; they ride through
-        // the Insert variant or a command variant covered by the
-        // read-side arm above. P1.T4 expands only the TableQuery-ish
-        // writes; non-tabular kinds inherit when their DML variants
-        // land in later phases.
         QueryExpr::Insert(_)
         | QueryExpr::Update(_)
         | QueryExpr::Delete(_)
@@ -341,10 +269,6 @@ pub(super) fn intent_lock_modes_for(
         QueryExpr::StreamCommand(_) => Some((IntentExclusive, IntentExclusive)),
 
         QueryExpr::CreateIndex(q) if q.concurrently => Some((IntentExclusive, IntentExclusive)),
-
-        // DDL — IX / X. A DDL against collection `c` blocks all
-        // other writers + readers on `c` but leaves other collections
-        // running (because Global stays IX, not X).
         QueryExpr::CreateTable(_)
         | QueryExpr::CreateCollection(_)
         | QueryExpr::CreateVector(_)
@@ -384,20 +308,10 @@ pub(super) fn intent_lock_modes_for(
         | QueryExpr::DropServer(_)
         | QueryExpr::CreateForeignTable(_)
         | QueryExpr::DropForeignTable(_) => Some((IntentExclusive, Exclusive)),
-
-        // Admin / control — skip intent locks. `SET TENANT`,
-        // `BEGIN / COMMIT / ROLLBACK`, `SET CONFIG`, `SHOW CONFIG`,
-        // `VACUUM`, etc. don't touch collection data the same way
-        // and the existing transaction layer already serialises the
-        // pieces that matter.
         _ => None,
     }
 }
 
-/// Best-effort collection inventory for an expression. Used to pick
-/// `Collection(...)` resources for the intent-lock guard. Overshoots
-/// are fine (take an extra IS, benign); undershoots leak writes past
-/// DDL X locks, so err on the side of listing more names.
 pub(super) fn collections_referenced(expr: &QueryExpr) -> Vec<String> {
     let mut out = Vec::new();
     walk_collections(expr, &mut out);
@@ -406,26 +320,11 @@ pub(super) fn collections_referenced(expr: &QueryExpr) -> Vec<String> {
     out
 }
 
-/// Rows an `INSERT` has in its text. Those of a `SELECT` are not known before
-/// it has run.
 fn rows_written_out(insert: &reddb_rql::ast::InsertQuery) -> usize {
     insert.values.len().max(insert.value_exprs.len())
 }
 
 impl RedDBRuntime {
-    /// Execute a query under a typed scope override without embedding
-    /// the tenant / user / role values into the SQL string. Use this
-    /// from transport middleware (HTTP / gRPC / worker loops) where the
-    /// scope is resolved from auth claims and the SQL is a parameterised
-    /// template — avoids the string-concat injection risk of building
-    /// `WITHIN TENANT '<id>' …` manually, and is drop-in compatible with
-    /// prepared statements that didn't know about tenancy.
-    ///
-    /// Precedence matches the `WITHIN` clause: the passed `scope`
-    /// overrides `SET LOCAL TENANT`, which overrides `SET TENANT`.
-    /// The override is pushed on the thread-local scope stack for the
-    /// duration of the call and popped on return — pool-shared
-    /// connections cannot leak it across requests.
     pub fn execute_query_with_scope(
         &self,
         query: &str,
@@ -439,14 +338,6 @@ impl RedDBRuntime {
         self.execute_query(query)
     }
 
-    /// Issue #205 — single lifecycle exit for slow-query logging.
-    ///
-    /// `execute_query_inner` does the real work; this wrapper times it
-    /// and, if elapsed exceeds the configured threshold, hands the
-    /// triple `(QueryKind, elapsed_ms, sql_redacted, scope)` to the
-    /// SlowQueryLogger. The threshold + sample_pct were captured at
-    /// SlowQueryLogger construction (runtime startup), so the per-call
-    /// cost on below-threshold paths is one relaxed atomic load.
     pub fn execute_query(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
         super::execution_watchdog::label_current_execution(|| redact_sql_for_slow_log(query));
         let started = std::time::Instant::now();
@@ -458,20 +349,34 @@ impl RedDBRuntime {
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
-    /// Execute a SQL statement with already-decoded positional bind
-    /// parameters. Transports should call this instead of parsing +
-    /// binding on their side and then reaching for `execute_query_expr`:
-    /// this entry keeps parameterized statements inside the same
-    /// statement lifecycle as textual SQL (snapshot guard, config/secret
-    /// guards, coarse auth, intent locks, slow-query logging, integrity
-    /// tombstone filtering, and causal bookmarks).
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn exec(&self, query: &str) -> RuntimeQueryResult {
+        self.execute_query(query)
+            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
+        self.execute_query_with_params(query, params)
+            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn exec_err(&self, query: &str) -> RedDBError {
+        match self.execute_query(query) {
+            Err(err) => err,
+            Ok(res) => panic!("expected query to fail: {query}\ngot: {res:?}"),
+        }
+    }
+
     pub fn execute_query_with_params(
         &self,
         query: &str,
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
-        // Direct Rust callers (including the embedded client) bypass the wire
-        // decoders. Keep the common non-JSON path allocation-free.
         if !params.iter().any(|v| matches!(v, Value::Json(_))) {
             return self.execute_bound_params(query, params);
         }
@@ -487,8 +392,6 @@ impl RedDBRuntime {
         self.execute_bound_params(query, &bound)
     }
 
-    // Transport decoders have already normalized JSON before binding, including
-    // prepared statements. Avoid parsing those values a second time.
     pub(super) fn execute_bound_params(
         &self,
         query: &str,
@@ -511,16 +414,6 @@ impl RedDBRuntime {
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
-    /// Execute an already-bound prepared statement together with the SQL text
-    /// it was prepared from.
-    ///
-    /// This is the prepared-statement entry point for transports. The text is
-    /// what the statement frame is built from — snapshot (including `AS OF`),
-    /// coarse privilege class, intent locks, result-cache key, and slow-query
-    /// logging all describe the real statement — so a prepared execution gets
-    /// the same statement semantics as the identical SQL text (#2183). A
-    /// transport that holds a shape in a prepared registry must keep the
-    /// original text alongside it and pass it here.
     pub fn execute_prepared_query(
         &self,
         query: &str,
@@ -529,10 +422,6 @@ impl RedDBRuntime {
         self.execute_prepared(query, expr, None)
     }
 
-    /// [`Self::execute_prepared_query`] for a statement whose `$1` … are
-    /// `values`. One row by its key takes the same short way as over
-    /// [`Self::execute_query_with_params`]. `None`: `query` alone doesn't say
-    /// what `expr` does, so only `expr` may run.
     pub(super) fn execute_prepared(
         &self,
         query: &str,
@@ -542,8 +431,6 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        // A second run binds the values to the text again. Without them it needs
-        // a copy of `expr`.
         let copy = values.is_none() && super::row_reservation::changes_rows(query);
         let mut expr = Some(expr);
         let result = self.again_after_locked_rows(query, || {
@@ -566,9 +453,6 @@ impl RedDBRuntime {
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
-    /// Run a statement on one row, or an `INSERT` of a few, without its frame.
-    /// `None`: it needs the long way. Each short way checks who asks, the
-    /// table, and what else runs.
     fn take_short_way(
         &self,
         query: &str,
@@ -592,8 +476,6 @@ impl RedDBRuntime {
             .or_else(|| self.try_fast_param_update(query, values))
     }
 
-    /// Run a statement in the scope that its `WITHIN` prefix names, for this
-    /// call only. `run` gets the statement without the prefix.
     pub(crate) fn in_statement_scope<T>(
         &self,
         query: &str,
@@ -617,10 +499,6 @@ impl RedDBRuntime {
         mut result: RedDBResult<RuntimeQueryResult>,
         commit_lsn: Option<u64>,
     ) -> RedDBResult<RuntimeQueryResult> {
-        // Issue #765 / S6 — filter integrity-tombstoned rows out of SELECT
-        // results before they reach any consumer. Fast no-op (one relaxed
-        // atomic load) unless an input-stream digest mismatch has tombstoned
-        // a RID range on this store.
         result = result.and_then(|mut value| {
             if value.statement_type == "select" {
                 self.filter_integrity_tombstoned(&mut value.result)?;
@@ -641,19 +519,11 @@ impl RedDBRuntime {
         self.inner
             .slow_query_logger
             .record_lazy(kind, elapsed.as_millis() as u64, || {
-                // Build the same scope the statement frame uses for RLS.
                 (redact_sql_for_slow_log(query), self.ai_scope())
             });
-
-        // Issue #1241 — record latency into the bounded per-`kind`
-        // histogram for all samples, excluding slow-log preparation.
         self.inner
             .query_latency_telemetry
             .observe(kind, elapsed.as_secs_f64());
-
-        // Issue #1245 — decrement the active-query gauge. One relaxed
-        // atomic sub; the matching increment happened at execute_query /
-        // execute_query_with_params entry.
         if result.is_err() {
             self.inner.node_load_telemetry.record_query_failure();
         }
@@ -727,17 +597,11 @@ impl RedDBRuntime {
         self.execute_bound_query_expr_in_frame(query, bound)
     }
 
-    /// Cache only the unbound parser output. Binding, views, authorization,
-    /// configuration and snapshots are resolved anew for every execution.
     fn parameterized_query_ast(
         &self,
         query: &str,
     ) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
         use crate::storage::query::planner::{CachedPlan, QueryPlan};
-
-        // Match `StatementExecutionFrame::prepare_statement` (`B-46` / `B-46b`):
-        // bypass the plan cache for keyed KV/VAULT DSL commands and large
-        // mutations (> 2 KiB) so large payloads cannot pin 1,000 cached ASTs.
         let first_word = reddb_rql::modes::detect::split_command_word(query).0;
         let is_keyed_dsl =
             first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
@@ -748,8 +612,6 @@ impl RedDBRuntime {
         if is_keyed_dsl || is_large_mutation {
             return parse_for_binding(query);
         }
-
-        // Keep exact parameterized statements separate from normalized plans.
         let key = format!("\0parameters\0{query}");
         if let Some(parsed) = self
             .inner
@@ -780,10 +642,6 @@ impl RedDBRuntime {
             self,
             super::statement_frame::StatementIdentity::Text(execution_query),
         )?;
-        // All heavy nested-state fields inside `StatementFrameGuards` are boxed
-        // only when saving an enclosing statement's state, so the guard itself
-        // stays small on the stack (~72 B) with zero heap allocation on top-level
-        // statements.
         let _frame_guards = frame.install(self);
         let _log_span = crate::telemetry::span::query_span().entered();
 
@@ -831,11 +689,6 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::InvalidOperation(error.to_string()))
     }
 
-    /// Wait until this node has durably applied or committed at least `target_lsn`
-    /// on the current replication term (PostgreSQL 19 `WAIT FOR LSN` semantics).
-    ///
-    /// Uses [`crate::replication::lsn_wait::LsnWaitRegistry`] for lock-free hot
-    /// path skips and O(log W) targeted wakeup without thundering-herd broadcasts.
     pub fn wait_for_lsn(
         &self,
         target_lsn: u64,
@@ -894,10 +747,6 @@ impl RedDBRuntime {
 
         let deadline = std::time::Instant::now() + timeout;
         let registry = &self.inner.replica_watermark_signal;
-        // Targeted min-heap LSN wait: avoids 5ms polling jitter, avoids
-        // acquiring `vault_publication_lock`, skips waking higher-LSN waiters
-        // (zero thundering herd), and reacts immediately to hot promotion /
-        // demotion and online SwapDb rebootstrap.
         loop {
             if self.is_rebootstrapping() {
                 return Err(RedDBError::InvalidOperation(
@@ -931,9 +780,6 @@ impl RedDBRuntime {
             let applied = match cached {
                 Some(wm) => Some(wm),
                 None => {
-                    // Populate lazily from durable config (e.g. immediately
-                    // after boot or in tests that seed `replayed_wal` directly).
-                    // Never block past `deadline` behind a long durable commit.
                     if let Some(_publication) = store.vault_publication_lock.try_lock() {
                         self.replica_replay_watermark()?
                     } else {
@@ -952,10 +798,6 @@ impl RedDBRuntime {
                 }));
             }
             let remaining = deadline.saturating_duration_since(now);
-
-            // Register in the min-heap (`SeqCst` update to `min_waited_lsn`)
-            // BEFORE re-checking `registry.current()` so a concurrent
-            // `publish_replica_watermark` notification can never be lost.
             let registration = registry.register(bookmark.commit_lsn());
             if self.is_rebootstrapping() {
                 return Err(RedDBError::InvalidOperation(
@@ -968,17 +810,11 @@ impl RedDBRuntime {
             if let Some(outcome) = eval_watermark(registry.current().map(from_lsn_wm), true) {
                 return Ok(outcome);
             }
-            // Cap each wait slice at 50ms so even synthetic tests that mutate
-            // `red.config` directly without `publish_replica_watermark` still
-            // observe progress while real replicas wake in microseconds.
             let slice = remaining.min(std::time::Duration::from_millis(50));
             #[cfg(test)]
             let parking = impl_replica_loop::REPLAY_PARKING.take();
             #[cfg(test)]
             let slice = if let Some(ready) = &parking {
-                // Registration is already visible in the min-heap (`SeqCst`),
-                // so a publication firing immediately after `ready.send(())`
-                // marks this waiter slot woken before `wait_for` parks.
                 ready.send(()).expect("publisher listening");
                 remaining
             } else {
@@ -996,50 +832,22 @@ impl RedDBRuntime {
         }
     }
 
-    /// Statements that are known by their first words and don't reach the parser.
-    /// `None` if `query` is another one.
     fn execute_statement_by_text(&self, query: &str) -> RedDBResult<Option<RuntimeQueryResult>> {
-        // `WITHIN TENANT '<id>' [USER '<u>'] [AS ROLE '<r>'] <stmt>` —
-        // strip the prefix, push a stack-scoped override, recurse on
-        // the inner statement, pop on return. Stack lives in a
-        // thread-local but is balanced by the RAII guard, so a
-        // pool-shared connection cannot leak the override across
-        // requests and an early `?` return still pops cleanly.
         match crate::runtime::within_clause::try_strip_within_prefix(query) {
             Ok(Some((scope, inner))) => {
                 self.check_scope_override_privilege(&scope)?;
                 let _scope_guard = ScopeOverrideGuard::install(scope);
-                // Re-enter the inner path, NOT `execute_query`, so the
-                // slow-query lifecycle hook records exactly one row per
-                // top-level statement (the WITHIN-stripped form would
-                // double-record).
                 return self.execute_query_inner(inner).map(Some);
             }
             Ok(None) => {}
             Err(msg) => return Err(RedDBError::Query(msg)),
         }
-
-        // `EXPLAIN ANALYZE <dml>` — paid truth tier. Executes the
-        // mutating statement inside a transaction that is always
-        // rolled back, then reports the actual affected row count.
         if let Some(inner) = strip_explain_analyze_prefix(query) {
             return self.explain_analyze_as_rows(query, inner).map(Some);
         }
-
-        // `EXPLAIN <stmt>` — introspection. Runs the planner on the
-        // inner statement (WITHOUT executing it) and returns the
-        // CanonicalLogicalNode tree as rows so the caller can see the
-        // operator shape and estimated cost. `EXPLAIN ALTER FOR ...`
-        // is a distinct schema-diff command and continues down the
-        // regular SQL path.
         if let Some(inner) = strip_explain_prefix(query) {
             return self.explain_as_rows(query, inner).map(Some);
         }
-
-        // `SET LOCAL TENANT '<id>'` — write the per-transaction tenant
-        // override and return. Outside a transaction the statement is
-        // an error (matches PG semantics: SET LOCAL only takes effect
-        // within an active transaction).
         if let Some(value) = parse_set_local_tenant(query)? {
             self.check_scope_tenant_privilege(value.as_deref())?;
             let conn_id = current_connection_id();
@@ -1083,22 +891,11 @@ impl RedDBRuntime {
                 .execute_create_analytics_source(query, create_source)
                 .map(Some);
         }
-
-        // Issue #790 — `READ METRIC <path>` is intentionally rejected at
-        // v0. The descriptor itself is readable through
-        // `red.analytics.metrics`; the *output* read returns a
-        // structured error so callers can tell "execution engine not yet
-        // built" apart from "metric does not exist".
         if let Some(path) = super::metric_descriptor_catalog::parse_read_metric_statement(query) {
             return Err(super::metric_descriptor_catalog::read_output_unsupported(
                 &path,
             ));
         }
-
-        // Issue #918 / ADR 0035 — leaderboard rank capability catalog
-        // declarations are still recognised before the general parser.
-        // Rank reads themselves are parser AST nodes, including Redis-flavor
-        // Z* sugar that desugars to the same canonical rank shapes.
         if let Some(parsed) = super::ranking_descriptor_catalog::parse_create_ranking(query) {
             self.check_transaction_write()?;
             return self.execute_create_ranking(query, parsed?).map(Some);
@@ -1111,16 +908,6 @@ impl RedDBRuntime {
 
     #[inline(never)]
     pub(super) fn execute_query_inner(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
-        // ── ULTRA-TURBO: autocommit `SELECT * FROM t WHERE _entity_id = N` ──
-        //
-        // Moved above every boot-cost the normal path pays (WITHIN
-        // strip, SET LOCAL parse, transaction-state reads, snapshot
-        // guard, and tracing span) because the bench's
-        // `select_point` scenario was observed at 28× vs PostgreSQL —
-        // the dominant cost wasn't the entity fetch but the ceremony
-        // before it. Only fires when there's no ambient transaction
-        // context or WITHIN override, so the snapshot install we skip
-        // truly is a no-op for this query.
         if !has_scope_override_active()
             && !query.trim_start().starts_with("WITHIN")
             && !query.trim_start().starts_with("within")
@@ -1149,8 +936,6 @@ impl RedDBRuntime {
                 return result;
             }
         }
-
-        // `BEGIN`, `COMMIT` or `ROLLBACK` alone. No other reading of the text fits.
         let transaction = super::transaction_text::plain_transaction_command(query);
         let mut rewritten_query = None;
         if transaction.is_none() {
@@ -1169,23 +954,10 @@ impl RedDBRuntime {
             super::statement_frame::StatementIdentity::Text(execution_query),
         )?;
         let _frame_guards = frame.install(self);
-
-        // Phase 6 logging: enter a span stamped with conn_id / tenant.
-        // Every downstream tracing::info!/warn!/error!
-        // inherits these fields — no need to thread them manually
-        // through storage/scan layers. Entered AFTER the WITHIN /
-        // SET LOCAL TENANT resolution above so the span reflects the
-        // effective scope for this statement.
         let _log_span = crate::telemetry::span::query_span().entered();
-
-        // ── CTE prelude (#41) — `WITH x AS (...) SELECT ... FROM x` ──
         if let Some(rewritten) = frame.prepare_cte(execution_query)? {
             return self.execute_query_expr(rewritten);
         }
-
-        // ── TURBO: bypass SQL parse for SELECT * FROM x WHERE _entity_id = N ──
-        // Pre-frame already handled unrewritten autocommit queries; only re-run
-        // when virtual-name rewriting changed the query or we are inside a tx.
         if transaction.is_none()
             && !self.inner.query_audit.has_rules()
             && (rewritten_query.is_some()
@@ -1198,8 +970,6 @@ impl RedDBRuntime {
                 return result;
             }
         }
-
-        // ── Result cache: return cached result if still fresh (30s TTL) ──
         if !self.inner.query_audit.has_rules() {
             if let Some(result) = frame.read_result_cache(self) {
                 return Ok(result);
@@ -1291,22 +1061,12 @@ impl RedDBRuntime {
                 if let Some(refusal) = super::text_comparison::refuse_read(&self.db(), &table) {
                     return Err(refusal);
                 }
-                // Table-valued functions (e.g. components(g)) dispatch to a
-                // read-only executor before any catalog/virtual-table routing
-                // (issue #795).
                 if let Some(TableSource::Function {
                     name,
                     args,
                     named_args,
                 }) = table.source.clone()
                 {
-                    // The graph-collection form is cacheable (issue #802): the
-                    // result-cache read at the top of this function keys on the
-                    // query string, and `result_cache_scopes` carries the graph
-                    // collection (see `collect_table_source_scopes`) so a write
-                    // to it invalidates the entry. Deterministic algorithm
-                    // output is worth caching at any row count, so the write
-                    // bypasses the generic ≤5-row payload heuristic.
                     let tvf_result = RuntimeQueryResult {
                         query: query.to_string(),
                         mode,
@@ -1321,13 +1081,6 @@ impl RedDBRuntime {
                     frame.write_result_cache(self, &tvf_result, result_cache_scopes.clone());
                     return Ok(tvf_result);
                 }
-                // Inline-graph TVF (issue #799): the graph is supplied by two
-                // subqueries instead of a collection reference. Unlike the
-                // graph-collection form, the result IS cacheable — its cache
-                // key is the query string (the result-cache read at the top of
-                // `execute_query_inner` keys on it) and `result_cache_scopes`
-                // already carries the `nodes`/`edges` source collections, so a
-                // write to any of them invalidates the entry.
                 if let Some(TableSource::InlineGraphFunction {
                     name,
                     nodes,
@@ -1372,10 +1125,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-
-                // `<graph>.<output>` analytics virtual view (issue #800).
-                // Recomputed on demand — intentionally not result-cached, so it
-                // always reflects the current graph data.
                 if let Some(view_result) = self.try_resolve_analytics_view(
                     &table,
                     &frame as &dyn super::statement_frame::ReadFrame,
@@ -1406,14 +1155,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-
-                // Foreign-table intercept (Phase 3.2.2 PG parity).
-                //
-                // When the referenced table matches a `CREATE FOREIGN TABLE`
-                // registration, short-circuit into the FDW scan. Phase 3.2
-                // wrappers don't yet support pushdown, so filters/projections
-                // apply post-scan via `apply_foreign_table_filters` — good
-                // enough for correctness; perf work lands in 3.2.3.
                 if self.inner.foreign_tables.is_foreign_table(&table.table) {
                     let records = self
                         .inner
@@ -1433,23 +1174,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-
-                // Row-Level Security enforcement (Phase 2.5.2 PG parity).
-                //
-                // When RLS is enabled on this table, fetch every policy
-                // that applies to the current (role, SELECT) pair and
-                // fold them into the query's WHERE clause: policies
-                // OR-combine (any of them admitting the row is enough),
-                // then AND into the caller's existing filter.
-                //
-                // Anonymous callers (no thread-local identity) pass
-                // `role = None`; policies with a specific `TO role`
-                // clause skip, but `TO PUBLIC` policies still apply.
-                //
-                // When `inject_rls_filters` returns `None` the table has
-                // RLS enabled but no policy admits the caller's role —
-                // short-circuit with an empty result set instead of
-                // synthesising a contradiction filter.
                 let Some(table_with_rls) = self.authorize_relational_table_select(
                     table,
                     &frame as &dyn super::statement_frame::ReadFrame,
@@ -1479,12 +1203,6 @@ impl RedDBRuntime {
                         mode,
                         statement,
                         engine: "runtime-table",
-                        // #885: lend the frame-owned row-buffer arena to the
-                        // streaming path so chunk buffers are reused across
-                        // this statement's chunk-fetches instead of allocated
-                        // fresh per chunk. This is the table-query dispatch
-                        // that receives a frame-owned arena; the prepared and
-                        // subquery dispatch paths keep `None` for the arena.
                         result: self.execute_table_with_exists(
                             table_with_rls,
                             &frame,
@@ -1499,14 +1217,6 @@ impl RedDBRuntime {
             }
             QueryExpr::Join(mut join) => {
                 self.resolve_join_subqueries(&mut join, &frame)?;
-                // Fold per-table RLS filters into each `QueryExpr::Table`
-                // leaf of the join tree before executing. Without this
-                // the join executor scans both tables raw and ignores
-                // policies — a `WITHIN TENANT 'x'` against a join of
-                // two tenant-scoped tables would leak cross-tenant rows.
-                // When any leaf has RLS enabled and zero matching policy,
-                // short-circuit to an empty join result instead of
-                // emitting a contradiction filter.
                 let join_with_rls = match self.authorize_relational_join_select(
                     join,
                     &frame as &dyn super::statement_frame::ReadFrame,
@@ -1563,7 +1273,6 @@ impl RedDBRuntime {
             QueryExpr::RankOf(ref rank) => self.execute_rank_of(query, rank),
             QueryExpr::ApproxRankOf(ref rank) => self.execute_approx_rank_of(query, rank),
             QueryExpr::RankRange(ref range) => self.execute_rank_range(query, range),
-            // DML execution
             QueryExpr::Insert(ref insert) if super::red_schema::is_virtual_table(&insert.table) => {
                 Err(RedDBError::Query(
                     super::red_schema::READ_ONLY_ERROR.to_string(),
@@ -1574,8 +1283,6 @@ impl RedDBRuntime {
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
             }
-            // The retention sweeper's scoped DELETE is the only write that may
-            // reach the physical `red.control_events` ledger (issue #2900).
             QueryExpr::Delete(ref delete)
                 if super::red_schema::is_virtual_table(&delete.table)
                     && !super::retention_sweeper::is_retention_delete(&delete.table) =>
@@ -1616,7 +1323,6 @@ impl RedDBRuntime {
             _ if self.removal_in_transaction(&expr).is_some() => Err(self
                 .removal_in_transaction(&expr)
                 .expect("invariant: the guard found the refusal")),
-            // DDL execution
             QueryExpr::CreateTable(ref create) => self.execute_create_table(query, create),
             QueryExpr::CreateCollection(ref create) => {
                 self.execute_create_collection(query, create)
@@ -1642,31 +1348,25 @@ impl RedDBRuntime {
             }
             QueryExpr::DropFork(ref drop_fork) => self.execute_drop_fork(query, drop_fork),
             QueryExpr::ExplainAlter(ref explain) => self.execute_explain_alter(query, explain),
-            // Graph analytics commands
             QueryExpr::GraphCommand(ref cmd) => self.execute_graph_command(query, cmd),
-            // Search commands
             QueryExpr::SearchCommand(ref cmd) => self.execute_search_command(query, cmd),
-            // ASK: RAG query with LLM synthesis
             QueryExpr::Ask(ref ask) => self.execute_ask(query, ask),
             QueryExpr::CreateIndex(ref create_idx) => self.execute_create_index(query, create_idx),
             QueryExpr::DropIndex(ref drop_idx) => self.execute_drop_index(query, drop_idx),
             QueryExpr::ProbabilisticCommand(ref cmd) => {
                 self.execute_probabilistic_command(query, cmd)
             }
-            // Time-series DDL
             QueryExpr::CreateTimeSeries(ref ts) => self.execute_create_timeseries(query, ts),
             QueryExpr::CreateMetric(ref metric) => self.execute_create_metric(query, metric),
             QueryExpr::AlterMetric(ref alter) => self.execute_alter_metric(query, alter),
             QueryExpr::CreateSlo(ref slo) => self.execute_create_slo(query, slo),
             QueryExpr::DropTimeSeries(ref ts) => self.execute_drop_timeseries(query, ts),
-            // Queue DDL and commands
             QueryExpr::CreateQueue(ref q) => self.execute_create_queue(query, q),
             QueryExpr::AlterQueue(ref q) => self.execute_alter_queue(query, q),
             QueryExpr::DropQueue(ref q) => self.execute_drop_queue(query, q),
             QueryExpr::QueueSelect(ref q) => self.execute_queue_select(query, q),
             QueryExpr::QueueCommand(ref cmd) => self
                 .with_deferred_store_wal_if_transaction(|| self.execute_queue_command(query, cmd)),
-            // Durable Stream DDL and commands (ADR 0090)
             QueryExpr::CreateStream(ref s) => self.execute_create_stream(query, s),
             QueryExpr::AlterStream(ref s) => self.execute_alter_stream(query, s),
             QueryExpr::DropStream(ref s) => self.execute_drop_stream(query, s),
@@ -1687,7 +1387,6 @@ impl RedDBRuntime {
             }
             QueryExpr::TreeCommand(ref cmd) => self
                 .with_deferred_store_wal_if_transaction(|| self.execute_tree_command(query, cmd)),
-            // SET CONFIG key = value
             QueryExpr::SetConfig { ref key, ref value } => {
                 if key.starts_with("red.secret.") {
                     return Err(RedDBError::Query(
@@ -1706,12 +1405,7 @@ impl RedDBRuntime {
                 }
                 super::impl_login_protection::validate_config_key_shape(key)?;
                 let json_val = config_sql_value_to_json(value)?;
-                // ADR-0068 §5 clean break: reject the removed AI config keys
-                // (old `default.*` provider/model and per-alias base_url shape)
-                // with a didactic error naming the replacement key.
                 crate::ai::validate_ai_config_key_on_write(key)?;
-                // Login protection: bounds-checked here so an invalid value is
-                // refused instead of being ignored at the next reload.
                 let login_settings = crate::auth::login_config::setting(key).is_some();
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 let control_events_retention = key == super::control_events_retention::CONFIG_KEY;
@@ -1778,10 +1472,6 @@ impl RedDBRuntime {
                 } else {
                     None
                 };
-                // The managed-config guardrail runs first: it owns the
-                // didactic error and the `config:write` control event for
-                // registry-managed keys. The generic capability gate below
-                // then covers every other key.
                 match self.check_managed_config_write_for_set_config(key) {
                     Err(err) => Err(err),
                     Ok(()) => {
@@ -1823,10 +1513,6 @@ impl RedDBRuntime {
                                 coord.set_cluster_bloom_shadow_mode(bloom_mode);
                             }
                         }
-                        // Config changes can flip runtime behavior mid-session
-                        // (auto_decrypt, auto_encrypt, etc.) — invalidate the
-                        // result cache so subsequent reads re-execute against
-                        // the new config.
                         self.invalidate_result_cache();
                         Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
@@ -1839,7 +1525,6 @@ impl RedDBRuntime {
                     }
                 }
             }
-            // SET SECRET key = value
             QueryExpr::SetSecret { ref key, ref value } => {
                 if key.starts_with("red.config.") {
                     return Err(RedDBError::Query(
@@ -1874,7 +1559,6 @@ impl RedDBRuntime {
                     "set_secret",
                 ))
             }
-            // DELETE SECRET key
             QueryExpr::DeleteSecret { ref key } => {
                 reject_engine_internal_vault_key(key)?;
                 if key.starts_with("red.secret.") {
@@ -1892,13 +1576,11 @@ impl RedDBRuntime {
                     "delete_secret",
                 ))
             }
-            // SET KV key = value — plain (non-encrypted) user KV entry (#1602)
             QueryExpr::SetKv { ref key, ref value } => {
                 let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
                     RedDBError::Query("SET KV requires an auth store".to_string())
                 })?;
                 self.check_kv_write_privilege(&auth_store, key)?;
-                // `SET KV k = NULL` deletes, mirroring `SET SECRET`.
                 if matches!(value, Value::Null) {
                     auth_store.plain_kv_delete(key);
                     update_current_kv_value(key, None);
@@ -1919,7 +1601,6 @@ impl RedDBRuntime {
                     "set_kv",
                 ))
             }
-            // DELETE KV key
             QueryExpr::DeleteKv { ref key } => {
                 let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
                     RedDBError::Query("DELETE KV requires an auth store".to_string())
@@ -1943,7 +1624,6 @@ impl RedDBRuntime {
             QueryExpr::Scrub { background, budget } => {
                 self.execute_scrub_query(query, mode, background, budget)
             }
-            // SHOW SECRET[S] [prefix]
             QueryExpr::ShowSecrets { ref prefix } => {
                 let result = self.show_user_secrets(prefix.as_deref())?;
                 Ok(RuntimeQueryResult {
@@ -1958,7 +1638,6 @@ impl RedDBRuntime {
                     notice: None,
                 })
             }
-            // SHOW CONFIG [prefix] [AS JSON|FORMAT JSON]
             QueryExpr::ShowConfig {
                 ref prefix,
                 as_json,
@@ -1967,9 +1646,6 @@ impl RedDBRuntime {
                     super::impl_config::validate_red_config_content_key("red.config", prefix)?;
                 }
                 self.check_config_read_privilege()?;
-                // Login protection: the value in force and where it comes
-                // from (`env`, `config` or `default`), not just what is
-                // stored in red.config.
                 if let Some(prefix) = prefix
                     .as_deref()
                     .filter(|p| *p == "auth.login" || p.starts_with("auth.login."))
@@ -2004,14 +1680,8 @@ impl RedDBRuntime {
                     .get_collection("red.config")
                     .ok_or_else(|| RedDBError::NotFound("red.config".to_string()))?;
                 let mut latest = std::collections::BTreeMap::<String, (u64, Value, Value)>::new();
-                // Sensitive namespaces (secret.*, backup.*, ai.*, …) show
-                // redacted values to non-admins.
                 let reveal = self.may_read_sensitive_config();
                 let engine_keys = self.may_read_engine_config();
-                // Under bounded disk residency a checkpointed row is on disk,
-                // and `query_all` only walks the resident ones: a value set
-                // before the last restart was missing from this listing while
-                // the engine still applied it.
                 manager
                     .try_scan_for_each(None, usize::MAX, |entity| {
                         let EntityData::Row(ref row) = entity.data else {
@@ -2090,11 +1760,6 @@ impl RedDBRuntime {
                     notice: None,
                 })
             }
-            // Session-local multi-tenancy handle (Phase 2.5.3).
-            //
-            // SET TENANT 'id' / SET TENANT NULL / RESET TENANT — writes
-            // the thread-local; SHOW TENANT returns it. Paired with the
-            // CURRENT_TENANT() scalar for use in RLS policies.
             QueryExpr::SetTenant(ref value) => {
                 self.check_set_tenant_privilege(value.as_deref())?;
                 match value {
@@ -2130,25 +1795,9 @@ impl RedDBRuntime {
                     notice: None,
                 })
             }
-            // Transaction control (Phase 2.3 PG parity).
-            //
-            // BEGIN allocates a real `Xid` and stores a `TxnContext` keyed by
-            // the current connection's id. COMMIT/ROLLBACK release it through
-            // the `SnapshotManager` so future snapshots see the correct set of
-            // active/aborted transactions.
-            //
-            // Tuple stamping (xmin/xmax) and read-path visibility filtering
-            // land in Phase 2.3.2 — this dispatch only manages the snapshot
-            // registry. Statements running outside a TxnContext still behave
-            // as autocommit (xid=0 → visible to every snapshot).
             QueryExpr::TransactionControl(ref ctl) => {
                 use crate::storage::transaction::IsolationLevel;
                 use reddb_rql::ast::TxnControl;
-
-                // Phase 2.3 keys transactions by a thread-local connection id.
-                // The stdio/gRPC paths wire a real per-connection id later;
-                // for embedded use (one RedDBRuntime per process-ish caller)
-                // we fall back to a deterministic placeholder.
                 let conn_id = current_connection_id();
 
                 let (kind, msg) = match ctl {
@@ -2203,8 +1852,6 @@ impl RedDBRuntime {
                         let store = self.inner.db.snapshot().store();
                         let has_graph_contracts = self.db().has_graph_rules();
                         let has_foreign_keys = self.db().has_foreign_keys(None);
-                        // A COMMIT that fails undoes its updates while it holds the
-                        // keys and the store lock.
                         let updated = self.topologies_of_updates(conn_id);
                         let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
@@ -2232,9 +1879,6 @@ impl RedDBRuntime {
                             for sub in &ctx.released_sub_xids {
                                 own_xids.insert(*sub);
                             }
-                            // Autocommit publishes under this same fence. Keep it from
-                            // conflict validation through WAL append and xid visibility.
-                            // Undo takes index topology first and must run outside it.
                             let publication = store.vault_publication_lock.lock();
                             if let Err(err) = self
                                 .check_table_row_write_conflicts(
@@ -2361,13 +2005,6 @@ impl RedDBRuntime {
                             "ROLLBACK outside transaction — no-op (autocommit)".to_string(),
                         ),
                     },
-                    // Phase 2.3.2e: savepoints map onto sub-xids. Each
-                    // SAVEPOINT allocates a fresh xid and pushes it
-                    // onto the per-txn stack so subsequent writes can
-                    // be selectively rolled back. RELEASE pops without
-                    // aborting; ROLLBACK TO aborts the sub-xid (and
-                    // any nested ones), revives their tombstones and starts
-                    // the named savepoint again with a fresh sub-xid.
                     TxnControl::Savepoint(name) => {
                         match self.inner.transaction_state.savepoint(conn_id, name) {
                             Some(sub) => ("savepoint", format!("SAVEPOINT {name} — sub_xid={sub}")),
@@ -2431,23 +2068,10 @@ impl RedDBRuntime {
                     kind,
                 ))
             }
-            // Schema + Sequence DDL (Phase 1.3 PG parity).
-            //
-            // Schemas are lightweight logical namespaces: a CREATE SCHEMA call
-            // just registers the name in `red.config` under `schema.{name}`.
-            // Table lookups still happen by collection name; clients using
-            // `schema.table` qualified names collapse to collection `schema.table`.
-            //
-            // Sequences persist a 64-bit counter + metadata (start, increment)
-            // in `red.config` under `sequence.{name}.*`. Scalar callers
-            // `nextval('name')` / `currval('name')` arrive with the MVCC phase
-            // once we have a proper mutating-function dispatch path; for now the
-            // DDL just establishes the catalog entry so clients don't error.
             QueryExpr::CreateSchema(ref q) => {
                 self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                // `DROP SCHEMA` leaves an empty value.
                 let stored = store.try_get_config(&key)?;
                 if stored.is_some_and(|value| value != Value::Null) {
                     if q.if_not_exists {
@@ -2481,7 +2105,6 @@ impl RedDBRuntime {
                         q.name
                     )));
                 }
-                // Remove marker from red.config via set to null.
                 self.change_setting(&key, &crate::serde_json::Value::Null)?;
                 let suffix = if q.cascade {
                     " (CASCADE accepted — tables untouched)"
@@ -2512,8 +2135,6 @@ impl RedDBRuntime {
                         q.name
                     )));
                 }
-                // Persist start + increment, and set current so the first
-                // nextval returns `start`.
                 let initial_current = q.start - q.increment;
                 self.change_setting(
                     &base,
@@ -2552,15 +2173,6 @@ impl RedDBRuntime {
                     "drop_sequence",
                 ))
             }
-            // Views — CREATE [MATERIALIZED] VIEW (Phase 2.1 PG parity).
-            //
-            // The view definition is stored in-memory on RuntimeInner, and on
-            // disk for the next start. SELECTs that reference the view name will substitute
-            // the stored `QueryExpr` via `resolve_view_reference` during
-            // planning (same entry point used by table-name resolution).
-            //
-            // Materialized views additionally allocate a slot in
-            // `MaterializedViewCache`; a REFRESH repopulates that slot.
             QueryExpr::CreateView(ref q) => {
                 self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let owner = if q.materialized {
@@ -2578,9 +2190,6 @@ impl RedDBRuntime {
                     self.check_masked_source_stays(&q.name)?;
                 }
                 let store = self.inner.db.snapshot().store();
-                // Only one definition changes at a time, on disk and in memory.
-                // The view may replace one with rows: the locks of their
-                // table come before the store lock.
                 let define = || -> RedDBResult<Option<Vec<String>>> {
                     let mut views = self.inner.views.write();
                     if views.contains_key(&q.name) && !q.or_replace {
@@ -2600,14 +2209,6 @@ impl RedDBRuntime {
                     };
                     if q.materialized {
                         self.prepare_materialized_view_backing(&q.name, query, owner.as_ref())?;
-                        // Issue #593 slice 9a — persist the descriptor to
-                        // the system catalog so the definition survives a
-                        // restart. Upsert semantics (delete-then-insert by
-                        // name) keep the catalog free of duplicate rows
-                        // across `CREATE OR REPLACE` churn.
-                        //
-                        // Under the lock, with the insertion below: a refresh
-                        // must not pair one definition with the owner of another.
                         let descriptor =
                             crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
                                 name: q.name.clone(),
@@ -2623,7 +2224,6 @@ impl RedDBRuntime {
                         )?;
                         views.insert(q.name.clone(), Arc::new(q.clone()));
                         drop(views);
-                        // It may have replaced a regular view.
                         self.forget_saved_view(&q.name)?;
                     } else {
                         drop(views);
@@ -2638,8 +2238,6 @@ impl RedDBRuntime {
                         "create_view",
                     ));
                 };
-
-                // Materialized view: register cache slot (data is empty until REFRESH).
                 if q.materialized {
                     use crate::storage::cache::result::{MaterializedViewDef, RefreshPolicy};
                     let refresh = match q.refresh_every_ms {
@@ -2654,20 +2252,9 @@ impl RedDBRuntime {
                         retention_duration_ms: q.retention_duration_ms,
                     };
                     self.inner.materialized_views.write().register(def);
-
-                    // Issue #594 slice 9b — provision a Table-shaped
-                    // backing collection named after the view. The
-                    // rewriter skips materialized views (see
-                    // `rewrite_view_refs_inner`) so `SELECT FROM v`
-                    // resolves to this collection directly. Empty
-                    // until REFRESH wires through it in 9c.
                     self.ensure_materialized_view_backing(&q.name)?;
                     self.definition_changed(&q.name);
                 }
-                // Plan cache may have cached a plan that didn't know about this
-                // view — invalidate so future references pick up the new binding.
-                // Result cache gets flushed too: OR REPLACE must not serve a
-                // prior execution of the obsolete body.
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
 
@@ -2683,19 +2270,14 @@ impl RedDBRuntime {
             }
             QueryExpr::DropView(ref q) => {
                 self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
-                // Its rows go too: the locks of their table come before the
-                // store lock.
                 let existed = self.with_locks_of(&q.name, || -> RedDBResult<bool> {
                     let saved = self.forget_saved_view(&q.name)?;
                     let existed = self.inner.views.write().remove(&q.name).is_some() || saved;
                     if q.materialized || existed {
-                        // Nothing happens here for a view without rows.
                         self.forget_materialized_view(&q.name)?;
                     }
                     Ok(existed)
                 })?;
-                // Drop any plan / result cache entries that baked the
-                // view body into their QueryExpr.
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
                 if !existed && !q.if_exists {
@@ -2713,8 +2295,6 @@ impl RedDBRuntime {
             }
             QueryExpr::RefreshMaterializedView(ref q) => {
                 self.check_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
-                // Look up the view definition, execute its underlying query,
-                // and stash the serialized result in the materialised cache.
                 let (view, owner) = self.materialized_view_to_refresh(&q.name)?;
                 let view = match view {
                     Some(v) => v,
@@ -2745,25 +2325,13 @@ impl RedDBRuntime {
                         .record_refresh_failure(&q.name, msg.clone(), 0, now_ms);
                     return Err(RedDBError::Query(msg));
                 }
-                // `DROP TABLE` removes it, and without its contract the rows
-                // of this refresh would stop the next one.
                 self.restore_backing_of_a_view(&q.name, &view)?;
-                // Execute the underlying query fresh.
                 match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {
-                        // Issue #595 slice 9c — atomically replace the
-                        // backing collection's contents under a single
-                        // WAL group. Concurrent SELECT from the view
-                        // sees either the prior or new contents, never
-                        // partial. A crash before the WAL commit lands
-                        // leaves the prior contents intact on recovery.
                         let entities =
                             view_records_to_entities(&q.name, &inner_result.result.records);
                         let row_count = entities.len() as u64;
                         let store = self.inner.db.snapshot().store();
-                        // The rows belong to the definition that produced
-                        // them, not to one that replaced it meanwhile. `CREATE`
-                        // and `DROP VIEW` take the locks in this order too.
                         let publication = store.vault_publication_lock.lock();
                         let views = self.inner.views.read();
                         let definition = match self.primary_replication() {
@@ -2801,12 +2369,6 @@ impl RedDBRuntime {
                                 )));
                             }
                         };
-
-                        // Issue #596 slice 9d — emit a Refresh
-                        // ChangeRecord into the logical-WAL spool so
-                        // replicas deterministically replay the same
-                        // backing-collection contents via
-                        // `LogicalChangeApplier::apply_record`.
                         if self.primary_replication().is_some() {
                             let lsn = self.inner.cdc.emit(
                                 crate::replication::cdc::ChangeOperation::Refresh,
@@ -2826,8 +2388,6 @@ impl RedDBRuntime {
                                 serialized_records,
                             )
                             .with_term(self.current_replication_term());
-                            // The replica has to know which definition these
-                            // rows came from, and whose they are.
                             record.metadata =
                                 definition.map(|view| ::serde_json::json!({ "view": view }));
                             self.stage_or_publish_logical_record(record)?;
@@ -2845,10 +2405,6 @@ impl RedDBRuntime {
                                 duration_ms,
                                 now_ms,
                             );
-                        // SELECT FROM v now reads through the rewriter
-                        // skip into the backing collection — drop the
-                        // result cache so prior empty-backing reads
-                        // don't shadow the new contents.
                         self.invalidate_result_cache();
                         Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
@@ -2867,8 +2423,6 @@ impl RedDBRuntime {
                     }
                 }
             }
-            // Row-level security DDL publishes the durable definition before
-            // replacing or removing the runtime predicate.
             QueryExpr::CreatePolicy(ref q) => {
                 if q.name.eq_ignore_ascii_case("__tenant_iso") {
                     return Err(RedDBError::Query("reserved tenant policy name".into()));
@@ -2878,9 +2432,6 @@ impl RedDBRuntime {
                 }
                 let _answers = self.forget_answers_after();
                 self.store_rls_policy(q)?;
-                // Issue #120 — surface policy names in the
-                // schema-vocabulary so AskPipeline (#121) can resolve
-                // a policy reference back to its table.
                 self.schema_vocabulary_apply(
                     crate::runtime::schema_vocabulary::DdlEvent::CreatePolicy {
                         collection: q.table.clone(),
@@ -2905,8 +2456,6 @@ impl RedDBRuntime {
                         q.name, q.table
                     )));
                 }
-                // Issue #120 — keep the schema-vocabulary policy
-                // entry in sync.
                 self.schema_vocabulary_apply(
                     crate::runtime::schema_vocabulary::DdlEvent::DropPolicy {
                         collection: q.table.clone(),
@@ -2919,16 +2468,6 @@ impl RedDBRuntime {
                     "drop_policy",
                 ))
             }
-            // Foreign Data Wrappers (Phase 3.2 PG parity).
-            //
-            // CREATE SERVER / CREATE FOREIGN TABLE register into the shared
-            // `ForeignTableRegistry`. The read path consults that registry
-            // before dispatching a SELECT — when the table name matches a
-            // registered foreign table, we forward the scan to the wrapper
-            // and skip the normal collection lookup.
-            //
-            // Phase 3.2 is in-memory only; persistence across restarts is a
-            // 3.2.2 follow-up that mirrors the view registry pattern.
             QueryExpr::CreateServer(ref q) => {
                 use crate::storage::fdw::FdwOptions;
                 let registry = Arc::clone(&self.inner.foreign_tables);
@@ -3040,21 +2579,6 @@ impl RedDBRuntime {
                 confine_copy_from_path(&copy.path)?;
                 self.execute_copy_from(query, copy)
             }
-            // Maintenance commands (Phase 1.2 PG parity).
-            //
-            // - VACUUM [FULL] [table]: refreshes planner stats for the target
-            //   collection(s) and — when FULL — triggers a full pager persist
-            //   (flushes dirty pages + fsync). Also invalidates the result cache
-            //   so subsequent reads re-execute against the freshly compacted
-            //   storage. RedDB's segment/btree GC runs continuously via the
-            //   background lifecycle; explicit space reclamation for sealed
-            //   segments arrives with Phase 2.3 (MVCC + dead-tuple reclamation).
-            // - ANALYZE [table]: reruns `analyze_collection` +
-            //   `persist_table_stats` via `refresh_table_planner_stats` so the
-            //   planner has fresh histograms, distinct estimates, null counts.
-            //
-            // Both commands accept an optional target; omitting the target
-            // iterates every collection in the store.
             QueryExpr::MaintenanceCommand(ref cmd) => {
                 use reddb_rql::ast::MaintenanceCommand as Mc;
                 let store = self.inner.db.snapshot().store();
@@ -3079,7 +2603,6 @@ impl RedDBRuntime {
                         };
                         let mut vacuum_stats =
                             crate::storage::unified::store::MvccVacuumStats::default();
-                        // Segments that a running query reads keep their deleted rows.
                         let mut segments_left = 0;
                         for t in &targets {
                             let cutoff_xid = self.mvcc_vacuum_cutoff_xid_for(t)?;
@@ -3093,11 +2616,6 @@ impl RedDBRuntime {
                                     "VACUUM MVCC history failed for {t}: {e}"
                                 ))
                             })?;
-                            // Compact tombstones in place (preserving
-                            // checkpoint_dirty for the paged VACUUM FULL
-                            // pass below) so runtime index rebuild and
-                            // planner stats scan only live contiguous rows.
-                            // An earlier VACUUM can have left some behind.
                             if let Some(mgr) = store.get_collection(t) {
                                 if stats.reclaimed_versions > 0 || mgr.has_deleted_rows() {
                                     segments_left += mgr.compact_resident_tombstones(false);
@@ -3108,24 +2626,12 @@ impl RedDBRuntime {
                             }
                             vacuum_stats.add(&stats);
                         }
-                        // The cutoff protects snapshots, not physical references.
-                        // Aborted inserts can remain in this or another collection;
-                        // forgetting their outcome would make them visible again.
-                        // Stats refresh covers every target (same as ANALYZE),
-                        // batched into a single WAL commit instead of one commit
-                        // per column stat row.
                         let _ = store.with_batched_config_seed(|| {
                             for t in &targets {
                                 self.refresh_table_planner_stats(t);
                             }
                         });
-                        // FULL forces durable compaction and physical file shrink:
-                        // paged stores run 2-pass shadow-page compaction + tail
-                        // truncation; embedded single-file stores flush a fresh
-                        // compact RER3 snapshot via `checkpoint()`; in-memory
-                        // stores succeed cleanly after reclaiming MVCC versions.
                         let (persisted, reclaimed_pages) = if *full {
-                            // The passes below visit every segment again.
                             segments_left = 0;
                             if store.pager().is_some() {
                                 match store.vacuum_full_compact(target.as_deref()) {
@@ -3165,7 +2671,6 @@ impl RedDBRuntime {
                         } else {
                             (false, 0)
                         };
-                        // Result cache depended on pre-vacuum state.
                         self.invalidate_result_cache();
                         let disk_suffix = if persisted {
                             if reclaimed_pages > 0 {
@@ -3214,12 +2719,6 @@ impl RedDBRuntime {
                     kind,
                 ))
             }
-            // GRANT / REVOKE / ALTER USER (RBAC milestone).
-            //
-            // These hit the AuthStore directly. The statement frame /
-            // privilege gate has already decided whether the caller may
-            // even run the statement; here we just translate the AST into
-            // AuthStore calls.
             QueryExpr::Grant(ref g) => self.execute_grant_statement(query, g),
             QueryExpr::Revoke(ref r) => self.execute_revoke_statement(query, r),
             QueryExpr::AlterUser(ref a) => self.execute_alter_user_statement(query, a),
@@ -3307,13 +2806,6 @@ impl RedDBRuntime {
                 result,
             );
         }
-
-        // Cache SELECT results for 30s.
-        // Skip: pre-serialized JSON (large clone), and result sets > 5 rows.
-        // Large multi-row results (range scans, filtered scans) are rarely
-        // repeated with the same literal values so the cache hit rate is near
-        // zero while the clone cost (100 records × ~16 fields each) is high.
-        // Aggregations (1 row) and point lookups (1 row) still benefit.
         if let Ok(ref result) = query_result {
             frame.write_result_cache_for_query(
                 self,
@@ -3326,40 +2818,15 @@ impl RedDBRuntime {
         query_result
     }
 
-    /// Execute a pre-parsed `QueryExpr` that has no accompanying SQL text,
-    /// bypassing SQL parsing and the plan cache.
-    ///
-    /// Prefer [`Self::execute_prepared_query`] or
-    /// [`Self::execute_query_with_params`]: they carry the statement text, so
-    /// the frame's snapshot (including `AS OF`), coarse privilege class, lock
-    /// intent, and result-cache key all describe the statement that actually
-    /// runs. This entry exists for the nested in-statement callers — the CTE
-    /// prelude, materialized-view refresh, and the inline graph TVF — which
-    /// hold an expression the outer statement already parsed.
-    ///
-    /// Cost: this is no longer a "zero overhead" path. It builds and installs
-    /// a full `StatementExecutionFrame` (tenant / config / secret / KV guards
-    /// plus an MVCC snapshot), which is what buys it the same snapshot
-    /// isolation as textual SQL. Nested calls inherit the enclosing
-    /// statement's snapshot rather than minting a new one, and the frame opts
-    /// out of the result cache because there is no stable text key.
-    ///
-    /// Keeps secret SELECT results masked, identical to `execute_query`.
     pub fn execute_query_expr(&self, expr: QueryExpr) -> RedDBResult<RuntimeQueryResult> {
         let frame = super::statement_frame::StatementExecutionFrame::build(
             self,
             super::statement_frame::StatementIdentity::Expr(&expr),
         )?;
         let _frame_guards = frame.install(self);
-        // View rewrite (Phase 2.1): substitute any `QueryExpr::Table(tq)`
-        // whose `tq.table` matches a registered view with the view's
-        // underlying query. Safe to call even when no views are registered.
         let expr = self.rewrite_view_refs(expr)?;
 
         self.validate_model_operations_before_auth(&expr)?;
-        // Granular RBAC privilege check. Runs before dispatch so a
-        // denied caller never reaches storage. Fail-closed: any error
-        // resolving the action / resource produces PermissionDenied.
         if let Err(err) = self.check_query_privilege(&expr) {
             return Err(RedDBError::Query(format!("permission denied: {err}")));
         }
@@ -3376,8 +2843,6 @@ impl RedDBRuntime {
         &self,
         expr: &QueryExpr,
     ) -> RedDBResult<()> {
-        // Transaction control and SQL reads share the existing transaction
-        // snapshot. Require a write transaction for other runtime operations.
         if !matches!(
             expr,
             QueryExpr::Table(_)
@@ -3462,10 +2927,6 @@ impl RedDBRuntime {
         let Some((name, expected_model)) = expected else {
             return Ok(());
         };
-        // Declared models are authoritative in the catalog snapshot. Resolve
-        // just this contract instead of observing every row in every collection
-        // for a point command. Keep the snapshot fallback for undeclared legacy
-        // collections and orphaned contracts, preserving their inference rules.
         if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
             if self
                 .inner
@@ -3485,7 +2946,6 @@ impl RedDBRuntime {
             return Ok(());
         };
         if actual_model != expected_model {
-            // Another client may just be creating it, with the store lock.
             let store = self.inner.db.snapshot().store();
             let _created = (!publication_fence::held_by_current_thread())
                 .then(|| store.vault_publication_lock.lock());
@@ -3496,34 +2956,22 @@ impl RedDBRuntime {
         polymorphic_resolver::ensure_model_match(expected_model, actual_model)
     }
 
-    /// Whether any statement can still grow by a view it names.
     pub fn has_views(&self) -> bool {
         let views = self.inner.views.read();
         views.values().any(|view| !view.materialized)
     }
 
-    /// Walk a `QueryExpr` and replace `QueryExpr::Table(tq)` nodes whose
-    /// `tq.table` matches a registered view name with the view's stored
-    /// body. Recurses through joins so `SELECT ... FROM t JOIN myview ...`
-    /// resolves correctly. Pure operation — no side effects.
-    ///
-    /// Every statement passes here before its rights are checked, so this is
-    /// also where a write gets the declared names of its keyword columns.
     pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
         let expr = self.resolve_keyword_columns(expr);
         self.refuse_lifetime_fields(&expr)?;
         let views = self.inner.views.read();
-        // Fast path: no views registered → return original expression.
         if views.is_empty() {
             return Ok(expr);
         }
-        // Under the same lock as the rewrite: a view replaced in between could
-        // make it endless.
         nesting::check_views(&expr, &views).map_err(RedDBError::Query)?;
         Ok(self.rewrite_view_refs_inner(&views, expr))
     }
 
-    /// `join` is `statement` or a join inside it.
     fn replace_views_in_join(
         &self,
         views: &nesting::Views,
@@ -3556,22 +3004,14 @@ impl RedDBRuntime {
         }
     }
 
-    /// The SELECT of the view `name`, with the views it reads replaced too.
     fn view_body(&self, views: &nesting::Views, name: &str) -> Option<QueryExpr> {
         let view = views.get(name)?;
-        // Issue #594 slice 9b — materialized views are read
-        // from their backing collection, not by substituting
-        // the body: the normal table-read path resolves
-        // `SELECT FROM v` against the collection provisioned at
-        // CREATE time.
         if view.materialized {
             return None;
         }
         Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
     }
 
-    /// The SELECT of the view `name`, also of a materialized one, with the
-    /// views it reads replaced.
     pub(super) fn view_select(&self, name: &str) -> RedDBResult<Option<QueryExpr>> {
         let views = self.inner.views.read();
         let Some(view) = views.get(name) else {
@@ -3587,11 +3027,6 @@ impl RedDBRuntime {
         use reddb_rql::ast::TableSource;
         match expr {
             QueryExpr::Table(mut tq) => {
-                // 1. If the TableSource is a subquery, recurse into it so
-                //    `SELECT ... FROM (SELECT ... FROM myview) t` expands.
-                //    The legacy `table` field (set to a synthetic
-                //    "__subq_NNNN" sentinel) stays as-is so callers that
-                //    read it keep compiling.
                 if let Some(TableSource::Subquery(body)) = &mut tq.source {
                     **body = self.rewrite_view_refs_inner(views, (**body).clone());
                     return QueryExpr::Table(tq);
@@ -3611,10 +3046,6 @@ impl RedDBRuntime {
                 ) {
                     return QueryExpr::Table(tq);
                 }
-
-                // 2. Restore the source field (took it above for match).
-                // When the source was `None` or `TableSource::Name(_)`, the
-                // real lookup key is `tq.table` — check the view registry.
                 match self.view_body(views, &tq.table) {
                     Some(body) => super::view_select::select_from_view(tq, body, &|nested| {
                         self.names_from_around(nested)
@@ -3627,8 +3058,6 @@ impl RedDBRuntime {
                 self.replace_views_in_join(views, &mut jq, &statement);
                 QueryExpr::Join(jq)
             }
-            // Other variants don't carry nested QueryExpr that can reference
-            // a view by table name. Return as-is.
             other => other,
         }
     }
@@ -3638,12 +3067,6 @@ impl RedDBRuntime {
         mut table: TableQuery,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<TableQuery> {
-        // Only a `Subquery` source needs recursive resolution. `.take()`
-        // would otherwise drop a `Name` / `Function` source on the floor
-        // (the `if let` skips the body but the take already cleared it),
-        // which silently broke `SELECT * FROM components(g)` — the TVF
-        // dispatch downstream keys off `TableSource::Function` and never
-        // fired. Restore any non-subquery source unchanged (issue #795).
         super::view_select::name_columns(&mut table, false);
         match table.source.take() {
             Some(TableSource::Subquery(inner))
@@ -3674,8 +3097,6 @@ impl RedDBRuntime {
                     operator,
                     &mut table.order_by,
                 )?;
-                // Preserve the left operand's positional schema, including
-                // when the compound returns no rows.
                 table.columns = columns
                     .iter()
                     .map(|column| {
@@ -3744,8 +3165,6 @@ impl RedDBRuntime {
         Ok(table)
     }
 
-    /// A SELECT in FROM runs on the table scan, which has no joins, `EXISTS`,
-    /// correlated subqueries, virtual columns or `red.*` tables.
     pub(super) fn runs_as_statement(&self, query: &QueryExpr) -> bool {
         let QueryExpr::Table(table) = query else {
             return true;
@@ -3769,7 +3188,6 @@ impl RedDBRuntime {
                 })
     }
 
-    /// Runs a SELECT in FROM on its own, with its rights and row policies.
     fn materialize_subquery(&self, query: QueryExpr) -> RedDBResult<TableSource> {
         let result = self.execute_query_expr(query)?.result;
         super::materialization_limit::guard(&self.db(), "subquery", result.records.len())?;
@@ -3894,7 +3312,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Whether a nested SELECT in WHERE or in the select list depends on the row.
     fn reads_row_in_subquery(&self, table: &TableQuery) -> bool {
         let scopes = table_scopes(table);
         table
@@ -3907,7 +3324,6 @@ impl RedDBRuntime {
             .any(|expr| self.reads_outer_row(expr, &scopes))
     }
 
-    /// Applies a WHERE with nested SELECTs that depend on the row.
     fn filter_values_by_row(
         &self,
         table: &mut TableQuery,
@@ -3948,7 +3364,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Runs a select list with nested SELECTs that depend on the row.
     fn project_values_by_row(
         &self,
         table: &TableQuery,
@@ -4047,7 +3462,6 @@ impl RedDBRuntime {
                 super::having_exists::visit_exists(table.where_expr.as_ref(), |_| {
                     has_exists = true;
                 });
-                // The scan of a nested SELECT has no EXISTS and would keep no row.
                 if has_exists {
                     return Err(RedDBError::Query(
                         "NOT_YET_SUPPORTED: EXISTS in the WHERE of a nested SELECT; use IN (SELECT ...) there"
@@ -4225,7 +3639,6 @@ impl RedDBRuntime {
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<Vec<Value>> {
         let query = *subquery.query;
-        // A SELECT inside this one that depends on its rows runs with them.
         if names_outer_scope(&query, &outer_scopes.names) {
             return Err(RedDBError::Query(
                 "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
@@ -4273,13 +3686,6 @@ impl RedDBRuntime {
                 ));
             }
         }
-        // Apply MVCC visibility + RLS gate while materialising the
-        // graph: every node entity is screened against the source
-        // collection's policy chain (basic and `Nodes`-targeted)
-        // and dropped when the caller's tenant / role doesn't
-        // admit it. Edges are pruned automatically because the
-        // graph builder skips edges whose endpoints aren't in
-        // `allowed_nodes`.
         let (graph, node_properties, edge_properties) = self.materialize_graph_with_rls()?;
         let result =
             crate::storage::query::unified::UnifiedExecutor::execute_on_with_graph_properties_checked(
@@ -4310,8 +3716,6 @@ impl RedDBRuntime {
         query_str: &str,
         mode: QueryMode,
     ) -> RedDBResult<RuntimeQueryResult> {
-        // Typed read plans only: mutation/transaction cleanup must never fail
-        // because a read result or cooperative deadline budget was exhausted.
         let is_read = super::query_budget::is_materialized_read(&expr);
         let _budget = if is_read {
             Some(super::query_budget::Scope::enter(
@@ -4356,9 +3760,6 @@ impl RedDBRuntime {
                 if let Some(refusal) = super::text_comparison::refuse_read(&self.db(), &table) {
                     return Err(refusal);
                 }
-                // Table-valued functions (e.g. components(g)) dispatch to a
-                // read-only executor before any catalog/virtual-table routing
-                // (issue #795).
                 if let Some(TableSource::Function {
                     name,
                     args,
@@ -4377,9 +3778,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-                // Inline-graph TVF (issue #799) on the prepared-statement /
-                // direct-expr path. Result caching is wired on the
-                // `execute_query_inner` path; here we just compute and return.
                 if let Some(TableSource::InlineGraphFunction {
                     name,
                     nodes,
@@ -4422,7 +3820,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-                // `<graph>.<output>` analytics virtual view (issue #800).
                 if let Some(view_result) = self.try_resolve_analytics_view(
                     &table,
                     &scope as &dyn super::statement_frame::ReadFrame,
@@ -4614,12 +4011,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Dispatch a graph-collection table-valued function call in FROM
-    /// position (e.g. `SELECT * FROM components(g)`).
-    ///
-    /// Validates the function name and arity here, materializes the whole
-    /// active graph read-only, then runs the algorithm via the shared
-    /// `dispatch_graph_algorithm` path. Never mutates the catalog or store.
     fn execute_table_function(
         &self,
         table: &TableQuery,
@@ -4636,18 +4027,12 @@ impl RedDBRuntime {
         if !is_graph_tvf_name(name) {
             return Err(RedDBError::Query(format!("unknown table function: {name}")));
         }
-        // Every graph-collection TVF takes exactly one graph argument.
         if args.len() != 1 {
             return Err(RedDBError::Query(format!(
                 "table function '{name}' takes exactly 1 graph argument, got {}",
                 args.len()
             )));
         }
-
-        // Read-only materialization of the full active graph. Passing `None`
-        // for the projection uses the full graph store. Like #795/#796, the
-        // v0 form runs over the whole graph store regardless of the collection
-        // argument value. Materialization never mutates any store.
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
@@ -4657,8 +4042,6 @@ impl RedDBRuntime {
         conn_id: u64,
         stamper_xid: u64,
     ) -> RedDBResult<usize> {
-        // Snapshot undo identities without retaining the journal while waiting
-        // for topology. Writers take topology before recording their undo entry.
         let candidates = {
             let guard = self.inner.pending_versioned_updates.read();
             let Some(pending) = guard.get(&conn_id) else {
@@ -4682,15 +4065,11 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::BeforeUndoTopology,
             );
             let topology_guard = topology_lock.read();
-            // Commit takes publication before reading this journal. Keep that
-            // order while revalidating and undoing a savepoint entry, too.
             let _publication = store.vault_publication_lock.lock();
             let mut guard = self.inner.pending_versioned_updates.write();
             let Some(pending) = guard.get_mut(&conn_id) else {
                 continue;
             };
-            // Revalidate after waiting. Remove only successfully restored entries;
-            // an error leaves this entry and the remaining undo journal intact.
             let Some(position) = pending.iter().rposition(|entry| entry == &candidate) else {
                 continue;
             };
@@ -4711,13 +4090,6 @@ impl RedDBRuntime {
         Ok(reverted)
     }
 
-    /// Wrap the planner's `RuntimeQueryExplain` as rows on a
-    /// `RuntimeQueryResult` so callers over the SQL interface see the
-    /// plan tree in the same shape a SELECT produces.
-    ///
-    /// Columns: `op`, `source`, `estimated_rows`, `estimated_cost`, `depth`.
-    /// Nodes are walked depth-first; `depth` counts from 0 at the
-    /// root so a text renderer can indent without re-walking.
     fn explain_as_rows(&self, raw_query: &str, inner_sql: &str) -> RedDBResult<RuntimeQueryResult> {
         let explain = self.explain_query(inner_sql)?;
         self.explain_as_rows_from_explain(raw_query, explain)
@@ -4755,12 +4127,6 @@ impl RedDBRuntime {
         }
 
         let mut records: Vec<crate::storage::query::unified::UnifiedRecord> = Vec::new();
-
-        // Prepend `CteScan` markers when the query carried a leading
-        // WITH clause. The CTE bodies are already inlined into the
-        // main plan tree, but operators reading EXPLAIN need to see
-        // which named CTEs were resolved — without this row the plan
-        // would look indistinguishable from a hand-inlined query.
         for name in &explain.cte_materializations {
             use std::sync::Arc;
             let mut rec = crate::storage::query::unified::UnifiedRecord::default();
@@ -4786,8 +4152,7 @@ impl RedDBRuntime {
         let result = crate::storage::query::unified::UnifiedResult {
             columns,
             records,
-            stats: Default::default(),
-            pre_serialized_json: None,
+            ..Default::default()
         };
 
         Ok(RuntimeQueryResult {
@@ -4814,8 +4179,6 @@ impl RedDBRuntime {
             ));
         };
         let source = query.collection.clone();
-        // The typed entry installs the full statement frame and privilege gate,
-        // and cannot serve an earlier result-cache measurement as a fresh run.
         let execution = self.execute_query_expr(expr)?;
         let stats = execution.result.stats;
         let vector = stats.vector.as_ref().ok_or_else(|| {
@@ -4911,7 +4274,6 @@ impl RedDBRuntime {
         }
         let source = table.table.clone();
         let document_source = self.is_document_source(&source);
-        // Physical work can include rows hidden from a scoped caller.
         let show_storage = current_tenant().is_none()
             && !self.is_rls_enabled(&source)
             && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin);
@@ -5270,8 +4632,7 @@ impl RedDBRuntime {
         let result = crate::storage::query::unified::UnifiedResult {
             columns,
             records,
-            stats: Default::default(),
-            pre_serialized_json: None,
+            ..Default::default()
         };
 
         Ok(RuntimeQueryResult {
@@ -5288,9 +4649,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Cap SQL strings retained by `SlowQueryStore` (`DEFAULT_CAP = 10_000`) so
-/// large bulk `INSERT` statements (~500 KiB each) cannot pin hundreds of MiB
-/// of raw SQL text in heap memory (`B-46b`).
 const SLOW_LOG_SQL_MAX_BYTES: usize = 2048;
 
 fn truncate_sql_for_slow_log(query: &str) -> String {
@@ -5304,8 +4662,6 @@ fn truncate_sql_for_slow_log(query: &str) -> String {
     format!("{}... [truncated, {} bytes]", &query[..end], query.len())
 }
 
-/// `PASSWORD('x')`, `VERIFY_PASSWORD(pw, 'x')`, `SECRET('x')` and so on. Text
-/// between the name and the parenthesis can only be a space or a comment.
 pub(super) fn calls_password_function(query: &str) -> bool {
     let bytes = query.as_bytes();
     let is_call = |mut rest: &[u8]| loop {
@@ -5370,8 +4726,6 @@ fn strip_explain_analyze_prefix(sql: &str) -> Option<&str> {
 }
 
 fn strip_keyword_ci<'a>(sql: &'a str, keyword: &str) -> Option<&'a str> {
-    // `get` is None past the end or inside a multi-byte character, where
-    // `split_at` would panic (and a release build aborts on panic).
     let head = sql.get(..keyword.len())?;
     let rest = &sql[keyword.len()..];
     if !head.eq_ignore_ascii_case(keyword) {
@@ -5398,7 +4752,6 @@ fn starts_with_dml_keyword(sql: &str) -> bool {
         || head.eq_ignore_ascii_case("DELETE")
 }
 
-/// An estimate of a plan, or NULL when it was left out for the caller.
 fn estimate_value(estimate: f64) -> Value {
     if estimate.is_nan() {
         return Value::Null;
@@ -5668,8 +5021,6 @@ mod multibyte_sql_tests {
 
     #[test]
     fn explain_analyze_prefix_ignores_multibyte_text_at_the_keyword_boundary() {
-        // `strip_keyword_ci` used `split_at(keyword.len())`, which panics when
-        // that byte offset is inside a multi-byte character.
         for pad in 0..16 {
             for wide in ["é", "日", "😀"] {
                 let sql = format!("{}{wide}llo", "a".repeat(pad));
@@ -5682,10 +5033,6 @@ mod multibyte_sql_tests {
         );
     }
 
-    /// One malformed or unusual statement must never take the process down:
-    /// release builds abort on panic, so any panic reachable from
-    /// `execute_query` is a remote denial of service. Put a multi-byte
-    /// character at every byte offset a keyword matcher might slice at.
     #[test]
     fn multibyte_sql_never_panics_execute_query() {
         let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
@@ -5738,9 +5085,6 @@ mod inline_graph_tvf_tests {
 
     #[test]
     fn inline_tvf_cache_scopes_include_source_collections() {
-        // The result-cache key for the inline form must derive from the
-        // `nodes`/`edges` source collections so a write to either invalidates
-        // the cached result (issue #799).
         let scopes = scopes_for(
             "SELECT * FROM components(nodes => (SELECT id FROM hosts), edges => (SELECT src, dst FROM links))",
         );
@@ -5750,8 +5094,6 @@ mod inline_graph_tvf_tests {
 
     #[test]
     fn graph_collection_tvf_cache_scope_is_graph_argument() {
-        // The graph-collection form materializes the active graph, so a write
-        // to any collection must invalidate cached TVF rows.
         let scopes = scopes_for("SELECT * FROM components(g)");
         assert!(scopes.contains("g"), "collection form scoped: {scopes:?}");
         assert!(scopes.contains("\0any"), "every graph scoped: {scopes:?}");
@@ -5790,12 +5132,6 @@ mod inline_graph_tvf_tests {
     }
 }
 
-/// Vault keys the engine itself owns. `SET SECRET` / `DELETE SECRET` share
-/// the vault KV space with the IAM policy blobs, the attachment tables and
-/// the `SECRET()` column master key; letting a principal with `secret:write`
-/// overwrite them is an escalation (allow-all policy after restart) or a
-/// permanent data loss (rotated AES key). Provider credentials under
-/// `red.secret.ai.*` stay writable — that is the documented use.
 fn reject_engine_internal_vault_key(key: &str) -> RedDBResult<()> {
     let lowered = key.to_ascii_lowercase();
     let internal = lowered == "red.secret.aes_key"
@@ -5810,11 +5146,6 @@ fn reject_engine_internal_vault_key(key: &str) -> RedDBResult<()> {
     Ok(())
 }
 
-/// Optional confinement for `COPY … FROM '<path>'`. When
-/// `REDDB_COPY_IMPORT_ROOT` is set, the (canonicalised) source path must live
-/// under that directory; otherwise the statement is refused. Unset keeps the
-/// historical behaviour (any readable file, admin-only via the privilege
-/// gate).
 fn confine_copy_from_path(path: &str) -> RedDBResult<()> {
     let Ok(root) = std::env::var("REDDB_COPY_IMPORT_ROOT") else {
         return Ok(());
@@ -5969,8 +5300,6 @@ mod security_gate_tests {
     use crate::auth::store::AuthStore;
     use crate::auth::{AuthConfig, Role};
 
-    /// Clears the thread-local identity on drop so one test's principal
-    /// never leaks into the next on a shared thread.
     struct IdentityGuard;
 
     impl IdentityGuard {
@@ -6163,9 +5492,6 @@ mod security_gate_tests {
         );
         let columns = "INSERT INTO accounts (id, password) VALUES (1, $1)";
         assert_eq!(redact_sql_for_slow_log(columns), columns);
-
-        // `B-46b`: oversized bulk mutation SQL is truncated without leaking
-        // hundreds of KiB into `SlowQueryStore`, while preserving valid UTF-8.
         let huge = format!(
             "INSERT INTO bench_kv KV (key, value) VALUES ('k', '{}é{}')",
             "a".repeat(2000),
@@ -6178,9 +5504,6 @@ mod security_gate_tests {
             truncated.len()
         );
         assert!(truncated.ends_with(&format!("... [truncated, {} bytes]", huge.len())));
-
-        // Even an oversized statement containing a secret/vault keyword is
-        // still fully redacted rather than truncated.
         let huge_secret = format!(
             "VAULT PUT secrets.k = '{}'",
             "x".repeat(SLOW_LOG_SQL_MAX_BYTES * 2)
@@ -6200,14 +5523,10 @@ mod security_gate_tests {
         runtime
             .execute_query("CREATE TABLE tbl_param_bypass (id INTEGER PRIMARY KEY, body TEXT)")
             .expect("create table");
-
-        // Keyed KV DSL bypasses plan cache on parameterized AST path.
         runtime
             .parameterized_query_ast("KV PUT kv_param_bypass.k1 = 'v1'")
             .expect("kv put ast");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
-
-        // Large parameterized mutation (> 2 KiB SQL text) bypasses plan cache.
         let padding = "x".repeat(2100);
         let large_insert =
             format!("INSERT INTO tbl_param_bypass (id, body) VALUES ($1, '{padding}')");
@@ -6215,8 +5534,6 @@ mod security_gate_tests {
             .execute_query_with_params(&large_insert, &[Value::Integer(1)])
             .expect("large parameterized insert");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
-
-        // Small parameterized SELECT still populates plan cache normally.
         runtime
             .parameterized_query_ast("SELECT body FROM tbl_param_bypass WHERE id = $1")
             .expect("small parameterized select ast");
@@ -6234,8 +5551,6 @@ mod security_gate_tests {
         runtime
             .execute_query("CREATE TABLE gate_closed (b INTEGER)")
             .expect("create");
-        // One explicit grant switches the legacy fallback off, so `ro`
-        // may read exactly `gate_open`.
         store
             .grant(
                 &UserId::from_parts(None, "admin"),
@@ -6251,8 +5566,6 @@ mod security_gate_tests {
         runtime
             .execute_query("SELECT * FROM (SELECT a FROM gate_open) s")
             .expect("derived table over a granted table is fine");
-        // The outer statement names only the synthetic subquery table, so
-        // the inner table used to be read with no check at all.
         for sql in [
             "SELECT * FROM (SELECT b FROM gate_closed) s",
             "SELECT a FROM gate_open WHERE a IN (SELECT b FROM gate_closed)",
@@ -6306,8 +5619,6 @@ mod security_gate_tests {
                 .cloned()
                 .expect("token column")
         };
-        // Ordinary SELECT stays masked for every role. Plaintext retrieval
-        // requires an explicit reveal operation.
         assert!(
             matches!(token_for("ro", Role::Read), Value::Secret(_)),
             "a read-role principal must see the column masked"
@@ -6319,8 +5630,6 @@ mod security_gate_tests {
     fn store_wide_operations_need_the_admin_tier() {
         let runtime = runtime_with_user("bob", Role::Write);
         let _identity = IdentityGuard::install("bob", Role::Write);
-        // These fell through the gate's wildcard arm, so a write-role
-        // principal could scrub or vacuum the store.
         for sql in ["VACUUM", "SCRUB"] {
             let err = runtime
                 .execute_query(sql)
@@ -6339,8 +5648,6 @@ mod security_gate_tests {
         runtime
             .execute_query("EXPLAIN SELECT 1 AS one")
             .expect("planning a read is a read");
-        // EXPLAIN used to bypass the gate entirely, so a read-only
-        // principal could plan any write and read the schema back.
         let err = runtime
             .execute_query("EXPLAIN INSERT INTO gate_t (a) VALUES (1)")
             .expect_err("planning a write needs the write privilege");
@@ -6354,9 +5661,6 @@ mod security_gate_tests {
     fn copy_from_a_server_path_is_admin_only() {
         let runtime = runtime_with_user("bob", Role::Write);
         let _identity = IdentityGuard::install("bob", Role::Write);
-        // `COPY … FROM '<path>'` opens a file on the *server*, so a
-        // write-role principal used to be able to read /proc/self/environ
-        // (admin token, vault certificate, cloud keys) into a table.
         let err = runtime
             .execute_query("COPY leak FROM '/etc/hostname'")
             .expect_err("COPY FROM must be refused for a non-admin");
@@ -6370,8 +5674,6 @@ mod security_gate_tests {
     fn vcs_history_rewrites_are_admin_only() {
         let runtime = runtime_with_user("bob", Role::Write);
         let _identity = IdentityGuard::install("bob", Role::Write);
-        // VCS commands were dispatched before the statement frame was built,
-        // so `RESET HARD TO` ran with no privilege check at all.
         let err = runtime
             .execute_query("RESET HARD TO 'deadbeef'")
             .expect_err("RESET must be refused for a non-admin");
@@ -6385,8 +5687,6 @@ mod security_gate_tests {
     fn ai_provider_config_writes_are_admin_only() {
         let runtime = runtime_with_user("bob", Role::Write);
         let _identity = IdentityGuard::install("bob", Role::Write);
-        // This namespace decides which vault secret is sent, as a bearer, to
-        // which host — the exfiltration primitive behind the SET CONFIG gap.
         let err = runtime
             .execute_query(
                 "SET CONFIG ai.providers.openai.tokens.default.secret_ref = 'red.secret.aes_key'",
@@ -6402,9 +5702,6 @@ mod security_gate_tests {
     fn engine_internal_vault_keys_are_not_writable_through_set_secret() {
         let runtime = runtime_with_user("root", Role::Admin);
         let _identity = IdentityGuard::install("root", Role::Admin);
-        // Even an admin must not overwrite the IAM policy blob (an allow-all
-        // policy would survive a restart) or the `SECRET()` master key
-        // (rotating it destroys every encrypted column value).
         for key in [
             "red.iam.policies",
             "red.iam.attachments.users",

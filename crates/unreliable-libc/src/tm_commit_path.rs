@@ -1,10 +1,3 @@
-//! TM commit-path DST workload (#1651).
-//!
-//! This campaign stays in the existing `unreliable-libc` lane: each scenario
-//! writes real RedDB WAL frames through the same `Vfs` abstraction as the
-//! storage-fault suites, then recovery first runs the shared structural oracle
-//! and finally checks TM-specific commit semantics against the recovered prefix.
-
 use crate::prng::SplitMix64;
 use crate::wal_workload::WAL_FILE_NAME;
 use reddb_file::wal_header::{
@@ -20,7 +13,6 @@ use std::path::Path;
 
 const WORKLOAD_TERM: u64 = 1;
 
-/// Commit-path scenario families required by #1651.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TmCommitPathScenario {
     FcwBeforeWalAppend,
@@ -49,13 +41,10 @@ impl TmCommitPathScenario {
     }
 }
 
-/// Stable scenario names for docs/tests.
 pub fn tm_commit_path_scenarios() -> [&'static str; 4] {
     TmCommitPathScenario::all().map(TmCommitPathScenario::name)
 }
 
-/// Fault-free model for one scenario/seed. `cut`-based tests use the recorded
-/// commit offsets to decide whether a transaction should be present or absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TmCommitPathModel {
     pub scenario: TmCommitPathScenario,
@@ -100,7 +89,6 @@ pub struct TmWrite {
     pub sub_xid: u64,
 }
 
-/// Drive the TM workload on the real filesystem.
 pub fn run_tm_commit_path_workload(
     dir: &Path,
     seed: u64,
@@ -109,7 +97,6 @@ pub fn run_tm_commit_path_workload(
     run_tm_commit_path_workload_on(&StdVfs, dir, seed, scenario)
 }
 
-/// Drive one commit-path scenario through the supplied durable-I/O backend.
 pub fn run_tm_commit_path_workload_on<V: Vfs>(
     vfs: &V,
     dir: &Path,
@@ -129,7 +116,7 @@ pub fn run_tm_commit_path_workload_on<V: Vfs>(
         });
     }
 
-    let mut rng = SplitMix64::new(seed ^ 0x544d_5f43_4d54_5f50); // "TM_CMT_P"
+    let mut rng = SplitMix64::new(seed ^ 0x544d_5f43_4d54_5f50);
     let mut offset = WAL_FILE_HEADER_BYTES as u64;
     let txs = match scenario {
         TmCommitPathScenario::FcwBeforeWalAppend => unreachable!(),
@@ -298,7 +285,6 @@ fn parse_control_sub(bytes: &[u8], prefix: &[u8]) -> Option<u64> {
         .and_then(|raw| raw.parse().ok())
 }
 
-/// Recover committed TM writes from the longest valid WAL prefix.
 pub fn recover_tm_commit_path(dir: &Path) -> io::Result<Vec<TmRecoveredTx>> {
     let bytes = match std::fs::read(dir.join(WAL_FILE_NAME)) {
         Ok(bytes) => bytes,
@@ -396,8 +382,6 @@ impl TxBuilder {
     }
 }
 
-/// Assert recovered state is one of the valid all-or-nothing commit outcomes
-/// for this scenario/seed, and that savepoint sub-xids are not orphan-visible.
 pub fn assert_tm_recovery_matches(
     seed: u64,
     model: &TmCommitPathModel,

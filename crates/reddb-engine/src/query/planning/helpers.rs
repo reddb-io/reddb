@@ -1,4 +1,3 @@
-//! Canonical logical-plan metadata and operator estimates.
 use crate::query::logical_plan::{CanonicalLogicalNode, CardinalityEstimate};
 use crate::query::runtime::is_universal_entity_source;
 use reddb_rql::ast::{FieldRef, Filter, OrderByClause, Projection, TableQuery};
@@ -211,9 +210,6 @@ fn filter_summary_at_depth(filter: &Filter, depth: u32) -> String {
             )
         }
         Filter::CompareExpr { op, .. } => {
-            // Stringifying a full Expr tree is a Week 5+ job —
-            // for now emit an opaque placeholder so the plan
-            // printer keeps working.
             format!("<expr> {} <expr>", op)
         }
         Filter::And(left, right) => {

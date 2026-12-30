@@ -1,42 +1,15 @@
-//! Value layout measurement harness (issue #1341, parent #1337).
-//!
-//! Measurement-first slice: report the in-memory layout of the shared
-//! [`Value`] enum and identify which variants drive its size, so a later
-//! representation rewrite (boxing/splitting rare large variants) can be
-//! justified by evidence rather than speculation.
-//!
-//! Reproducible command:
-//!
-//! ```text
-//! CARGO_BUILD_JOBS=1 RUSTFLAGS="-C debuginfo=0" \
-//!   cargo nextest run -p reddb-io-types --test value_layout_report --no-capture
-//! ```
-//!
-//! The `--no-capture` flag surfaces the printed report; the asserts double as
-//! a regression guard so an accidental layout blow-up trips CI.
-
 use std::mem::{align_of, size_of};
 use std::net::IpAddr;
 
 use reddb_types::{MoneyValue, Value};
 
-/// One measured variant: its name, the size of its payload (the fields it
-/// carries), and whether it owns a heap allocation.
 struct VariantMeasure {
     name: &'static str,
-    /// Size in bytes of the variant's payload tuple (0 for unit variants).
     payload: usize,
-    /// `true` when the variant may point at a separate heap allocation
-    /// (`String`/`Vec`/`Arc`). These are the variants whose *inline* footprint
-    /// is bounded but whose total cost is paid elsewhere.
     heap: bool,
-    /// `true` for the common, cheap, `Copy` scalar variants.
     scalar: bool,
 }
 
-/// Payload size of a variant = `size_of` of the tuple of its field types.
-/// We list every variant explicitly so the report stays honest if a field is
-/// added or its type changes.
 fn measure() -> Vec<VariantMeasure> {
     macro_rules! v {
         ($name:literal, $ty:ty, heap = $heap:expr, scalar = $scalar:expr) => {
@@ -120,11 +93,6 @@ fn measure() -> Vec<VariantMeasure> {
     ]
 }
 
-/// Print the layout report and assert the layout invariants.
-///
-/// The asserts encode the *findings* of the measurement: the enum is dominated
-/// by a handful of multi-field heap variants, while the overwhelming majority
-/// of variants are cheap `Copy` scalars far below the enum size.
 #[test]
 fn value_layout_report() {
     let value_size = size_of::<Value>();
@@ -144,7 +112,6 @@ fn value_layout_report() {
 
     let scalar_count = measures.iter().filter(|m| m.scalar).count();
     let heap_count = measures.iter().filter(|m| m.heap).count();
-    // A "small scalar" sits at or below a machine word — the cheap common case.
     let small_scalar_count = measures
         .iter()
         .filter(|m| m.scalar && m.payload <= size_of::<u64>())
@@ -180,32 +147,19 @@ fn value_layout_report() {
         };
         println!("  {:<16} {:>3}  [{kind}]", m.name, m.payload);
     }
-
-    // --- Findings, encoded as regression-guarding assertions ---
-
-    // 1. After boxing Money/KeyRef and switching *Ref to (Arc<str>, u64),
-    //    no variant payload exceeds a single Vec/String header (24 bytes on 64-bit).
     assert!(
         max_payload <= size_of::<String>(),
         "expected no Value payload to exceed String ({} bytes), got {max_payload}",
         size_of::<String>()
     );
-
-    // 2. Keep Value tightly bounded at 32 bytes (half a cache line on 64-bit)
-    //    so rare multi-field variants never re-inflate every row cell.
     assert!(
         value_size <= 32,
         "Value grew beyond 32 bytes ({value_size} bytes) — re-evaluate boxing wide variants"
     );
-
-    // 3. The common case really is common: the large majority of variants are
-    //    cheap word-sized scalars, distinguishing them from heap variants.
     assert!(
         small_scalar_count * 2 > measures.len(),
         "expected most variants to be small word-sized scalars"
     );
-
-    // 4. The enum holds every payload (it is at least as large as the widest).
     assert!(
         value_size >= max_payload,
         "enum smaller than its widest payload"
@@ -218,7 +172,7 @@ fn value_layout_report() {
         measures.len()
     );
     let single_word = size_of::<u64>();
-    let boxed_floor = size_of::<usize>() * 2; // ptr + discriminant after boxing
+    let boxed_floor = size_of::<usize>() * 2;
     println!(
         "VERDICT: a follow-up representation slice IS justified. Value is {value_size} bytes \
          (~{} words) yet the dominant common case is a {single_word}-byte scalar. Boxing the few \

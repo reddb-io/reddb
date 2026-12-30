@@ -1,5 +1,3 @@
-//! Native reference for issue #2270. Run with an optimized build, outside other benchmarks.
-//! cargo run --release --example competitive_insert -- /tmp/audit.rdb 200 1
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::collections::BTreeMap;

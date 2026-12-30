@@ -1,4 +1,3 @@
-// Verifica convergência com retries (lag esperado)
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
 const marker = 'phase3-' + Date.now()
 const payload = JSON.stringify({ marker })

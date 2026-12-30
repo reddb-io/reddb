@@ -1,5 +1,3 @@
-//! One read that the disk does not answer fails its statement and nothing after
-//! it, not even another read of the same page (B-970).
 use crate::storage::engine::pager::with_failed_pager_reads;
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -24,9 +22,7 @@ fn a_failed_read_fails_one_statement_only() {
         .with_memory_budget(1024 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
-    runtime
-        .execute_query("CREATE TABLE numbers (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE numbers (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)");
     let note = "x".repeat(200);
     for start in (0..ROWS).step_by(1_000) {
         let rows: Vec<_> = (start..start + 1_000)
@@ -36,11 +32,10 @@ fn a_failed_read_fails_one_statement_only() {
             "INSERT INTO numbers (id, n, note) VALUES {}",
             rows.join(", ")
         );
-        runtime.execute_query(&sql).expect("rows");
+        runtime.exec(&sql);
     }
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
-    // Without the list of recently used pages, none is loaded at the start.
     let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
         &path,
     ));
@@ -53,15 +48,12 @@ fn a_failed_read_fails_one_statement_only() {
         let (first, failed_read) = with_failed_pager_reads(0, 1, || number(&runtime, &sql));
         failed += usize::from(failed_read);
         match first {
-            // The page was in memory, or another way to the row had it.
             Ok(n) => assert_eq!(n, Some(id * 3), "{sql}"),
             Err(error) => assert!(error.contains("injected failed read"), "{sql}: {error}"),
         }
         assert_eq!(number(&runtime, &sql), Ok(Some(id * 3)), "again: {sql}");
     }
     assert!(failed > 0, "no statement needed the disk");
-
-    // The whole table. Another thread may read it.
     let count = "SELECT COUNT(*) AS n FROM numbers WHERE n >= 0";
     let (first, _) = with_failed_pager_reads(0, 1, || number(&runtime, count));
     if let Ok(n) = first {
@@ -75,7 +67,7 @@ fn a_failed_read_fails_one_statement_only() {
         let (first, _) = with_failed_pager_reads(0, 1, || runtime.execute_query(&update));
         let expected = if first.is_ok() { -1 } else { id * 3 };
         assert_eq!(number(&runtime, &read), Ok(Some(expected)), "{update}");
-        runtime.execute_query(&update).expect("again");
+        runtime.exec(&update);
         assert_eq!(number(&runtime, &read), Ok(Some(-1)));
     }
     runtime
@@ -87,10 +79,6 @@ fn a_failed_read_fails_one_statement_only() {
     );
 }
 
-/// A checkpoint changes pages in place. When the disk does not answer one read
-/// before the first change, the checkpoint fails and the next one works. After
-/// it, the checkpoint asks again. When the disk stays silent, no answer may be
-/// wrong, and a restart repairs everything.
 #[test]
 fn a_failed_read_does_not_stop_the_checkpoints() {
     let directory = tempfile::tempdir().expect("directory");
@@ -119,14 +107,13 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
             "INSERT INTO numbers (id, n, note) VALUES {}",
             rows.join(", ")
         );
-        runtime.execute_query(&sql).expect("rows");
+        runtime.exec(&sql);
     };
     for start in (0..ROWS).step_by(1_000) {
         insert(&runtime, start..start + 1_000);
     }
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
-    // Without the list of recently used pages, none is loaded at the start.
     let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
         &first.join("reads.rdb"),
     ));
@@ -179,9 +166,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
                 }
                 check(&runtime, false, &step);
                 insert(&runtime, ROWS + 100..ROWS + 101);
-                runtime
-                    .execute_query(&format!("DELETE FROM numbers WHERE id = {}", ROWS + 100))
-                    .expect("delete");
+                runtime.exec(&format!("DELETE FROM numbers WHERE id = {}", ROWS + 100));
                 runtime
                     .checkpoint()
                     .unwrap_or_else(|error| panic!("{step}, the next checkpoint: {error}"));

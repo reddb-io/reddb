@@ -1,5 +1,3 @@
-//! Exact scalar COUNT over generation-bound visibility projections.
-
 impl super::RedDBRuntime {
     pub(super) fn prepare_paged_counts(&self) -> crate::RedDBResult<()> {
         let store = self.db().store();
@@ -86,17 +84,15 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE count_rows (id INTEGER, payload TEXT)")
-            .expect("table");
+        seed.exec("CREATE TABLE count_rows (id INTEGER, payload TEXT)");
         for id in 0..12 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO count_rows (id, payload) VALUES ($1, $2)",
                 &[
                     Value::Integer(id),
                     Value::text("large payload".repeat(2048)),
                 ],
-            )
-            .expect("row");
+            );
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -132,9 +128,7 @@ mod tests {
     }
 
     fn count(runtime: &RedDBRuntime) -> u64 {
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM count_rows")
-            .expect("COUNT");
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM count_rows");
         match result.result.records[0].get("n").expect("n") {
             Value::UnsignedInteger(n) => *n,
             Value::Integer(n) => *n as u64,
@@ -152,11 +146,9 @@ mod tests {
             Some(12)
         );
         set_current_connection_id(875_200);
-        runtime.execute_query("BEGIN").unwrap();
+        runtime.exec("BEGIN");
         set_current_connection_id(875_201);
-        runtime
-            .execute_query("UPDATE count_rows SET payload = 'committed' WHERE id = 1")
-            .unwrap();
+        runtime.exec("UPDATE count_rows SET payload = 'committed' WHERE id = 1");
         set_current_connection_id(875_200);
         for sql in [
             "SAVEPOINT outer_delete",
@@ -164,20 +156,18 @@ mod tests {
             "DELETE FROM count_rows WHERE id = 1",
             "RELEASE SAVEPOINT inner_delete",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         for (session, expected) in [(875_200, 11), (875_201, 12)] {
             set_current_connection_id(session);
             assert_eq!(count(&runtime), expected);
-            let scan = runtime.execute_query("SELECT id FROM count_rows").unwrap();
+            let scan = runtime.exec("SELECT id FROM count_rows");
             assert_eq!(scan.result.records.len() as u64, expected);
         }
         set_current_connection_id(875_200);
-        runtime
-            .execute_query("ROLLBACK TO SAVEPOINT outer_delete")
-            .unwrap();
+        runtime.exec("ROLLBACK TO SAVEPOINT outer_delete");
         assert_eq!(count(&runtime), 12);
-        runtime.execute_query("COMMIT").unwrap();
+        runtime.exec("COMMIT");
         clear_current_connection_id();
         assert_eq!(count(&runtime), 12);
     }
@@ -197,10 +187,7 @@ mod tests {
         let (_directory, mut runtime, _options) = fixture();
         drop(runtime.background_tasks.take());
         runtime
-            .execute_query(
-                "INSERT INTO count_rows (id, payload) VALUES (99, 'expired') WITH EXPIRES AT 1",
-            )
-            .expect("expired row");
+            .exec("INSERT INTO count_rows (id, payload) VALUES (99, 'expired') WITH EXPIRES AT 1");
         runtime
             .db()
             .store()
@@ -216,8 +203,6 @@ mod tests {
         let (_directory, runtime, options) = fixture();
         let store = runtime.db().store();
         store.unregister_secondary_index("count_rows", "\0reddb/visibility-count-v1");
-        // Recreating topology publishes metadata during boot. It must not
-        // force the unrelated COUNT projection before runtime readiness.
         store.drop_collection("red.topology.cluster").unwrap();
         store.persist().expect("publish missing projection");
         drop(store);
@@ -254,23 +239,15 @@ mod tests {
             runtime.execute_query(sql).expect(sql);
         }
         assert_eq!(count(&runtime), 12);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("DELETE FROM count_rows WHERE id = 2")
-            .expect("own delete");
+        runtime.exec("BEGIN");
+        runtime.exec("DELETE FROM count_rows WHERE id = 2");
         assert_eq!(count(&runtime), 11);
-        runtime
-            .execute_query("SAVEPOINT nested")
-            .expect("savepoint");
-        runtime
-            .execute_query("INSERT INTO count_rows (id, payload) VALUES (13, 'nested')")
-            .expect("own insert");
+        runtime.exec("SAVEPOINT nested");
+        runtime.exec("INSERT INTO count_rows (id, payload) VALUES (13, 'nested')");
         assert_eq!(count(&runtime), 12);
-        runtime
-            .execute_query("ROLLBACK TO SAVEPOINT nested")
-            .expect("rollback savepoint");
+        runtime.exec("ROLLBACK TO SAVEPOINT nested");
         assert_eq!(count(&runtime), 11);
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         assert_eq!(count(&runtime), 12);
         runtime.flush().expect("checkpoint");
         drop(runtime);
@@ -288,9 +265,7 @@ mod tests {
             "SELECT COUNT(payload) FROM count_rows",
             "SELECT id, COUNT(*) FROM count_rows GROUP BY id",
         ] {
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("payload-dependent scan must fail");
+            let error = runtime.exec_err(sql);
             assert!(
                 error.to_string().contains("unexpected COUNT payload"),
                 "{sql}: {error}"
@@ -312,11 +287,7 @@ mod tests {
     #[test]
     fn paged_count_concurrent_readers_writes_and_checkpoints_finish() {
         let (_directory, runtime, _options) = fixture();
-        // Result-cache publication/invalidation has its own lock-order tests.
-        // Keep this window focused on COUNT, writes and checkpoints.
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("isolate COUNT concurrency");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         let (send, receive) = std::sync::mpsc::channel();
         let start = Arc::new(std::sync::Barrier::new(5));
         let mut workers = Vec::new();
@@ -328,19 +299,15 @@ mod tests {
                 start.wait();
                 for round in 0..16 {
                     if worker == 0 {
-                        runtime
-                            .execute_query(&format!(
-                                "INSERT INTO count_rows (id, payload) VALUES ({}, 'concurrent')",
-                                100 + round
-                            ))
-                            .expect("insert");
+                        runtime.exec(&format!(
+                            "INSERT INTO count_rows (id, payload) VALUES ({}, 'concurrent')",
+                            100 + round
+                        ));
                         runtime.flush().expect("checkpoint live row");
-                        runtime
-                            .execute_query(&format!(
-                                "DELETE FROM count_rows WHERE id = {}",
-                                100 + round
-                            ))
-                            .expect("delete");
+                        runtime.exec(&format!(
+                            "DELETE FROM count_rows WHERE id = {}",
+                            100 + round
+                        ));
                     } else {
                         let observed = count(&runtime);
                         assert!((12..=13).contains(&observed), "snapshot count {observed}");

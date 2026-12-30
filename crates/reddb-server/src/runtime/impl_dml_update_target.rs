@@ -1,18 +1,8 @@
-//! DML UPDATE/INSERT target-contract guards extracted from `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1633); `pub(super)` visibility keeps the
-//! sibling `impl_dml` call sites unchanged.
-
 use super::impl_dml::{CompiledUpdatePlan, MaterializedUpdateAssignments};
 use super::impl_dml_update_analysis::expr_references_update_column;
 use super::*;
 use reddb_rql::ast::UpdateTarget;
 
-/// Reject UPDATE … NODES/EDGES that assign to graph identity/topology
-/// columns regardless of whether any row matches the WHERE clause. The
-/// per-entity guard below covers only the matched-rows case, but ADR 0019
-/// declares these columns immutable on the surface itself, so a zero-row
-/// UPDATE should still surface the same error to operators and SDKs.
 pub(super) fn ensure_graph_identity_update_target_allowed(query: &UpdateQuery) -> RedDBResult<()> {
     if !matches!(query.target, UpdateTarget::Nodes | UpdateTarget::Edges) {
         return Ok(());
@@ -27,13 +17,6 @@ pub(super) fn ensure_graph_identity_update_target_allowed(query: &UpdateQuery) -
     Ok(())
 }
 
-/// Reject dotted SET targets on a non-document UPDATE (ADR 0067, #1711).
-///
-/// Dotted assignment targets (`SET a.b.c = …`) parse for every UPDATE now that
-/// the model markers are gone — the model is not a parse-time fact. A nested
-/// path deep-merges into a document body; on any other model there is no nested
-/// body to address, so the parser's permissive acceptance is gated here against
-/// the catalog model with a clear, model-oriented error.
 pub(super) fn ensure_update_dotted_targets_allowed(
     query: &UpdateQuery,
     is_document: bool,
@@ -177,7 +160,6 @@ pub(super) fn ensure_graph_insert_contract(
     let db = runtime.db();
     let store = db.store();
     let mut contract = db.collection_contract_arc(collection);
-    // Two first nodes at once make one contract, with one creator.
     let _publication = contract
         .is_none()
         .then(|| store.vault_publication_lock.lock());
@@ -208,10 +190,7 @@ pub(super) fn ensure_graph_insert_contract(
         .unwrap_or_default()
         .as_millis();
     db.save_collection_contract(crate::physical::CollectionContract {
-        graph_contract: None,
         name: collection.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::GRAPH,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
@@ -219,30 +198,9 @@ pub(super) fn ensure_graph_insert_contract(
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
         default_ttl_ms: db.collection_default_ttl_ms(collection),
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
-        stream_config: None,
+        ..Default::default()
     })
     .map(|_| ())
     .map_err(|err| RedDBError::Internal(err.to_string()))

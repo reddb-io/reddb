@@ -1,4 +1,3 @@
-//! Runtime filter evaluation and LIKE/metadata helpers.
 use super::*;
 use reddb_engine::query::runtime::text::RegexCache;
 
@@ -14,10 +13,6 @@ pub(in crate::runtime) fn evaluate_runtime_filter(
     evaluate_runtime_filter_with_db(None, record, filter, table_name, table_alias)
 }
 
-/// Row adapter for the typed scalar evaluator — bridges `UnifiedRecord`
-/// to `crate::storage::query::evaluator::Row` so that `evaluator::evaluate`
-/// can look up columns via the same `resolve_runtime_field` path used by
-/// the rest of the runtime filter evaluation.
 pub(in crate::runtime) struct RecordRow<'a> {
     pub(in crate::runtime) db: Option<&'a RedDB>,
     pub(in crate::runtime) record: &'a UnifiedRecord,
@@ -27,9 +22,6 @@ pub(in crate::runtime) struct RecordRow<'a> {
     pub(in crate::runtime) exists: Option<&'a ExistsEvaluator<'a>>,
 }
 
-/// Whether rows of a collection can hold a field that it does not declare:
-/// always in a dynamic one such as a document collection, and in a flexible
-/// table when a row with that field was written.
 pub(in crate::runtime) fn may_have_undeclared_field(
     db: &RedDB,
     contract: &crate::physical::CollectionContract,
@@ -343,9 +335,6 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
 }
 
 impl RuntimeFilterHost<'_> {
-    /// A part of a row policy. Without a value the condition is unknown, and
-    /// the row stays hidden. Limits of the statement and a subquery that fails
-    /// are no property of the row, so these stop the statement.
     fn evaluate_guarded(
         &self,
         part: &reddb_rql::ast::Expr,

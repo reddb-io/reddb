@@ -1,28 +1,16 @@
-//! Hand-rolled binary codec for v2 frames. No serde — the on-wire
-//! shape is fixed by ADR 0001, kept simple so a hex-dump is
-//! readable.
-
 use super::frame::{Flags, Frame, MessageKind, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
 
-/// Upper bound on the inflated size of a COMPRESSED payload. Four times
-/// the on-wire frame cap: enough headroom for compression to be useful,
-/// small enough that a hostile peer cannot exhaust memory with one frame.
 pub const MAX_DECOMPRESSED_PAYLOAD: usize = 4 * (MAX_FRAME_SIZE as usize);
 
 fn decompress_bounded(on_wire: &[u8], payload_len: usize) -> Result<Vec<u8>, FrameError> {
     use std::io::Read;
     let limit = MAX_DECOMPRESSED_PAYLOAD as u64;
     let unparseable = |e: std::io::Error| FrameError::PayloadTruncated {
-        // Reuse PayloadTruncated for "decompression failed" rather than
-        // introduce a new variant — the wire-layer outcome is the same:
-        // the body is unparseable, drop the connection.
         expected: payload_len as u32,
         available: e.to_string().len() as u32,
     };
     let decoder = zstd::stream::Decoder::new(on_wire).map_err(unparseable)?;
     let mut plain = Vec::new();
-    // Read one byte past the limit so an exactly-at-limit payload is
-    // accepted while anything larger is detected without buffering it.
     decoder
         .take(limit + 1)
         .read_to_end(&mut plain)
@@ -39,24 +27,11 @@ fn decompress_bounded(on_wire: &[u8], payload_len: usize) -> Result<Vec<u8>, Fra
 pub enum FrameError {
     Truncated,
     InvalidLength(u32),
-    PayloadTruncated {
-        expected: u32,
-        available: u32,
-    },
+    PayloadTruncated { expected: u32, available: u32 },
     UnknownKind(u8),
     UnknownFlags(u8),
-    /// Catalog cross-check failed: the flag bits set on the frame are
-    /// not in `MessageKind::allowed_flags()` for this kind. The wire
-    /// catalog is the single source of truth for which bits a kind
-    /// may carry — see `frame.rs::MessageKind::allowed_flags`.
-    /// A COMPRESSED payload inflated past [`MAX_DECOMPRESSED_PAYLOAD`].
-    DecompressedTooLarge {
-        limit: u32,
-    },
-    FlagsNotAllowedForKind {
-        kind: u8,
-        flags: u8,
-    },
+    DecompressedTooLarge { limit: u32 },
+    FlagsNotAllowedForKind { kind: u8, flags: u8 },
 }
 
 impl std::fmt::Display for FrameError {
@@ -146,9 +121,6 @@ pub fn decode_frame_parts(
     })
 }
 
-/// Zero-copy-on-uncompressed variant of [`decode_frame_parts`] that takes
-/// ownership of the already-read payload buffer, avoiding two redundant
-/// allocations and copies per RedWire frame.
 pub fn decode_frame_parts_owned(
     header: &[u8; FRAME_HEADER_SIZE],
     mut payload: Vec<u8>,
@@ -177,10 +149,6 @@ pub fn decode_frame_parts_owned(
 }
 
 pub fn encode_frame(frame: &Frame) -> Vec<u8> {
-    // The frame's `payload` is always the plaintext form. If the
-    // COMPRESSED flag is set we compress on the wire and rewrite
-    // the length header to match the compressed size — the
-    // receiver inflates before delivering to the dispatch loop.
     if frame.flags.contains(Flags::COMPRESSED) {
         return encode_compressed(frame);
     }
@@ -190,9 +158,6 @@ pub fn encode_frame(frame: &Frame) -> Vec<u8> {
     buf
 }
 
-/// Append an uncompressed frame to caller-owned capacity. Callers can reserve
-/// and admit the complete allocation before encoding. Compression has its own
-/// codec workspace and must use `encode_frame` instead.
 pub fn encode_uncompressed_frame_into(frame: &Frame, buf: &mut Vec<u8>) {
     encode_uncompressed_payload_into(frame, &frame.payload, buf);
 }
@@ -209,9 +174,6 @@ pub(crate) fn encode_uncompressed_payload_into(frame: &Frame, payload: &[u8], bu
 }
 
 fn encode_compressed(frame: &Frame) -> Vec<u8> {
-    // zstd level 1 — keeps CPU low while still cutting JSON +
-    // BulkInsertBinary by 60-80%. Operators that want max ratio
-    // can flip to level 3+ via `RED_REDWIRE_ZSTD_LEVEL` env.
     let level = {
         #[cfg(not(test))]
         {
@@ -234,10 +196,6 @@ fn encode_compressed(frame: &Frame) -> Vec<u8> {
     let compressed = match zstd::stream::encode_all(frame.payload.as_slice(), level) {
         Ok(buf) => buf,
         Err(_) => {
-            // Fallback: drop the COMPRESSED flag and ship plaintext.
-            // Compression failures are rare (level 1 effectively
-            // never fails on bytes), but the fallback is safer
-            // than panicking inside the framing layer.
             let mut clone = frame.clone();
             clone.flags = Flags::from_bits(clone.flags.bits() & !Flags::COMPRESSED.bits());
             return encode_frame(&clone);
@@ -274,10 +232,6 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(Frame, usize), FrameError> {
         return Err(FrameError::UnknownFlags(flag_bits));
     }
     let flags = Flags::from_bits(flag_bits);
-    // Catalog cross-check: the kind's `allowed_flags()` is the single
-    // source of truth. Reject combinations the catalog forbids
-    // (e.g. COMPRESSED on tiny handshake payloads) so misframed
-    // frames fail at the boundary instead of reaching dispatch.
     if !kind.permits_flags(flags) {
         return Err(FrameError::FlagsNotAllowedForKind {
             kind: bytes[4],
@@ -291,11 +245,6 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(Frame, usize), FrameError> {
     let payload_len = (length as usize) - FRAME_HEADER_SIZE;
     let on_wire = &bytes[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + payload_len];
     let payload = if flags.contains(Flags::COMPRESSED) {
-        // Decompress on read so the rest of the dispatch loop
-        // sees plaintext bytes regardless of how they arrived.
-        // `MAX_FRAME_SIZE` only bounds the *compressed* bytes; a
-        // streaming decoder capped at `MAX_DECOMPRESSED_PAYLOAD` keeps a
-        // 16 MiB zstd bomb from inflating into gigabytes of heap.
         decompress_bounded(on_wire, payload_len)?
     } else {
         on_wire.to_vec()
@@ -303,8 +252,6 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(Frame, usize), FrameError> {
     Ok((
         Frame {
             kind,
-            // The flag stays on the decoded frame so dispatch can
-            // see it was compressed if it cares (audit, metrics).
             flags,
             stream_id,
             correlation_id,
@@ -453,9 +400,6 @@ mod tests {
 
     #[test]
     fn flags_not_allowed_for_kind_rejected() {
-        // Ping is a handshake kind — the catalog forbids COMPRESSED
-        // on tiny handshake payloads. A frame with kind=Ping and the
-        // COMPRESSED bit set must be rejected at the boundary.
         let mut bytes = vec![0u8; 16];
         bytes[..4].copy_from_slice(&16u32.to_le_bytes());
         bytes[4] = MessageKind::Ping as u8;
@@ -483,12 +427,10 @@ mod tests {
 
     #[test]
     fn compressed_round_trip_recovers_plaintext() {
-        // A compressible payload — a kilobyte of repeating text.
         let payload = b"abcabcabcabc".repeat(100);
         let frame =
             Frame::new(MessageKind::Result, 7, payload.clone()).with_flags(Flags::COMPRESSED);
         let bytes = encode_frame(&frame);
-        // Wire form should be smaller than the plaintext frame.
         assert!(
             bytes.len() < FRAME_HEADER_SIZE + payload.len(),
             "compressed frame ({}) must be smaller than plaintext payload ({})",
@@ -502,11 +444,6 @@ mod tests {
 
     #[test]
     fn output_stream_lifecycle_envelopes_round_trip() {
-        // Golden encode/decode for every new variant added in
-        // issue #762 / PRD #759 S3. Pins the exact byte values
-        // and confirms `stream_id` multiplex routing survives the
-        // round trip (it is what `StreamCancel`'s per-stream
-        // targeting relies on).
         let open = Frame::new(
             MessageKind::OpenStream,
             10,
@@ -564,14 +501,6 @@ mod tests {
 
     #[test]
     fn input_stream_envelopes_round_trip() {
-        // Golden encode/decode for the input-direction envelopes
-        // added in issue #764 / PRD #759 S5. The envelope *vocabulary*
-        // is reused from S3 — only the payload shapes and the
-        // direction of `StreamChunk` differ — so the byte values are
-        // pinned to the same kinds (no new MessageKind bytes).
-
-        // OpenStream with `direction:"in"` + target/columns instead of
-        // a `sql` field. Still kind 0x29, still multiplex via stream_id.
         let open_in = Frame::new(
             MessageKind::OpenStream,
             20,
@@ -580,10 +509,6 @@ mod tests {
         .with_stream(5);
         round_trip(open_in.clone());
         assert_eq!(encode_frame(&open_in)[4], 0x29);
-
-        // Client-originated chunk of rows on the input stream. Same
-        // 0x2B kind the server uses on output streams; the rows are
-        // JSON objects keyed by column.
         let chunk_in = Frame::new(
             MessageKind::StreamChunk,
             20,
@@ -592,8 +517,6 @@ mod tests {
         .with_stream(5);
         round_trip(chunk_in.clone());
         assert_eq!(encode_frame(&chunk_in)[4], 0x2B);
-
-        // Terminal chunk closes the input stream.
         let chunk_terminal = Frame::new(
             MessageKind::StreamChunk,
             20,
@@ -602,8 +525,6 @@ mod tests {
         .with_stream(5);
         round_trip(chunk_terminal.clone());
         assert_eq!(encode_frame(&chunk_terminal)[4], 0x2B);
-
-        // Server StreamEnd carries the committed RID range + stats.
         let end = Frame::new(
             MessageKind::StreamEnd,
             20,
@@ -612,8 +533,6 @@ mod tests {
         .with_stream(5);
         round_trip(end.clone());
         assert_eq!(encode_frame(&end)[4], 0x25);
-
-        // Server StreamError carries the recoverable_rid prefix.
         let serr = Frame::new(
             MessageKind::StreamError,
             20,
@@ -626,11 +545,6 @@ mod tests {
 
     #[test]
     fn queue_wait_envelopes_round_trip() {
-        // Golden encode/decode for the live queue-wait envelopes added
-        // in issue #917 / PRD #915. Pins the new byte values and
-        // confirms the request/push pair round-trips equal through the
-        // codec, multiplexed over `stream_id` like the other streamed
-        // envelopes.
         let open = Frame::new(
             MessageKind::QueueWaitOpen,
             10,
@@ -663,9 +577,6 @@ mod tests {
 
     #[test]
     fn compressed_payload_that_inflates_past_the_cap_is_refused() {
-        // MAX_FRAME_SIZE bounds only the *compressed* bytes. A highly
-        // compressible payload therefore lets a peer turn a small frame into
-        // a multi-gigabyte allocation unless the decoder is bounded.
         let plain = vec![0u8; MAX_DECOMPRESSED_PAYLOAD + 1024];
         let compressed = zstd::stream::encode_all(plain.as_slice(), 1).expect("compress");
         assert!(

@@ -343,9 +343,6 @@ fn server_does_not_redeclare_zone_map_file_format() {
 #[test]
 fn server_does_not_redeclare_turboquant_snapshot_format() {
     let root = repo_root();
-    // The server's `turboquant/snapshot.rs` re-export alias was deleted (commit
-    // 8a2e6fc6); `runtime/vector_turbo_kind.rs` is now the sole consumer and
-    // imports the snapshot codec directly from reddb-file.
     let text = read(root.join("crates/reddb-server/src/runtime/vector_turbo_kind.rs"));
 
     for forbidden in [
@@ -411,9 +408,6 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
             );
         }
     }
-
-    // impl_core.rs was split into runtime/impl_*.rs sub-modules; scan them all so this
-    // authority check follows the code (result_cache_l2_path now lives in impl_lifecycle.rs).
     let runtime = {
         let dir = root.join("crates/reddb-server/src/runtime");
         let mut acc = String::new();

@@ -1,5 +1,3 @@
-//! RedWire live queue-wait payload contracts.
-
 use serde_json::Value as JsonValue;
 
 use super::{BuildError, Frame, FrameBuilder, MessageKind};

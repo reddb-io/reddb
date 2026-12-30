@@ -18,27 +18,20 @@ import (
 	"github.com/reddb-io/reddb-go/redwire"
 )
 
-// HashSlotCount is the canonical cluster hash-slot ring size (16,384).
 const HashSlotCount = contract.HashSlotCount
 
-// HashSlotGoldenVector pairs a shard key with its canonical 16,384-slot index.
 type HashSlotGoldenVector = contract.HashSlotGoldenVector
 
-// HashSlotGoldenVectors matches reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS.
 var HashSlotGoldenVectors = contract.HashSlotGoldenVectors
 
-// HashShardKeyToSlot maps shardKey into 0..16383 identically to
-// reddb_wire::routing::hash_shard_key_to_slot.
 func HashShardKeyToSlot(shardKey []byte) uint16 {
 	return contract.HashShardKeyToSlot(shardKey)
 }
 
-// HashShardKeyToRangeKey returns the big-endian 2-byte range key for shardKey.
 func HashShardKeyToRangeKey(shardKey []byte) [2]byte {
 	return contract.HashShardKeyToRangeKey(shardKey)
 }
 
-// ConnectionMode selects per-connection read-write or strict read-only mode.
 type ConnectionMode string
 
 const (
@@ -46,7 +39,6 @@ const (
 	ModeReadOnly  ConnectionMode = "read-only"
 )
 
-// RoutingMode selects topology discovery and endpoint routing behaviour.
 type RoutingMode string
 
 const (
@@ -55,123 +47,59 @@ const (
 	RoutingSingleEndpoint RoutingMode = "single-endpoint"
 )
 
-// Conn is the transport-agnostic connection interface every Connect call
-// returns. Query and Ping work across RedWire, HTTP REST, and gRPC; mutation
-// helpers are wired for RedWire and HTTP today.
 type Conn interface {
-	// Query runs a SQL string and returns the raw JSON-encoded payload bytes
-	// (the engine's `Result.payload`). Callers decode them however they like.
-	//
-	// Optional `params` carry positional `$N` bind values. The variadic form is
-	// backwards-compatible — `Query(ctx, sql)` keeps its byte-identical wire
-	// path. When params are present, RedWire routes through the binary
-	// `QueryWithParams` frame (0x28) and requires the server to advertise
-	// `FeatureParams`; HTTP forwards the typed JSON `params` array to
-	// `/query`.
-	//
-	// Native Go type mapping (see `redwire.EncodeValue` for the full list):
-	//   nil                    -> Null
-	//   bool                   -> Bool
-	//   intN / uintN           -> Int (i64)
-	//   float32 / float64      -> Float (f64)
-	//   string                 -> Text
-	//   []byte                 -> Bytes
-	//   []float32 / []float64  -> Vector
-	//   time.Time              -> Timestamp (unix seconds)
-	//   redwire.UUID           -> Uuid
-	//   map[string]any         -> Json (canonical bytes)
 	Query(ctx context.Context, sql string, params ...any) ([]byte, error)
-	// Exec runs a SQL statement with the same parameter binding rules as Query
-	// and returns a compact mutation result.
 	Exec(ctx context.Context, sql string, params ...any) (Result, error)
-	// Insert delivers a single row.
 	Insert(ctx context.Context, collection string, payload any) error
-	// BulkInsert delivers a batch of rows.
 	BulkInsert(ctx context.Context, collection string, rows []any) (*BulkInsertResult, error)
-	// Get fetches one row by id and returns the raw envelope bytes.
 	Get(ctx context.Context, collection, id string) ([]byte, error)
-	// Delete removes one row by id.
 	Delete(ctx context.Context, collection, id string) error
-	// Ping is a cheap keepalive that round-trips a Ping/Pong frame (or hits
-	// /admin/health for HTTP transports).
 	Ping(ctx context.Context) error
-	// Close releases the underlying socket / connection pool. Safe to call
-	// multiple times; subsequent calls return nil.
 	Close() error
 }
 
-// BulkInsertResult is returned by bulk row inserts when the transport exposes
-// the server envelope.
 type BulkInsertResult struct {
 	Affected uint64   `json:"affected"`
 	IDs      []string `json:"ids,omitempty"`
 }
 
-// Result is returned by Exec.
 type Result struct {
 	Affected uint64          `json:"affected"`
 	Raw      json.RawMessage `json:"-"`
 }
 
-// RowsAffected reports the number of rows changed by the statement, when the
-// server supplied one.
 func (r Result) RowsAffected() uint64 { return r.Affected }
 
-// Options tweaks the Connect behaviour.
 type Options struct {
-	// ClientName is sent in the RedWire Hello payload. Defaults to
-	// `reddb-go/0.1`.
 	ClientName string
-	// DialTimeout caps the TCP dial. Zero means no driver-imposed cap (the OS
-	// retains its own).
 	DialTimeout time.Duration
-	// HTTPTimeout caps every HTTP request. Zero defaults to 30s.
 	HTTPTimeout time.Duration
-	// TLSRootCAs trusted CA bundle. nil = system roots.
 	TLSRootCAs *x509.CertPool
-	// TLSCertificates for mTLS.
 	TLSCertificates []tls.Certificate
-	// TLSInsecureSkipVerify disables TLS cert verification (dev only).
 	TLSInsecureSkipVerify bool
-	// TLSServerName overrides SNI / cert-name validation.
 	TLSServerName string
-	// Token to inject as the bearer (HTTP) or RedWire bearer auth.
 	Token string
-	// Username + Password trigger SCRAM (RedWire) or HTTP /auth/login flow.
 	Username string
 	Password string
-	// JWT is forwarded as oauth-jwt over RedWire when set.
 	JWT string
-	// Mode configures read-write (default) or strict read-only mode.
 	Mode ConnectionMode
-	// Routing selects auto (default), direct, or single-endpoint routing.
 	Routing RoutingMode
-	// MaxLag bounds replica staleness for read routing when HasMaxLag is true.
 	MaxLag    time.Duration
 	HasMaxLag bool
-	// AllowPrimaryFallback overrides whether read-only connections may fall
-	// back to the primary when no eligible replica is available. Nil defaults
-	// to false for ModeReadOnly and true for ModeReadWrite.
 	AllowPrimaryFallback *bool
-	// ClusterHTTPSeed specifies an HTTP(S) base URL for GET /cluster/topology
-	// when connecting over RedWire.
 	ClusterHTTPSeed string
 }
 
-// Option is the functional-option form callers can pass to Connect.
 type Option func(*Options)
 
-// WithClientName overrides the default client name.
 func WithClientName(name string) Option {
 	return func(o *Options) { o.ClientName = name }
 }
 
-// WithToken sets a pre-issued bearer token.
 func WithToken(token string) Option {
 	return func(o *Options) { o.Token = token }
 }
 
-// WithBasicAuth supplies username + password for SCRAM (RedWire) or login (HTTP).
 func WithBasicAuth(username, password string) Option {
 	return func(o *Options) {
 		o.Username = username
@@ -179,22 +107,18 @@ func WithBasicAuth(username, password string) Option {
 	}
 }
 
-// WithJWT supplies an OAuth JWT for RedWire oauth-jwt auth.
 func WithJWT(jwt string) Option {
 	return func(o *Options) { o.JWT = jwt }
 }
 
-// WithDialTimeout caps the dial time.
 func WithDialTimeout(d time.Duration) Option {
 	return func(o *Options) { o.DialTimeout = d }
 }
 
-// WithHTTPTimeout caps per-request HTTP timeouts.
 func WithHTTPTimeout(d time.Duration) Option {
 	return func(o *Options) { o.HTTPTimeout = d }
 }
 
-// WithTLSConfig threads custom TLS material through the dial.
 func WithTLSConfig(rootCAs *x509.CertPool, certs []tls.Certificate, serverName string, insecure bool) Option {
 	return func(o *Options) {
 		o.TLSRootCAs = rootCAs
@@ -204,17 +128,14 @@ func WithTLSConfig(rootCAs *x509.CertPool, certs []tls.Certificate, serverName s
 	}
 }
 
-// WithMode sets the connection access mode (ModeReadWrite or ModeReadOnly).
 func WithMode(mode ConnectionMode) Option {
 	return func(o *Options) { o.Mode = mode }
 }
 
-// WithRouting sets the topology routing mode (RoutingAuto, RoutingDirect, or RoutingSingleEndpoint).
 func WithRouting(routing RoutingMode) Option {
 	return func(o *Options) { o.Routing = routing }
 }
 
-// WithMaxLag bounds acceptable replica lag for routed reads.
 func WithMaxLag(d time.Duration) Option {
 	return func(o *Options) {
 		o.MaxLag = d
@@ -222,8 +143,6 @@ func WithMaxLag(d time.Duration) Option {
 	}
 }
 
-// WithAllowPrimaryFallback controls whether read-only connections may fall back
-// to the primary when no healthy lag-eligible replica is available.
 func WithAllowPrimaryFallback(allow bool) Option {
 	return func(o *Options) {
 		v := allow
@@ -231,23 +150,10 @@ func WithAllowPrimaryFallback(allow bool) Option {
 	}
 }
 
-// WithClusterHTTPSeed configures an explicit HTTP(S) seed URL for sharded
-// /cluster/topology discovery.
 func WithClusterHTTPSeed(seed string) Option {
 	return func(o *Options) { o.ClusterHTTPSeed = seed }
 }
 
-// Connect parses the URI, dials the appropriate transport, and returns a Conn.
-//
-//	red://host:5050              RedWire (default port 5050)
-//	reds://host:5050             RedWire over TLS
-//	grpc://host:55055             gRPC
-//	grpcs://host:55555            gRPC over TLS
-//	http://host:5000             HTTP
-//	https://host:55555            HTTPS
-//
-// Embedded URIs load the shared RedDB native ABI dynamically, so remote-only
-// applications do not need a C compiler or a native library at build time.
 func Connect(ctx context.Context, uri string, opts ...Option) (Conn, error) {
 	o := Options{}
 	for _, fn := range opts {
@@ -258,7 +164,6 @@ func Connect(ctx context.Context, uri string, opts ...Option) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// URI-level credentials take precedence when the explicit option wasn't set.
 	if o.Token == "" && parsed.Token != "" {
 		o.Token = parsed.Token
 	}
@@ -297,8 +202,6 @@ func connectDirect(ctx context.Context, parsed *ParsedURI, o *Options) (Conn, er
 	return nil, NewError(CodeUnsupportedScheme,
 		fmt.Sprintf("kind %q has no transport", parsed.Kind))
 }
-
-// --- RedWire facade ---------------------------------------------------
 
 func connectRedWire(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	auth := redwire.AuthCreds{Method: redwire.AuthAnonymous}
@@ -397,8 +300,6 @@ func (r *redwireFacade) Delete(ctx context.Context, collection, id string) error
 func (r *redwireFacade) Ping(ctx context.Context) error { return r.conn.Ping(ctx) }
 func (r *redwireFacade) Close() error                   { return r.conn.Close() }
 
-// --- HTTP facade ------------------------------------------------------
-
 func connectHTTP(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	c, err := httpx.NewClient(httpx.Options{
 		BaseURL:            p.HTTPBaseURL(),
@@ -470,9 +371,6 @@ func (h *httpFacade) Exec(ctx context.Context, sql string, params ...any) (Resul
 	return execResultFromJSON(body)
 }
 
-// convertParamsForHTTP lifts top-level `redwire.UUID` params into the
-// httpx-local UUID so the HTTP transport doesn't need a redwire dependency.
-// Other Go types pass through unchanged.
 func convertParamsForHTTP(params []any) ([]any, error) {
 	if len(params) == 0 {
 		return nil, nil
@@ -607,8 +505,6 @@ func parseBulkInsertResult(v any) (*BulkInsertResult, error) {
 	}
 	return result, nil
 }
-
-// --- gRPC facade ------------------------------------------------------
 
 func connectGRPC(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	c, err := grpcx.Dial(ctx, grpcx.Options{

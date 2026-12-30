@@ -10,13 +10,11 @@ import threading
 import time
 from pathlib import Path
 
-
 def command(*parts, timeout=180):
     result = subprocess.run(parts, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{' '.join(parts[:5])}: {result.stderr[-1500:]} {result.stdout[-1000:]}")
     return result.stdout.strip()
-
 
 def inspect(name):
     value = json.loads(command("docker", "inspect", name))[0]
@@ -27,11 +25,8 @@ def inspect(name):
             "cpu_set": limits["CpusetCpus"], "nano_cpus": limits["NanoCpus"],
             "memory_limit": limits["Memory"], "mounts": value["Mounts"]}
 
-
 def resource_sample(line):
-    # Docker's Windows CLI emits cursor escapes even into a pipe.
     return json.loads(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line))
-
 
 class Resources:
     def __init__(self, directory, server, client):
@@ -65,7 +60,6 @@ class Resources:
         self.thread.join(timeout=10)
         self.process.stdout.close()
         self.error_file.close()
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -121,7 +115,6 @@ def main():
                        "limits": "Python/GIL and shared Docker VM may limit throughput; no max-throughput or public lead claim"},
         "cases": [], "phases": [], "errors": [],
     }
-    # Docker info can include unrelated host paths; retain just hardware/engine identity.
     manifest["docker"] = {key: manifest["docker"].get(key) for key in (
         "ServerVersion", "NCPU", "MemTotal", "Architecture", "KernelVersion", "OperatingSystem", "Driver")}
     if args.resume:
@@ -223,8 +216,6 @@ def main():
                                      "--seconds", str(args.seconds), "--verification", "responses"],
                                     allow_failure=True)
                     recover(container, engine, port, collection, keys, f"{engine}-{keys}-get-recovery")
-                # Separate bounded durable-overwrite cell, including readback
-                # after every round. Native KiviDB SET alone is not sync-durable.
                 for concurrency in [1, 8]:
                     collection = "kv_durable"
                     name = f"{engine}-1000-put-c{concurrency}-p1"
@@ -246,7 +237,6 @@ def main():
         manifest["finished_unix_ms"] = int(time.time() * 1000)
         save()
         command("docker", "stop", args.client)
-
 
 if __name__ == "__main__":
     main()

@@ -1,42 +1,8 @@
-//! `red server --ui` static bundle surface (issue #1047, PRD #1041;
-//! ADR 0050 distribution, ADR 0051 exposure model, ADR 0049 transport).
-//!
-//! When `red server … --ui` is given, the running server also serves the
-//! pinned `red-ui` bundle (resolved/cached by the downloader slice, issue
-//! #1043) as static assets on its existing HTTP surface, alongside the
-//! API. A remote browser loads the bundle and connects back to the
-//! server's RedWire-over-WS endpoint ([`super::ws_edge`]).
-//!
-//! Security model (ADR 0051):
-//!   * **Inert assets.** The served bundle carries no embedded credential,
-//!     so exposing it is safe by construction — auth lives on the RedWire
-//!     data endpoint, not the asset path. The static paths are therefore
-//!     served without authentication even on an authed database; the
-//!     browser still authenticates against the data endpoint.
-//!   * **Opt-in network reach.** This module never binds or widens a
-//!     listener. Reach is governed entirely by the server's bind address
-//!     (default localhost); reaching the UI from another host requires an
-//!     explicit non-localhost bind, exactly like the API.
-//!   * **Fallback, never a shadow.** Asset serving runs only after the
-//!     full API routing table misses, so a bundle file can never shadow a
-//!     real endpoint. `GET /` is the sole exception — with `--ui` it
-//!     resolves to the bundle's `index.html` instead of the API discovery
-//!     document.
-//!
-//! Path traversal is refused (no `..`/`.`/empty segments, no absolute
-//! re-rooting), mirroring the loopback bridge's [`super::ui_bridge`].
-
 use std::path::{Path, PathBuf};
 
 use super::transport::HttpResponse;
 use super::ui_bridge::content_type_for;
 
-/// Resolve a request path to a bundle-relative file path, applying the
-/// `/` → `index.html` default and refusing traversal.
-///
-/// Returns `None` when the path contains a `..`, `.`, or empty segment —
-/// the only components served are plain, forward names. Kept separate from
-/// the filesystem read so the policy is unit-tested without a real bundle.
 fn safe_relative_path(request_path: &str) -> Option<PathBuf> {
     let rel = request_path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -49,11 +15,6 @@ fn safe_relative_path(request_path: &str) -> Option<PathBuf> {
     Some(PathBuf::from(rel))
 }
 
-/// Whether `request_path` resolves to a real file inside the bundle
-/// directory. Used by the auth gate ([`super::RedDBServer::is_authorized`])
-/// to allow exactly the inert asset paths through without authentication —
-/// a `GET` to an authenticated API route is never opened, because it has
-/// no matching file in the bundle.
 pub(crate) fn bundle_asset_exists(ui_dir: &Path, request_path: &str) -> bool {
     match safe_relative_path(request_path) {
         Some(rel) => ui_dir.join(rel).is_file(),
@@ -61,11 +22,6 @@ pub(crate) fn bundle_asset_exists(ui_dir: &Path, request_path: &str) -> bool {
     }
 }
 
-/// Serve `request_path` from the bundle directory as a buffered
-/// [`HttpResponse`]. `/` maps to `index.html`. Returns `None` when the
-/// path traverses or the file does not exist, so the caller falls through
-/// to its own 404 — the static surface never invents a response for a
-/// missing asset.
 pub(crate) fn serve_bundle_asset(ui_dir: &Path, request_path: &str) -> Option<HttpResponse> {
     let rel = safe_relative_path(request_path)?;
     let content_type = content_type_for(&rel.to_string_lossy());
@@ -134,7 +90,6 @@ mod tests {
         assert!(bundle_asset_exists(dir.path(), "/index.html"));
         assert!(bundle_asset_exists(dir.path(), "/app.js"));
         assert!(bundle_asset_exists(dir.path(), "/assets/style.css"));
-        // A real API route shape has no matching bundle file → stays gated.
         assert!(!bundle_asset_exists(dir.path(), "/query"));
         assert!(!bundle_asset_exists(
             dir.path(),

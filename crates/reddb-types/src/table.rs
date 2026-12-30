@@ -1,35 +1,20 @@
-//! Logical SQL table definitions.
-//!
-//! The file artifact crate owns the durable byte layout for these types. This
-//! module owns only the logical vocabulary and validation rules.
-
 use crate::DataType;
 use std::collections::HashMap;
 use std::fmt;
 
-/// Table definition containing all metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableDef {
-    /// Table name (unique within database).
     pub name: String,
-    /// Column definitions in order.
     pub columns: Vec<ColumnDef>,
-    /// Primary key column names (can be composite).
     pub primary_key: Vec<String>,
-    /// Index definitions.
     pub indexes: Vec<IndexDef>,
-    /// Table-level constraints.
     pub constraints: Vec<Constraint>,
-    /// Schema version (for migrations).
     pub version: u32,
-    /// Creation timestamp.
     pub created_at: u64,
-    /// Last modification timestamp.
     pub updated_at: u64,
 }
 
 impl TableDef {
-    /// Create a new table definition.
     pub fn new(name: impl Into<String>) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -39,7 +24,6 @@ impl TableDef {
         Self::new_at(name, now)
     }
 
-    /// Create a definition with an explicit host clock (Unix seconds).
     pub fn new_at(name: impl Into<String>, now: u64) -> Self {
         Self {
             name: name.into(),
@@ -53,46 +37,38 @@ impl TableDef {
         }
     }
 
-    /// Add a column to the table.
     pub fn add_column(mut self, column: ColumnDef) -> Self {
         self.columns.push(column);
         self
     }
 
-    /// Set primary key columns.
     pub fn primary_key(mut self, columns: Vec<String>) -> Self {
         self.primary_key = columns;
         self
     }
 
-    /// Add an index.
     pub fn add_index(mut self, index: IndexDef) -> Self {
         self.indexes.push(index);
         self
     }
 
-    /// Add a constraint.
     pub fn add_constraint(mut self, constraint: Constraint) -> Self {
         self.constraints.push(constraint);
         self
     }
 
-    /// Get a column by name.
     pub fn get_column(&self, name: &str) -> Option<&ColumnDef> {
         self.columns.iter().find(|column| column.name == name)
     }
 
-    /// Get a column's ordinal by name.
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|column| column.name == name)
     }
 
-    /// Check whether a column is part of the primary key.
     pub fn is_primary_key_column(&self, name: &str) -> bool {
         self.primary_key.iter().any(|column| column == name)
     }
 
-    /// Validate references within the table definition.
     pub fn validate(&self) -> Result<(), TableDefError> {
         if self.name.is_empty() {
             return Err(TableDefError::EmptyTableName);
@@ -151,33 +127,21 @@ impl fmt::Display for TableDef {
     }
 }
 
-/// Column definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
-    /// Column name.
     pub name: String,
-    /// Data type.
     pub data_type: DataType,
-    /// Whether NULL values are allowed.
     pub nullable: bool,
-    /// Default value (serialized).
     pub default: Option<Vec<u8>>,
-    /// Vector dimension (for vector columns).
     pub vector_dim: Option<u32>,
-    /// Whether to compress this column's data.
     pub compress: bool,
-    /// Valid enum variants.
     pub enum_variants: Vec<String>,
-    /// Number of decimal places.
     pub decimal_precision: u8,
-    /// Array element data type.
     pub element_type: Option<DataType>,
-    /// Additional column metadata.
     pub metadata: HashMap<String, String>,
 }
 
 impl ColumnDef {
-    /// Create a new column definition.
     pub fn new(name: impl Into<String>, data_type: DataType) -> Self {
         Self {
             name: name.into(),
@@ -193,49 +157,41 @@ impl ColumnDef {
         }
     }
 
-    /// Make the column non-nullable.
     pub fn not_null(mut self) -> Self {
         self.nullable = false;
         self
     }
 
-    /// Set the serialized default value.
     pub fn with_default(mut self, default: Vec<u8>) -> Self {
         self.default = Some(default);
         self
     }
 
-    /// Set the vector dimension.
     pub fn with_vector_dim(mut self, dimension: u32) -> Self {
         self.vector_dim = Some(dimension);
         self
     }
 
-    /// Add a metadata entry.
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// Enable per-column compression.
     pub fn compressed(mut self) -> Self {
         self.compress = true;
         self
     }
 
-    /// Set enum variants.
     pub fn with_variants(mut self, variants: Vec<String>) -> Self {
         self.enum_variants = variants;
         self
     }
 
-    /// Set decimal precision.
     pub fn with_precision(mut self, precision: u8) -> Self {
         self.decimal_precision = precision;
         self
     }
 
-    /// Set the array element type.
     pub fn with_element_type(mut self, data_type: DataType) -> Self {
         self.element_type = Some(data_type);
         self
@@ -258,7 +214,6 @@ impl fmt::Display for ColumnDef {
     }
 }
 
-/// Index definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDef {
     pub name: String,
@@ -303,7 +258,6 @@ impl fmt::Display for IndexDef {
     }
 }
 
-/// Index type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum IndexType {
@@ -325,7 +279,6 @@ impl IndexType {
     }
 }
 
-/// Constraint definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Constraint {
     pub name: String,
@@ -358,7 +311,6 @@ impl Constraint {
     }
 }
 
-/// Constraint type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ConstraintType {
@@ -388,7 +340,6 @@ impl ConstraintType {
     }
 }
 
-/// Errors produced by table validation or table-definition decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableDefError {
     EmptyTableName,

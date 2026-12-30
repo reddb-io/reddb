@@ -1,34 +1,3 @@
-//! B+ Tree Implementation for Page-Based Storage
-//!
-//! A B+ tree optimized for disk I/O with the following properties:
-//! - All values stored in leaf nodes
-//! - Interior nodes only contain keys and child pointers
-//! - Leaf nodes form a doubly-linked list for range scans
-//! - Each node fits in a single 16 KiB page
-//!
-//! # Page Layout
-//!
-//! Interior Node:
-//! ```text
-//! ┌────────────────────────────────────────────────────────────┐
-//! │ PageHeader (32 bytes)                                      │
-//! ├────────────────────────────────────────────────────────────┤
-//! │ right_child: u32 - Rightmost child pointer                 │
-//! │ cells: [key_len: u16, key: [u8], child: u32]...           │
-//! └────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! Leaf Node:
-//! ```text
-//! ┌────────────────────────────────────────────────────────────┐
-//! │ PageHeader (32 bytes)                                      │
-//! ├────────────────────────────────────────────────────────────┤
-//! │ prev_leaf: u32 - Previous leaf (0 = none)                  │
-//! │ next_leaf: u32 - Next leaf (0 = none)                      │
-//! │ cells: [key_len: u16, val_len: u16, key: [u8], val: [u8]] │
-//! └────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
@@ -38,82 +7,37 @@ use super::page_cache::RingBufferContext;
 use super::page_store::PageStore;
 use super::pager::PagerError;
 
-/// Maximum key size (to ensure at least 2 keys per node)
 pub const MAX_KEY_SIZE: usize = 1024;
 
-/// Hard upper bound on logical value size.
-///
-/// Per ADR 0023 (large-value overflow), values up to 256 MiB are stored
-/// transparently — inline below [`value_layout::OVERFLOW_THRESHOLD`],
-/// inline+compressed when LZ4 shrinks them under the same threshold, or
-/// spilled into an [`overflow::OverflowChain`] otherwise. Values above
-/// this ceiling are rejected with [`BTreeError::ValueTooLarge`] before
-/// any compression or page allocation runs.
-///
-/// Re-exported from [`value_layout::MAX_VALUE_SIZE`] so callers that
-/// historically read this constant (`unified::store::impl_pages`,
-/// `query::planner::stats_catalog`) continue to compile.
 pub const MAX_VALUE_SIZE: usize = value_layout::MAX_VALUE_SIZE;
 
-/// Minimum fill factor before merge (as percentage)
 pub const MIN_FILL_FACTOR: usize = 25;
 
-/// Offset of prev_leaf in leaf page
 const LEAF_PREV_OFFSET: usize = HEADER_SIZE;
 
-/// Offset of next_leaf in leaf page
 const LEAF_NEXT_OFFSET: usize = HEADER_SIZE + 4;
 
-/// Start of the slot array in leaf pages.
-///
-/// Slotted-page layout:
-/// ```text
-/// [PageHeader 32B][prev u32 | next u32 | 8B]
-/// [slot 0: u16][slot 1: u16]...[slot N-1: u16]  ← grows forward
-/// ... free space ...
-/// [cell N-1][cell N-2]...[cell 0]               ← grows backward from free_end
-/// ```
-/// Each cell is laid out as `[key_len:u16][val_len:u16][key][val]`.
-/// `page.cell_count()` is N; `page.free_end()` is the offset of the
-/// lowest (most recently written) cell. The slot array lives right
-/// after the leaf-chain links and each u16 slot is the absolute page
-/// offset of its cell.
 const LEAF_SLOT_ARRAY_OFFSET: usize = HEADER_SIZE + 8;
 
-// A split must still fit two maximum-key inline cells, including the value
-// flag, cell headers and slot pointers, after the native page-size change.
 const _: () = assert!(
     2 * (MAX_KEY_SIZE + value_layout::OVERFLOW_THRESHOLD + 1 + 4 + 2)
         <= PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET
 );
 
-/// Kept for source-compat with older code paths (e.g. interior-node
-/// helpers); equivalent to `LEAF_SLOT_ARRAY_OFFSET` for leaves.
 const LEAF_DATA_OFFSET: usize = LEAF_SLOT_ARRAY_OFFSET;
 
-/// Start of cell data in interior pages (right_child is in header)
 const INTERIOR_DATA_OFFSET: usize = HEADER_SIZE;
 
-/// B+ Tree error types
 #[derive(Debug, Clone)]
 pub enum BTreeError {
-    /// Key not found
     NotFound,
-    /// Key already exists
     DuplicateKey,
-    /// Key too large
     KeyTooLarge(usize),
-    /// Value too large
     ValueTooLarge(usize),
-    /// Tree is corrupted
     Corrupted(String),
-    /// Pager error
     Pager(String),
-    /// Internal lock was poisoned by a panicked thread
     LockPoisoned(String),
-    /// Large-value layout encode/decode failed (overflow chain or LZ4).
     ValueLayout(String),
-    /// Materializing a value would exceed the caller's read memory allowance.
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
@@ -178,41 +102,19 @@ impl From<super::page::PageError> for BTreeError {
     }
 }
 
-/// Result type for B+ tree operations
 pub type BTreeResult<T> = Result<T, BTreeError>;
 
-/// B+ Tree cursor for iteration
 pub struct BTreeCursor<P: PageStore> {
-    /// A cursor can outlive the tree handle that created it.
     _retirement_pin: Arc<()>,
-    /// Current leaf page ID
     leaf_page_id: u32,
-    /// Current position within leaf
     position: usize,
-    /// Pager reference
     pager: Arc<page_proofs::TreePageStore<P>>,
-    /// A6 — true once we've issued a prefetch hint for the next leaf on
-    /// this leaf. Reset to false every time we move to a new leaf so the
-    /// hint fires once per leaf, at the halfway point.
     prefetched_next: bool,
-    /// Published collection generations are immutable. Retain at most one
-    /// leaf while walking them; mutable-tree cursors keep re-reading pages.
     immutable: bool,
     immutable_leaf: Option<Page>,
-    /// PostgreSQL-style `256 KiB` `BulkRead` scan ring preventing sequential
-    /// full-table and multi-leaf range scans from evicting hot OLTP pages.
-    /// Activated immediately for `cursor_first()` and lazily on the second leaf
-    /// for `cursor_seek()` so single-leaf indexed probes remain on stock SIEVE.
     scan_ring: Option<RingBufferContext>,
 }
 
-/// Point lookups in ascending key order that keep the leaf of the last one.
-///
-/// `get` walks from the root for every key. A checkpoint asks about
-/// thousands of keys of one tree in order, most of them neighbours: this
-/// answers from the leaf in hand while the next key can only be there.
-/// It reads the tree as each leaf was when it was read, so it is for a caller
-/// that owns the tree's writes while it asks, as a checkpoint does.
 pub struct SortedProbe<'a, P: PageStore> {
     tree: &'a BTree<P>,
     leaf: Option<Page>,
@@ -220,7 +122,6 @@ pub struct SortedProbe<'a, P: PageStore> {
 }
 
 impl<P: PageStore> SortedProbe<'_, P> {
-    /// The value under `key`, which is not lower than the previous call's.
     pub fn get(&mut self, key: &[u8], limit_bytes: usize) -> BTreeResult<Option<Vec<u8>>> {
         if !self.holds(key)? {
             self.leaf = self.tree.leaf_for(key)?;
@@ -242,7 +143,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
         }
     }
 
-    /// Whether `key` is in the tree; see [`Self::get`] for the order of keys.
     pub fn contains(&mut self, key: &[u8]) -> BTreeResult<bool> {
         if !self.holds(key)? {
             self.leaf = self.tree.leaf_for(key)?;
@@ -253,9 +153,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
         })
     }
 
-    /// Whether any key starting with `prefix` (not lower than the previous
-    /// call's prefix) exists in the tree, reusing the pinned leaf across
-    /// neighbouring sorted probes (`B-35a`).
     pub fn has_prefix(&mut self, prefix: &[u8]) -> BTreeResult<bool> {
         if !self.holds(prefix)? {
             self.leaf = self.tree.leaf_for(prefix)?;
@@ -287,10 +184,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
         }
     }
 
-    /// Whether the leaf in hand is the only one `key` can be in. Keys ascend,
-    /// so `key` is not before this leaf; it is not after it if the leaf holds
-    /// a key at least as high, or is the last one. A key that does not ascend
-    /// is looked up from the root like any first one.
     fn holds(&mut self, key: &[u8]) -> BTreeResult<bool> {
         let ascends = key >= self.last.as_slice();
         self.last.clear();
@@ -303,11 +196,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
 }
 
 impl<P: PageStore> BTree<P> {
-    /// Return the highest key stored in the tree in O(height) page reads, or
-    /// `Ok(None)` when the tree is proven empty (`B-35a`).
-    ///
-    /// Returns `Err` if a corrupt cycle or an unreachable legacy empty
-    /// rightmost chain prevents proving the maximum key.
     pub fn last_key(&self) -> BTreeResult<Option<Vec<u8>>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -392,8 +280,6 @@ impl<P: PageStore> BTree<P> {
     }
 }
 
-/// Whether `key`, not lower than a key already routed to `page`, belongs to
-/// that leaf too: the leaf has a key at least as high, or no leaf follows it.
 fn leaf_holds_ascending(page: &Page, key: &[u8]) -> BTreeResult<bool> {
     if leaf_right_sibling(page) == 0 {
         return Ok(true);
@@ -403,7 +289,6 @@ fn leaf_holds_ascending(page: &Page, key: &[u8]) -> BTreeResult<bool> {
 }
 
 impl<P: PageStore> BTreeCursor<P> {
-    /// Copy the position of an immutable cursor without advancing the original.
     pub(crate) fn fork_immutable(&self) -> Self {
         assert!(self.immutable, "only immutable cursors may be forked");
         Self {
@@ -429,8 +314,6 @@ impl<P: PageStore> BTreeCursor<P> {
         }
     }
 
-    /// Only collection readers whose host pins an immutable published root
-    /// may retain a leaf across calls. This is not a mutable-tree snapshot.
     pub(crate) fn with_immutable_leaves(mut self) -> Self {
         self.immutable = true;
         self
@@ -486,7 +369,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(true)
     }
 
-    /// Inspect the next key without materializing its value or advancing.
     #[cfg(feature = "full")]
     pub(crate) fn peek_key_with<T>(
         &mut self,
@@ -507,7 +389,6 @@ impl<P: PageStore> BTreeCursor<P> {
         )))
     }
 
-    /// Inspect the next key without materializing its value or advancing.
     pub fn peek_key(&mut self) -> BTreeResult<Option<Vec<u8>>> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -524,9 +405,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some(read_leaf_cell(&page, self.position)?.0))
     }
 
-    /// Peek the current key as a fixed-size byte array without allocating a `Vec<u8>`.
-    /// Returns `Ok(None)` at EOF, `Ok(Some(Some(bytes)))` if the key has length `N`,
-    /// or `Ok(Some(None))` if a key exists with a different length.
     pub fn peek_fixed_key<const N: usize>(&mut self) -> BTreeResult<Option<Option<[u8; N]>>> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -543,9 +421,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some(key.try_into().ok()))
     }
 
-    /// Visit the next leaf entry while borrowing its key and inline/shared-vocab
-    /// payload directly from the pinned leaf page, avoiding per-row `Vec<u8>`
-    /// allocations during streaming scans (`B-35c`).
     pub fn visit_next_borrowed<R>(
         &mut self,
         limit_bytes: usize,
@@ -587,9 +462,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some(result))
     }
 
-    /// Trusted leaf boundary for an immutable published cursor positioned at the
-    /// next record: returns `(leaf_page_id, leaf_cell_count, slot_index)`.
-    /// Returns `Ok(None)` at EOF or on non-immutable cursors.
     pub fn immutable_leaf_position(&mut self) -> BTreeResult<Option<(u32, usize, usize)>> {
         if !self.immutable {
             return Ok(None);
@@ -606,7 +478,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some((self.leaf_page_id, cells, self.position)))
     }
 
-    /// Skip a shadowed or deleted base record without reading its overflow value.
     pub fn skip_next(&mut self) -> BTreeResult<bool> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -659,7 +530,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some(next_page))
     }
 
-    /// Read one value within the caller's materialization allowance.
     pub fn next_with_budget(
         &mut self,
         limit_bytes: usize,
@@ -667,7 +537,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.next_impl(limit_bytes)
     }
 
-    /// Move to next entry
     pub fn next(&mut self) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         self.next_impl(usize::MAX)
     }
@@ -679,12 +548,6 @@ impl<P: PageStore> BTreeCursor<P> {
         if self.leaf_page_id == 0 {
             return Ok(None);
         }
-
-        // Zero-clone borrowed leaf path for freshly seeked cursors (e.g.,
-        // secondary hash-index point lookups) before promoting multi-leaf scans
-        // onto the `BulkRead` scan ring (`M-14`). Eliminates per-call 16 KiB
-        // `Page::clone()` on single-leaf inline lookups while keeping overflow
-        // I/O and prefetch hints strictly outside all `PageCache` read guards.
         if self.scan_ring.is_none() {
             enum BorrowedNextStep {
                 FoundInline {
@@ -815,12 +678,6 @@ impl<P: PageStore> BTreeCursor<P> {
             ));
         }
         let cell_count = page.cell_count() as usize;
-
-        // A6 — prefetch the next leaf when we cross the halfway point of
-        // the current one. The hint fires at most once per leaf (guarded
-        // by `prefetched_next`) so the syscall overhead is amortized over
-        // ~half a leaf's worth of entries. The kernel uses the hint to
-        // start DMA-ing the next page while we finish the current one.
         if !self.prefetched_next && self.position >= cell_count / 2 && cell_count > 0 {
             let next_leaf = read_next_leaf(&page);
             if next_leaf != 0 {
@@ -828,17 +685,12 @@ impl<P: PageStore> BTreeCursor<P> {
             }
             self.prefetched_next = true;
         }
-
-        // Check if we have more cells in current page
         if self.position < cell_count {
             let (key, stored) = read_leaf_cell_borrowed(&page, self.position)?;
             let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
             self.position += 1;
             return Ok(Some((key.to_vec(), value)));
         }
-
-        // Move to the next leaf that holds a cell, promoting multi-leaf
-        // cursors onto the `256 KiB` `BulkRead` scan ring.
         if self.scan_ring.is_none() {
             self.scan_ring = Some(RingBufferContext::bulk_read());
         }
@@ -852,13 +704,10 @@ impl<P: PageStore> BTreeCursor<P> {
 
         self.leaf_page_id = next_leaf;
         self.position = 0;
-        self.prefetched_next = false; // reset for the new leaf
+        self.prefetched_next = false;
         let page = next_page;
 
         let (key, stored) = read_leaf_cell_borrowed(&page, 0)?;
-        // Every leaf transition must advance the key range. This bounds a
-        // corrupt cyclic chain without growing a visited-page set or an
-        // unbounded checkpoint buffer (#2376).
         if previous_high_key
             .as_ref()
             .is_some_and(|previous| key <= previous.as_slice())
@@ -891,7 +740,6 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some((key.to_vec(), value)))
     }
 
-    /// Peek at current entry without advancing
     pub fn peek(&self) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if self.leaf_page_id == 0 {
             return Ok(None);
@@ -910,42 +758,15 @@ impl<P: PageStore> BTreeCursor<P> {
     }
 }
 
-/// B+ Tree implementation
 pub struct BTree<P: PageStore> {
     retirement_pin: Arc<()>,
-    /// Pager for page I/O
     pager: Arc<page_proofs::TreePageStore<P>>,
-    /// Root page ID (0 = empty tree), read lock-free via Acquire/Release
-    /// atomics (`M-14` published point-read scaling). Writers remain serialized
-    /// under `self.writer`.
     root_page_id: AtomicU32,
-    /// D2 fastpath: cached rightmost leaf (page_id, high_key).
-    ///
-    /// When the next key to insert is strictly greater than `high_key`,
-    /// skip `find_leaf` (tree descent from root) and go directly to the
-    /// cached page. Invalidated on splits and deletes.
-    ///
-    /// Mirrors `BTPageCacheIsValid` / `BTREE_FASTPATH_MIN_LEVEL` in
-    /// `nbtinsert.c:31`.
     rightmost_leaf: RwLock<Option<(u32, Vec<u8>)>>,
-    /// Serialises structural writers (insert / upsert / delete / bulk).
-    ///
-    /// Writers copy a page, modify the copy and write it back, and there
-    /// are no page latches, so two writers on one tree would lose each
-    /// other's leaf updates or tear a split (#2376). Reentrant because the
-    /// public mutators call each other (`upsert` -> `insert`, the bulk
-    /// paths -> `insert_encoded`). Readers do not take it.
     writer: parking_lot::ReentrantMutex<()>,
 }
 
 impl<P: PageStore> BTree<P> {
-    /// Walk every leaf page of an immutable published tree directly through
-    /// [`PageStore::with_read_page`], caching each leaf's shared reference
-    /// vocabulary once per leaf and avoiding per-leaf 16 KiB `Page` copies,
-    /// 256 KiB ring-buffer self-eviction, and per-row cursor dispatch (`B-35c`).
-    ///
-    /// Overflow-pointer cells are deferred until the leaf's `PageCache` borrow
-    /// releases so nested cache shard locks can never occur.
     pub fn visit_all_borrowed_records(
         &self,
         limit_bytes: usize,
@@ -1072,12 +893,6 @@ impl<P: PageStore> BTree<P> {
         Ok(keep_going)
     }
 
-    /// Collect the ordered leaf page IDs of an immutable published B-tree by
-    /// traversing only its interior levels through `with_read_page` (`B-42`).
-    ///
-    /// Enables parallel morsel-driven leaf scans across `effective_vcpus` while
-    /// preserving full BLAKE3 page-proof verification on every interior and leaf
-    /// page.
     pub fn collect_leaf_page_ids(&self) -> BTreeResult<Vec<u32>> {
         const MAX_TREE_DEPTH: usize = 64;
         let root_id = self.root_page_id();
@@ -1145,13 +960,6 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Visit the contiguous slice `all_leaf_ids[range]` directly through
-    /// [`PageStore::with_read_page`] with zero 16 KiB page clones (`B-42`).
-    ///
-    /// Verifies each leaf's `PageType::BTreeLeaf`, its `next_leaf` pointer
-    /// against `all_leaf_ids[idx + 1]`, and strictly ascending key order across
-    /// the slice. Overflow cells are resolved after each leaf borrow releases so
-    /// cache shard locks never nest.
     pub fn visit_borrowed_leaf_pages(
         &self,
         all_leaf_ids: &[u32],
@@ -1303,8 +1111,6 @@ impl<P: PageStore> BTree<P> {
     }
 }
 
-/// Exact per-slice leaf & overflow counters emitted by
-/// [`BTree::visit_borrowed_leaf_pages`] (`B-42`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BorrowedLeafVisitStats {
     pub leaf_visits: u64,
@@ -1328,7 +1134,6 @@ mod read_budget_tests;
 mod reference_dictionary;
 #[path = "btree/value_layout.rs"]
 pub mod value_layout;
-// ==================== Search Helpers ====================
 
 enum SearchResult {
     Found(usize),
@@ -1337,8 +1142,6 @@ enum SearchResult {
 
 fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
     let cell_count = page.cell_count() as usize;
-
-    // Binary search
     let mut low = 0;
     let mut high = cell_count;
 
@@ -1357,9 +1160,6 @@ fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
 }
 
 fn find_child(page: &Page, key: &[u8]) -> BTreeResult<u32> {
-    // The child of the first separator above `key`. Every descent of every
-    // tree operation comes through here: it used to walk the separators in
-    // order and copy each one it looked at.
     let mut low = 0;
     let mut high = page.cell_count() as usize;
     while low < high {
@@ -1374,8 +1174,6 @@ fn find_child(page: &Page, key: &[u8]) -> BTreeResult<u32> {
     if low < page.cell_count() as usize {
         return Ok(read_interior_cell_borrowed(page, low)?.1);
     }
-
-    // Key is >= all keys, use right child
     Ok(page.right_child())
 }
 
@@ -1395,9 +1193,6 @@ fn interior_min_bytes() -> usize {
     (PAGE_SIZE - INTERIOR_DATA_OFFSET) * MIN_FILL_FACTOR / 100
 }
 
-/// Bytes consumed by one leaf entry in the slotted layout: one u16
-/// slot in the pointer array plus the cell itself (`[key_len:u16]
-/// [val_len:u16][key][val]`).
 fn leaf_entry_size(entry: &(Vec<u8>, Vec<u8>)) -> usize {
     2 + 4 + entry.0.len() + entry.1.len()
 }
@@ -1406,8 +1201,6 @@ fn leaf_entries_size(entries: &[(Vec<u8>, Vec<u8>)]) -> usize {
     reference_dictionary::Occupancy::from_entries(entries).bytes
 }
 
-/// What `leaf_entries_size` returns for the page's entries, read from the
-/// slots without copying a cell.
 fn leaf_used_bytes(page: &Page) -> BTreeResult<usize> {
     let mut bytes = 0;
     for index in 0..page.cell_count() as usize {
@@ -1473,10 +1266,6 @@ fn interior_entries_size(keys: &[Vec<u8>]) -> usize {
     keys.iter().map(|k| interior_key_size(k)).sum()
 }
 
-/// Whether an interior page rebuilt from `keys` fits in one page: each
-/// separator costs its slot and its `[key_len][key][child]` cell. Keys vary
-/// in length, so a rebalance that rotates or refreshes a separator, or merges
-/// two pages, has to ask before it rewrites anything.
 fn interior_keys_fit<K: AsRef<[u8]>>(keys: impl IntoIterator<Item = K>) -> bool {
     let used: usize = keys
         .into_iter()
@@ -1485,7 +1274,6 @@ fn interior_keys_fit<K: AsRef<[u8]>>(keys: impl IntoIterator<Item = K>) -> bool 
     INTERIOR_DATA_OFFSET + used <= PAGE_SIZE
 }
 
-/// [`interior_keys_fit`] with the separator at `index` replaced.
 fn interior_keys_fit_replacing(keys: &[Vec<u8>], index: usize, replacement: &[u8]) -> bool {
     interior_keys_fit(keys.iter().enumerate().map(|(position, key)| {
         if position == index {
@@ -1496,17 +1284,10 @@ fn interior_keys_fit_replacing(keys: &[Vec<u8>], index: usize, replacement: &[u8
     }))
 }
 
-/// Whether a leaf rebuilt from `entries` fits in one page, measured the way
-/// the leaf split measures each half.
 fn leaf_entries_fit(entries: &[(Vec<u8>, Vec<u8>)]) -> bool {
     leaf_entries_size(entries) <= PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET
 }
 
-/// Where to split an overfull run of interior separators: the separator at
-/// the returned index is promoted and each side keeps at least one. Keep the
-/// count midpoint whenever both halves fit, so trees that split before keep
-/// their layout. With keys of very different lengths it can put almost every
-/// long separator on one side; then balance bytes instead.
 fn interior_split_point(keys: &[Vec<u8>]) -> BTreeResult<usize> {
     let mid = keys.len() / 2;
     if mid > 0
@@ -1538,13 +1319,8 @@ fn interior_split_point(keys: &[Vec<u8>]) -> BTreeResult<usize> {
     split.ok_or_else(|| BTreeError::Corrupted("interior separators cannot fit in two pages".into()))
 }
 
-/// Empty leaves a chain walk may step over before treating the chain as
-/// corrupt; it bounds a cycle of empty leaves the key-range check cannot see.
 const MAX_EMPTY_LEAF_HOPS: usize = 4096;
 
-/// The first leaf after `page` that holds a cell, and its id. Builds before
-/// #3261 could leave an empty non-root leaf in the chain; a scan or a sorted
-/// insert must step over it instead of stopping or failing there.
 fn next_occupied_leaf<P: PageStore + ?Sized>(
     pager: &P,
     page: &Page,
@@ -1581,11 +1357,6 @@ fn next_occupied_leaf_with_strategy<P: PageStore + ?Sized>(
     ))
 }
 
-// ==================== Leaf Page Helpers ====================
-
-/// Read the cell at slot `index` in O(1). Follows the u16 slot pointer
-/// into the cell data area; the cell header is `[key_len:u16][val_len:u16]`
-/// followed by the raw key and value bytes.
 fn read_leaf_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, Vec<u8>)> {
     let (key, value) = read_leaf_cell_borrowed(page, index)?;
     let value = if reference_dictionary::shared(value) {
@@ -1596,7 +1367,6 @@ fn read_leaf_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, Vec<u8>)> 
     Ok((key.to_vec(), value))
 }
 
-/// Leaf cell payload yielded by [`BTreeCursor::visit_next_borrowed`].
 pub enum BorrowedLeafValue<'a> {
     Raw(&'a [u8]),
     SharedVocab {
@@ -1684,11 +1454,6 @@ fn read_leaf_entries(page: &Page) -> BTreeResult<Vec<(Vec<u8>, Vec<u8>)>> {
     Ok(entries)
 }
 
-/// Wipe and re-lay an entire leaf in slotted form. Used by the split
-/// path (which hands us a pre-sorted `entries` vector) and by
-/// `clear_leaf_cells` under the hood. Entries are appended at the end
-/// of the free area so the highest-index slot ends up at the lowest
-/// offset — same shape the single-key insert path produces.
 fn write_leaf_entries(page: &mut Page, entries: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
     clear_leaf_cells(page);
     let mut names = std::collections::HashMap::new();
@@ -1732,13 +1497,9 @@ fn can_insert_leaf(page: &Page, key: &[u8], value: &[u8]) -> bool {
     leaf_free_bytes(page) >= needed
 }
 
-/// Insert into the leaf unless its entries leave no room. Removed and grown
-/// entries leave dead bytes between the others: collect those before the leaf
-/// has to split, or a leaf that only replaces entries splits again and again.
 fn place_in_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<bool> {
     if !can_insert_leaf(page, key, value) {
         let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
-        // Without the vocabulary, so never more than the entries need.
         let needed = 6 + key.len() + reference_dictionary::packed_insert_bytes(page, value)?;
         if leaf_used_bytes(page)? + needed > capacity {
             return Ok(false);
@@ -1756,18 +1517,6 @@ fn place_in_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<bool>
     Ok(true)
 }
 
-/// Overwrite the value portion of cell at `index` in-place. Valid when
-/// `new_value.len() <= existing_value.len()` — the caller
-/// (typically `BTree::upsert`) checks this before calling.
-///
-/// Same-length writes are trivial (byte copy). Shrinks update the cell's
-/// `v_len` header and leave the trailing bytes as dead space until the
-/// page is naturally rewritten; the slotted layout keeps cells
-/// addressable by their own offset+len so the gap is harmless.
-///
-/// Fixed-size column updates (SET score = X on a typed schema) hit this
-/// path, avoiding the delete + re-insert + rebalance cycle that
-/// dominates bulk_update.
 pub(crate) fn overwrite_leaf_value(
     page: &mut Page,
     index: usize,
@@ -1794,8 +1543,6 @@ pub(crate) fn overwrite_leaf_value(
         ));
     }
     let data = page.as_bytes_mut();
-    // Update the v_len header if the value shrank. read_leaf_cell reads
-    // v_len from this header so the shortened value deserializes correctly.
     if new_value.len() != old_v_len {
         let new_len = new_value.len() as u16;
         data[cell_offset + 2..cell_offset + 4].copy_from_slice(&new_len.to_le_bytes());
@@ -1805,12 +1552,7 @@ pub(crate) fn overwrite_leaf_value(
     Ok(())
 }
 
-/// Insert `(key, value)` into the slotted leaf in O(log M) search +
-/// O(M) slot-array memmove. Cell data is appended at the tail of the
-/// free area (backward from `free_end`); the slot pointer is inserted
-/// at the sorted position.
 fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-    // 1. Binary search the slot array to find the insertion index.
     let cell_count = page.cell_count() as usize;
     let mut low = 0;
     let mut high = cell_count;
@@ -1821,22 +1563,14 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
             Ordering::Equal => {
-                // Duplicate keys are tolerated by the B-tree (caller
-                // decides semantics); append after the existing run.
                 low = mid + 1;
                 break;
             }
         }
     }
     let insert_pos = low;
-
-    // 2. Reserve the cell at the tail of the free area.
     let cell_offset =
         append_leaf_cell(page, key, value, leaf_slot_offset_for(cell_count + 1), None)?;
-
-    // 3. Shift the slot-array tail right by one slot, then write the
-    //    new pointer into the freed slot. This is a single memmove on
-    //    a couple dozen u16s — far cheaper than the O(M²) rebuild.
     {
         let shift_from = leaf_slot_offset_for(insert_pos);
         let shift_to = shift_from + 2;
@@ -1847,17 +1581,11 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
         }
     }
     leaf_write_slot(page, insert_pos, cell_offset as u16)?;
-
-    // 4. Bump counters.
     page.set_cell_count((cell_count + 1) as u16);
     page.set_free_start((LEAF_SLOT_ARRAY_OFFSET + (cell_count + 1) * 2) as u16);
     Ok(())
 }
 
-/// Remove the slot at `index`. Cell bytes are left in place (lazy
-/// compaction); the slot-array tail is shifted left to close the gap.
-/// The caller is expected to call `clear_leaf_cells` + rebuild if the
-/// page wants its free space reclaimed.
 fn delete_from_leaf(page: &mut Page, index: usize) -> BTreeResult<()> {
     let cell_count = page.cell_count() as usize;
     if index >= cell_count {
@@ -1879,9 +1607,6 @@ fn delete_from_leaf(page: &mut Page, index: usize) -> BTreeResult<()> {
     Ok(())
 }
 
-/// Reset the leaf to an empty slotted state — cell count 0, free
-/// cursors at the extremes. Zeroes the slot array + cell data area so
-/// stale bytes never leak through a corrupted read.
 fn clear_leaf_cells(page: &mut Page) {
     page.set_right_child(0);
     {
@@ -1921,16 +1646,11 @@ fn read_next_leaf(page: &Page) -> u32 {
     ])
 }
 
-/// Returns the right-sibling page ID for a leaf page.
-/// 0 means this is the rightmost leaf — used by the D2 fastpath cache.
 #[inline]
 fn leaf_right_sibling(page: &Page) -> u32 {
     read_next_leaf(page)
 }
 
-/// Returns the maximum (last) key stored in a leaf page, or `None` if empty.
-/// This is the Lehman-Yao "high_key" — any key > this value belongs on a
-/// right-sibling page. Reads only the last slot so it is O(1).
 fn leaf_high_key(page: &Page) -> BTreeResult<Option<Vec<u8>>> {
     let cell_count = page.cell_count() as usize;
     if cell_count == 0 {
@@ -1949,20 +1669,6 @@ fn set_next_leaf(page: &mut Page, next: u32) {
     let data = page.as_bytes_mut();
     data[LEAF_NEXT_OFFSET..LEAF_NEXT_OFFSET + 4].copy_from_slice(&next.to_le_bytes());
 }
-
-// ==================== Interior Page Helpers ====================
-//
-// Slotted-page layout mirroring the leaf format:
-//
-// ```text
-// [PageHeader 32B]
-// [slot 0: u16][slot 1: u16]...[slot N-1: u16]  ← grows forward
-// ... free space ...
-// [cell N-1][cell N-2]...[cell 0]               ← grows backward from free_end
-// ```
-//
-// Each cell is `[key_len:u16][key][child:u32]`. The right-most child
-// pointer lives in `PageHeader.right_child` exactly as before.
 
 #[inline]
 fn interior_slot_offset_for(index: usize) -> usize {
@@ -2015,9 +1721,6 @@ fn read_interior_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, u32)> 
     Ok((key.to_vec(), child))
 }
 
-/// Where `child` sits among an interior page's children, in the order
-/// `read_interior_keys_children` lists them, with the separator to its left
-/// (none for the first child). Copies no key.
 fn interior_child_slot(page: &Page, child: u32) -> BTreeResult<Option<(usize, Option<&[u8]>)>> {
     let cell_count = page.cell_count() as usize;
     let mut left = None;
@@ -2087,10 +1790,6 @@ fn read_interior_keys_children(page: &Page) -> BTreeResult<(Vec<Vec<u8>>, Vec<u3
     Ok((keys, children))
 }
 
-/// Bulk-write an interior page from scratch in slotted form. Used by
-/// the split path. `keys` and `children` follow the B+ tree contract:
-/// `children.len() == keys.len() + 1`, with the last child landing in
-/// `PageHeader.right_child` (as before).
 fn write_interior_entries(page: &mut Page, keys: &[Vec<u8>], children: &[u32]) -> BTreeResult<()> {
     if !keys.is_empty() && children.len() != keys.len() + 1 {
         return Err(BTreeError::Corrupted(
@@ -2138,17 +1837,12 @@ fn can_insert_interior(page: &Page, key: &[u8]) -> bool {
     interior_free_bytes(page) >= needed
 }
 
-/// Insert a `(key, left_child)` separator into the interior page.
-/// `right_child` replaces whatever child used to sit to the right of
-/// the inserted key (either a middle child's pointer or the page's
-/// `right_child` when the key is the new maximum).
 fn insert_into_interior(
     page: &mut Page,
     key: &[u8],
     left_child: u32,
     right_child: u32,
 ) -> BTreeResult<()> {
-    // 1. Binary search the slot array for the insert position.
     let cell_count = page.cell_count() as usize;
     let mut low = 0;
     let mut high = cell_count;
@@ -2161,11 +1855,6 @@ fn insert_into_interior(
         }
     }
     let insert_pos = low;
-
-    // 2. Redirect the previous owner of the split to `right_child`.
-    //    If the insertion is at the tail, the previous owner was the
-    //    page's right_child pointer; otherwise it was the child slot
-    //    of the cell currently at `insert_pos`.
     if insert_pos < cell_count {
         let old_offset = interior_read_slot(page, insert_pos)?;
         let data = page.as_bytes();
@@ -2176,8 +1865,6 @@ fn insert_into_interior(
     } else {
         page.set_right_child(right_child);
     }
-
-    // 3. Reserve the new cell at the tail of the free area.
     let cell_size = 2 + key.len() + 4;
     let slot_end_after = INTERIOR_DATA_OFFSET + (cell_count + 1) * 2;
     let cells_start = interior_cells_start(page);
@@ -2193,9 +1880,6 @@ fn insert_into_interior(
             .copy_from_slice(&left_child.to_le_bytes());
     }
     page.set_free_end(cell_offset as u16);
-
-    // 4. Shift the slot-array tail right by one slot, write the new
-    //    pointer into the freed slot, bump counters.
     {
         let shift_from = interior_slot_offset_for(insert_pos);
         let shift_to = shift_from + 2;

@@ -1,9 +1,3 @@
-//! Crash-safe operational manifest for mutable collection files.
-//!
-//! This is a file contract: root paths, collection marker names, manifest
-//! JSON shape, checksum coverage, and atomic publish rules live here so
-//! runtime crates do not define persistent manifest formats.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -22,8 +16,6 @@ mod incremental;
 mod journal;
 mod offline;
 
-// Fork lifecycle types live in the `fork` submodule; re-export so the public
-// path (`operational_manifest::ForkInfo`, etc.) is unchanged.
 pub use fork::{ForkHydrationState, ForkInfo, ForkOrigin, PromoteForkOutcome};
 pub use incremental::{IncrementalManifest, ManifestReadStep};
 
@@ -33,11 +25,6 @@ pub const NEXT_MANIFEST_FILE: &str = "manifest.json.next";
 pub const COLLECTIONS_DIR: &str = "collections";
 pub const APPEND_ONLY_SEGMENTS_DIR: &str = "segments";
 pub const QUARANTINE_DIR: &str = "quarantine";
-/// Directory (under a parent store's operational root) that holds store forks.
-///
-/// This is the store-fork surface of ADR 0070 — deliberately distinct from the
-/// VCS data model's `branch`/`CHECKPOINT` vocabulary (#1567). A store fork is
-/// storage mechanics for experiment-and-discard workflows; it is never a branch.
 pub const FORKS_DIR: &str = "forks";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,10 +56,6 @@ impl CollectionState {
 struct CollectionEntry {
     state: CollectionState,
     path: String,
-    /// For a store fork: absolute path to the parent's collection file that this
-    /// entry is shared-by-reference with. `None` for a normal (owned) collection
-    /// file, or once a fork has hydrated a private copy (copy-on-write). ADR 0070:
-    /// mutable collection files hydrate lazily on first touch.
     source: Option<String>,
 }
 
@@ -82,7 +65,6 @@ struct Manifest {
     collections: BTreeMap<String, CollectionEntry>,
     append_only_segments: Vec<AppendOnlySegmentManifestEntry>,
     append_only_retired: BTreeMap<String, AppendOnlyRetiredState>,
-    /// Present only for a store fork's own manifest; `None` for a parent store.
     fork_origin: Option<ForkOrigin>,
 }
 
@@ -122,8 +104,6 @@ pub struct AppendOnlySegmentManifestEntry {
     pub row_count: u64,
     pub retention_min_ms: Option<i64>,
     pub retention_max_ms: Option<i64>,
-    /// Column used by the producer when checking every row for the bounds.
-    /// Legacy manifests lack this provenance and cannot justify deletion.
     pub retention_timestamp_column: Option<String>,
     pub primary_min: Option<String>,
     pub primary_max: Option<String>,
@@ -144,8 +124,6 @@ pub struct OperationalManifest<V = StdVfs> {
     cache: std::sync::Arc<std::sync::Mutex<Option<journal::CachedManifest>>>,
 }
 
-/// Manifest-owned create operation. Construction durably prepares the physical
-/// collection file; [`publish`](Self::publish) is the only legal next phase.
 pub struct PreparedCollectionCreate<V: Vfs> {
     manifest: OperationalManifest<V>,
     name: String,
@@ -157,9 +135,6 @@ impl<V: Vfs> PreparedCollectionCreate<V> {
     }
 }
 
-/// Manifest-owned drop operation. Construction durably publishes
-/// `pending_drop`; [`finish`](Self::finish) removes the physical file and then
-/// publishes the final manifest generation.
 pub struct PreparedCollectionDrop<V: Vfs> {
     manifest: OperationalManifest<V>,
     name: String,
@@ -276,17 +251,12 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(completed_pending_drops)
     }
 
-    /// Validate the published view without bootstrap, rename, quarantine or
-    /// cleanup. Pending drops are applied only to the reader's resident view.
     pub fn read_only_pending_drops(&self) -> io::Result<Vec<String>> {
         Ok(self
             .read_only_pending_drops_if_present()?
             .unwrap_or_default())
     }
 
-    /// Distinguish an absent manifest from an imported manifest with no drops.
-    /// Importers can record completion without replaying an old manifest on
-    /// every subsequent cold boot.
     pub fn read_only_pending_drops_if_present(&self) -> io::Result<Option<Vec<String>>> {
         let Some(manifest) = self.load_current()? else {
             return Ok(None);
@@ -306,9 +276,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.prepare_collection_create(name)?.publish()
     }
 
-    /// Atomically change manifest identities while retaining their physical files.
-    /// The caller must fence writers and coordinate the paged catalogue and WAL.
-    /// Repeating a completed operation is a no-op.
     pub fn rename_collections(&self, names: &[(&str, &str)]) -> io::Result<()> {
         let Some(mut manifest) = self.load_current()? else {
             return Ok(());
@@ -376,11 +343,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(())
     }
 
-    /// Apply catalogue-proven empty-duplicate decisions to operational
-    /// identities. The paged catalogue is authoritative for which side is
-    /// empty; this method deliberately does not inspect or infer row counts.
-    /// Losing artifacts are quarantined after the replacement manifest is
-    /// durably published. Repeating a completed reconciliation is a no-op.
     pub fn reconcile_collection_collisions(
         &self,
         collisions: &[(&str, &str, &str)],
@@ -430,8 +392,6 @@ impl<V: Vfs> OperationalManifest<V> {
                     .any(|segment| segment.collection == survivor)
                 || manifest.append_only_retired.contains_key(survivor);
             if !source_present {
-                // The previous attempt already published the canonical
-                // identity. Keeping it is the crash-idempotent outcome.
                 continue;
             }
 
@@ -582,9 +542,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(&manifest)
     }
 
-    /// Identity of this store — its operational manifest root path. This is the
-    /// value recorded as `parent_store` on any fork taken from this store, and
-    /// reported by the fork listing.
     pub fn store_identity(&self) -> String {
         self.root.to_string_lossy().into_owned()
     }
@@ -605,7 +562,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.collections_dir().join(self.collection_file_name(name))
     }
 
-    /// Encode the historical format for compatibility fixtures and offline inspection.
     pub fn legacy_manifest_bytes_for_test(&self) -> io::Result<Vec<u8>> {
         manifest_to_bytes(
             &self
@@ -962,8 +918,6 @@ fn manifest_from_value(mut value: Value) -> io::Result<Manifest> {
         .remove("checksum")
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or_else(|| invalid_data("manifest checksum is missing"))?;
-    // Check the persisted shape before adding defaults for older formats.
-    // Historical manifests did not contain segment state or retirement data.
     let expected = format!("{:08x}", checksum_manifest_body(object)?);
     if checksum != expected {
         return Err(invalid_data(format!(
@@ -1265,8 +1219,6 @@ fn manifest_body_json(manifest: &Manifest) -> Map<String, Value> {
             Value::String(entry.state.as_str().to_string()),
         );
         entry_object.insert("path".to_string(), Value::String(entry.path.clone()));
-        // Only emit `source` for shared-by-reference fork entries, so a normal
-        // parent manifest stays byte-identical (and checksum-stable) to before.
         if let Some(source) = &entry.source {
             entry_object.insert("source".to_string(), Value::String(source.clone()));
         }
@@ -1301,8 +1253,6 @@ fn manifest_body_json(manifest: &Manifest) -> Map<String, Value> {
         }
         object.insert("append_only_retired".to_string(), Value::Object(retired));
     }
-    // Only emit `fork_origin` for a fork's own manifest, so a parent manifest is
-    // unchanged from the pre-fork format.
     if let Some(origin) = &manifest.fork_origin {
         let mut origin_object = Map::new();
         origin_object.insert("name".to_string(), Value::String(origin.name.clone()));
@@ -1414,9 +1364,6 @@ fn u8_from_u64(value: u64) -> io::Result<u8> {
     u8::try_from(value).map_err(|_| invalid_data(format!("value does not fit u8: {value}")))
 }
 
-/// Escape an arbitrary name into a single safe path component (no separators),
-/// mirroring the collection-file escaping so a fork name like `tenant/exp 1`
-/// becomes one directory.
 fn sanitize_component(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.as_bytes() {
@@ -1430,8 +1377,6 @@ fn sanitize_component(name: &str) -> String {
     out
 }
 
-/// Copy a file's bytes to `dest` durably (fsync file + parent dir). Used to
-/// hydrate a fork's private collection copy on copy-on-write.
 fn invalid_data(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }

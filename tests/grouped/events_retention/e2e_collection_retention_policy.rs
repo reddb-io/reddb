@@ -1,19 +1,4 @@
-//! Issue #580 — DeclarativeRetention slice 1.
-//!
-//! End-to-end coverage for `ALTER COLLECTION ... SET RETENTION` /
-//! `UNSET RETENTION`:
-//!
-//! 1. Lazy-on-scan filter — SELECT returns only fresh rows once
-//!    retention is set; UNSET re-exposes the previously-hidden rows
-//!    (no physical drop happened).
-//! 2. Setting retention on a collection without a timestamp column
-//!    returns a typed error at ALTER time.
-//! 3. WAL replay — restart of a persistent engine rehydrates the
-//!    `retention_duration_ms` policy on the descriptor.
-//! 4. `red.retention` virtual view exposes the seven columns
-//!    (four contract columns + three sweeper observability columns
-//!    added in slice 12).
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -24,62 +9,26 @@ use reddb_types::Value;
 
 #[test]
 fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
-    // Issue #584 slice 12 — retention now physically reclaims expired
-    // rows via the background sweeper (~500ms cadence). The original
-    // slice-11 "UNSET reveals previously-hidden rows" semantic only
-    // holds within the sweeper window. This test asserts both halves:
-    //   1. Inside the sweeper window the lazy-on-scan filter hides
-    //      expired rows and UNSET re-exposes them (slice 11).
-    //   2. After the sweeper has had a chance to tick (slice 12), the
-    //      rows are physically gone and UNSET cannot resurrect them.
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true".into(),
-    })
-    .expect("create events table");
-
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO events (id, msg) VALUES (1, 'hello')".into(),
-    })
-    .expect("insert row");
-
-    // Retention 1s — wait just long enough for the row to be expired
-    // by the lazy filter but *not* long enough for the 500ms sweeper
-    // to have its first physical tick after the policy goes live.
-    q.execute(ExecuteQueryInput {
-        query: "ALTER COLLECTION events SET RETENTION 1 s".into(),
-    })
-    .expect("set retention");
+    q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
+    q.exec("INSERT INTO events (id, msg) VALUES (1, 'hello')");
+    q.exec("ALTER COLLECTION events SET RETENTION 1 s");
 
     std::thread::sleep(std::time::Duration::from_millis(1_100));
 
-    let after = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM events".into(),
-        })
-        .expect("select after retention set");
+    let after = q.exec("SELECT id FROM events");
     assert_eq!(
         after.result.records.len(),
         0,
         "expired rows should be hidden by the lazy-on-scan filter"
     );
-
-    // Now drive the sweeper deterministically and assert physical
-    // removal — UNSET cannot resurrect rows the sweeper has reclaimed.
     rt.sweep_retention_tick(1_000);
 
-    q.execute(ExecuteQueryInput {
-        query: "ALTER COLLECTION events UNSET RETENTION".into(),
-    })
-    .expect("unset retention");
+    q.exec("ALTER COLLECTION events UNSET RETENTION");
 
-    let after_sweep = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM events".into(),
-        })
-        .expect("select after sweep + unset");
+    let after_sweep = q.exec("SELECT id FROM events");
     assert_eq!(
         after_sweep.result.records.len(),
         0,
@@ -92,15 +41,8 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
 fn alter_set_retention_without_timestamp_column_is_rejected() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE plain (id INTEGER, name TEXT)".into(),
-    })
-    .expect("create plain table");
-    let err = q
-        .execute(ExecuteQueryInput {
-            query: "ALTER COLLECTION plain SET RETENTION 7 DAYS".into(),
-        })
-        .expect_err("retention without timestamp column must error");
+    q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
+    let err = q.exec_err("ALTER COLLECTION plain SET RETENTION 7 DAYS");
     let msg = err.to_string();
     assert!(
         msg.contains("no timestamp column"),
@@ -115,14 +57,8 @@ fn retention_policy_persists_across_restart() {
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
-        q.execute(ExecuteQueryInput {
-            query: "CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true".into(),
-        })
-        .expect("create events");
-        q.execute(ExecuteQueryInput {
-            query: "ALTER COLLECTION events SET RETENTION 7 DAYS".into(),
-        })
-        .expect("set retention");
+        q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
+        q.exec("ALTER COLLECTION events SET RETENTION 7 DAYS");
         let snapshot = rt.db().catalog_model_snapshot();
         let desc = snapshot
             .collections
@@ -146,8 +82,6 @@ fn retention_policy_persists_across_restart() {
             Some(7 * 86_400_000),
             "WAL replay must rehydrate the retention policy"
         );
-
-        // `red.retention` exposes the four contract columns.
         let q = &rt;
         let result = q
             .execute(ExecuteQueryInput {
@@ -186,31 +120,22 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
         "CREATE TABLE business_events (id INT, received_at TIMESTAMP NOT NULL, occurred_at TIMESTAMP NOT NULL, nullable_at TIMESTAMP)",
         "INSERT INTO business_events (id, received_at, occurred_at) VALUES (1, 4000000000, 1), (2, 1, 4000000000)",
     ] {
-        rt.execute_query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        rt.exec(sql);
     }
     for column in ["nullable_at", "missing", "id"] {
         let sql = format!("ALTER COLLECTION business_events SET RETENTION 30 d ON {column}");
-        let error = rt
-            .execute_query(&sql)
-            .expect_err("invalid retention column");
+        let error = rt.exec_err(&sql);
         assert!(error.to_string().contains("temporal NOT NULL"), "{error}");
     }
-    rt.execute_query("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at")
-        .expect("set explicit policy");
-    rt.execute_query("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time")
-        .expect_err("active retention column cannot be renamed");
+    rt.exec("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at");
+    rt.exec_err("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time");
 
     let rt = support::checkpoint_and_reopen(&path, rt);
-    rt.execute_query("ALTER COLLECTION business_events SET RETENTION 60 d")
-        .expect("change duration without changing the configured column");
-    let result = rt
-        .execute_query("SELECT id FROM business_events ORDER BY id LIMIT 1")
-        .unwrap();
+    rt.exec("ALTER COLLECTION business_events SET RETENTION 60 d");
+    let result = rt.exec("SELECT id FROM business_events ORDER BY id LIMIT 1");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
-    let result = rt
-        .execute_query("SELECT COUNT(*) AS count FROM business_events")
-        .unwrap();
+    let result = rt.exec("SELECT COUNT(*) AS count FROM business_events");
     assert_eq!(
         result.result.records[0]
             .get("count")
@@ -218,9 +143,7 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
             .as_deref(),
         Some("1")
     );
-    let result = rt
-        .execute_query("SELECT COUNT(*) AS count FROM business_events WHERE id = 1")
-        .unwrap();
+    let result = rt.exec("SELECT COUNT(*) AS count FROM business_events WHERE id = 1");
     assert_eq!(
         result.result.records[0]
             .get("count")
@@ -229,11 +152,8 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
         Some("0")
     );
     rt.sweep_retention_tick(1024);
-    rt.execute_query("ALTER COLLECTION business_events UNSET RETENTION")
-        .unwrap();
-    let result = rt
-        .execute_query("SELECT id FROM business_events ORDER BY id")
-        .unwrap();
+    rt.exec("ALTER COLLECTION business_events UNSET RETENTION");
+    let result = rt.exec("SELECT id FROM business_events ORDER BY id");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
 }

@@ -1,4 +1,3 @@
-//! Native fixture generator for public SDK and installed TS/Vite consumers.
 #[path = "../tests/support/local_read_fixture.rs"]
 mod fixture;
 

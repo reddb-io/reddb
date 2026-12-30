@@ -1,5 +1,3 @@
-//! Negotiated ACP v1/v2 session adapter over the RedDB ASK harness.
-
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::Path;
@@ -105,9 +103,6 @@ impl AcpServer {
         }
     }
 
-    /// Serve negotiated ACP v1/v2 over newline-delimited JSON-RPC on stdio.
-    /// Prompt turns run on dedicated workers so the reader can process
-    /// `session/cancel` while ASK is executing.
     pub fn run_stdio(&self) {
         let (output_tx, output_rx) = mpsc::sync_channel::<String>(OUTPUT_QUEUE_CAPACITY);
         thread::spawn(move || {
@@ -353,9 +348,6 @@ impl AcpServer {
         let sequence = self.next_session.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("reddb-{}-{sequence}", std::process::id());
         let mut identity = execution_context::snapshot_bundle();
-        // Authorization belongs to the ACP session, but MVCC visibility does
-        // not. Every prompt must capture a fresh statement snapshot so writes
-        // committed after session/new remain visible.
         identity.snapshot = None;
         state.sessions.insert(
             session_id.clone(),
@@ -753,7 +745,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Resu
 
         let newline = available.iter().position(|byte| *byte == b'\n');
         let consumed = newline.map_or(available.len(), |index| index + 1);
-        let payload_bytes = newline.map_or(consumed, |index| index);
+        let payload_bytes = newline.unwrap_or(consumed);
         if !too_large {
             if line.len().saturating_add(payload_bytes) > MAX_MESSAGE_BYTES {
                 too_large = true;
@@ -861,8 +853,6 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
     } else {
         match result {
             Ok(result) => {
-                // Only a successful, uncancelled turn advances the opaque ASK
-                // continuation. The ACP session ID cannot serve as an ASK token.
                 if let Some(reddb_types::Value::Text(next)) = result
                     .result
                     .records
@@ -911,24 +901,11 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
 
 fn ask_query(question: String, thread: String) -> reddb_rql::ast::AskQuery {
     reddb_rql::ast::AskQuery {
-        explain: false,
         question,
-        question_param: None,
         thread: Some(thread),
-        provider: None,
-        model: None,
-        depth: None,
-        limit: None,
-        min_score: None,
-        collection: None,
-        temperature: None,
-        seed: None,
         strict: true,
-        stream: false,
         cache: reddb_rql::ast::AskCacheClause::Default,
-        plan_only: false,
-        steps: None,
-        budget_microusd: None,
+        ..Default::default()
     }
 }
 

@@ -1,10 +1,3 @@
-//! Operator-invoked hot mirror failover workflow.
-//!
-//! This is the narrow planned/zero-RPO path: choose a current range replica whose
-//! applied log covers the range commit watermark, promote it through the ordinary
-//! ownership transition machine, and return evidence that distinguishes this
-//! from archive-based recovery.
-
 use super::identity::NodeIdentity;
 use super::ownership::{
     CatalogVersion, CollectionId, OwnershipEpoch, RangeId, ShardOwnershipCatalog,
@@ -14,7 +7,6 @@ use super::ownership_transition::{
     TransitionOutcome, TransitionRequest,
 };
 
-/// Inputs the planner reads for one range failover.
 #[derive(Debug)]
 pub struct HotMirrorInputs<'a> {
     catalog: &'a ShardOwnershipCatalog,
@@ -46,35 +38,30 @@ impl<'a> HotMirrorInputs<'a> {
     }
 }
 
-/// Whether a mirror covers the range commit watermark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatermarkOutcome {
     Covered,
     Behind { applied_term: u64, applied_lsn: u64 },
 }
 
-/// A hot mirror considered by the failover planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotMirrorFailoverCandidate {
     pub candidate: NodeIdentity,
     pub watermark_outcome: WatermarkOutcome,
 }
 
-/// The range identity carried in operator-facing failover evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotMirrorRangeEvidence {
     pub collection: CollectionId,
     pub range_id: RangeId,
 }
 
-/// The ownership epoch boundary crossed by a successful promotion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotMirrorEpochEvidence {
     pub previous: OwnershipEpoch,
     pub new: OwnershipEpoch,
 }
 
-/// Operator-facing result evidence for a successful hot mirror promotion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotMirrorFailoverEvidence {
     pub workflow: &'static str,
@@ -114,7 +101,6 @@ impl HotMirrorFailoverEvidence {
     }
 }
 
-/// A validated plan for one hot mirror failover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotMirrorFailoverPlan {
     collection: CollectionId,
@@ -150,7 +136,6 @@ impl HotMirrorFailoverPlan {
     }
 }
 
-/// Why planning or executing a hot mirror failover failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotMirrorFailoverError {
     UnknownRange {
@@ -190,8 +175,6 @@ impl std::fmt::Display for HotMirrorFailoverError {
 
 impl std::error::Error for HotMirrorFailoverError {}
 
-/// Identify current replica mirrors that can be promoted without crossing the
-/// range commit watermark safety line.
 pub fn plan_hot_mirror_failover(
     inputs: &HotMirrorInputs<'_>,
 ) -> Result<HotMirrorFailoverPlan, HotMirrorFailoverError> {
@@ -251,7 +234,6 @@ pub fn plan_hot_mirror_failover(
     })
 }
 
-/// Promote one eligible hot mirror and return the operator-facing evidence.
 pub fn execute_hot_mirror_failover(
     catalog: &mut ShardOwnershipCatalog,
     plan: &HotMirrorFailoverPlan,

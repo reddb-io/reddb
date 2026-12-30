@@ -1,39 +1,13 @@
-//! Rendering of engine values into sqllogictest comparison cells.
-//!
-//! The sqllogictest format pins each query result column to a *type hint* in
-//! the `query <types>` header — `T` for text, `I` for integer, `R` for real
-//! (floating point). The comparator then matches the harness's rendered cell
-//! string against the expected block. Both sides must therefore agree on
-//! exactly how a logical value becomes text. SQLite's reference harness fixes
-//! that rendering; we reproduce the same rules here so a corpus slice authored
-//! against SQLite compares faithfully against the RedDB engine.
-//!
-//! This rendering is the one piece of conformance machinery that is genuinely
-//! storage-agnostic — it consumes a [`reddb_types::Value`] and a [`CellType`]
-//! and needs nothing from the executor — so it lives in the library rather
-//! than the integration-test harness.
-
 use reddb_types::Value;
 
-/// The per-column type hint declared by a sqllogictest `query <types>` header.
-///
-/// Mirrors SQLite's three coercion classes. A column's hint controls how each
-/// cell value in that column is rendered for comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellType {
-    /// `T` — render as text.
     Text,
-    /// `I` — render as a 64-bit integer.
     Integer,
-    /// `R` — render as a fixed 3-decimal real.
     Real,
 }
 
 impl CellType {
-    /// Parse one type-hint character from a `query` header (`T`/`I`/`R`).
-    ///
-    /// Returns `None` for any other character so callers can surface a precise
-    /// "unknown column type" diagnostic rather than silently mis-rendering.
     pub fn from_char(c: char) -> Option<Self> {
         match c {
             'T' => Some(CellType::Text),
@@ -43,7 +17,6 @@ impl CellType {
         }
     }
 
-    /// The header character this hint renders from.
     pub fn to_char(self) -> char {
         match self {
             CellType::Text => 'T',
@@ -53,17 +26,6 @@ impl CellType {
     }
 }
 
-/// Render an engine [`Value`] into the textual cell sqllogictest compares.
-///
-/// Follows SQLite's reference rules:
-/// * `NULL` renders as the literal `NULL` regardless of column type.
-/// * Under [`CellType::Text`], an empty string renders as `(empty)`; any byte
-///   below `0x20` or above `0x7e` is replaced with `@`, matching the reference
-///   harness's non-printable handling.
-/// * Under [`CellType::Integer`], the value is coerced to an `i64` and printed
-///   in decimal (booleans map to `1`/`0`).
-/// * Under [`CellType::Real`], the value is printed with exactly three decimal
-///   places.
 pub fn render_cell(value: &Value, ty: CellType) -> String {
     if matches!(value, Value::Null) {
         return "NULL".to_string();

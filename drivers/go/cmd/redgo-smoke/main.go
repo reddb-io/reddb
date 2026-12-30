@@ -1,7 +1,3 @@
-// redgo-smoke is a manual smoke runnable against a live RedDB server. It does
-// not run as part of `go test ./...`; invoke it explicitly with
-//
-//	go run ./cmd/redgo-smoke red://localhost:5050
 package main
 
 import (

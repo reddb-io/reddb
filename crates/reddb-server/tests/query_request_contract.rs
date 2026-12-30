@@ -1,8 +1,11 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use reddb_server::{json, replication::CommitPolicy, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::time::Duration;
 
 #[test]
@@ -18,8 +21,6 @@ fn request_decodes_every_adr_0015_parameter_variant() {
         (ParamValue::Null, Value::Null),
         (ParamValue::Bool(true), Value::Boolean(true)),
         (ParamValue::Int64(-42), Value::Integer(-42)),
-        // The wire taxonomy's unsigned type, over the full u64 range: it
-        // must stay unsigned and must not narrow through i64.
         (
             ParamValue::UInt64(u64::MAX),
             Value::UnsignedInteger(u64::MAX),
@@ -110,7 +111,6 @@ fn json_param_decode_preserves_typed_envelopes() {
         .contains("superseded"));
 }
 
-/// `5 / 2.0` gave 2, because `2.0` arrived as a whole number (B-608).
 #[test]
 fn a_json_float_stays_a_float_and_still_fits_a_whole_number_column() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -123,8 +123,7 @@ fn a_json_float_stays_a_float_and_still_fits_a_whole_number_column() {
             .map(|param| Value::from(ParamValue::decode_json(param).expect("decode param")))
             .collect();
         runtime
-            .execute_query_with_params(sql, &params)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .exec_params(sql, &params)
             .result
             .records
             .iter()
@@ -190,9 +189,7 @@ fn prepared_execution_survives_a_definition_change() {
         .prepare(&runtime, "SELECT $1 AS value")
         .expect("prepare query");
 
-    runtime
-        .execute_query("CREATE TABLE request_epoch_guard (id INTEGER)")
-        .expect("execute DDL");
+    runtime.exec("CREATE TABLE request_epoch_guard (id INTEGER)");
 
     let result = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
@@ -262,7 +259,6 @@ fn prepared_registry_evicts_the_oldest_entry_at_capacity() {
 
 #[test]
 fn request_commit_policy_uses_global_default_and_honors_override() {
-    // Other tests in this binary also open runtimes and read the global policy.
     const CHILD: &str = "REDDB_COMMIT_POLICY_TEST_CHILD";
     let measure = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
     if std::env::var_os(CHILD).is_none() {
@@ -275,8 +271,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
             .env(CHILD, "1")
             .env("RED_PRIMARY_COMMIT_POLICY", "ack_n=1")
             .env_remove("RED_REPLICATION_ACK_TIMEOUT_MS");
-        // Measure with the actual server default. Under contention, keep a
-        // deadlock watchdog while still requiring a real, durable ACK.
         if !measure {
             child.env("RED_REPLICATION_ACK_TIMEOUT_MS", "300000");
         }
@@ -298,9 +292,7 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
             .with_replication(reddb_server::replication::ReplicationConfig::primary()),
     )
     .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE request_commit_policy (id INTEGER)")
-        .expect("create table");
+    runtime.exec("CREATE TABLE request_commit_policy (id INTEGER)");
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
 
@@ -314,8 +306,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
                 vec![ParamValue::Int64(1)],
             ))
         });
-        // Observe the INSERT's own publication, even if it preceded the wait.
-        // Never acknowledge a previous statement or poll the head on a timer.
         let publication_limit = if measure {
             Duration::from_secs(10)
         } else {
@@ -353,8 +343,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         .expect_err("a weaker per-request override must be rejected");
     assert!(error.to_string().contains("weaker than resolved floor"));
 
-    let rows = runtime
-        .execute_query("SELECT id FROM request_commit_policy WHERE id = 2")
-        .expect("read committed rows");
+    let rows = runtime.exec("SELECT id FROM request_commit_policy WHERE id = 2");
     assert!(rows.result.records.is_empty());
 }

@@ -23,8 +23,6 @@ let nativeQueryFixture
 const networkRequests = []
 
 async function withHostOffline(run) {
-  // Also disconnect the HTTP listener: startup and recovery must succeed
-  // without a reachable host, including across a complete browser restart.
   const { port } = server.address()
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
   try {
@@ -269,7 +267,6 @@ for (const browser of browsers) {
       const current = await page()
       try {
         const result = await current.evaluate(async () => {
-          // An accidental storage dependency must fail, even on OPFS-capable ports.
           Object.defineProperty(navigator, 'storage', { value: undefined, configurable: true })
           Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true })
           const runtime = await RedDBBrowser.createRuntime()
@@ -650,7 +647,6 @@ for (const browser of browsers) {
       }), 'FILE_BUSY')
       await owner.close()
       const recovered = await contender.evaluate(async () => {
-        // Queue behind the owner until the browser releases its Web Lock.
         await navigator.locks.request('reddb-browser:ownership', { signal: AbortSignal.timeout(30_000) }, () => {})
         const file = await RedDBBrowser.openArtifact({ name: 'ownership' })
         try { return (await file.readWal()).map(bytes => [...bytes]) }

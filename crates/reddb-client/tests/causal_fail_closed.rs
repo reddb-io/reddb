@@ -478,14 +478,9 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("connect routed gRPC");
-
-    // Flip replica into re-bootstrap WITHOUT refreshing the client's cached
-    // topology (which still advertises rebootstrapping = false, lsn = 200).
     replica_state.rebootstrapping.store(true, Ordering::SeqCst);
 
     let bookmark = CausalBookmark::new(7, 200);
-
-    // 1. FailClosed policy refuses without touching primary or issuing plain SQL.
     let err = db
         .query_with_options(
             "SELECT node FROM users",
@@ -506,9 +501,6 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
-
-    // 2. Explicit Primary fallback refreshes topology and verifies the bookmark
-    //    server-side on primary via QueryCausal(..., wait_timeout_ms = 0).
     let res = db
         .query_with_options(
             "SELECT node FROM users",
@@ -544,7 +536,6 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
 
 #[tokio::test]
 async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_closed() {
-    // Subcase 1: Replica fails/lags and promoted primary is BEHIND the bookmark LSN.
     let primary_state = NodeState::new("promoted_behind", true, 7, 50);
     let replica_state = NodeState::new("replica_down", false, 7, 50);
     let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
@@ -595,9 +586,6 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 1);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
-
-    // Calling again directly against the primary behind the token must not
-    // double-retry on the exact same primary.
     let before = primary_state.causal_queries.load(Ordering::SeqCst);
     let err2 = db
         .query_with_options(
@@ -617,9 +605,6 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
         "must not blindly retry the exact same lagging primary"
     );
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
-
-    // Subcase 2: Promoted primary on term 8 with coincidentally HIGHER LSN 500
-    // rejects old term-7 bookmark with term mismatch.
     primary_state.term.store(8, Ordering::SeqCst);
     primary_state.applied_lsn.store(500, Ordering::SeqCst);
     let err_term = db
@@ -669,8 +654,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     primary_state.set_topology(&topo);
 
     let bookmark = CausalBookmark::new(7, 100);
-
-    // 1. Public routed SDK (`Reddb::connect("grpc://...")`):
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("connect routed gRPC");
@@ -712,8 +695,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     );
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 1);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
-
-    // 2. Direct `GrpcClient::connect_cluster`:
     let primary_http = format!("http://{primary_addr}");
     let replica_http = format!("http://{replica_addr}");
     let direct =
@@ -816,8 +797,6 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     );
     let sql = "SELECT node, bookmark, $1 AS p1, $2 AS p2 FROM items";
     let params = [Value::Int(42), Value::Text("causal-ok".into())];
-
-    // 1. Parameterized causal read via `query_with_params_and_options` (`query_routed`).
     let routed = db
         .query_with_params_and_options(sql, params.to_vec(), opts.clone())
         .await
@@ -835,8 +814,6 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
         col(&routed.rows[0], "p2"),
         &ValueOut::String("causal-ok".into())
     );
-
-    // 2. Same query via `query_json` — must have 100% parity on params & bookmark.
     let json = db
         .query_json(sql, &params, Some(opts.clone()))
         .await
@@ -846,9 +823,6 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     assert_eq!(json_row["bookmark"], encoded_token);
     assert_eq!(json_row["p1"], 42);
     assert_eq!(json_row["p2"], "causal-ok");
-
-    // 3. Fallback parity: replica falls behind -> both paths fall back to primary
-    //    preserving BOTH parameters and the bookmark token (0 plain queries).
     replica_state.applied_lsn.store(100, Ordering::SeqCst);
     let routed_fb = db
         .query_with_params_and_options(sql, params.to_vec(), opts.clone())
@@ -997,9 +971,6 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
         max_run <= 16,
         "smooth causal routing must avoid burst runs (got max_run={max_run}, r1={c1}, r2={c2})"
     );
-
-    // Preserve B-60 fail-closed invariant: if both us-east replicas are rebootstrapping,
-    // CausalFallback::FailClosed MUST fail closed with zero fallback to primary or plain query.
     r1_state.rebootstrapping.store(true, Ordering::SeqCst);
     r2_state.rebootstrapping.store(true, Ordering::SeqCst);
     let err = db

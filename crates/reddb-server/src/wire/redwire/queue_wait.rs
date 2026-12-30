@@ -1,19 +1,3 @@
-//! RedWire live queue-wait dispatch (issue #917, PRD #915).
-//!
-//! Carries the wire-side envelopes for the live queue-wait happy path:
-//!   - `QueueWaitOpen`  (client→server) — open a wait on a queue. The
-//!     awaiting session parks on the queue-wait registry's async wake
-//!     head (no blocking OS thread) and re-probes the normal delivery
-//!     path on each wake.
-//!   - `QueueEventPush` (server→client) — the delivered message,
-//!     pushed the instant one becomes deliverable on that queue.
-//!
-//! Distinct from the `OpenStream`/`StreamChunk` output-stream family in
-//! [`super::output_stream`], which stays query-result pull. These
-//! envelopes carry queue delivery and reuse the frame's `stream_id` for
-//! multiplexing so a wait can coexist with other streams on the same
-//! connection.
-
 use crate::serde_json::{self, Value as JsonValue};
 pub use reddb_wire::redwire::queue::{
     QueueWaitOpenRequest, QueueWaitParseError, WAIT_CANCELLED_CODE, WAIT_EXCEEDS_CAP_CODE,
@@ -25,9 +9,6 @@ pub fn parse_queue_wait_open(payload: &[u8]) -> Result<QueueWaitOpenRequest, Que
     reddb_wire::redwire::queue::parse_queue_wait_open(payload)
 }
 
-/// Build a `QueueEventPush` frame echoing the open request's
-/// `correlation_id` and `stream_id` so the client pairs the push with
-/// the wait it opened.
 pub fn build_event_push_frame(
     correlation_id: u64,
     stream_id: u16,
@@ -41,16 +22,6 @@ pub fn build_event_push_frame(
     )
 }
 
-/// Build a `QueueWaitTimeout` frame for an elapsed wait (issue #919).
-///
-/// A distinct frame kind — not a `QueueEventPush` (which always carries
-/// a delivered message) and not a `StreamError` (reserved for parse
-/// failures, cancellation, and runtime errors) — so the client can tell
-/// "your wait budget elapsed with nothing deliverable" apart from a
-/// delivery and apart from a cancellation purely from the frame kind.
-/// Echoes the open's `correlation_id` + `stream_id` so the client pairs
-/// the timeout with the wait it opened; the small JSON body restates the
-/// queue and the budget that elapsed for client-side logging.
 pub fn build_queue_wait_timeout_frame(
     correlation_id: u64,
     stream_id: u16,
@@ -65,9 +36,6 @@ pub fn build_queue_wait_timeout_frame(
     )
 }
 
-/// Build a `StreamError` frame carrying a queue-wait parse/validation
-/// failure for a specific `stream_id`. Non-fatal at the connection
-/// level — the session keeps reading other frames.
 pub fn build_queue_wait_error_frame(
     correlation_id: u64,
     stream_id: u16,
@@ -141,9 +109,6 @@ mod tests {
     #[test]
     fn timeout_frame_is_distinct_kind_echoing_open() {
         let frame = build_queue_wait_timeout_frame(99, 7, "jobs", 5000).unwrap();
-        // Distinct kind — not QueueEventPush (delivery) or StreamError
-        // (cancellation / failure) — so the outcome is unambiguous on
-        // the wire (AC #1, AC #2).
         assert_eq!(frame.kind, MessageKind::QueueWaitTimeout);
         assert_ne!(frame.kind, MessageKind::QueueEventPush);
         assert_ne!(frame.kind, MessageKind::StreamError);
@@ -157,9 +122,6 @@ mod tests {
 
     #[test]
     fn cancellation_and_cap_codes_are_distinct() {
-        // The three non-delivery StreamError-bearing outcomes must not
-        // alias one another (AC #2 distinguishability extends to the
-        // error codes the client switches on).
         assert_ne!(WAIT_CANCELLED_CODE, WAIT_FAILED_CODE);
         assert_ne!(WAIT_CANCELLED_CODE, WAIT_EXCEEDS_CAP_CODE);
         assert_ne!(WAIT_EXCEEDS_CAP_CODE, WAIT_FAILED_CODE);

@@ -1,5 +1,3 @@
-//! Evaluate a correlated scalar result against each row in one SELECT snapshot.
-
 use super::authz::policy_columns::collect_field_ref_column;
 use super::impl_core_outer_scope::{
     first_column_values, query_references_outer_scope, written_table, SelectReads,
@@ -24,15 +22,11 @@ pub(super) fn is_correlated(expr: &Expr, scopes: &[String]) -> bool {
     matches!(expr, Expr::Subquery { query, .. } if query_references_outer_scope(&query.query, scopes))
 }
 
-/// The SELECT that gives one value for each outer row.
 enum ScalarSelect {
     Stored(TableQuery),
-    /// Over a view or a SELECT in FROM. Its parameters are the values of
-    /// `outer_columns`.
     Bound {
         select: QueryExpr,
         outer_columns: Vec<String>,
-        /// The rows of the view, unless `select` reads the table behind it.
         rows: Option<TableSource>,
     },
 }
@@ -41,7 +35,6 @@ fn ordinary_table(table: &TableQuery) -> bool {
     matches!(table.source, None | Some(TableSource::Name(_)))
 }
 
-/// The columns that a SELECT over one table reads.
 fn columns_read(table: &TableQuery) -> BTreeSet<String> {
     let reads = SelectReads::of(&QueryExpr::Table(table.clone()));
     let mut columns = BTreeSet::new();
@@ -109,7 +102,6 @@ impl RedDBRuntime {
                 {
                     *table = outer_alias.unwrap_or(outer_table).to_owned();
                 }
-                // The current relation cannot bind fields in a nested scope.
                 Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => return Ok(true),
                 _ => {}
             }
@@ -230,8 +222,6 @@ impl RedDBRuntime {
             )? {
                 authorized
             } else {
-                // Keep the projection so an aggregate over denied rows still
-                // has its SQL empty-input value (COUNT yields zero).
                 inner.filter = None;
                 inner.where_expr = Some(Expr::lit(Value::Boolean(false)));
                 inner
@@ -343,7 +333,6 @@ impl RedDBRuntime {
                 super::function_budget::charge(1)?;
                 super::query_budget::charge(1)?;
                 let run = |select: &mut TableQuery| {
-                    // The names of the outer row are values by now.
                     expand_virtual_generated_columns(self, select)?;
                     execute_runtime_table_query(&self.inner.db.snapshot(), select, index_store)
                 };
@@ -365,7 +354,6 @@ impl RedDBRuntime {
                         let QueryExpr::Table(mut bound) = bound else {
                             unreachable!("a scalar SELECT over a view reads one relation");
                         };
-                        // The rows are lent to this SELECT, not copied for it.
                         let lent = rows.is_some();
                         if lent {
                             bound.source = rows.take();
@@ -391,7 +379,6 @@ impl RedDBRuntime {
         Ok(Some(result))
     }
 
-    /// `inner` over a view, with a parameter for each column of the outer row.
     fn scalar_select_from_view(
         &self,
         outer: &TableQuery,
@@ -428,7 +415,6 @@ impl RedDBRuntime {
                 columns_read(&behind),
             )?;
             select = authorized.unwrap_or_else(|| TableQuery {
-                // As above: an aggregate over denied rows has a value.
                 where_expr: Some(Expr::lit(Value::Boolean(false))),
                 filter: None,
                 ..behind
@@ -453,9 +439,7 @@ impl RedDBRuntime {
             select.source = None;
             Some(TableSource::Values { columns, rows })
         };
-        // A label or a value may be gone from the old list.
         select.columns.clear();
-        // A denied SELECT has no condition with the parameters left.
         let select = QueryExpr::Table(select);
         let mut used = BTreeSet::new();
         visit_query_expr(&select, &mut |part| {

@@ -1,16 +1,4 @@
-//! True multi-process OS-level (`red` binary) automatic failover E2E test:
-//! spawns 3 separate OS processes:
-//!   1. `red server --role witness` (ZERO `RedDBRuntime`, ZERO `.rdb` file)
-//!   2. `red server --role primary` (sync `ack_n=1` quorum)
-//!   3. `red server --role replica`
-//!
-//! Commits real HTTP `/query` writes under `ack_n=1`, sends OS-level `kill()`
-//! (SIGKILL / TerminateProcess) to the Primary process, measures exact
-//! end-to-end automatic failover latency until the Replica process promotes
-//! in-place without restarting and serves a new HTTP write, and verifies:
-//!   - ZERO committed writes lost
-//!   - Witness created ZERO `.rdb` files and returns `UNIMPLEMENTED` on `RedDb::health`
-
+use crate::runtime_ext::red_binary;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -24,8 +12,6 @@ use reddb::grpc::proto::supervisor::SupervisorStatusRequest;
 use reddb::grpc::proto::tonic::{Code, Request};
 use reddb::grpc::proto::Empty;
 
-// Give the three processes time for durable heartbeats on a busy disk
-// while preserving the ten-second limit from SIGKILL to accepted write.
 const SUPERVISOR_TIMINGS: [(&str, &str); 5] = [
     ("REDDB_SUPERVISOR_HEARTBEAT_MS", "200"),
     ("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS", "1500"),
@@ -33,10 +19,6 @@ const SUPERVISOR_TIMINGS: [(&str, &str); 5] = [
     ("REDDB_SUPERVISOR_LEASE_WINDOW_MS", "5000"),
     ("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", "4000"),
 ];
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[path = "../../support/free_port.rs"]
 mod free_port;
@@ -220,8 +202,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         .enable_all()
         .build()
         .expect("tokio test rt");
-
-    // 1. Spawn Witness OS process (`red server --role witness`)
     let mut witness =
         spawn_cli_witness(&witness_dir, w_grpc, &peers, dir.path().join("witness.log"));
     rt.block_on(async {
@@ -245,8 +225,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             witness.read_log()
         );
     });
-
-    // Verify Witness rejects data-plane RedDb::health with UNIMPLEMENTED and has zero .rdb files.
     rt.block_on(async {
         let mut data_client = RedDbClient::connect(w_addr.clone())
             .await
@@ -262,8 +240,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         .filter_map(Result::ok)
         .any(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("rdb"));
     assert!(!has_rdb, "witness process must create zero .rdb files");
-
-    // 2. Spawn Primary & Replica OS processes
     let mut primary = spawn_cli_data_node(
         "primary",
         "cli-primary",
@@ -289,8 +265,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         dir.path().join("replica.log"),
     );
     wait_for_http_health(r_http, &mut replica, "replica");
-
-    // 3. Commit 20 real HTTP `/query` writes under `ack_n=1`!
     let (st, body) = http_request(
         p_http,
         "POST",
@@ -308,8 +282,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             http_request(p_http, "POST", "/query", Some(&payload)).expect("ack_n=1 insert");
         assert_eq!(code, 200, "ack_n=1 insert {i} failed: {reply}");
     }
-
-    // Wait briefly for witness watermark to reflect committed writes.
     rt.block_on(async {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -327,13 +299,8 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         }
         panic!("witness did not observe a committed write");
     });
-
-    // 4. OS-LEVEL HARD KILL OF PRIMARY PROCESS (`SIGKILL` / `TerminateProcess`)!
     let t_kill = Instant::now();
     primary.kill_hard();
-
-    // 5. Poll Replica OS process until it automatically promotes AND accepts
-    //    a real HTTP write with ZERO restart!
     let new_term = rt.block_on(async {
         let mut client = RedDbSupervisorClient::connect(r_addr.clone())
             .await
@@ -357,8 +324,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-
-    // A lost response does not prove rollback. Issue the first write exactly once.
     let (code, body) = http_request(
         r_http,
         "POST",

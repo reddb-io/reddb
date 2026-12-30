@@ -1,10 +1,7 @@
-//! Smoke tests for RedDB v1 — Embedded profile
-//!
-//! Validates core operations across entity domains using the embedded (in-process) profile.
-
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateDocumentInput, CreateEdgeInput, CreateKvInput, CreateNodeInput, CreateRowInput,
-    CreateVectorInput, ExecuteQueryInput, ExplainQueryInput, SearchSimilarInput,
+    CreateVectorInput, ExplainQueryInput, SearchSimilarInput,
 };
 use reddb::json::Value as JsonValue;
 use reddb::{
@@ -26,10 +23,6 @@ fn embedded_options(path: &std::path::Path) -> RedDBOptions {
         .expect("embedded profile should validate")
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 1: Health and catalog
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_health_report() {
     let rt = rt();
@@ -49,21 +42,17 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
 
     {
         let rt = RedDBRuntime::with_options(embedded_options(path)).expect("runtime opens");
-        rt.execute_query("CREATE TABLE phase3_rows (id INT, label TEXT)")
-            .expect("ddl");
+        rt.exec("CREATE TABLE phase3_rows (id INT, label TEXT)");
         for i in 0..96 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO phase3_rows (id, label) VALUES ({i}, 'row-{i}')"
-            ))
-            .expect("page-heavy insert");
+            ));
         }
         rt.checkpoint().expect("checkpoint");
     }
     {
         let rt = RedDBRuntime::with_options(embedded_options(path)).expect("runtime reopens");
-        let rows = rt
-            .execute_query("SELECT id FROM phase3_rows")
-            .expect("select after reopen");
+        let rows = rt.exec("SELECT id FROM phase3_rows");
         assert_eq!(rows.result.records.len(), 96);
         rt.checkpoint().expect("second checkpoint");
     }
@@ -95,10 +84,6 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 2: Storage domains — rows
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_row_crud() {
     let rt = rt();
@@ -110,17 +95,11 @@ fn smoke_row_crud() {
             ("name".into(), Value::text("Alice")),
             ("age".into(), Value::Integer(30)),
         ],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(out.is_ok(), "create_row should succeed: {:?}", out.err());
     let _id = out.unwrap().id;
 }
-
-// ---------------------------------------------------------------------------
-// Sprint 2: Storage domains — vectors
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_vector_insert_and_search() {
@@ -137,14 +116,10 @@ fn smoke_vector_insert_and_search() {
             .create_vector(CreateVectorInput {
                 collection: "embeddings".into(),
                 dense: v,
-                content: None,
-                metadata: vec![],
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .unwrap();
     }
-
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "embeddings".into(),
         vector: vec![1.0, 0.0, 0.0],
@@ -160,10 +135,6 @@ fn smoke_vector_insert_and_search() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 2: Storage domains — graph nodes/edges
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_graph_crud() {
     let rt = rt();
@@ -175,10 +146,7 @@ fn smoke_graph_crud() {
             label: "host_a".into(),
             node_type: Some("Host".into()),
             properties: vec![("ip".into(), Value::text("192.168.1.1"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -188,10 +156,7 @@ fn smoke_graph_crud() {
             label: "host_b".into(),
             node_type: Some("Host".into()),
             properties: vec![("ip".into(), Value::text("10.0.0.1"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -207,10 +172,6 @@ fn smoke_graph_crud() {
     assert!(edge.is_ok(), "create_edge should succeed: {:?}", edge.err());
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 3: Universal query
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_query_select() {
     let rt = rt();
@@ -224,15 +185,11 @@ fn smoke_query_select() {
                 ("ip".into(), Value::text("192.168.1.1")),
                 ("os".into(), Value::text("Linux")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .unwrap();
 
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM hosts".into(),
-    });
+    let result = query.execute_query("SELECT * FROM hosts");
     assert!(result.is_ok(), "SELECT should succeed: {:?}", result.err());
 }
 
@@ -252,10 +209,6 @@ fn smoke_query_explain_universal() {
     let explain = explain.unwrap();
     assert!(explain.is_universal, "FROM any should be universal");
 }
-
-// ---------------------------------------------------------------------------
-// Sprint 4: Artifact lifecycle
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_artifact_state_machine() {
@@ -291,16 +244,10 @@ fn smoke_artifact_state_machine() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Key-Value first-class API
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_kv_crud() {
     let rt = rt();
     let uc = EntityUseCases::new(rt.runtime());
-
-    // Set a key
     let out = uc.create_kv(CreateKvInput {
         collection: "config".into(),
         key: "app.name".into(),
@@ -308,8 +255,6 @@ fn smoke_kv_crud() {
         metadata: vec![],
     });
     assert!(out.is_ok(), "create_kv should succeed: {:?}", out.err());
-
-    // Get the key
     let val = uc.get_kv("config", "app.name");
     assert!(val.is_ok(), "get_kv should succeed: {:?}", val.err());
     let val = val.unwrap();
@@ -319,8 +264,6 @@ fn smoke_kv_crud() {
         matches!(value, Value::Text(ref s) if &**s == "RedDB"),
         "value should be RedDB"
     );
-
-    // Delete the key
     let deleted = uc.delete_kv("config", "app.name");
     assert!(
         deleted.is_ok(),
@@ -328,15 +271,9 @@ fn smoke_kv_crud() {
         deleted.err()
     );
     assert!(deleted.unwrap(), "should have deleted something");
-
-    // Confirm deleted
     let val = uc.get_kv("config", "app.name").unwrap();
     assert!(val.is_none(), "key should be gone after delete");
 }
-
-// ---------------------------------------------------------------------------
-// Document first-class API
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_document_crud() {
@@ -351,20 +288,14 @@ fn smoke_document_crud() {
     let out = uc.create_document(CreateDocumentInput {
         collection: "profiles".into(),
         body: JsonValue::Object(body),
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(
         out.is_ok(),
         "create_document should succeed: {:?}",
         out.err()
     );
-
-    // Query via table (documents are enriched rows)
-    let result = rt.runtime().execute(ExecuteQueryInput {
-        query: "SELECT * FROM profiles".into(),
-    });
+    let result = rt.runtime().execute_query("SELECT * FROM profiles");
     assert!(
         result.is_ok(),
         "query documents should succeed: {:?}",
@@ -372,17 +303,11 @@ fn smoke_document_crud() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Vector search with HNSW indexing
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_vector_hnsw_search() {
     let rt = rt();
     let entity = EntityUseCases::new(rt.runtime());
     let query = rt.runtime();
-
-    // Insert enough vectors to trigger HNSW (>=100 for index build)
     for i in 0..120 {
         let angle = (i as f32) * std::f32::consts::PI * 2.0 / 120.0;
         entity
@@ -390,14 +315,10 @@ fn smoke_vector_hnsw_search() {
                 collection: "hnsw_test".into(),
                 dense: vec![angle.cos(), angle.sin(), 0.0],
                 content: Some(format!("vector_{}", i)),
-                metadata: vec![],
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .unwrap();
     }
-
-    // Search should use HNSW index (>100 vectors)
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "hnsw_test".into(),
         vector: vec![1.0, 0.0, 0.0],

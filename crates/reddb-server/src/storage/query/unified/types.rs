@@ -1,4 +1,3 @@
-//! Native compatibility paths for the shared query result representation.
 use crate::storage::engine::graph_store::StoredNode;
 pub use reddb_engine::query::unified::*;
 

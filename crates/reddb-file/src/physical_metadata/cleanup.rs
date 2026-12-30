@@ -1,8 +1,5 @@
 use super::*;
 
-/// Retire the recognized legacy physical metadata files after their contents
-/// have been checkpointed inside the database. Never remove similarly named
-/// operator backups or traverse directories.
 pub fn remove_imported_physical_metadata_sidecars(data_path: &Path) -> RdbFileResult<()> {
     let prefix = crate::layout::physical_metadata_journal_prefix(data_path);
     let mut paths = list_physical_metadata_journal_paths(data_path)?;

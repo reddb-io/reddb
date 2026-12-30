@@ -1,12 +1,9 @@
-//! `INSERT … ON CONFLICT DO UPDATE … RETURNING` answers with the same columns
-//! whether the row was new or was there before.
-
 use reddb_server::storage::query::unified::UnifiedResult;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in setup {
         run(&runtime, sql);
     }
@@ -26,9 +23,6 @@ fn sorted_columns(result: &UnifiedResult) -> Vec<String> {
     columns
 }
 
-/// Runs `write` for a new row and again for the same row. Both answers have
-/// one row with a value under every name in `columns`, and `changed` holds
-/// what the second write stored.
 fn assert_same_columns(
     runtime: &RedDBRuntime,
     write: impl Fn(i64) -> String,

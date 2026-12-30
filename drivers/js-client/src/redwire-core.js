@@ -1,21 +1,3 @@
-/**
- * RedWire client for Node / Bun / Deno.
- *
- * Speaks the binary TCP protocol from
- * `docs/adr/0001-redwire-tcp-protocol.md` directly — no spawn, no
- * HTTP. Mirrors `crates/reddb-client/src/redwire/` so the wire shape
- * stays in lockstep across drivers.
- *
- * Public surface:
- *   - `connectRedwire(opts)` → returns a `RedWireClient`
- *   - `RedWireClient.query(sql)` → JSON envelope
- *   - `RedWireClient.ping()`
- *   - `RedWireClient.close()`
- *
- * Auth methods this cut supports: `anonymous`, `bearer`. SCRAM /
- * mTLS / OAuth land in subsequent PRs.
- */
-
 import { RedDBError } from './core/errors.js'
 import { normalizeQueryResult } from './core/result.js'
 import { decodeTopology } from './core/topology.js'
@@ -50,9 +32,6 @@ export const MessageKind = Object.freeze({
   QueryBinary: 0x07,
   BulkInsertPrevalidated: 0x08,
   QueryWithParams: 0x28,
-  // Output/input streaming lifecycle (PRD #759). Mirrors
-  // `reddb_wire::redwire::frame::MessageKind` so the JS streaming surface
-  // talks the same multiplexed-stream vocabulary as the Rust server.
   RowDescription: 0x24,
   StreamEnd: 0x25,
   OpenStream: 0x29,
@@ -79,10 +58,6 @@ export const ValueTag = Object.freeze({
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
 
-/**
- * Typed value tags for the binary fast path. Identical to the
- * engine-side `wire::protocol::VAL_*` table.
- */
 export const BinaryTag = Object.freeze({
   Null: 0,
   I64: 1,
@@ -101,48 +76,18 @@ export const Flags = Object.freeze({
   MORE_FRAMES: 0b00000010,
 })
 
-/** zstd level for outbound compressed frames. Override via env. */
 const ZSTD_LEVEL = (() => {
   const env = typeof process !== 'undefined' ? process.env?.RED_REDWIRE_ZSTD_LEVEL : null
   const n = env ? Number(env) : NaN
   return Number.isFinite(n) && n >= 1 && n <= 22 ? n : 1
 })()
 
-/**
- * Compress / decompress shim. zstd is **optional and injected** by the
- * host transport rather than imported here: the Node entry (`redwire.js`)
- * wires `node:zlib`; the browser entry leaves it null so compression is a
- * no-op. Keeping it injected is what lets this module stay free of any
- * `node:` specifier, so the exact same codec rides into the browser
- * bundle (#937, ADR 0036) past the portability guard. Peers still see the
- * COMPRESSED flag bit when offered; encode is a no-op until a provider is
- * set.
- */
 let _zstdMod = null
 
-/**
- * Install the zstd implementation (e.g. `node:zlib`). Pass `null` to
- * disable. Idempotent; the host transport calls this once at startup.
- */
 export function setZstdProvider(mod) {
   _zstdMod = mod ?? null
 }
 
-/**
- * Run the RedWire handshake over an already-connected byte transport and
- * return a ready `RedWireClient`. The transport is any duplex exposing the
- * node-socket-shaped surface this codec consumes — `.on('data'|'error'|
- * 'end'|'close', cb)`, `.write(bytes, cb)`, `.end()`. The Node entry hands
- * a `node:net` / `node:tls` socket; the browser entry hands a binary
- * WebSocket adapter (#937, ADR 0036). The protocol logic is identical
- * across transports — that decoupling is the whole point.
- *
- * @param {object} socket Connected duplex byte transport.
- * @param {object} [opts]
- * @param {{ kind: 'anonymous' } | { kind: 'bearer', token: string }} [opts.auth]
- * @param {string} [opts.clientName]
- * @returns {Promise<RedWireClient>}
- */
 export async function connectRedwireOverSocket(socket, opts = {}) {
   const abort = () => socket.end()
   if (opts.signal?.aborted) { abort(); throw new RedDBError('CLOSED', 'connection cancelled') }
@@ -155,10 +100,8 @@ async function handshakeOverSocket(socket, opts) {
   const auth = opts.auth ?? { kind: 'anonymous' }
   const reader = new FrameReader(socket)
 
-  // Discriminator + minor-version byte.
   await writeAll(socket, Uint8Array.from([MAGIC, SUPPORTED_VERSION]))
 
-  // Hello.
   const methods = auth.kind === 'bearer' ? ['bearer'] : ['anonymous', 'bearer']
   const readOnly = opts.readOnly === true
   const helloObj = {
@@ -191,7 +134,6 @@ async function handshakeOverSocket(socket, opts) {
     throw new RedDBError('PROTOCOL', 'HelloAck missing `auth` field')
   }
 
-  // AuthResponse.
   let respPayload
   if (chosenAuth === 'anonymous') {
     respPayload = new Uint8Array()
@@ -236,18 +178,12 @@ function numberOr(v, fallback) {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback
 }
 
-/**
- * Returned by `connectRedwire`. Methods map 1:1 to RedWire frame
- * kinds. Reuses the same `RedDB`-shaped envelope as the other
- * transports so the surface above this is uniform.
- */
 export class RedWireClient {
   constructor(socket, reader, session, serverFeatures = 0) {
     this.socket = socket
     this.reader = reader
     this.session = session
     this.serverFeatures = serverFeatures >>> 0
-    // RedWire consumes typed views directly; JSON transports use envelopes.
     this.binaryQueryParams = true
     this.nativeQueueWait = true
     this.nextCorr = 1n
@@ -255,12 +191,10 @@ export class RedWireClient {
     this.closed = false
   }
 
-  /** Raw advertised server feature bitmask. */
   features() {
     return this.serverFeatures
   }
 
-  /** True when server advertised `FEATURE_PARAMS` (#357). */
   supportsParams() {
     return (this.serverFeatures & Features.PARAMS) === Features.PARAMS
   }
@@ -294,18 +228,6 @@ export class RedWireClient {
     )
   }
 
-  /**
-   * Bulk-insert via the binary fast path (frame kind 0x06).
-   * Same hot-loop perf as the engine's `MSG_BULK_INSERT_BINARY`
-   * stress tests. Each row is an array of `[tag, value]` pairs
-   * matching the column order; tag values come from `BinaryTag`.
-   *
-   * Example:
-   *   client.bulkInsertBinary('users', ['name', 'age'], [
-   *     [[BinaryTag.Text, 'alice'], [BinaryTag.I64, 30n]],
-   *     [[BinaryTag.Text, 'bob'],   [BinaryTag.I64, 25n]],
-   *   ])
-   */
   async bulkInsertBinary(collection, columns, rows) {
     if (!Array.isArray(columns) || !Array.isArray(rows)) {
       throw new TypeError('bulkInsertBinary: columns and rows must be arrays')
@@ -315,7 +237,6 @@ export class RedWireClient {
     await writeFrame(this.socket, MessageKind.BulkInsertBinary, corr, buf)
     const resp = await this.reader.next()
     if (resp.kind === MessageKind.BulkOk) {
-      // v1 BulkOk body is an 8-byte little-endian count.
       if (resp.payload.length < 8) {
         throw new RedDBError('PROTOCOL', 'BulkOk truncated: expected 8-byte count')
       }
@@ -392,18 +313,12 @@ export class RedWireClient {
       kind = MessageKind.QueryWithParams
       payload = encodeQueryWithParams(sql, params)
     } else if (this.supportsParams()) {
-      // Always QueryWithParams, with an empty list when there is nothing to
-      // bind. The legacy Query frame answers a bare summary with no rows for
-      // anything but a binary SELECT, and QueryBinary mis-decodes some
-      // replies (a one-row table came back as all NULLs on 1.23.4);
-      // QueryWithParams returns the full envelope for every statement.
       kind = MessageKind.QueryWithParams
       payload = encodeQueryWithParams(sql, [])
     } else {
       kind = isSelectQuery(sql) ? MessageKind.QueryBinary : MessageKind.Query
       payload = new TextEncoder().encode(sql)
     }
-    // The encoded payload owns its bytes; release caller views before suspending.
     params = undefined
     await writeFrame(this.socket, kind, corr, payload)
     const resp = await this.reader.next()
@@ -482,15 +397,6 @@ export class RedWireClient {
     return { ok: true }
   }
 
-  /**
-   * Open a streaming read over RedWire. Sends `OpenStream` and returns an
-   * async iterable of typed frames (see streaming.js) plus a
-   * `cancel(reason)` that emits a `StreamCancel` for this stream_id. The
-   * `OpenAck` is consumed internally; rows arrive as `StreamChunk`s and
-   * the stream closes on `StreamEnd`. A `StreamError` rejects iteration.
-   *
-   * @param {{ sql?: string, cursor?: string }} opts
-   */
   async streamSelect({ sql, cursor } = {}) {
     if (cursor != null) {
       throw new RedDBError(
@@ -547,15 +453,6 @@ export class RedWireClient {
     }
   }
 
-  /**
-   * Open a streaming write over RedWire. The `OpenStream {direction:"in"}`
-   * frame is sent on the first `write()` (so columns can be inferred from
-   * the first row); each row is shipped as a one-row `StreamChunk` and the
-   * terminal chunk closes the input phase. `close()` resolves with the
-   * server's `StreamEnd` stats.
-   *
-   * @param {{ target: string, columns?: string[] }} opts
-   */
   async streamInput({ target, columns } = {}) {
     const streamId = this.#stream()
     const corr = this.#corr()
@@ -641,7 +538,6 @@ export class RedWireClient {
     try {
       await this.#writeStreamFrame(MessageKind.StreamCancel, this.#corr(), payload, streamId)
     } catch {
-      // best-effort — the socket may already be torn down.
     }
   }
 
@@ -657,7 +553,6 @@ export class RedWireClient {
       const corr = this.#corr()
       await writeFrame(this.socket, MessageKind.Bye, corr, new Uint8Array())
     } catch {
-      // best-effort
     }
     this.socket.end()
   }
@@ -670,15 +565,10 @@ export class RedWireClient {
 
   #stream() {
     const id = this.nextStream
-    // stream_id 0 is reserved for handshake/lifecycle frames; wrap past it.
     this.nextStream = this.nextStream >= 0xffff ? 1 : this.nextStream + 1
     return id
   }
 }
-
-// ---------------------------------------------------------------------------
-// Framing helpers
-// ---------------------------------------------------------------------------
 
 export function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 0) {
   if (!(payload instanceof Uint8Array)) {
@@ -686,10 +576,6 @@ export function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 
   }
   let onWire = payload
   let outFlags = flags & KNOWN_FLAGS
-  // We compress synchronously when the flag is set AND the
-  // runtime ships native zstd. Async flag-flip happens at
-  // session level (see RedWireClient construction); per-frame
-  // call here is a fast Buffer roundtrip.
   if (outFlags & Flags.COMPRESSED && _zstdMod && typeof _zstdMod.zstdCompressSync === 'function') {
     try {
       const compressed = _zstdMod.zstdCompressSync(payload, {
@@ -697,8 +583,6 @@ export function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 
       })
       onWire = compressed instanceof Uint8Array ? compressed : new Uint8Array(compressed)
     } catch {
-      // Fallback: ship plaintext, drop the flag so the peer
-      // doesn't try to decompress.
       outFlags &= ~Flags.COMPRESSED
     }
   }
@@ -759,11 +643,6 @@ function decodeCompleteFrame(header, view, length, payload) {
   return { kind, flags, streamId, correlationId, payload, consumed: length }
 }
 
-/**
- * Buffered frame reader — TCP delivers byte streams, frames may
- * cross or share `data` events. Maintains a rolling accumulator
- * and yields one frame per `next()` call.
- */
 class FrameReader {
   constructor(socket) {
     this.chunks = []
@@ -776,7 +655,6 @@ class FrameReader {
     this.eof = false
     socket.on('data', (chunk) => {
       if (this.error || this.eof) return
-      // chunk is Buffer (Node) or Uint8Array (Bun/Deno)
       const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)
       if (u8.length === 0) return
       this.chunks.push(u8)
@@ -810,7 +688,6 @@ class FrameReader {
         if (this.totalLen < this.frameLength) break
         frame = this.#takeFrame(this.frameLength)
         this.frameLength = 0
-        // Compact the queue once per frame, never once per fragment.
         if (this.chunkIndex * 2 >= this.chunks.length) {
           this.chunks = this.chunks.slice(this.chunkIndex)
           this.chunkIndex = 0
@@ -858,12 +735,10 @@ class FrameReader {
   #takeFrame(length) {
     const first = this.chunks[this.chunkIndex]
     if (first.length - this.chunkOffset >= length) {
-      // Keep the payload independent even when the socket supplies a pooled Buffer.
       const bytes = new Uint8Array(first.buffer, first.byteOffset + this.chunkOffset, length)
       this.#advance(length)
       return decodeFrame(bytes)
     }
-    // Assemble directly into the returned payload, never a second full frame.
     const header = this.#copy(FRAME_HEADER_SIZE)
     const payload = this.#copy(length - FRAME_HEADER_SIZE)
     return decodeCompleteFrame(header, new DataView(header.buffer), length, payload)
@@ -897,10 +772,6 @@ function writeAll(socket, bytes) {
     socket.write(bytes, (err) => (err ? reject(err) : resolve()))
   })
 }
-
-// ---------------------------------------------------------------------------
-// JSON helpers — handshake payloads use JSON for now (CBOR follow-up)
-// ---------------------------------------------------------------------------
 
 function jsonBytes(obj) {
   return new TextEncoder().encode(JSON.stringify(obj))
@@ -1006,24 +877,13 @@ function safeBigIntToJs(value) {
   return value
 }
 
-/**
- * Encode the binary bulk-insert payload body (raw, no RedWire frame
- * header — the body is wrapped by the caller as a `BulkInsertBinary`
- * frame).
- * Layout: `[coll_len u16][coll_bytes][ncols u16]
- *          [(name_len u16)(name_bytes)]*ncols
- *          [nrows u32]
- *          [(tag u8)(value)]*ncols * nrows`
- */
 function encodeBinaryBulk(collection, columns, rows) {
   const enc = new TextEncoder()
   const collBytes = enc.encode(collection)
-  // Pre-encode column names + their length prefixes.
   const colChunks = columns.map((c) => enc.encode(c))
   let total = 2 + collBytes.length + 2
   for (const cb of colChunks) total += 2 + cb.length
   total += 4
-  // Estimate row size — we'll resize if needed.
   for (const row of rows) {
     if (!Array.isArray(row) || row.length !== columns.length) {
       throw new TypeError(
@@ -1108,17 +968,9 @@ function writeBinaryCell(buf, view, pos, cell, enc) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// QueryWithParams payload codec — mirrors `reddb_wire::query_with_params`
-// ---------------------------------------------------------------------------
-
 const MAX_VALUE_PAYLOAD_LEN = MAX_FRAME_SIZE
 const MAX_PARAM_COUNT = 65_536
 
-/**
- * Encode the `QueryWithParams` payload body.
- * Layout: `[u32 sql_len LE][utf-8 sql][u32 param_count LE][N encoded values]`
- */
 export function encodeQueryWithParams(sql, params) {
   if (typeof sql !== 'string') throw new TypeError('encodeQueryWithParams: sql must be a string')
   if (!Array.isArray(params)) throw new TypeError('encodeQueryWithParams: params must be an array')
@@ -1142,23 +994,6 @@ export function encodeQueryWithParams(sql, params) {
   return buf
 }
 
-/**
- * Encode a single wire `Value`. Mirrors `reddb_wire::value::encode`.
- *
- * Accepts native JS values + the JSON envelopes produced by
- * `serializeParam` so the SDK can pass through a single shape:
- *   - `null` / `undefined`               → Null
- *   - `boolean`                          → Bool
- *   - `bigint`                           → Int (i64)
- *   - `number` integer (safe range)      → Int; otherwise → Float
- *   - `string`                           → Text
- *   - `Uint8Array` / `Buffer`            → Bytes
- *   - `Float32Array` / `Array<number>`   → Vector (f32)
- *   - `{ $bytes: <base64> }`             → Bytes
- *   - `{ $ts: <unix-seconds> }`          → Timestamp
- *   - `{ $uuid: <hyphenated> }`          → Uuid
- *   - other plain object/array           → Json (canonical bytes)
- */
 export function encodeValue(v) {
   if (v === null || v === undefined) return Uint8Array.of(ValueTag.Null)
   if (typeof v === 'boolean') return Uint8Array.of(ValueTag.Bool, v ? 1 : 0)
@@ -1280,9 +1115,6 @@ function parseUuidHyphenated(s) {
   return out
 }
 
-/** Stable JSON serialization with sorted keys — matches the server's
- * canonical `crate::json` output so round-tripped Json values compare
- * byte-equal. */
 function canonicalJson(v) {
   if (v === null) return 'null'
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'null'

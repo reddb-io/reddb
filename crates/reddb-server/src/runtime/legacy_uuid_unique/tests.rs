@@ -38,8 +38,6 @@ fn open(path: &Path, paged: bool) -> RedDBRuntime {
     .expect("open database")
 }
 
-// Encode the old physical representation below SQL's current UUID coercion.
-// Build the real secondary indexes over those rows before closing the file.
 fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
     let rt = open(path, paged);
     let unique = if standalone { "" } else { " UNIQUE" };
@@ -49,8 +47,6 @@ fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
     .expect("DDL");
     rt.execute_query("CREATE TABLE other_rows (id INTEGER)")
         .expect("unaffected table");
-    // Install the legacy schema before injecting physical records. Current DDL
-    // validates existing UUIDs and already rejects the colliding spellings.
     rt.execute_query("CREATE UNIQUE INDEX assets_token ON assets (token) USING HASH")
         .expect("legacy postings");
     for (offset, token) in tokens.iter().enumerate() {
@@ -135,8 +131,6 @@ fn uuid(text: &str) -> Value {
     reddb_types::coerce::coerce(text, DataType::Uuid, None).expect("valid UUID")
 }
 
-/// Optional release qualification. REDDB_UUID_LEGACY_BINARY is the released
-/// red 1.46.0 executable; its own SQL writer creates both files from scratch.
 #[test]
 #[ignore = "requires the released red 1.46.0 executable"]
 fn opens_files_written_by_1_46_0() {
@@ -406,8 +400,6 @@ fn crash_during_repair_and_after_wal_commit() {
                 .lines()
                 .map_while(Result::ok)
                 .any(|line| line.contains("UUID replacement staged")));
-            // A second writer really attempts to open the same file while a
-            // staged replacement is resident and its WAL has not committed.
             let contender = RedDBRuntime::with_options(options(&path, paged)).and_then(|rt| {
                 rt.execute_query("INSERT INTO assets (id) VALUES (99)")
                     .map(|_| ())
@@ -431,8 +423,6 @@ fn crash_during_repair_and_after_wal_commit() {
                 .expect("repair child");
             assert_eq!(status.code(), Some(216));
         }
-        // Inspect replay below the runtime repair hook: a subsequent successful
-        // repair by itself would also hide an incorrectly committed partial batch.
         {
             let snapshot = crate::storage::RedDB::open_with_options(
                 &options(&path, paged).with_read_only(true),

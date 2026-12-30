@@ -1,6 +1,3 @@
-//! `red dump`: writes tables, documents and key-value collections as JSON
-//! lines that `red restore` reads back.
-
 mod definitions;
 mod secrets;
 mod vectors;
@@ -36,14 +33,11 @@ pub(super) struct Summary {
     pub(super) rows: usize,
     pub(super) collections: usize,
     pub(super) secret_keys: usize,
-    /// Passwords and secrets that aren't in the dump.
     pub(super) secrets: usize,
     pub(super) not_included: Vec<String>,
 }
 
 pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String> {
-    // Opening a path that doesn't exist creates a database, and its dump
-    // would be an empty one that looks fine.
     if let Some(path) = super::flag_string(flags, "path").filter(|path| !path.is_empty()) {
         if !Path::new(&path).exists() {
             return Err(format!("database '{path}' doesn't exist"));
@@ -53,7 +47,6 @@ pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String>
     let auth_store = super::attach_cli_vault(&rt, false)?;
     let requested = super::flag_string(flags, "collection").filter(|name| !name.is_empty());
     let targets = targets(&rt, requested.as_deref())?;
-    // Say no before writing anything, not after hours of reading.
     let unsupported = unsupported(&rt, &targets)?;
     if !unsupported.is_empty() {
         return Err(unsupported_error(&unsupported));
@@ -95,7 +88,6 @@ pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String>
 }
 
 fn targets(rt: &RedDBRuntime, requested: Option<&str>) -> Result<Vec<String>, String> {
-    // Virtual system rows are rebuilt by the runtime, not writable imports.
     let exported = |name: &str| {
         name == "red.config"
             || name == "red.vault"
@@ -125,8 +117,6 @@ fn targets(rt: &RedDBRuntime, requested: Option<&str>) -> Result<Vec<String>, St
     Ok(names)
 }
 
-/// Collections with rows that this format can't hold. The first row is enough
-/// to tell, except in a collection that mixes models: `export` catches those.
 fn unsupported(rt: &RedDBRuntime, targets: &[String]) -> Result<Vec<String>, String> {
     let mut unsupported = Vec::new();
     for collection in targets {
@@ -165,15 +155,10 @@ fn is_supported(
     contract: Option<&CollectionContract>,
     entity: &UnifiedEntity,
 ) -> bool {
-    // The versions of a CONFIG collection are ordinary rows, but importing
-    // them as rows doesn't make a configuration that `GET CONFIG` can read.
     let user_config = collection != "red.config" && declares(contract, CollectionModel::CONFIG);
     matches!(entity.data, EntityData::Row(_)) && !user_config
 }
 
-/// Write beside the destination and rename at the end. A dump that fails or is
-/// interrupted leaves an earlier file untouched, and no short file under the
-/// requested name.
 fn write_file(
     path: &Path,
     export: impl FnOnce(&mut dyn Write) -> Result<(), String>,
@@ -183,13 +168,11 @@ fn write_file(
         .as_ref()
         .is_some_and(|existing| !existing.is_file())
     {
-        // A pipe or a device such as /dev/stdout must not be replaced.
         let file = OpenOptions::new().write(true).open(path);
         let mut out = BufWriter::new(file.map_err(write_error)?);
         export(&mut out)?;
         return out.flush().map_err(write_error);
     }
-    // Replace the file that a symbolic link points to, not the link.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut partial = target.clone().into_os_string();
     partial.push(".partial");
@@ -298,8 +281,6 @@ fn export(
                         Err(format!("'{collection}' has a row without column names"))
                     } else {
                         let mut line = row_line(collection, contract.as_ref(), fields);
-                        // `null`: the default time to live of the table
-                        // doesn't apply to this row.
                         if has_default_ttl || expiry.expires_at_ms.is_some() {
                             line.insert(EXPIRES_AT.to_string(), number(expiry.expires_at_ms));
                         }
@@ -327,7 +308,6 @@ fn export(
     Ok(())
 }
 
-/// Whether `entity` is a row that [`RedDBRuntime::dump_owners`] replaces.
 fn is_owner_record(entity: &UnifiedEntity) -> bool {
     let key = entity.data.as_row().and_then(|row| row.get_field("key"));
     matches!(key, Some(Value::Text(key)) if key.starts_with("collection_tenants.red.created."))
@@ -367,8 +347,6 @@ fn number(value: Option<u64>) -> JsonValue {
     })
 }
 
-/// When the row of `line` expires. `None`: the dump doesn't tell, because it is
-/// from an earlier version or the row never expires.
 pub(super) fn expiry(line: &Map<String, JsonValue>) -> Result<Option<RowExpiry>, String> {
     let read = |key: &str| match line.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
@@ -393,8 +371,6 @@ fn export_vault(
     let records = rt
         .export_vault_collection_records(collection)
         .map_err(|error| error.to_string())?;
-    // A newly opened database declares an empty red.vault even when no vault
-    // pager exists. There is no secret to seal.
     if records.is_empty() {
         return Ok(());
     }
@@ -436,9 +412,6 @@ fn enum_variants<'a>(contract: Option<&'a CollectionContract>, column: &str) -> 
         .map_or(&[], |column| column.enum_variants.as_slice())
 }
 
-/// `Value::to_json` is made for query answers. For some types a column of the
-/// same type doesn't accept that JSON, or reads another value from it, so
-/// those are written in a form that `red restore` can turn back.
 fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
     let tagged = |tag: &str, value: JsonValue| {
         JsonValue::Object([(tag.to_string(), value)].into_iter().collect())
@@ -446,7 +419,6 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
     match value {
         Value::Password(_) | Value::Secret(_) => secrets::mark(),
         Value::Blob(bytes) => tagged("$bytes", JsonValue::String(Base64::Standard.encode(bytes))),
-        // JSON has no such numbers, and one would replace the whole line by `null`.
         Value::Float(number) if !number.is_finite() => {
             let name = if number.is_nan() {
                 "NaN"
@@ -478,14 +450,11 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
             JsonValue::String(format!("{collection}:{id}"))
         }
         Value::DocRef(collection, id) => JsonValue::String(format!("{collection}#{id}")),
-        // The numbers in a document stay numbers. Those of a column are tagged:
-        // `decode_value` turns only a whole value back.
         Value::Json(_) => value.to_stored_json(),
         _ => value.to_json(),
     }
 }
 
-/// The opposite of `encode_value`, for `red restore`. A secret is `NULL`.
 pub(super) fn decode_value(value: &JsonValue) -> Result<Value, String> {
     if secrets::is_mark(value) {
         return Ok(Value::Null);
@@ -499,8 +468,6 @@ pub(super) fn decode_value(value: &JsonValue) -> Result<Value, String> {
     ParamValue::decode_json(value).map(Into::into)
 }
 
-/// How `red restore` inserts a line. Dumps made before v1.62.24 don't name the
-/// model, and neither do rows of a table.
 pub(super) fn entity_type(line: &Map<String, JsonValue>) -> Result<InsertEntityType, String> {
     let Some(model) = line.get("model") else {
         return Ok(InsertEntityType::Row);

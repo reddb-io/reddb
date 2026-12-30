@@ -1,109 +1,31 @@
-//! Index-only (covering) scan eligibility and decision helper.
-//!
-//! Given a query's projection, filter, and sort columns plus an available
-//! paged B-tree index and MVCC/visibility state, decide when it is safe to
-//! serve rows directly from decoded B-tree index leaf keys without reading
-//! primary-table heap pages.
-//!
-//! Index-only scan is safe when ALL of:
-//!
-//! 1. Every projected column is present in the index (the index "covers"
-//!    the projection).
-//! 2. Every filter and `ORDER BY` column is present in the index (so residual
-//!    predicates and ordering never need a heap fetch).
-//! 3. Every required column has a lossless canonical ordered-key encoding
-//!    (`Boolean`, `Integer`, `BigInt`, `UnsignedInteger`, untruncated `Text`,
-//!    `Timestamp`, `TimestampMs`, `NULL`) — never floats (`NaN`, `-0.0`,
-//!    int/float coercion) or truncated/overflowed (`SCAN_REQUIRED`) keys.
-//! 4. The query runs under a current snapshot with no active concurrent
-//!    transactions, no `AS OF` time travel, no column masking, and no
-//!    unindexed RLS policy columns.
-//! 5. For clean published base entries (`!overlay.touched.contains(id)`),
-//!    values are decoded directly from B-tree leaf keys with zero primary
-//!    heap fetches; for dirty overlay entries (`PartialCover`), ONLY the
-//!    dirty `EntityId`s are verified against the live segment/heap.
-//!
-//! Wired into runtime execution via
-//! `runtime::query_exec::ordered_end::covering_scan` and
-//! `runtime::paged_btree_ordered_end`.
-//!
-//! ## Future `INCLUDE (...)` Extension Point
-//!
-//! Existing `.rdb` secondary B-tree trees store `(encoded_key || entity_id)` as
-//! the B-tree key and an empty `b""` leaf value. Adding non-key covering
-//! columns (`CREATE INDEX ... ON tbl (k1, k2) INCLUDE (c1, c2)`) stays 100%
-//! backwards-compatible with existing trees by:
-//! 1. Adding `include_columns: Vec<String>` to `CreateIndexQuery` /
-//!    `RegisteredIndex` and binding it into `ordered_identity` (bumping
-//!    `codec_version` ONLY when `include_columns` is non-empty so existing
-//!    `b""` leaf trees keep their identity unchanged).
-//! 2. Encoding `include_columns` using the same lossless `encode_ordered_key`
-//!    tuple concatenation into the secondary B-tree leaf value (leaving leaf
-//!    values `b""` when `include_columns.is_empty()`).
-//! 3. Appending `include_columns` to `CoveringIndex::covered_columns` while
-//!    keeping `key_column_count` for range/order matching so `index_only` and
-//!    `covering_scan` seamlessly project non-key `INCLUDE` columns without
-//!    affecting sort key width or uniqueness.
-
 use crate::storage::EntityId;
 use reddb_rql::ast::Filter;
 use reddb_types::{DataType, Value};
 use std::collections::HashSet;
 
-/// Family tag for unrepresentable/oversized secondary keys (`SCAN_REQUIRED`).
 const ORDERED_KEY_SCAN_REQUIRED_TAG: u8 = 255;
-/// Exact 53-bit integer precision ceiling of IEEE-754 `f64` used by SQL
-/// `Timestamp` comparisons (mirrors `paged_btree_ordered_end::sorts_alone`).
 const TIMESTAMP_EXACT_F64_BOUND: u64 = 1u64 << 53;
 
-/// Decision outcome for a potential index-only scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexOnlyDecision {
-    /// Index covers everything and every target row is clean in the published
-    /// base generation — the scan can return rows directly from index leaves
-    /// with zero primary heap lookups.
     FullCover,
-    /// Index covers the required columns, but at least one row is dirty in
-    /// the live overlay (or a target page isn't all-visible). The executor
-    /// reconciles ONLY the dirty `EntityId`s against the heap while serving
-    /// clean published base entries directly from index leaf keys.
     PartialCover,
-    /// Index doesn't cover the required columns or safety preconditions fail.
-    /// Must fall back to a regular index scan / table scan with heap fetches.
     NotCovering,
 }
 
-/// Information about the index that may be used for an
-/// index-only scan. Simpler than the full `IndexStats` /
-/// `IndexKind` types so this helper doesn't pull the whole
-/// planner dep graph into its scope.
 #[derive(Debug, Clone)]
 pub struct CoveringIndex {
     pub name: String,
-    /// Columns the index physically stores in its leaf entries (key columns
-    /// followed by any future `INCLUDE` non-key payload columns).
-    /// An index that stores `(user_id, email)` covers the
-    /// projection `SELECT email FROM users WHERE user_id = ?`
-    /// but not `SELECT email, created_at`.
     pub covered_columns: Vec<String>,
 }
 
 impl CoveringIndex {
-    /// Returns true when every column in `required` is present
-    /// in `covered_columns`. Case-sensitive; the planner should
-    /// normalize column names before calling.
     pub fn covers(&self, required: &[String]) -> bool {
         let set: HashSet<&str> = self.covered_columns.iter().map(String::as_str).collect();
         required.iter().all(|c| set.contains(c.as_str()))
     }
 }
 
-/// Returns `true` iff `data_type` has an exact, bijective ordered secondary
-/// key encoding safe for lossless index-only decoding.
-///
-/// Explicitly excludes `Float` (`NaN`, `-0.0`, float/int coercion hazards),
-/// `AssetCode` (shares the `Text` canonical family tag), `Uuid` (legacy
-/// text/uuid coercion), `Decimal`, `Blob`, `Json`, `Array`, `Vector`, etc.
 pub fn is_lossless_covering_data_type(data_type: DataType) -> bool {
     matches!(
         data_type,
@@ -117,13 +39,6 @@ pub fn is_lossless_covering_data_type(data_type: DataType) -> bool {
     )
 }
 
-/// Returns `true` for system envelope or internal row metadata columns that
-/// are not stored as user key payloads in a secondary B-tree index.
-///
-/// Note on `rid`: after an `UPDATE`, a row's physical `EntityId` (stored in
-/// the secondary index posting suffix) diverges from its stable `logical_id`
-/// (`rid`). Treating `rid` as reserved fails closed to primary-row resolution
-/// so updated rows never report a physical version ID as `rid`.
 pub fn is_reserved_envelope_column(name: &str) -> bool {
     matches!(
         name,
@@ -144,34 +59,19 @@ pub fn is_reserved_envelope_column(name: &str) -> bool {
     )
 }
 
-/// Runtime eligibility input combining column coverage with MVCC, masking,
-/// and snapshot safety gates.
 #[derive(Debug, Clone, Copy)]
 pub struct CoveringEligibilityInput<'a> {
     pub projected_columns: &'a [String],
     pub filter_columns: &'a [String],
     pub order_columns: &'a [String],
     pub index: &'a CoveringIndex,
-    /// Number of dirty `EntityId`s currently tracked in the index overlay.
     pub dirty_overlay_rows: usize,
-    /// Estimated total row count in the collection.
     pub total_rows: usize,
-    /// Active concurrent transactions exist (MVCC visibility ambiguity).
     pub has_active_transactions: bool,
-    /// Dynamic column masking is active for the current caller on this table.
     pub has_masking: bool,
-    /// Query executes under a historical `AS OF`, branch, or serializable view.
     pub is_historical_snapshot: bool,
 }
 
-/// Evaluate whether a candidate index is eligible for an index-only covering
-/// scan under current MVCC and visibility preconditions.
-///
-/// Unlike the raw `decide` threshold (`>= 0.999`), any non-zero
-/// `dirty_overlay_rows` strictly yields `IndexOnlyDecision::PartialCover` so
-/// the executor always reconciles every dirty `EntityId` against the live
-/// segment/heap while serving clean published base entries directly from
-/// decoded index keys.
 pub fn evaluate_covering_eligibility(input: &CoveringEligibilityInput<'_>) -> IndexOnlyDecision {
     if input.has_active_transactions
         || input.has_masking
@@ -209,8 +109,6 @@ pub fn evaluate_covering_eligibility(input: &CoveringEligibilityInput<'_>) -> In
     }
 }
 
-/// Query-independent MVCC, masking, and snapshot safety state for selecting
-/// a covering index.
 #[derive(Debug, Clone, Copy)]
 pub struct CoveringSafetyState {
     pub dirty_overlay_rows: usize,
@@ -220,8 +118,6 @@ pub struct CoveringSafetyState {
     pub is_historical_snapshot: bool,
 }
 
-/// Choose the narrowest eligible covering index (fewest covered columns,
-/// deterministic name tie-break) from `candidates`.
 pub fn select_best_covering_index<'a>(
     candidates: &'a [CoveringIndex],
     projected_columns: &[String],
@@ -253,28 +149,11 @@ pub fn select_best_covering_index<'a>(
         })
 }
 
-/// Returns `true` iff `family_tag` is a non-NULL canonical ordered-key family
-/// that decodes losslessly and sorts identically to SQL without float or
-/// cross-type coercion ambiguity.
-///
-/// Allowed tags (durable `ordered_secondary_key` codec v1):
-/// - `1`: `Boolean`
-/// - `2`: `Integer`
-/// - `3`: `BigInt`
-/// - `4`: `UnsignedInteger`
-/// - `6`: `Text` (untruncated UTF-8)
-/// - `8`: `Timestamp` (subject to `|ts| < 2^53` via [`value_sorts_alone_for_covering`])
-/// - `28`: `TimestampMs`
 #[inline]
 pub const fn is_lossless_ordered_family(family_tag: u8) -> bool {
     matches!(family_tag, 1 | 2 | 3 | 4 | 6 | 8 | 28)
 }
 
-/// Returns `true` iff `value` has unambiguous SQL sort/equality ordering
-/// matching its ordered secondary key bytes.
-///
-/// Rejects `Float` (`NaN`, `-0.0`, int/float coercion) and `Timestamp` values
-/// with `|ts| >= 2^53` (where SQL compares timestamps through `f64`).
 #[inline]
 pub fn value_sorts_alone_for_covering(value: &Value) -> bool {
     match value {
@@ -290,12 +169,6 @@ pub fn value_sorts_alone_for_covering(value: &Value) -> bool {
     }
 }
 
-/// Decode one lossless canonical value starting at `raw[*offset]`, advancing
-/// `*offset` past the value.
-///
-/// Returns `None` (fail closed) on `Float` (`5`), `SCAN_REQUIRED` (`255`),
-/// unsupported families, truncated slices, invalid boolean payloads (`> 1`),
-/// invalid UTF-8, or malformed NUL-escape sequences.
 pub fn decode_lossless_ordered_value_at(raw: &[u8], offset: &mut usize) -> Option<Value> {
     let tag = *raw.get(*offset)?;
     *offset = offset.checked_add(1)?;
@@ -352,8 +225,6 @@ pub fn decode_lossless_ordered_value_at(raw: &[u8], offset: &mut usize) -> Optio
 fn decode_escaped_ordered_text(raw: &[u8], offset: &mut usize) -> Option<Value> {
     let start = *offset;
     let mut at = start;
-    // Fast path: strings without embedded NUL bytes decode without an
-    // intermediate Vec<u8> copy.
     while let Some(&byte) = raw.get(at) {
         if byte == 0 {
             let escape = *raw.get(at.checked_add(1)?)?;
@@ -369,8 +240,6 @@ fn decode_escaped_ordered_text(raw: &[u8], offset: &mut usize) -> Option<Value> 
         }
         at = at.checked_add(1)?;
     }
-
-    // Slow path: string contains at least one escaped literal NUL (`0x00 0xFF`).
     let mut buf = Vec::with_capacity(at.saturating_sub(start).saturating_add(16));
     buf.extend_from_slice(&raw[start..at]);
     while let Some(&byte) = raw.get(at) {
@@ -396,12 +265,6 @@ fn decode_escaped_ordered_text(raw: &[u8], offset: &mut usize) -> Option<Value> 
     None
 }
 
-/// Decode a complete fixed-arity ordered secondary key tuple of `column_count`
-/// lossless values into `out`.
-///
-/// Fails closed (`None`) if `raw` starts with `SCAN_REQUIRED`, has fewer or
-/// more bytes than exactly `column_count` lossless encoded values, or contains
-/// any non-lossless family tag.
 pub fn decode_lossless_ordered_tuple(
     raw: &[u8],
     column_count: usize,
@@ -422,15 +285,12 @@ pub fn decode_lossless_ordered_tuple(
     (offset == raw.len()).then_some(())
 }
 
-/// One row decoded directly from a covering paged B-tree index leaf entry.
 #[derive(Debug, Clone)]
 pub struct CoveringKeyRow {
     pub entity_id: EntityId,
-    /// Decoded column values in the chosen index's column order.
     pub values: Vec<Value>,
 }
 
-/// One plain-column `ORDER BY` term for a covering B-tree scan.
 #[derive(Debug, Clone, Copy)]
 pub struct CoveringOrderClause<'a> {
     pub column: &'a str,
@@ -438,7 +298,6 @@ pub struct CoveringOrderClause<'a> {
     pub nulls_first: bool,
 }
 
-/// Request from the SQL table executor to the paged B-tree covering scanner.
 pub struct CoveringScanRequest<'a> {
     pub table: &'a str,
     pub projected_columns: &'a [String],
@@ -450,38 +309,20 @@ pub struct CoveringScanRequest<'a> {
     pub limit: Option<usize>,
 }
 
-/// Result returned by a successful covering B-tree scan.
 pub struct CoveringScanOutput {
     pub index_name: String,
     pub index_columns: Vec<String>,
     pub rows: Vec<CoveringKeyRow>,
-    /// True when index traversal already satisfied `ORDER BY` (including
-    /// physical `EntityId` tie-breaking) and applied `OFFSET`/`LIMIT`.
     pub order_satisfied: bool,
-    /// Number of dirty overlay `EntityId`s verified against the live segment.
     pub dirty_reconciled: u64,
 }
 
-/// Decide whether an index-only scan is viable for the given
-/// query shape. Inputs are intentionally minimal — the
-/// planner supplies only what this helper needs so it can be
-/// exercised from unit tests without the full optimizer
-/// context.
-///
-/// - `projected` — column names in the SELECT list.
-/// - `filter_cols` — column names referenced by the WHERE clause.
-/// - `index` — the candidate index.
-/// - `all_visible_fraction` — fraction in [0.0, 1.0] of target
-///   pages that the visibility map reports as all-visible.
-///   The planner computes this via `VisibilityMap::all_visible_count
-///   / total_pages`.
 pub fn decide(
     projected: &[String],
     filter_cols: &[String],
     index: &CoveringIndex,
     all_visible_fraction: f64,
 ) -> IndexOnlyDecision {
-    // Merge projected + filter columns into a single required set.
     let mut required: Vec<String> = Vec::with_capacity(projected.len() + filter_cols.len());
     required.extend(projected.iter().cloned());
     required.extend(filter_cols.iter().cloned());
@@ -489,7 +330,6 @@ pub fn decide(
     if !index.covers(&required) {
         return IndexOnlyDecision::NotCovering;
     }
-    // Coverage passes; decide on visibility.
     if all_visible_fraction >= 0.999 {
         IndexOnlyDecision::FullCover
     } else {
@@ -497,30 +337,11 @@ pub fn decide(
     }
 }
 
-/// Estimate the speedup factor an index-only scan would give
-/// over a regular index scan with heap fetches. Used by the
-/// cost model to pick between the two. The formula is simple:
-/// 5x when `FullCover`, scaling down with visibility coverage
-/// for `PartialCover`, and 1.0 (no speedup) for `NotCovering`.
-///
-/// PG's actual formula weights the page-hit cost against the
-/// buffer-pool hit ratio; we approximate with the visibility
-/// fraction since `all_visible ≈ cache_friendly` in practice.
 pub fn speedup_factor(decision: IndexOnlyDecision, all_visible_fraction: f64) -> f64 {
     match decision {
         IndexOnlyDecision::NotCovering => 1.0,
-        IndexOnlyDecision::FullCover => {
-            // 5× is a conservative estimate — PG typically sees
-            // 3-10× for well-covered indexes. The planner cost
-            // model compares with the raw index-scan cost so
-            // the ratio is what matters, not the absolute.
-            5.0
-        }
-        IndexOnlyDecision::PartialCover => {
-            // Linear interpolation between the two: 1.0 at
-            // 0% all-visible, 5.0 at 100%.
-            1.0 + 4.0 * all_visible_fraction.clamp(0.0, 1.0)
-        }
+        IndexOnlyDecision::FullCover => 5.0,
+        IndexOnlyDecision::PartialCover => 1.0 + 4.0 * all_visible_fraction.clamp(0.0, 1.0),
     }
 }
 
@@ -549,9 +370,6 @@ mod tests {
             is_historical_snapshot: false,
         });
         assert_eq!(clean, IndexOnlyDecision::FullCover);
-
-        // Even 1 dirty row out of 1,000,000 must demand PartialCover so the
-        // executor reconciles that dirty EntityId against the live segment.
         let one_dirty = evaluate_covering_eligibility(&CoveringEligibilityInput {
             projected_columns: &projected,
             filter_columns: &[],
@@ -743,8 +561,6 @@ mod tests {
                 "expected value to sort alone: {value:?}"
             );
         }
-
-        // Composite tuple round-trip: (Text, Boolean, Timestamp, Integer, Null).
         let tuple = vec![
             Value::text("proj\0alpha"),
             Value::Boolean(false),
@@ -760,9 +576,6 @@ mod tests {
         decode_lossless_ordered_tuple(&buf[..len], tuple.len(), &mut decoded)
             .expect("invariant: composite tuple round-trip");
         assert_eq!(decoded, tuple);
-
-        // Negative space: truncated tuple, trailing byte, wrong arity, SCAN_REQUIRED,
-        // invalid boolean byte, malformed NUL escape, floats (-0.0, 0.0, 1.5), huge Timestamp.
         assert!(
             decode_lossless_ordered_tuple(&buf[..len - 1], tuple.len(), &mut decoded).is_none()
         );

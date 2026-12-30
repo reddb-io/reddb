@@ -1,4 +1,3 @@
-//! Native compatibility paths for the shared overflow-chain implementation.
 pub use reddb_engine::storage::overflow::{
     pages_needed, OverflowError, OVERFLOW_PAGE_HEADER, OVERFLOW_PAYLOAD_PER_PAGE,
 };
@@ -62,20 +61,14 @@ mod tests {
         cleanup(&path);
         {
             let pager = Pager::open_default(&path).unwrap();
-            // one page
             roundtrip(&pager, 1);
             roundtrip(&pager, 100);
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE - 1);
-            // exact one-page boundary
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE);
-            // two pages
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE + 1);
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE * 2);
-            // several pages
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE * 5 + 123);
-            // many pages
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE * 32);
-            // exact multi-page boundary
             roundtrip(&pager, OVERFLOW_PAYLOAD_PER_PAGE * 7);
         }
         cleanup(&path);
@@ -114,12 +107,8 @@ mod tests {
             let chain = OverflowChain::new(&pager);
             let data = pattern(OVERFLOW_PAYLOAD_PER_PAGE * 3 + 50);
             let (head, total) = chain.store(&data).unwrap();
-
-            // Too short: chain reports more bytes than caller expects.
             let err = chain.read(head, total - 10).unwrap_err();
             assert!(matches!(err, OverflowError::LengthMismatch { .. }));
-
-            // Too long: chain ends before caller's expected length.
             let err = chain.read(head, total + 10).unwrap_err();
             assert!(matches!(err, OverflowError::LengthMismatch { .. }));
 
@@ -146,9 +135,6 @@ mod tests {
             assert_eq!((after_alloc - before_alloc) as usize, n);
 
             chain.free(head).unwrap();
-
-            // A second store of the same size must reuse the freed pages
-            // rather than extending the file.
             let after_free = pager.page_count().unwrap();
             let (head2, _) = chain.store(&data).unwrap();
             let after_realloc = pager.page_count().unwrap();
@@ -174,7 +160,6 @@ mod tests {
             let (head, _) = chain.store(&pattern(len)).unwrap();
             let baseline = pager.page_count().unwrap();
             chain.free(head).unwrap();
-            // free does not shrink the file
             assert_eq!(pager.page_count().unwrap(), baseline);
 
             let (head2, _) = chain.store(&pattern(len)).unwrap();

@@ -4,7 +4,7 @@ use std::mem::size_of;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::super::extended_ttl::{EffectiveExpiry, ExpiryDecision, ExtendedTtlPolicy};
+use super::super::extended_ttl::{EffectiveExpiry, ExtendedTtlPolicy};
 use super::cache::BlobCacheKey;
 use super::{BlobCacheHit, BlobCachePolicy};
 
@@ -14,13 +14,6 @@ pub(super) struct Entry {
     pub(super) content_metadata: Option<Arc<BTreeMap<String, String>>>,
     pub(super) tags: BTreeSet<String>,
     pub(super) dependencies: BTreeSet<String>,
-    /// Conservative admission charge for the resident L1 entry.
-    ///
-    /// This includes the payload, owned strings, container nodes, and the
-    /// key copies held by the tag/dependency indexes. It is intentionally an
-    /// estimate rather than allocator-specific RSS, but unlike `size` it
-    /// prevents tiny values with large keys or many labels from escaping the
-    /// configured memory budget.
     pub(super) l1_charge_bytes: usize,
     pub(super) size: usize,
     pub(super) visited: AtomicBool,
@@ -29,14 +22,7 @@ pub(super) struct Entry {
     pub(super) version: Option<u64>,
     pub(super) namespace_generation: u64,
     pub(super) slot_index: usize,
-    /// Wall-clock time of the most recent access (`put` or successful
-    /// `get`). Updated on hits to drive [`ExtendedTtlPolicy::idle_ttl_ms`].
-    /// L1-only — never propagated to the L2 record (cache is the source of
-    /// truth for access patterns).
     pub(super) last_access_unix_ms: u64,
-    /// Extended TTL knobs captured from the [`BlobCachePolicy`] at insert
-    /// time, including any jitter expansion that was already applied to
-    /// `expires_at_unix_ms`.
     pub(super) extended: ExtendedTtlPolicy,
 }
 
@@ -115,9 +101,6 @@ impl Entry {
         tags: &BTreeSet<String>,
         dependencies: &BTreeSet<String>,
     ) -> usize {
-        // IndexMap/HashSet/BTreeMap node overhead varies by allocator. These
-        // constants are deliberately conservative and stable so admission is
-        // predictable across platforms without pretending to be exact RSS.
         const MAP_ENTRY_OVERHEAD_BYTES: usize = 64;
         const TREE_NODE_OVERHEAD_BYTES: usize = 64;
         const INDEX_ENTRY_OVERHEAD_BYTES: usize = 64;
@@ -128,10 +111,6 @@ impl Entry {
             .saturating_add(size_of::<Self>())
             .saturating_add(size_of::<BlobCacheKey>())
             .saturating_add(MAP_ENTRY_OVERHEAD_BYTES)
-            // Reserve two lazy deadline-index records for every entry. The
-            // bounded heap can briefly hold a stale and a current deadline;
-            // entries without TTL deliberately overpay so expiry mutation is
-            // accounting-neutral and cannot escape the memory budget.
             .saturating_add(size_of::<BlobCacheKey>().saturating_mul(2))
             .saturating_add(EXPIRY_INDEX_OVERHEAD_BYTES.saturating_mul(2))
             .saturating_add(key_heap_bytes)
@@ -144,8 +123,6 @@ impl Entry {
                 .saturating_add(TREE_NODE_OVERHEAD_BYTES);
         }
         for label in tags.iter().chain(dependencies.iter()) {
-            // The entry owns the label and the invalidation index owns a
-            // second cache-key copy for that label.
             charge = charge
                 .saturating_add(label.len())
                 .saturating_add(TREE_NODE_OVERHEAD_BYTES)
@@ -157,9 +134,6 @@ impl Entry {
     }
 }
 
-/// Stable seed for [`EffectiveExpiry::jittered_ttl_ms`] derived from the
-/// (namespace, key, now_ms) triple. The same triple always yields the
-/// same seed so jitter is deterministic per insert.
 pub(super) fn jitter_seed(namespace: &str, key: &str, now_ms: u64) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     namespace.hash(&mut hasher);
@@ -175,9 +149,6 @@ pub(super) fn effective_expires_at_unix_ms(
     key: &str,
 ) -> Option<u64> {
     let extended = policy.extended_value();
-    // Jitter only applies to the relative `ttl_ms` knob; an absolute
-    // `expires_at_unix_ms` is treated as a hard ceiling and is never
-    // pushed out by jitter.
     let jittered_ttl = policy.ttl_ms_value().map(|base| {
         if extended.jitter_pct > 0 {
             EffectiveExpiry::jittered_ttl_ms(

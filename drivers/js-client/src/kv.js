@@ -33,8 +33,6 @@ export class KvClient {
       sql: `KV INCR ${kvPath(collection, key)} BY ${by}${expire}`,
     })
     const value = result?.rows?.[0]?.value
-    // Embedded JSON-RPC can return the exact i64 envelope. Other transports
-    // may already have decoded it to bigint.
     if (typeof value?.$int === 'string') return BigInt(value.$int)
     if (typeof value === 'bigint' || Number.isSafeInteger(value)) return value
     throw new RedDBError('INVALID_RESPONSE', 'kv.incr expected an integer counter')

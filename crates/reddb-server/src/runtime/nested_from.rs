@@ -1,6 +1,3 @@
-//! What the FROM of a nested SELECT gives: the rows of a stored collection, of
-//! a view or of another SELECT.
-
 use super::having_exists::visit_table_exists;
 use super::impl_core_outer_scope::{names_outer_scope, OuterScope, SelectReads};
 use super::join_filter::may_have_undeclared_field;
@@ -17,11 +14,9 @@ fn query_error(message: impl Into<String>) -> RedDBError {
     RedDBError::Query(message.into())
 }
 
-/// Whether the rows of a relation have a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Has {
     No,
-    /// A field that the collection does not declare, as in a document.
     Maybe,
     Yes,
 }
@@ -30,7 +25,6 @@ pub(super) struct Relation<'a> {
     pub(super) name: String,
     runtime: &'a RedDBRuntime,
     table: String,
-    /// The SELECT behind a view, or the one in FROM. `None`: a collection.
     select: Option<TableSource>,
 }
 
@@ -50,12 +44,10 @@ impl<'a> Relation<'a> {
         })
     }
 
-    /// Whether the rows come from a SELECT, so only its columns may be read.
     pub(super) fn is_select(&self) -> bool {
         self.select.is_some()
     }
 
-    /// Whether a condition can tell the columns of this relation from others.
     pub(super) fn has_known_columns(&self) -> bool {
         self.is_select() || has_known_columns(&self.runtime.inner.db.snapshot(), &self.table)
     }
@@ -69,9 +61,6 @@ impl<'a> Relation<'a> {
         }
     }
 
-    /// Whether `field` of a nested SELECT over this relation is a column of the
-    /// row around it. A name that both can have is refused: it must not mean
-    /// one of them by chance.
     pub(super) fn leaves_to(&self, outer: &Relation, field: &FieldRef) -> RedDBResult<bool> {
         let FieldRef::TableColumn { table, column } = field else {
             return Err(query_error("EXISTS requires relational columns"));
@@ -100,7 +89,6 @@ impl<'a> Relation<'a> {
         }
     }
 
-    /// The columns of this relation that `query`, a SELECT over it, reads.
     fn columns_read(&self, query: &TableQuery) -> RedDBResult<BTreeSet<String>> {
         let reads = SelectReads::of(&QueryExpr::Table(query.clone()));
         if !reads.subqueries.is_empty() {
@@ -145,7 +133,6 @@ impl<'a> Relation<'a> {
     }
 }
 
-/// Whether the columns of a collection are declared, or free as in a document.
 fn has_known_columns(db: &RedDB, table: &str) -> bool {
     db.collection_contract_arc(table).is_some_and(|contract| {
         !contract.declared_columns.is_empty()
@@ -185,7 +172,6 @@ fn source_has(db: &RedDB, source: &TableSource, name: &str) -> Has {
     }
 }
 
-/// Whether the FROM of `select` has a column `name`.
 fn from_has(db: &RedDB, select: &QueryExpr, name: &str) -> Has {
     match select {
         QueryExpr::Table(table) => match &table.source {
@@ -199,7 +185,6 @@ fn from_has(db: &RedDB, select: &QueryExpr, name: &str) -> Has {
     }
 }
 
-/// Whether `select` gives a column `name`, spelled exactly like that.
 fn select_gives(db: &RedDB, select: &QueryExpr, name: &str) -> Has {
     let items = match select {
         QueryExpr::Table(table) => &table.select_items,
@@ -222,7 +207,6 @@ fn select_gives(db: &RedDB, select: &QueryExpr, name: &str) -> Has {
                 },
             alias: None,
         } if column == name => Has::Yes,
-        // No column can be read by a name that the statement doesn't give.
         SelectItem::Expr { .. } => Has::No,
     };
     items.iter().map(gives).max().unwrap_or(Has::No)
@@ -237,10 +221,6 @@ fn has_parameter(query: &TableQuery) -> bool {
 }
 
 impl RedDBRuntime {
-    /// `query`, a SELECT over a view, on the collection behind the view. `None`
-    /// if the view does more than filter and pick columns. Parameters stand for
-    /// the columns of the outer row, so none of them can mean a column that
-    /// only the collection has.
     pub(super) fn select_behind_view(
         &self,
         relation: &Relation,
@@ -251,7 +231,6 @@ impl RedDBRuntime {
         if !matches!(query.source, None | Some(TableSource::Name(_))) {
             return Ok(None);
         }
-        // The column gate knows a parameter only in WHERE.
         let mut lists = query.clone();
         lists.where_expr = None;
         lists.filter = None;
@@ -262,7 +241,6 @@ impl RedDBRuntime {
         let QueryExpr::Table(mut behind) = self.rewrite_view_refs(select)? else {
             return Ok(None);
         };
-        // The materialized view is a collection of its own.
         if behind.table == query.table
             || !matches!(behind.source, None | Some(TableSource::Name(_)))
         {
@@ -287,9 +265,6 @@ impl RedDBRuntime {
         Ok(plain.then_some(behind))
     }
 
-    /// Reads once what `query`, a SELECT over `relation`, needs of its rows.
-    /// This is a SELECT of the caller like any other, with the same rights, row
-    /// policies and masks.
     pub(super) fn rows_for_subquery(
         &self,
         relation: &Relation,
@@ -311,7 +286,6 @@ impl RedDBRuntime {
             self.refuse_unqualified_outer_columns(&select, &scope, &[])?;
         }
         if query.select_items.contains(&SelectItem::Wildcard) || query.select_items.is_empty() {
-            // `SELECT *` needs the right to read every column.
             let mut whole = read.clone();
             whole.select_items = vec![SelectItem::Wildcard];
             whole.limit = Some(0);

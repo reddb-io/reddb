@@ -12,8 +12,6 @@ self.onmessage = async ({ data: { phase } }) => {
       readAt: (buffer, offset) => access.read(buffer, { at: offset }),
       writeAt: (buffer, offset) => {
         if (phase === 1 && offset === pagerFixtureOffset()) {
-          // The staged DWB has already been flushed. Tear the home page and
-          // fail the handle; recovery must happen on a fresh worker/handle.
           access.write(buffer.subarray(0, buffer.length / 2), { at: offset })
           access.flush()
           interrupted = true

@@ -1,31 +1,13 @@
-//! Hybrid query parsing (combining structured and vector search)
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{FusionStrategy, HybridQuery, QueryExpr, VectorQuery};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse HYBRID query combining structured and vector search
-    ///
-    /// Syntax:
-    /// ```text
-    /// HYBRID
-    ///   FROM table [WHERE ...] | MATCH pattern [WHERE ...]
-    /// VECTOR SEARCH collection
-    ///   SIMILAR TO ...
-    /// FUSION RERANK(weight) | FILTER_THEN_SEARCH | SEARCH_THEN_FILTER | RRF(k) | INTERSECTION | UNION(sw, vw)
-    /// [LIMIT n]
-    /// ```
     pub fn parse_hybrid_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Hybrid)?;
-
-        // Parse structured part (table or graph query)
         let structured = match self.peek() {
-            Token::From => {
-                // Table query or join
-                self.parse_from_query()?
-            }
+            Token::From => self.parse_from_query()?,
             Token::Match => self.parse_match_query()?,
             Token::Select => self.parse_select_query()?,
             other => {
@@ -36,8 +18,6 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-
-        // Parse vector part
         self.expect(Token::Vector)?;
         self.expect(Token::Search)?;
 
@@ -47,15 +27,11 @@ impl<'a> Parser<'a> {
         self.expect(Token::To)?;
 
         let query_vector = self.parse_vector_operand()?;
-
-        // Parse vector filter
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_vector_where()?)
         } else {
             None
         };
-
-        // Parse optional metric
         let metric = if self.consume(&Token::Metric)? {
             Some(self.parse_distance_metric()?)
         } else {
@@ -70,22 +46,16 @@ impl<'a> Parser<'a> {
         self.finish_vector_parameters()?;
         let vector = VectorQuery {
             mode,
-            alias: None,
             collection,
             query_vector,
-            k: 10, // Will be overridden by limit
+            k: 10,
             filter,
             metric,
-            include_vectors: false,
             include_metadata: true,
-            threshold: None,
+            ..Default::default()
         };
-
-        // Parse fusion strategy
         self.expect(Token::Fusion)?;
         let fusion = self.parse_fusion_strategy()?;
-
-        // Parse limit
         let limit = if self.consume(&Token::Limit)? {
             Some(self.parse_integer()? as usize)
         } else {
@@ -101,30 +71,27 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse fusion strategy
     fn parse_fusion_strategy(&mut self) -> Result<FusionStrategy, ParseError> {
         match self.peek() {
             Token::Rerank => {
                 self.advance()?;
-                // Optional weight in parentheses
                 let weight = if self.consume(&Token::LParen)? {
                     let w = self.parse_float()? as f32;
                     self.expect(Token::RParen)?;
                     w
                 } else {
-                    0.5 // Default weight
+                    0.5
                 };
                 Ok(FusionStrategy::Rerank { weight })
             }
             Token::Rrf => {
                 self.advance()?;
-                // Optional k in parentheses
                 let k = if self.consume(&Token::LParen)? {
                     let k = self.parse_integer()? as u32;
                     self.expect(Token::RParen)?;
                     k
                 } else {
-                    60 // Default RRF k
+                    60
                 };
                 Ok(FusionStrategy::RRF { k })
             }
@@ -134,7 +101,6 @@ impl<'a> Parser<'a> {
             }
             Token::Union => {
                 self.advance()?;
-                // Optional weights in parentheses
                 let (sw, vw) = if self.consume(&Token::LParen)? {
                     let sw = self.parse_float()? as f32;
                     self.expect(Token::Comma)?;
@@ -142,7 +108,7 @@ impl<'a> Parser<'a> {
                     self.expect(Token::RParen)?;
                     (sw, vw)
                 } else {
-                    (0.5, 0.5) // Default equal weights
+                    (0.5, 0.5)
                 };
                 Ok(FusionStrategy::Union {
                     structured_weight: sw,
@@ -171,10 +137,6 @@ impl<'a> Parser<'a> {
                         Ok(FusionStrategy::Rerank { weight })
                     }
                     _ => Err(ParseError::new(
-                        // F-05: `name_clone` is caller-controlled identifier
-                        // bytes. Render via `{:?}` so CR/LF/NUL/quotes are
-                        // escaped before the message reaches the downstream
-                        // JSON / audit / log / gRPC sinks.
                         format!("Unknown fusion strategy: {name_clone:?}. Valid: RERANK, RRF, FILTER_THEN_SEARCH, SEARCH_THEN_FILTER, INTERSECTION, UNION"),
                         self.position(),
                     )),

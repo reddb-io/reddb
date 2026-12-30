@@ -1,20 +1,5 @@
-//! RedDB wire protocol vocabulary.
-//!
-//! This crate is the shared, transport-agnostic layer that
-//! `reddb-server`, `reddb-client`, and the official language
-//! drivers depend on. It deliberately has no dependency on the
-//! engine, storage, or runtime modules.
-//!
-//! It owns the shared connection-string parser, audit-safe sanitizers,
-//! RedWire frame layout and codec, handshake payloads, topology payloads,
-//! query parameter encoding, queue/stream payloads, and replication wire
-//! messages. Listener loops, authentication policy, SQL dispatch, and
-//! runtime integration stay in `reddb-server`.
-
+#![doc = "Protocol authority for connection-string parser, audit-safe sanitizers, RedWire frame layout and codec, handshake payloads, topology payloads, and replication wire contracts."]
 #![allow(clippy::unwrap_used)]
-// Legacy allow for the cast_possible_truncation ratchet (PRD #1252):
-// pre-existing truncating `as` casts on frame lengths/offsets. The lint bites
-// on new/changed code; remove once those casts become checked conversions.
 #![allow(clippy::cast_possible_truncation)]
 
 pub mod auth;

@@ -31,10 +31,8 @@ from harness.runner import (
 )
 import owner_loss
 
-
 QUALIFY_PY = _CHAOS_DIR / "qualify.py"
 OWNER_LOSS_PY = _CHAOS_DIR / "owner_loss.py"
-
 
 class _EchoHandler(socketserver.BaseRequestHandler):
     def handle(self):
@@ -50,7 +48,6 @@ class _EchoHandler(socketserver.BaseRequestHandler):
         except OSError:
             return
 
-
 class _EchoServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
@@ -64,7 +61,6 @@ class _EchoServer(socketserver.ThreadingTCPServer):
     def close(self):
         self.shutdown()
         self.server_close()
-
 
 class ScenarioDiscoveryTest(unittest.TestCase):
     def test_discovers_step01_scenarios(self):
@@ -140,7 +136,6 @@ class ScenarioDiscoveryTest(unittest.TestCase):
         self.assertIn("--case", proc.stdout)
         self.assertIn("partition", proc.stdout)
 
-
 class HarnessJournalTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -162,13 +157,10 @@ class HarnessJournalTest(unittest.TestCase):
         resolved = self.journal.check(valid)
         self.assertEqual(resolved[2], "v2-maybe")
 
-        # Another replica claiming the older value for key 2 must fail agreement.
         with self.assertRaises(AssertionError):
             self.journal.check([(1, "v1-next"), (2, "v2")])
-        # Deleted key 4 reappearing must fail.
         with self.assertRaises(AssertionError):
             self.journal.check(valid + [(4, "v4")])
-        # Rejected update or rejected insert must fail.
         with self.assertRaises(AssertionError):
             self.journal.check([(1, "v1-rejected"), (2, "v2-maybe")])
         with self.assertRaises(AssertionError):
@@ -187,10 +179,8 @@ class HarnessJournalTest(unittest.TestCase):
             {"missing_row", "altered_value", "duplicate_row", "phantom_row", "rejected_resurrected"},
         )
         self.assertTrue(all(controls.values()))
-        # verify_negative_controls must not mutate observed state.
         self.assertEqual(self.journal.observed, {})
 
-        # A broken checker that silently accepts corrupt output must fail verify_negative_controls.
         class BrokenJournal(Journal):
             def check(self, rows, *, record_observed=True):
                 return {}
@@ -244,7 +234,6 @@ class HarnessJournalTest(unittest.TestCase):
         self.assertEqual(loaded["operations"]["rejected"], 1)
         self.assertEqual(len(loaded["fault_timeline"]), 1)
 
-
 class RelayTest(unittest.TestCase):
     def setUp(self):
         self.echo = _EchoServer()
@@ -266,7 +255,6 @@ class RelayTest(unittest.TestCase):
         reply = self._roundtrip(b"slow-ping")
         elapsed = time.monotonic() - started
         self.assertEqual(reply, b"slow-ping")
-        # Both request and reply traverse the relay (2 * 80ms), allow generous timer margin.
         self.assertGreaterEqual(elapsed, 0.08)
 
         self.relay.set_delay(0)
@@ -301,7 +289,6 @@ class RelayTest(unittest.TestCase):
             except OSError:
                 pass
 
-        # New connections while cut must close immediately without echoing.
         with socket.create_connection(self.relay_addr, timeout=2.0) as fresh:
             fresh.settimeout(1.0)
             try:
@@ -328,7 +315,6 @@ class RelayTest(unittest.TestCase):
         self.relay.resume()
         thread.join(timeout=3.0)
         self.assertEqual(result, [b"paused-msg"])
-
 
 class FileLockTest(unittest.TestCase):
     def setUp(self):
@@ -384,7 +370,6 @@ class FileLockTest(unittest.TestCase):
                     child.kill()
                     child.wait(timeout=5)
 
-
 class ClusterConfigTest(unittest.TestCase):
     def test_parameterized_nodes_regions_witnesses_and_handle_retention(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,7 +397,6 @@ class ClusterConfigTest(unittest.TestCase):
                 self.assertEqual(meta["replication_factor"], 2)
                 self.assertEqual(meta["witnesses"], ["n3"])
 
-                # Verify stop() keeps the handle tracked until wait() completes.
                 class _FakeChild:
                     def __init__(self):
                         self.killed = False
@@ -438,7 +422,6 @@ class ClusterConfigTest(unittest.TestCase):
                 self.assertIn("n1", cluster.children)
                 cluster.stop("n1")
                 self.assertNotIn("n1", cluster.children)
-
 
 if __name__ == "__main__":
     unittest.main()

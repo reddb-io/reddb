@@ -1,5 +1,3 @@
-//! Logical row source shared by local storage strategies.
-
 use super::LocalReadError;
 use crate::catalog::enforcement::{
     INTERNAL_EXPIRES_AT_KEY, INTERNAL_TTL_MILLIS_KEY, INTERNAL_TTL_SECONDS_KEY,
@@ -17,10 +15,6 @@ use std::{cell::RefCell, sync::Arc};
 
 type Result<T> = std::result::Result<T, LocalReadError>;
 
-/// Logical rows needed by the shared local SQL executor.
-///
-/// The callback intentionally borrows one row at a time so a paged strategy
-/// can decode through a bounded cursor without constructing a `ResidentStore`.
 pub(crate) trait StoreView {
     fn aux_metadata(&self) -> Result<Vec<u8>>;
     fn contains_collection(&self, name: &str) -> Result<bool>;

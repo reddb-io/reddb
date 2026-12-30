@@ -1,20 +1,3 @@
-//! Write → persist → recover **value-level** equivalence harness (DST #1356).
-//!
-//! Pillar B (equivalence testing). Where [`crate::wal_workload`] writes opaque
-//! random page bytes to exercise the *structural* recovery invariants, this
-//! workload writes **typed values spanning every supported [`Value`] variant**,
-//! each encoded with the engine's real [`reddb_types::value_codec`]. After a
-//! forced crash + recovery, the decoded committed values must equal *exactly*
-//! the values that were durably committed before the crash — value-level
-//! equivalence layered directly on top of the structural oracle in
-//! [`crate::oracle`].
-//!
-//! Determinism: every choice (corpus permutation, transaction sizes, checkpoint
-//! cadence) is derived from a single seed, so the committed-value *sequence* is
-//! reproducible. A crash recovers the longest valid prefix, so the recovered
-//! committed values are always an exact prefix of the seed's full model — any
-//! discovered mismatch reproduces via `SEED=<n>`.
-
 use crate::prng::SplitMix64;
 use crate::superblock::{self, Superblock};
 use crate::wal_workload::{SUPERBLOCK_FILE_NAME, WAL_FILE_NAME};
@@ -30,36 +13,22 @@ use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-/// The fixed term stamped on every record (term fencing is a later DST slice).
 const WORKLOAD_TERM: u64 = 1;
 
-/// One transaction the workload durably committed, in write order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommittedTx {
-    /// The transaction id (also the committed LSN, strictly increasing).
     pub tx_id: u64,
-    /// The typed values written by this transaction, in page order.
     pub values: Vec<Value>,
-    /// Byte offset of the end of this transaction's `Commit` record. A crash
-    /// that truncates the WAL at `cut` keeps this transaction iff
-    /// `commit_end_offset <= cut`.
     pub commit_end_offset: u64,
 }
 
-/// The full, fault-free model the workload would persist for a given seed: the
-/// ordered sequence of committed transactions plus the WAL format version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedModel {
-    /// Committed transactions in write order.
     pub txs: Vec<CommittedTx>,
-    /// The WAL file format version the workload wrote.
     pub format_version: u8,
 }
 
 impl TypedModel {
-    /// The transactions that remain committed after a crash truncating the WAL
-    /// to `surviving_bytes`: those whose `Commit` record landed fully within the
-    /// surviving prefix.
     pub fn committed_through(&self, surviving_bytes: u64) -> Vec<RecoveredTx> {
         self.txs
             .iter()
@@ -71,35 +40,24 @@ impl TypedModel {
             .collect()
     }
 
-    /// The full committed sequence as [`RecoveredTx`] (no crash).
     pub fn all_committed(&self) -> Vec<RecoveredTx> {
         self.committed_through(u64::MAX)
     }
 
-    /// The highest committed LSN in the fault-free model.
     pub fn last_committed_lsn(&self) -> u64 {
         self.txs.last().map_or(0, |tx| tx.tx_id)
     }
 }
 
-/// A transaction reconstructed from the recovered WAL prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecoveredTx {
-    /// The recovered transaction id.
     pub tx_id: u64,
-    /// The decoded typed values, in page order.
     pub values: Vec<Value>,
 }
 
-/// A value-equivalence recovery failure: the recovered committed state cannot be
-/// reconstructed because a CRC-valid committed record carried undecodable typed
-/// bytes (a real durability/codec bug, not an expected torn tail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EquivalenceError {
-    /// The WAL file could not be read.
     WalUnreadable(String),
-    /// A CRC-valid `PageWrite` in a committed transaction held bytes the value
-    /// codec rejected — committed data must always decode.
     UndecodableCommittedValue { tx_id: u64, page_index: usize },
 }
 
@@ -117,10 +75,6 @@ impl std::fmt::Display for EquivalenceError {
 
 impl std::error::Error for EquivalenceError {}
 
-/// Every supported [`Value`] variant, each as a representative instance that
-/// round-trips byte-faithfully through [`value_codec`]. This is the corpus the
-/// harness persists; its union across the committed transactions covers all
-/// supported types. Mirrors the registry round-trip corpus in `reddb-types`.
 pub fn canonical_value_corpus() -> Vec<Value> {
     vec![
         Value::Null,
@@ -179,19 +133,8 @@ pub fn canonical_value_corpus() -> Vec<Value> {
     ]
 }
 
-/// Drive the typed-value workload in `dir`, deriving every choice from `seed`.
-///
-/// Persists the full corpus across a deterministic sequence of `Begin` →
-/// `PageWrite`(typed value)* → `Commit` transactions, each commit followed by an
-/// `fsync`, with periodic checkpoints stamping the dual superblock. Returns the
-/// fault-free [`TypedModel`] — the ground truth a crashed recovery is compared
-/// against. The bytes written are identical to the `typed_workload` binary for
-/// the same seed, so a recovered prefix is always a prefix of this model.
 pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
-    let mut rng = SplitMix64::new(seed ^ 0x5641_4C5F_4551); // "VAL_EQ"
-
-    // A deterministic permutation of the corpus, so different seeds land
-    // different variants at different crash boundaries while still covering all.
+    let mut rng = SplitMix64::new(seed ^ 0x5641_4C5F_4551);
     let mut corpus = canonical_value_corpus();
     shuffle(&mut corpus, &mut rng);
 
@@ -239,7 +182,6 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
             )?;
         }
         append_frame(&mut wal, &mut offset, &MainWalRecordFrame::Commit { tx_id })?;
-        // The commit is durable only once the fsync returns success.
         wal.sync_all()?;
         let commit_end_offset = offset;
 
@@ -260,8 +202,6 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
             generation += 1;
         }
     }
-
-    // Final checkpoint so the superblock reflects the last commit.
     write_superblock(&sb_path, generation, tx_id)?;
 
     Ok(TypedModel {
@@ -270,11 +210,6 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
     })
 }
 
-/// Recover the committed typed values from the WAL in `dir`, replaying the
-/// longest valid prefix and decoding every committed `PageWrite` payload back to
-/// a [`Value`]. Only fully `Begin..Commit`-bracketed transactions are returned;
-/// a torn or uncommitted trailing transaction is dropped, exactly as the
-/// engine's recovery would discard it.
 pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, EquivalenceError> {
     let wal_bytes = match std::fs::read(dir.join(WAL_FILE_NAME)) {
         Ok(bytes) => bytes,
@@ -297,8 +232,6 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
 
     let mut committed = Vec::new();
     let mut open: Option<(u64, Vec<Value>)> = None;
-
-    // Replay until a clean EOF or a torn trailing record ends the prefix.
     loop {
         let record_start = usize::try_from(reader.position())
             .map_err(|error| EquivalenceError::WalUnreadable(error.to_string()))?;
@@ -344,8 +277,6 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
                     }
                 }
             }
-            // Checkpoints and the frames the workload never emits are
-            // structurally validated by the oracle; ignore them here.
             _ => {}
         }
     }
@@ -353,8 +284,6 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
     Ok(committed)
 }
 
-/// Fisher-Yates shuffle driven entirely by the seeded PRNG, so the corpus
-/// permutation is reproducible for a given seed.
 fn shuffle(values: &mut [Value], rng: &mut SplitMix64) {
     let len = values.len();
     for i in (1..len).rev() {
@@ -364,8 +293,6 @@ fn shuffle(values: &mut [Value], rng: &mut SplitMix64) {
 }
 
 fn append_frame(wal: &mut File, offset: &mut u64, frame: &MainWalRecordFrame) -> io::Result<()> {
-    // Encode to a single buffer and write it in one `write_all`, so a short
-    // write torns within a record boundary rather than between fields.
     let bytes = encode_main_wal_record_frame(frame, WORKLOAD_TERM)?;
     wal.write_all(&bytes)?;
     *offset += bytes.len() as u64;
@@ -378,8 +305,6 @@ fn write_superblock(path: &Path, generation: u64, committed_lsn: u64) -> io::Res
         committed_lsn,
     }
     .encode();
-    // Do not truncate: each checkpoint overwrites only its own slot and must
-    // preserve the other slot's durable copy.
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -396,8 +321,6 @@ mod tests {
 
     #[test]
     fn corpus_covers_every_value_variant_round_trip() {
-        // Every representative value must survive the same codec the workload
-        // uses, else equivalence is meaningless.
         for original in canonical_value_corpus() {
             let mut bytes = Vec::new();
             value_codec::encode(&original, &mut bytes);
@@ -411,7 +334,6 @@ mod tests {
     fn fault_free_run_recovers_every_committed_value() {
         let dir = tempfile::tempdir().unwrap();
         let model = run_typed_workload(dir.path(), 2024).unwrap();
-        // The union of all committed values is the full corpus (every type).
         let mut union = Vec::new();
         for tx in &model.txs {
             union.extend(tx.values.iter().cloned());
@@ -439,9 +361,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let model = run_typed_workload(dir.path(), 55).unwrap();
         let wal_bytes = std::fs::read(dir.path().join(WAL_FILE_NAME)).unwrap();
-
-        // Truncating at each transaction's commit boundary (and one byte before
-        // it) must recover exactly the model prefix that survived the cut.
         for tx in &model.txs {
             for cut in [tx.commit_end_offset, tx.commit_end_offset - 1] {
                 let crashed = tempfile::tempdir().unwrap();

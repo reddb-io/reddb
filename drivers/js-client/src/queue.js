@@ -52,10 +52,6 @@ export class QueueClient {
     return queuePayloads({ rows: await this.readWaitEntries(queue, consumer, options) })
   }
 
-  // RedWire's QueueWaitOpen parks on the async wait registry instead of
-  // occupying an engine execution slot for the wait duration. The v1 frame
-  // has no terminal marker after a multi-message delivery, so COUNT != 1
-  // deliberately stays on the SQL compatibility path.
   async readWaitEntries(queue, consumer, options = {}) {
     const request = buildQueueReadWaitRequest(queue, consumer, options)
     if (this.client.nativeQueueWait === true && request.count === 1) {

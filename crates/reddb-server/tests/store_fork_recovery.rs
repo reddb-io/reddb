@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::api::DurabilityMode;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -26,12 +29,7 @@ fn options(path: &Path, mode: &str) -> RedDBOptions {
 }
 
 fn rows(runtime: &RedDBRuntime) -> usize {
-    runtime
-        .execute_query("SELECT id FROM items")
-        .expect("data")
-        .result
-        .records
-        .len()
+    runtime.exec("SELECT id FROM items").result.records.len()
 }
 
 #[test]
@@ -43,12 +41,8 @@ fn fork_crash_child() {
     let operation = std::env::var("REDDB_FORK_OPERATION").expect("operation");
     let point = std::env::var("REDDB_FORK_POINT").expect("point");
     let runtime = RedDBRuntime::with_options(options(Path::new(&path), &mode)).expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE items (id INT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO items (id) VALUES (1)")
-        .expect("data");
+    runtime.exec("CREATE TABLE items (id INT)");
+    runtime.exec("INSERT INTO items (id) VALUES (1)");
     if operation != "create" {
         runtime.fork_store("candidate").expect("fork");
     }
@@ -68,7 +62,6 @@ fn fork_crash_child() {
         }
         _ => panic!("fixture operation"),
     }
-    // An acknowledged operation must survive without running destructors/checkpoint.
     std::process::exit(0);
 }
 
@@ -156,7 +149,6 @@ fn campaign(operation: &str, mode: &str, points: &[&str]) {
     }
 }
 
-// Keep each durability matrix independently bounded by the ordinary test timeout.
 macro_rules! recovery_modes {
     ($name:ident, $operation:literal, $points:expr) => {
         mod $name {
@@ -222,9 +214,7 @@ fn interrupted_drop_refuses_a_replaced_database_and_can_retry() {
     {
         let foreign =
             RedDBRuntime::with_options(options(&foreign_path, "strict")).expect("foreign");
-        foreign
-            .execute_query("CREATE TABLE unrelated (id INT)")
-            .expect("foreign schema");
+        foreign.exec("CREATE TABLE unrelated (id INT)");
         foreign.checkpoint().expect("foreign checkpoint");
     }
     std::fs::copy(&foreign_path, &child_path).expect("replace fork fixture");

@@ -1,19 +1,10 @@
-//! Durable position of a cluster range on this node.
-//!
-//! A hot mirror writes the position in the WAL capture of the batch that
-//! reached it. After a restart the store holds that batch and its position,
-//! or neither of them.
-
 pub(super) const RANGE_CURSOR_COLLECTION: &str = "red.cluster.range_cursor";
 
-/// The last record applied to one range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RangeCursor {
     pub(crate) epoch: u64,
     pub(crate) term: u64,
     pub(crate) lsn: u64,
-    /// Payload hash of that record. Absent when the owner vouched for a whole
-    /// image, because then this node applied no record at `lsn`.
     pub(crate) tail: Option<[u8; 32]>,
 }
 
@@ -30,20 +21,10 @@ impl RangeCursor {
         format!("{range_id}/{collection}")
     }
 
-    /// Compact binary encoding (`27` bytes without tail, `59` bytes with 32-byte
-    /// blake3 tail) — eliminates per-batch ASCII formatting & 64-char hex bloat
-    /// in hot-mirror WAL records (`M-08` Part 3B). Emits legacy v1 format
-    /// (`committed_lsn == 0`).
     pub(super) fn encode_binary(self) -> Vec<u8> {
         self.encode_binary_v2(0)
     }
 
-    /// Version-2 binary encoding carrying an optional durable `committed_lsn`
-    /// watermark (ADR 0089 Step 4):
-    /// - `committed_lsn == 0`: exact legacy v1 layout (`0x00` = 27B, `0x01` = 59B)
-    ///   for full rolling-upgrade compatibility.
-    /// - `committed_lsn > 0`: sets `BINARY_FLAG_HAS_COMMITTED_LSN` (`0x02` = 35B
-    ///   without tail, `0x03` = 67B with tail) and appends `committed_lsn` LE.
     pub(super) fn encode_binary_v2(self, committed_lsn: u64) -> Vec<u8> {
         let has_tail = self.tail.is_some();
         let has_committed = committed_lsn > 0;
@@ -77,10 +58,6 @@ impl RangeCursor {
         out
     }
 
-    /// Decode either legacy v1 (`0x00`/`0x01`) or v2 (`0x02`/`0x03`) binary
-    /// range cursor bytes, returning `(cursor, committed_lsn)` where v1 payloads
-    /// decode with `committed_lsn = 0`. Fails closed on unknown flags or length
-    /// mismatch.
     pub(super) fn decode_binary_v2(bytes: &[u8]) -> Option<(Self, u64)> {
         if bytes.len() < Self::BINARY_HEADER_LEN || bytes[..2] != Self::BINARY_MAGIC {
             return None;
@@ -239,8 +216,6 @@ mod tests {
             RangeCursor::decode_binary(&truncated[..truncated.len() - 1]),
             None
         );
-
-        // Legacy Value::Text rows persisted by earlier releases still decode cleanly.
         let store = UnifiedStore::new();
         let legacy = cursor(77);
         store
@@ -265,7 +240,6 @@ mod tests {
 
     #[test]
     fn binary_cursor_v2_committed_lsn_roundtrips_and_preserves_legacy_v1_layout() {
-        // committed_lsn == 0 emits exact legacy v1 bytes (0x00=27B, 0x01=59B).
         for (lsn, expected_flag, expected_len) in [(41, 0x00u8, 27usize), (42, 0x01u8, 59usize)] {
             let expected = cursor(lsn);
             let encoded = expected.encode_binary_v2(0);
@@ -275,8 +249,6 @@ mod tests {
             assert_eq!(RangeCursor::decode_binary_v2(&encoded), Some((expected, 0)));
             assert_eq!(RangeCursor::decode_binary(&encoded), Some(expected));
         }
-
-        // committed_lsn > 0 emits v2 bytes (0x02=35B no-tail, 0x03=67B with-tail).
         for (lsn, committed_lsn, expected_flag, expected_len) in
             [(41, 39, 0x02u8, 35usize), (42, 42, 0x03u8, 67usize)]
         {
@@ -288,9 +260,7 @@ mod tests {
                 RangeCursor::decode_binary_v2(&encoded),
                 Some((expected, committed_lsn))
             );
-            // Transparent legacy reader still decodes the RangeCursor prefix.
             assert_eq!(RangeCursor::decode_binary(&encoded), Some(expected));
-            // Truncated or extra trailing bytes fail closed.
             assert_eq!(
                 RangeCursor::decode_binary_v2(&encoded[..encoded.len() - 1]),
                 None
@@ -299,8 +269,6 @@ mod tests {
             extended.push(0);
             assert_eq!(RangeCursor::decode_binary_v2(&extended), None);
         }
-
-        // Unknown flags fail closed.
         let mut unknown_flag = cursor(41).encode_binary_v2(39);
         unknown_flag[2] = 0x04;
         assert_eq!(RangeCursor::decode_binary_v2(&unknown_flag), None);
@@ -315,14 +283,12 @@ mod tests {
                 .expect("read initial committed_lsn"),
             0
         );
-        // Advancing committed_lsn before any cursor exists is a safe no-op returning 0.
         assert_eq!(
             store
                 .stage_range_committed_lsn("orders", 7, 10)
                 .expect("advance absent cursor"),
             0
         );
-
         store
             .stage_range_cursor_with_committed_lsn("orders", 7, Some((cursor(42), 40)))
             .expect("stage cursor v2");
@@ -338,8 +304,6 @@ mod tests {
                 .expect("read committed_lsn"),
             40
         );
-
-        // Plain stage_range_cursor preserves previously persisted committed_lsn.
         store
             .stage_range_cursor("orders", 7, Some(cursor(45)))
             .expect("update cursor");
@@ -349,8 +313,6 @@ mod tests {
                 .expect("read preserved committed_lsn"),
             Some((cursor(45), 40))
         );
-
-        // Monotonic advance refuses regression and clamps to applied lsn.
         assert_eq!(
             store
                 .stage_range_committed_lsn("orders", 7, 30)
@@ -375,8 +337,6 @@ mod tests {
                 .expect("read clamped committed_lsn"),
             45
         );
-
-        // Clearing the cursor clears committed_lsn too.
         store
             .stage_range_cursor("orders", 7, None)
             .expect("clear cursor");

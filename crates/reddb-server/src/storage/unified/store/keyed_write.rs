@@ -1,11 +1,6 @@
-//! Publish an unversioned keyed replacement and its metadata in one WAL batch.
-
 use super::commit::{StoreWalAction, StoreWalCaptureGuard};
 use super::*;
 
-/// Result of staging an unversioned keyed row write (insert or replacement +
-/// optional metadata) in memory under caller-held `vault_publication_lock`
-/// without awaiting `fdatasync` yet (`B-48`).
 pub(crate) struct StagedKeyedRow {
     pub(crate) id: EntityId,
     pub(crate) wal_actions: Vec<StoreWalAction>,
@@ -15,9 +10,6 @@ pub(crate) struct StagedKeyedRow {
 }
 
 impl UnifiedStore {
-    /// Execute a boot-time configuration seeding closure (`set_config_tree`,
-    /// `heal_critical_keys`, `apply_config_file`) inside a single captured WAL
-    /// commit instead of issuing one synchronous WAL fsync per leaf key.
     pub(crate) fn with_batched_config_seed<T>(
         &self,
         f: impl FnOnce() -> T,
@@ -52,8 +44,6 @@ impl UnifiedStore {
         Ok(out)
     }
 
-    /// Publish the boot-time `system.*` replacements together, retaining the
-    /// prior rows for rollback if the embedded WAL publication fails.
     pub(crate) fn write_system_config_batch(
         &self,
         rows: Vec<(UnifiedEntity, Vec<EntityId>)>,
@@ -194,18 +184,13 @@ impl UnifiedStore {
             Ok(())
         })();
         let actions = capture.finish();
-        // Keep a failed ticket alive through rollback: checkpoint's FIFO fence
-        // must still observe the failure while staged rows are being restored.
         let mut pending = None;
         let committed = staged.and_then(|()| {
             pending = self.enqueue_grouped_actions(&actions.actions)?;
             if let Some(pending) = &mut pending {
-                // Checkpoint drains these queued actions before replacing the WAL.
                 drop(publication.take());
                 self.complete_grouped_actions(pending, &actions.actions)
             } else {
-                // Retain each backend's durability contract, including the
-                // page flush after a committed WAL batch in paged Strict mode.
                 self.finish_paged_write(actions.actions)
             }
         });
@@ -217,13 +202,6 @@ impl UnifiedStore {
         Ok(id)
     }
 
-    /// Stage an unversioned keyed insert or replacement (+ optional metadata)
-    /// into in-memory storage and capture its [`StoreWalAction`]s without
-    /// flushing the WAL yet (`B-48`).
-    ///
-    /// Caller MUST hold `self.vault_publication_lock` continuously from this
-    /// call through WAL enqueue (and optional fused Primary outbox enqueue) so
-    /// no checkpoint can observe the staged data without its matching WAL batch.
     pub(crate) fn write_keyed_row_staged(
         &self,
         collection: &str,
@@ -300,10 +278,6 @@ impl UnifiedStore {
         })
     }
 
-    /// Undo a staged keyed write after WAL enqueue or `fdatasync` failure,
-    /// restoring any replaced row + metadata into a fresh segment.
-    ///
-    /// Caller MUST hold `self.vault_publication_lock`.
     pub(crate) fn rollback_staged_keyed_row(
         &self,
         collection: &str,
@@ -319,8 +293,6 @@ impl UnifiedStore {
             true,
         )?;
         if let Some(before) = rollback_before {
-            // A deleted flat slot retains its tombstone. Restore into a
-            // fresh growing segment so it cannot hide the restored row.
             if let Some(manager) = self.get_collection(collection) {
                 manager.force_seal()?;
             }
@@ -343,8 +315,6 @@ mod tests {
         entity
     }
 
-    // Paged opening hits the pre-existing Windows mandatory-lock limitation;
-    // the baseline reproduction is retained with the architecture evidence.
     #[cfg(unix)]
     #[test]
     fn strict_paged_keyed_writes_flush_pages_before_acknowledgement() {
@@ -378,7 +348,6 @@ mod tests {
                 .expect("seed");
             let before = store.get("keys", previous).expect("previous");
             let directory = tempfile::tempdir().expect("directory");
-            // Opening a directory as the artifact deterministically fails on both platforms.
             store.config.embedded_wal_path = Some(directory.path().to_path_buf());
             store.config.durability_mode = mode;
             assert!(store
@@ -395,7 +364,6 @@ mod tests {
                 metadata.fields
             );
             assert_eq!(store.get_collection("keys").unwrap().count(), 1);
-            // An IO failure fences this session even after in-memory rollback.
             store.config.embedded_wal_path = None;
             assert!(store
                 .write_keyed_row("keys", row("retry"), None, Some(previous))

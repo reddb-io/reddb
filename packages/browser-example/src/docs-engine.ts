@@ -14,7 +14,6 @@ const restLab = Boolean(document.querySelector('[data-rest-lab]'))
 const restName = 'reddb-docs-rest-lab'
 const selectionKey = restLab ? 'reddb-docs-rest-selected' : 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
-// Only open personal files by explicit selection. Include the former SDK demo's SQL files.
 const personalName = /^(reddb-docs-local-[0-9a-f-]{36}|reddb-browser-sql-playground-v1|reddb-browser-restored-[0-9a-f-]{36})$/
 let database: Database | undefined
 let scalar: Runtime | undefined
@@ -26,7 +25,6 @@ try {
 } catch {}
 
 export function databaseName() { return selected }
-// Omit the label when setup finishes and the explorer takes over the loading state.
 export type Progress = (label?: string, fraction?: number) => void
 export class SampleRequired extends Error {}
 
@@ -83,14 +81,12 @@ let connected: Database | undefined
 export function cloudConnected() { return Boolean(database && database === connected) }
 
 export async function releaseForLogin() {
-  // The browser may freeze this document before pagehide can release OPFS.
   await pendingFare
   await database?.close()
   database = undefined
 }
 
 export async function connectCloud(ask: AskSession) {
-  // Never enable outbound requests for a file imported from a backup.
   if (!selected.startsWith('reddb-docs-samples-') || database || opening) throw new Error()
   const name = selected
   opening = openFile(name, undefined, undefined, ask)
@@ -141,7 +137,6 @@ async function prepareFile(db: Database, name: string, report?: Progress) {
   if (names.has('fare_ticks') || names.has('flight_prices') || names.has('flight_fare_quotes')) {
     await db.cache('flight-fares').invalidate('GIG-LHR')
   }
-  // Install offline assets only once the reader has opened a local database.
   if (offlineLab() && !navigator.serviceWorker?.controller) {
     void navigator.serviceWorker?.register('./fare-api-worker.js', { scope: './' }).catch(() => {})
   }
@@ -184,7 +179,6 @@ async function prepareExample(db: Database, name: string, report?: Progress) {
 async function installSample(names: string[], report?: Progress) {
   const backup = await downloadSample(report)
   report?.('Creating your local database…')
-  // Other tabs can claim an unused name after we list the existing files.
   const existing = new Set(names)
   let conflicts = 0
   for (let slot = 1; conflicts < 3; slot++) {
@@ -221,7 +215,6 @@ async function openExample(report?: Progress, create = false) {
       if (error.code !== 'FILE_BUSY') throw error
       busyFile = true
       if (!selected) continue
-      // On reload the previous page can still be releasing this exact file.
       report?.('Waiting for the previous connection to close…')
       try {
         await navigator.locks.request('reddb-browser:' + name, { signal: AbortSignal.timeout(2500) }, () => {})
@@ -368,11 +361,9 @@ export async function deleteFile(name: string) {
   await database?.close()
   stopRest()
   database = undefined
-  // Hold the same exclusive file lock as the SDK across the removal.
   await navigator.locks.request('reddb-browser:' + name, { ifAvailable: true }, async lock => {
     if (!lock) throw new Error('This database is open in another tab.')
     const root = await navigator.storage.getDirectory()
-    // Remove the data file first so a failed unlink leaves its WAL recoverable.
     for (const folder of ['reddb-browser', 'reddb-browser-journals']) {
       try {
         const directory = await root.getDirectoryHandle(folder)
@@ -386,13 +377,10 @@ export async function deleteFile(name: string) {
 }
 
 export async function query(sql: string, report?: Progress, params: unknown[] = []) {
-  // Scalar queries can run even when a browser denies persistent storage.
-  // The Rust parser decides whether the statement needs a stored database.
   if (!database && !params.length) {
     const runtime = scalar ??= await createRuntime({ worker: databaseWorker() })
     try { return await runtime.executeScalar(sql) }
     catch (error) {
-      // The scalar runtime knows a subset of the functions. The embedded engine has them all and needs no file.
       if (error instanceof BrowserError && error.message.startsWith('unknown function')) {
         memory ??= await openEmbedded({ worker: databaseWorker() })
         return memory.query(sql)

@@ -1,4 +1,3 @@
-//! Run the production distance code in isolation with and without WASM SIMD.
 #![allow(dead_code)]
 
 #[path = "../../../crates/reddb-types/src/distance.rs"]

@@ -46,8 +46,6 @@ fn run_child(path: &Path, phase: &str, expected: i32) {
     );
 }
 
-/// Homes are already durable at the before-publication crash. Publish only
-/// one sealed header to reproduce a crash between the two superblock writes.
 pub(super) fn publish_one_slot(path: &Path) -> reddb_file::page_proof::PageReference {
     let bytes = std::fs::read(path).expect("prepared catalog pages");
     let previous = reference(path);

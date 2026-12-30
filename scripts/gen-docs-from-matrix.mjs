@@ -1,22 +1,4 @@
 #!/usr/bin/env node
-// Doc generation / doc-check against the public-surface contract matrix.
-//
-// Issue #568: public docs (README, docs/legacy/query/*.md, driver READMEs) are
-// generated from — and checked against — the contract matrix
-// (docs/legacy/conformance/public-surface-contract-matrix.json). The matrix is the
-// single source of truth (its release gate lives in
-// scripts/verify-contract-matrix.mjs). This tool projects the matrix into a
-// marker-delimited "Public-surface support" block inside each public doc, so
-// a doc can never present a surface as more-supported than the matrix says:
-// the block content is computed purely from the matrix, and `--check` fails
-// CI on any drift.
-//
-// Usage:
-//   node scripts/gen-docs-from-matrix.mjs --check   # CI gate: fail on drift / missing block
-//   node scripts/gen-docs-from-matrix.mjs --write    # regenerate blocks in place
-//   node scripts/gen-docs-from-matrix.mjs            # alias for --check
-//
-// Exit codes: 0 = in sync (or written), 1 = drift/missing block, 2 = malformed input.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -42,10 +24,6 @@ export function loadMatrix(absPath) {
   return matrix;
 }
 
-// The matrix `source` strings are informal pointers: some are repo-root
-// relative ("docs/legacy/query/insert.md"), some relative to docs/legacy/conformance/
-// ("../feedbacks.md"). Resolve to a repo-root-relative path if the file
-// exists, else null.
 export function resolveSource(source) {
   const candidates = [
     source,
@@ -61,11 +39,9 @@ export function resolveSource(source) {
 }
 
 function shortPromise(p) {
-  // Keep promise text on one table line.
   return p.promise.replace(/\s+/g, " ").trim();
 }
 
-// Render the inner content of a managed block (between the markers, exclusive).
 export function renderBlock(matrix, { surfaces, promises, intro }) {
   const cols = surfaces;
   const header = `| Promise | ${cols.join(" | ")} |`;
@@ -90,7 +66,6 @@ export function renderBlock(matrix, { surfaces, promises, intro }) {
   ].join("\n");
 }
 
-// Replace the managed region (markers + content) if present, else append it.
 export function applyBlock(fileText, innerContent) {
   const newline = fileText.includes("\r\n") ? "\r\n" : "\n";
   const managed = [BEGIN, innerContent, END].join("\n").replaceAll("\n", newline);
@@ -105,7 +80,6 @@ export function applyBlock(fileText, innerContent) {
   return [trimmed, "", managed, ""].join(newline);
 }
 
-// Extract the current managed region (markers + content) or null.
 export function extractBlock(fileText) {
   const beginIdx = fileText.indexOf(BEGIN);
   const endIdx = fileText.indexOf(END);
@@ -125,12 +99,10 @@ const ALL_SURFACES_INTRO =
   GEN_NOTE +
   "\n>\n> Every public RedDB promise and the status of each public surface that offers it.";
 
-// Build the full list of doc targets to manage.
 export function buildTargets(matrix) {
   const surfaceKeys = Object.keys(matrix.surfaces);
   const targets = [];
 
-  // 1. README.md — umbrella capability matrix across every surface.
   targets.push({
     file: "README.md",
     inner: renderBlock(matrix, {
@@ -140,7 +112,6 @@ export function buildTargets(matrix) {
     }),
   });
 
-  // 2. Each existing `source` doc — its own promises across every surface.
   const bySource = new Map();
   for (const p of matrix.promises) {
     const resolved = resolveSource(p.source);
@@ -161,8 +132,6 @@ export function buildTargets(matrix) {
     });
   }
 
-  // 3. Driver READMEs — the driver_helpers column for every promise. Globbed
-  //    so a new driver is covered automatically once it has a README.
   const driverReadmes = [];
   const clientReadme = "crates/reddb-client/README.md";
   if (fs.existsSync(path.resolve(repoRoot, clientReadme))) driverReadmes.push(clientReadme);

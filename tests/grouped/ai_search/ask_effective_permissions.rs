@@ -1,4 +1,3 @@
-//! Compare the SQL and ASK results from the same authenticated HTTP session.
 use super::{configure_planner, env_lock, exec, open_rt, EnvVarGuard, ScriptedStub};
 use reddb::auth::policies::Policy;
 use reddb::auth::store::PrincipalRef;
@@ -15,8 +14,6 @@ const MARKERS: [&str; 4] = ["A_CURRENT", "A_PREVIOUS", "B_CURRENT", "C_CURRENT"]
 const FIRST: &str = "Which reports can I see?";
 const FOLLOW_UP: &str = "And which can I see now?";
 
-// Each request uses the real HTTP edge and the same runtime. Joining the
-// one-shot listener also releases the database before the tempdir is dropped.
 fn post(server: &RedDBServer, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -222,8 +219,6 @@ fn assert_turn(
     if thread != "new" {
         assert!(calls[0].contains(FIRST) && calls[0].contains(FOLLOW_UP));
     }
-    // The shared column exists on both tables. Discovery must respect the
-    // collection policy both when listing the catalog and when finding fields.
     let catalog = observed_rows(&calls[1], "reddb_catalog");
     let reports = catalog.iter().find(|row| row["name"] == "reports").unwrap();
     assert_eq!(
@@ -405,9 +400,6 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     for forbidden in ["A_PREVIOUS", "B_CURRENT", "C_CURRENT", "audit_archive"] {
         assert!(calls[start..].iter().all(|body| !body.contains(forbidden)));
     }
-
-    // With RLS still enabled and its last allowing policy removed, also
-    // exercise the SQL command entry point and its ordinary, unthreaded path.
     exec(&rt, "DROP POLICY own_reports ON reports");
     let start = stub.chat_bodies().len();
     let (status, empty) = post(

@@ -1,16 +1,16 @@
-//! Cross-column writes must preserve the numeric value of a fixed-scale DECIMAL.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn run(db: &RedDBRuntime, sql: &str) {
-    db.execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    db.exec(sql);
 }
 
 fn values(db: &RedDBRuntime, table: &str, column: &str) -> Vec<Value> {
     let sql = format!("SELECT {column} FROM {table} ORDER BY id");
-    db.execute_query(&sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    db.exec(&sql)
         .result
         .records
         .iter()
@@ -55,31 +55,29 @@ fn decimal_columns_keep_their_value_after_reopen() {
 
 #[test]
 fn typed_parameters_and_float_literals_agree() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     run(&db, "CREATE TABLE dst (id INT, v FLOAT)");
     run(&db, "INSERT INTO dst (id, v) VALUES (1, 1.5), (2, 0)");
-    db.execute_query_with_params(
+    db.exec_params(
         "UPDATE dst SET v = $1 WHERE id = 2",
         &[Value::Decimal(15_000)],
-    )
-    .expect("update with a DECIMAL parameter");
+    );
     for (id, input) in [
         (3, Value::Decimal(15_000)),
         (4, Value::Float(1.5)),
         (5, Value::text("1.5")),
     ] {
-        db.execute_query_with_params(
+        db.exec_params(
             "INSERT INTO dst (id, v) VALUES ($1, $2)",
             &[Value::Integer(id), input],
-        )
-        .expect("insert with a bound value");
+        );
     }
     assert_eq!(values(&db, "dst", "v"), vec![Value::Float(1.5); 5]);
 }
 
 #[test]
 fn only_whole_decimals_fit_an_integer_column() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     run(&db, "CREATE TABLE src (id INT, d DECIMAL)");
     run(&db, "CREATE TABLE dst (id INT, v INT)");
     run(&db, "INSERT INTO src (id, d) VALUES (1, '1.5')");

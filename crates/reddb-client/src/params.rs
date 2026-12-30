@@ -1,35 +1,6 @@
-//! Driver-side parameter values for `query_with(sql, &[Value])`.
-//!
-//! Tracer-bullet implementation of issue #364 (Rust leg of PRD #351).
-//! Mirrors the same `Value` taxonomy the Go (`drivers/go/redwire/value.go`)
-//! and JS (`drivers/js/src/redwire.js`) drivers ship: 10 variants that map
-//! 1:1 to the engine's binder slots through `reddb_types::Value`.
-//!
-//! Deep module pattern: this module owns *only* parameter serialization.
-//! Transports import it; they don't reimplement type mapping. Two conversions
-//! are exposed:
-//!
-//! - [`Value::into_json_param`] → `serde_json::Value` for HTTP (POST /query)
-//!   and any future JSON-RPC transport. Uses the `{"$bytes": ...}` / `{"$ts":
-//!   ...}` / `{"$uuid": ...}` envelope agreed in ADR 0001 / PRD #351.
-//! - [`Value::into_schema_value`] (cfg `embedded`) → `SchemaValue` for the
-//!   in-process binder. Avoids JSON round-trip on the hot embedded path.
-//!
-//! `IntoValue` covers the natural Rust → `Value` conversions called out by
-//! the issue: primitives, `Vec<f32>`, `&[u8]`, `serde_json::Value`,
-//! `chrono::DateTime` (when `chrono` is in the caller's deps — we accept a
-//! plain `i64` seconds-since-epoch so we don't force a chrono dep on the
-//! client crate), and `Uuid` (16-byte raw form — callers using the `uuid`
-//! crate convert via `Uuid::as_bytes`).
-
 use crate::types::JsonValue;
 use reddb_types::encoding::base64_encode;
 
-/// One parameter value for a `query_with(sql, params)` call.
-///
-/// Variants mirror the engine's binder slots; see
-/// `crates/reddb-server/src/storage/query/user_params.rs` for the
-/// authoritative per-slot type rules.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -38,27 +9,18 @@ pub enum Value {
     Float(f64),
     Text(String),
     Bytes(Vec<u8>),
-    /// f32 vector for similarity / vector slots.
     Vector(Vec<f32>),
-    /// Structured JSON (object / array / scalar).
     Json(JsonValue),
-    /// Seconds since Unix epoch.
     Timestamp(i64),
-    /// Raw 16-byte UUID.
     Uuid([u8; 16]),
 }
 
 impl Value {
-    /// Compatibility constructor for issue #386 examples and callers coming
-    /// from drivers that spell the integer wire value as `Int64`.
     #[allow(non_snake_case)]
     pub fn Int64(value: i64) -> Self {
         Self::Int(value)
     }
 
-    /// Canonical JSON envelope used by HTTP `POST /query`'s `params`
-    /// field and any future JSON-RPC transport. Matches the shape
-    /// `crates/reddb-server/src/server/handlers_query.rs` accepts.
     pub fn into_json_param(self) -> serde_json::Value {
         match self {
             Value::Null => serde_json::Value::Null,
@@ -84,9 +46,6 @@ impl Value {
         }
     }
 
-    /// In-process conversion to the engine's `SchemaValue`. Skips JSON
-    /// round-trip on the embedded path. Available only when the crate
-    /// is built with `embedded`.
     #[cfg(feature = "embedded")]
     pub fn into_schema_value(self) -> reddb_types::Value {
         use reddb_types::Value as SV;
@@ -105,8 +64,6 @@ impl Value {
     }
 }
 
-/// Ergonomic conversions so callers can write
-/// `db.query_with(sql, &[42i64.into(), "alice".into()])`.
 pub trait IntoValue {
     fn into_value(self) -> Value;
 }
@@ -136,13 +93,6 @@ int_into_value!(i8, i16, i32, i64, u8, u16, u32);
 
 impl IntoValue for u64 {
     fn into_value(self) -> Value {
-        // u64 > i64::MAX is currently out of band — match Go driver's
-        // overflow contract and surface it as a runtime error at
-        // serialize time rather than silently wrapping. The simplest
-        // path is to clamp via `try_from` and panic on overflow; the
-        // typed `query_with` API takes already-built `Value`s, so the
-        // caller can route through `Value::Int` directly when they need
-        // explicit handling.
         Value::Int(i64::try_from(self).expect("u64 param > i64::MAX"))
     }
 }
@@ -216,10 +166,6 @@ impl<T: IntoValue> IntoValue for Option<T> {
     }
 }
 
-/// Convert user-facing parameter containers into the driver Value list.
-///
-/// This trait is sealed so the accepted parameter shapes remain explicit and
-/// consistent across transports.
 pub trait IntoParams: sealed::Sealed {
     fn into_params(self) -> Vec<Value>;
 }
@@ -418,7 +364,6 @@ mod tests {
 
     #[test]
     fn base64_encode_known_vectors() {
-        // RFC 4648 §10 test vectors.
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");

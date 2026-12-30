@@ -1,41 +1,17 @@
-//! Parser for KV commands: `KV PUT key = value [EXPIRE n unit] [IF NOT EXISTS]`,
-//! `KV GET key`, `KV DELETE key`, `KV INCR key [BY n] [EXPIRE dur]`,
-//! `KV CAS key EXPECT <val|NULL> SET <val> [EXPIRE dur]`.
-//!
-//! Syntax summary:
-//! ```text
-//! KV PUT  <key> = <value> [EXPIRE <n> [unit]] [IF NOT EXISTS]
-//! KV PUT  <key> = <value> [EXPIRE <n> [unit]] [TAGS [tag, ...]]
-//! KV GET  <key>
-//! KV DELETE <key>
-//! INVALIDATE TAGS [tag, ...] FROM <collection>
-//! KV INCR <key> [BY <n>] [EXPIRE <n> [unit]]
-//! KV DECR <key> [BY <n>] [EXPIRE <n> [unit]]   -- sugar for INCR BY -n
-//! KV CAS  <key> EXPECT <value|NULL> SET <value> [EXPIRE <n> [unit]]
-//! ```
-//!
-//! Key forms:
-//! - Bare:   `name`          → collection = "kv_default", key = "name"
-//! - Dotted: `sessions.abc`  → collection = "sessions", key = "abc"
-//! - Quoted: `'a:b'` or `sessions.'a:b'` for keys with special characters
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{KvCommand, QueryExpr};
 use crate::lexer::Token;
 use reddb_types::catalog::CollectionModel;
 
-/// Default collection used when a bare (non-dotted) key is specified.
 pub const KV_DEFAULT_COLLECTION: &str = "kv_default";
 
 impl<'a> Parser<'a> {
-    /// Parse `KV <verb> …` (called after the leading `KV` token is consumed).
     pub fn parse_kv_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Kv)?;
         self.parse_keyed_command_body(CollectionModel::KV)
     }
 
-    /// Parse `VAULT <verb> …` (called before consuming the leading identifier).
     pub fn parse_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
         if !self.consume_ident_ci("VAULT")? {
             return Err(ParseError::expected(
@@ -229,7 +205,6 @@ impl<'a> Parser<'a> {
         self.parse_kv_watch(CollectionModel::VAULT)
     }
 
-    /// Parse `UNSEAL VAULT <collection.key>`.
     pub fn parse_unseal_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
         if !self.consume_ident_ci("REVEAL")? && !self.consume_ident_ci("UNSEAL")? {
             return Err(ParseError::expected(
@@ -254,7 +229,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse top-level `ROTATE/HISTORY/DELETE/PURGE VAULT <collection.key>`.
     pub fn parse_vault_lifecycle_command(&mut self) -> Result<QueryExpr, ParseError> {
         let operation = if matches!(self.peek(), Token::Purge) {
             self.advance()?;
@@ -321,8 +295,6 @@ impl<'a> Parser<'a> {
 
     fn parse_kv_put(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
-
-        // Expect `=`
         if !self.consume(&Token::Eq)? {
             return Err(ParseError::expected(
                 vec!["="],
@@ -345,7 +317,6 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("TAGS")? {
                 tags = self.parse_kv_tag_list()?;
             } else if self.consume(&Token::If)? {
-                // IF NOT EXISTS
                 if !self.consume(&Token::Not)? && !self.consume_ident_ci("NOT")? {
                     return Err(ParseError::expected(
                         vec!["NOT"],
@@ -377,7 +348,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse `INVALIDATE TAGS [tag, ...] FROM collection`.
     pub(crate) fn parse_kv_invalidate_tags_after_invalidate(
         &mut self,
     ) -> Result<QueryExpr, ParseError> {
@@ -403,9 +373,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse a key that may be bare (`name`) or dotted (`collection.key`).
-    /// Keys with punctuation must be quoted as a string literal.
-    /// Returns `(collection, key)`.
     pub(crate) fn parse_kv_key(
         &mut self,
         model: CollectionModel,
@@ -570,7 +537,6 @@ impl<'a> Parser<'a> {
         self.finish_collection_name(name, false)
     }
 
-    /// Parse `INCR/DECR key [BY n] [EXPIRE dur]`. `sign` is +1 or -1.
     fn parse_kv_incr(
         &mut self,
         model: CollectionModel,
@@ -582,8 +548,6 @@ impl<'a> Parser<'a> {
 
         loop {
             if self.consume(&Token::By)? || self.consume_ident_ci("BY")? {
-                // Integer literals already carry an exact i64. Keep the legacy
-                // rounding rule for fractional steps and the minimum step of one.
                 let magnitude = if matches!(self.peek(), Token::Integer(_)) {
                     self.parse_integer()?
                 } else {
@@ -661,11 +625,8 @@ impl<'a> Parser<'a> {
         Ok(tag)
     }
 
-    /// Parse `KV CAS key EXPECT <val|NULL> SET <val> [EXPIRE dur]`.
     fn parse_kv_cas(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
-
-        // EXPECT <value | NULL>
         if !self.consume_ident_ci("EXPECT")? {
             return Err(ParseError::expected(
                 vec!["EXPECT"],
@@ -679,8 +640,6 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.parse_value()?)
         };
-
-        // SET <value>
         if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
             return Err(ParseError::expected(
                 vec!["SET"],
@@ -689,8 +648,6 @@ impl<'a> Parser<'a> {
             ));
         }
         let new_value = self.parse_value()?;
-
-        // Optional EXPIRE
         let mut ttl_ms: Option<u64> = None;
         if self.consume_ident_ci("EXPIRE")? {
             let n = self.parse_float()?;
@@ -708,7 +665,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Duration unit multiplier to milliseconds, defaulting to seconds.
     fn parse_kv_duration_unit(&mut self) -> Result<f64, ParseError> {
         let mult = match self.peek().clone() {
             Token::Min => 60_000.0,

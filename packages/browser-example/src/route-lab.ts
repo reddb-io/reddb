@@ -4,7 +4,6 @@ import { mount, unmount } from 'svelte'
 import { fromStore, writable } from 'svelte/store'
 import { CodeBlock } from '@reddb-io/design-system/base'
 
-// A new worker and an unnamed database keep each run independent of OPFS and previous runs.
 export async function openRouteLab(direct: number) {
   if (!Number.isSafeInteger(direct) || direct < 0 || direct > 1000000) throw new Error('Enter a direct fare between 0 and 1000000 cents.')
   const initialSql = [

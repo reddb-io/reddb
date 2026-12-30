@@ -1,13 +1,3 @@
-/**
- * SQL query-parameter serialization — the wire encoding shared by every
- * transport. Pure JS: value encoding, base64, UUID, Date, typed-array,
- * and NaN/Infinity handling. Imports zero `node:` built-ins.
- *
- * `Buffer` is referenced only behind a `typeof Buffer !== 'undefined'`
- * guard so the module loads unchanged on runtimes that have no `Buffer`
- * (browsers, Deno without the node shim).
- */
-
 import { RedDBError } from './errors.js'
 
 const MIN_I64 = -(1n << 63n)
@@ -128,7 +118,6 @@ export function assertSupportedParam(value) {
 
 function serializeBinaryParam(value) {
   if (value instanceof Uint8Array || value instanceof Float32Array || value instanceof Float64Array) {
-    // Preserve the existing handling of empty, detached and resized views.
     if (value.byteLength === 0) return serializeParam(value)
     return value
   }

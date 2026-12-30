@@ -1,21 +1,14 @@
-//! Shared live optimistic transaction state; host runtimes own durable publication.
-
 pub mod read;
 pub mod snapshot;
 pub mod state;
 pub mod visibility;
 
-/// Isolation level requested by `BEGIN ISOLATION LEVEL ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IsolationLevel {
-    /// `READ UNCOMMITTED`
     ReadUncommitted,
-    /// `READ COMMITTED`
     ReadCommitted,
-    /// `REPEATABLE READ` / `SNAPSHOT`
     #[default]
     SnapshotIsolation,
-    /// `SERIALIZABLE`
     Serializable,
 }
 

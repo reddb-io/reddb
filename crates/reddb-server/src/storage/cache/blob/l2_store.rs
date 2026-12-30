@@ -36,9 +36,6 @@ struct StoredRecord {
     framed: Vec<u8>,
 }
 
-/// Single-file L2 backend stored as an internal collection in the owning
-/// UnifiedStore. Record replacement and the byte counter are published in one
-/// WAL batch, so restart never trusts a counter older than the cache rows.
 pub(super) struct StoreBlobCacheL2 {
     store: Arc<UnifiedStore>,
     operation: RwLock<()>,
@@ -65,9 +62,6 @@ impl StoreBlobCacheL2 {
             Value::UnsignedInteger(bytes) => Some(bytes),
             _ => None,
         });
-        // Missing control beside data indicates an interrupted pre-transactional
-        // prototype or manual damage. This is a rare recovery path; scan once
-        // rather than undercounting and escaping the configured quota.
         let bytes_in_use = if let Some(bytes) = control {
             bytes
         } else {
@@ -91,9 +85,6 @@ impl StoreBlobCacheL2 {
             publication_epoch: AtomicU64::new(0),
             expiry_rebuild_cursor: Mutex::new(None),
             synopsis: RwLock::new(HashMap::new()),
-            // A non-empty reopened cache skips an O(N) cold-start rebuild.
-            // Until a future background rebuild completes, `may_contain`
-            // conservatively returns true and exact key lookup remains correct.
             synopsis_complete: AtomicBool::new(data_rows == 0),
             bytes_in_use: AtomicU64::new(bytes_in_use),
             bytes_max,
@@ -125,7 +116,6 @@ impl StoreBlobCacheL2 {
 
     fn publish_rows(&self, rows: RowPublication) -> Result<(), crate::storage::StoreError> {
         self.store.publish_rows(rows)?;
-        // Readers may finish decoding a snapshot after this publication.
         self.publication_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -432,8 +422,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             self.synopsis.write().remove(namespace);
         }
         drop(operation);
-        // The durable generation fences all remaining records. Reclaim any
-        // additional bounded batches using the ordinary deletion path.
         if more {
             self.delete_namespace(namespace);
         }
@@ -451,8 +439,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             self.synopsis_metadata_reads.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        // The metadata and frame now belong to this read. Writers and other
-        // readers can proceed while we verify the CRC and decode the payload.
         drop(operation);
         if stored.record.namespace_generation > generation {
             return None;
@@ -680,10 +666,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             };
         }
         let expiry_limit = hard_limit.saturating_sub(rebuild_scanned);
-
-        // Once ready, the projection lookup is ordered by deadline and never
-        // scans cache rows. Older or bounded-residency checkpoints reach this
-        // point after the paced reconstruction above completes.
         let mut candidates = manager.expired_metadata_ids(now_ms, expiry_limit.saturating_add(1));
         let mut truncated = candidates.len() > expiry_limit;
         candidates.truncate(expiry_limit);
@@ -704,9 +686,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 continue;
             };
             let Some((record, _)) = decode_entity_record(&entity) else {
-                // A corrupt cache row is derived state. Remove it instead of
-                // leaving a permanently-due projection entry. Its unknown
-                // byte charge remains conservatively counted.
                 expired.push((id, None));
                 continue;
             };
@@ -718,9 +697,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 reclaimed = reclaimed.saturating_add(record.byte_len);
                 expired.push((id, Some(record)));
             } else {
-                // Defensive repair for a stale volatile projection. Normal
-                // atomic replacement removes the old id and installs the new
-                // deadline in the same publication.
                 let metadata = expiry_metadata(record.expires_at_unix_ms);
                 manager.restore_metadata_expiry(&entity, metadata.as_ref());
             }
@@ -782,7 +758,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
     }
 
     fn resident_metadata_bytes(&self) -> u64 {
-        // Store pages/segments are already charged by the owning UnifiedStore.
         self.stats_synopsis_bytes()
     }
 

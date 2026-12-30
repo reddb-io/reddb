@@ -1,20 +1,11 @@
-//! Large-value codec for vector/B-tree persisted payloads.
-//!
-//! This byte-slice codec knows nothing about pages, MVCC, or overflow chains.
-//! It stores either raw bytes or an LZ4 block prefixed with the original length.
-
-/// One-byte tag stored alongside the encoded payload.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueFlag {
-    /// Payload bytes are the original input, byte-identical.
     Raw = 0,
-    /// Payload bytes are an LZ4 block with a little-endian `u32` raw length.
     Lz4 = 1,
 }
 
 impl ValueFlag {
-    /// Convert from the on-disk tag byte. Unknown tags are rejected.
     pub fn from_byte(b: u8) -> Result<Self, ValueCodecError> {
         match b {
             0 => Ok(ValueFlag::Raw),
@@ -46,10 +37,6 @@ impl std::fmt::Display for ValueCodecError {
 
 impl std::error::Error for ValueCodecError {}
 
-/// Encode `input` for storage. Returns the flag and stored bytes.
-///
-/// When LZ4 would not shrink the input including the 4-byte raw length header,
-/// the codec returns raw bytes. Equal size is treated as no win.
 pub fn encode(input: &[u8]) -> (ValueFlag, Vec<u8>) {
     if input.is_empty() {
         return (ValueFlag::Raw, Vec::new());
@@ -66,7 +53,6 @@ pub fn encode(input: &[u8]) -> (ValueFlag, Vec<u8>) {
     }
 }
 
-/// Return the on-disk size [`encode`] would choose without returning the bytes.
 pub fn would_encode_to(input: &[u8]) -> usize {
     if input.is_empty() {
         return 0;
@@ -80,7 +66,6 @@ pub fn would_encode_to(input: &[u8]) -> usize {
     }
 }
 
-/// Inspect the authoritative codec framing before reserving expansion space.
 pub fn decoded_length(flag: ValueFlag, bytes: &[u8]) -> Result<usize, ValueCodecError> {
     match flag {
         ValueFlag::Raw => Ok(bytes.len()),
@@ -94,7 +79,6 @@ pub fn decoded_length(flag: ValueFlag, bytes: &[u8]) -> Result<usize, ValueCodec
     }
 }
 
-/// Decode a `(flag, bytes)` pair produced by [`encode`].
 pub fn decode(flag: ValueFlag, bytes: &[u8]) -> Result<Vec<u8>, ValueCodecError> {
     match flag {
         ValueFlag::Raw => Ok(bytes.to_vec()),

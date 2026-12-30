@@ -1,12 +1,7 @@
-// Read-only sizing for full, equal-sized copies on distinct data nodes.
-// node scripts/cluster_capacity.mjs --rf 3 --reserve 20 50 50 50 100
-// node scripts/cluster_capacity.mjs --status-files node1.json node2.json node3.json
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-// Removing the k largest nodes leaves at least rf - k copies on the rest.
-// The tightest such bound is achievable with arbitrarily divisible ranges.
 function ceiling(budgets, rf) {
   if (budgets.length < rf) return null;
   const sorted = [...budgets].sort((a, b) => a - b);
@@ -20,8 +15,6 @@ function ceiling(budgets, rf) {
   return limit;
 }
 
-// One advisory pass for equal-size ranges. Keep owners fixed, only consider
-// complete replica sets, and never propose two moves of the same range.
 function mirrorPreview(topology, nodes, rf) {
   const peers = topology.peers.filter(p => !p.is_witness).map(p => p.node_id);
   const byId = new Map(nodes.map(node => [node.id, node]));
@@ -45,16 +38,11 @@ function mirrorPreview(topology, nodes, rf) {
   for (const range of topology.ranges) {
     const mirrors = range.hot_mirror_replicas.map(id => byId.get(id));
     for (const n of mirrors) n.mirrorsLeft--;
-    // Avoid shuffling copies between already-full members while a new
-    // member is catching up. Transfers to a full disk are never suggested.
     const targets = nodes.filter(n => n.free > 0 && n.copies < share(n)
       && n.id !== range.owner_id && !mirrors.includes(n));
     if (!mirrors.length || !targets.length) continue;
-    // A transfer must strictly decrease the sum of copies² / byte budget.
     const removal = n => (2 * n.copies - 1) / n.budget;
     const addition = n => (2 * n.copies + 1) / n.budget;
-    // Break a tie in favor of the source with fewer remaining chances
-    // to shed a mirror. Owners cannot move in this preview.
     const from = mirrors.reduce((a, b) => {
       if (removal(a) === removal(b)) return a.mirrorsLeft <= b.mirrorsLeft ? a : b;
       return removal(a) > removal(b) ? a : b;
@@ -88,7 +76,6 @@ export function capacity(volumes, rf, reserve, topology) {
       copies: 0, mirrorsLeft: 0,
     };
   });
-  // Removing the largest budget leaves the least capacity for rebuilding.
   const budgets = nodes.map(n => n.budget).sort((a, b) => a - b);
   return {
     nodes: volumes.length, rf, reserve_percent: reserve, raw_bytes: raw,

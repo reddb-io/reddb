@@ -1,6 +1,3 @@
-//! What the names in the JSON of a write mean: a field to change, an order for
-//! the lifetime, or nothing that the server knows.
-
 use std::borrow::Cow;
 
 use crate::application::ttl_payload::{
@@ -10,11 +7,8 @@ use crate::json::Value as JsonValue;
 use crate::storage::unified::MetadataValue;
 use crate::{RedDBError, RedDBResult};
 
-/// What a `PATCH` reads beside the names for the lifetime.
 const PATCH_NAMES: [&str; 4] = ["fields", "metadata", "operations", "dry_run"];
 
-/// What the answer to a read has beside the fields. A client that sends back a
-/// row as it was read sends these too.
 const READ_NAMES: [&str; 14] = [
     "rid",
     "kind",
@@ -32,10 +26,6 @@ const READ_NAMES: [&str; 14] = [
     "identity",
 ];
 
-/// Refuse a payload with a name that is neither in `known` nor one for the
-/// lifetime. Without this the answer would be OK and the value lost.
-///
-/// `where_to` ends the message: where such a value belongs.
 pub(crate) fn refuse_unknown_names(
     payload: &JsonValue,
     known: &[&str],
@@ -64,9 +54,6 @@ pub(crate) fn refuse_unknown_names(
     Err(RedDBError::Query(message))
 }
 
-/// Refuse a `PATCH` of a row, node, edge, key or vector that has something the
-/// server would drop. A document is no such thing: its fields can stand
-/// directly in the payload.
 pub(crate) fn check_patch_of_a_row(payload: &JsonValue) -> RedDBResult<()> {
     let object = match payload {
         JsonValue::Null => return Ok(()),
@@ -92,11 +79,6 @@ pub(crate) fn check_patch_of_a_row(payload: &JsonValue) -> RedDBResult<()> {
     )
 }
 
-/// The names in a `PATCH` of `document` that set its lifetime.
-///
-/// A document that has a field `ttl` or `expires_at` must come back as it was
-/// read. So such a name is a field when the document has it and the payload
-/// changes other fields too. `{"ttl": "30m"}` alone is an order.
 pub(crate) fn lifetime_orders(payload: &JsonValue, document: &JsonValue) -> Vec<&'static str> {
     let fields_or_orders = fields_or_orders(payload);
     LIFETIME_NAMES
@@ -106,15 +88,12 @@ pub(crate) fn lifetime_orders(payload: &JsonValue, document: &JsonValue) -> Vec<
         .collect()
 }
 
-/// The names for the lifetime in `payload` that are fields in one document and
-/// orders in another.
 pub(crate) fn fields_or_orders(payload: &JsonValue) -> Vec<&'static str> {
     let Some(object) = payload.as_object() else {
         return Vec::new();
     };
     let changes_fields = object.iter().any(|(name, value)| {
         let name = name.as_str();
-        // The fields in `body` and in `fields` have their own place.
         let holds_fields =
             matches!(name, "body" | "fields") && matches!(value, JsonValue::Object(_));
         !holds_fields && !PATCH_NAMES[1..].contains(&name) && !LIFETIME_NAMES.contains(&name)
@@ -125,7 +104,6 @@ pub(crate) fn fields_or_orders(payload: &JsonValue) -> Vec<&'static str> {
         .collect()
 }
 
-/// The fields that a `PATCH` without `operations` changes in a document.
 pub(crate) fn document_fields<'a>(payload: &'a JsonValue, orders: &[&str]) -> Cow<'a, JsonValue> {
     let JsonValue::Object(object) = payload else {
         return Cow::Borrowed(payload);
@@ -135,7 +113,6 @@ pub(crate) fn document_fields<'a>(payload: &'a JsonValue, orders: &[&str]) -> Co
             return Cow::Borrowed(body);
         }
     }
-    // `fields` holds the fields to change. It is no field of its own.
     let has_fields = matches!(object.get("fields"), Some(JsonValue::Object(_)));
     if !has_fields && orders.is_empty() {
         return Cow::Borrowed(payload);
@@ -145,9 +122,6 @@ pub(crate) fn document_fields<'a>(payload: &'a JsonValue, orders: &[&str]) -> Co
     Cow::Owned(JsonValue::Object(rest))
 }
 
-/// Every merge patch that [`document_fields`] can give for `payload`, for a
-/// caller that has not read the document. Whether a name like `ttl` is a field
-/// depends on the document, so it is one here.
 pub(crate) fn possible_document_fields(payload: &JsonValue) -> Vec<Cow<'_, JsonValue>> {
     let orders: Vec<&str> = LIFETIME_NAMES
         .into_iter()
@@ -160,7 +134,6 @@ pub(crate) fn possible_document_fields(payload: &JsonValue) -> Vec<Cow<'_, JsonV
     patches
 }
 
-/// `error` about the lifetime of a document, and how to store the value.
 pub(crate) fn no_lifetime(error: RedDBError) -> RedDBError {
     match error {
         RedDBError::Query(message) => RedDBError::Query(format!(
@@ -170,9 +143,6 @@ pub(crate) fn no_lifetime(error: RedDBError) -> RedDBError {
     }
 }
 
-/// The document in the payload of a new one, and the metadata for its lifetime.
-///
-/// Without `body` the whole payload is the document, with every name in it.
 pub(crate) fn new_document(
     payload: &JsonValue,
 ) -> RedDBResult<(JsonValue, Vec<(String, MetadataValue)>)> {
@@ -187,8 +157,6 @@ pub(crate) fn new_document(
     Ok((body.clone(), parse_top_level_ttl_metadata_entries(payload)?))
 }
 
-/// The milliseconds that the payload of a key with its value lets it live.
-/// `known` are the other names that the caller reads.
 pub(crate) fn lifetime_of_a_key(payload: &JsonValue, known: &[&str]) -> RedDBResult<Option<u64>> {
     refuse_unknown_names(payload, known, "write what the key holds in 'value'")?;
     let now = std::time::SystemTime::now()
@@ -197,7 +165,6 @@ pub(crate) fn lifetime_of_a_key(payload: &JsonValue, known: &[&str]) -> RedDBRes
     parse_lifetime_ms(payload, now)
 }
 
-/// Refuse a `PATCH` of the value of a key that has more than `operations`.
 pub(crate) fn check_patch_of_a_key(payload: &JsonValue) -> RedDBResult<()> {
     if let Some(name) = LIFETIME_NAMES
         .iter()
@@ -226,7 +193,6 @@ mod tests {
     fn a_name_for_the_lifetime_is_an_order_or_a_field() {
         let document = json(r#"{"id": 1, "ttl": 3, "_ttl": 3, "expires_at": 9}"#);
         for (payload, orders, fields) in [
-            // As it was read, and with another value.
             (
                 r#"{"id": 1, "ttl": 3, "_ttl": 3, "expires_at": 9}"#,
                 &[][..],
@@ -234,7 +200,6 @@ mod tests {
             ),
             (r#"{"a": 1, "ttl": 4}"#, &[], r#"{"a": 1, "ttl": 4}"#),
             (r#"{"a": 1, "ttl": null}"#, &[], r#"{"a": 1, "ttl": null}"#),
-            // Nothing else, or the other fields have their own place.
             (r#"{"ttl": "30m"}"#, &["ttl"], "{}"),
             (
                 r#"{"body": {"ttl": 4}, "ttl": "30m"}"#,
@@ -242,7 +207,6 @@ mod tests {
                 r#"{"ttl": 4}"#,
             ),
             (r#"{"fields": {"ttl": 4}, "ttl": "30m"}"#, &["ttl"], "{}"),
-            // The document has no such field.
             (r#"{"a": 1, "ttl_ms": 5}"#, &["ttl_ms"], r#"{"a": 1}"#),
             (r#"{"body": {"a": 1}}"#, &[], r#"{"a": 1}"#),
             (

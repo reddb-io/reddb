@@ -1,7 +1,3 @@
-//! Batch Operations for High-Performance Bulk Inserts
-//!
-//! BatchBuilder for efficient multi-entity insertion.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,7 +10,6 @@ use super::{run_preprocessors, SharedPreprocessors};
 use crate::storage::unified::devx::refs::{NodeRef, VectorRef};
 use reddb_types::Value;
 
-/// Batch operations for high-performance bulk inserts
 pub struct BatchBuilder {
     runtime: Option<crate::runtime::WeakRuntime>,
     store: Arc<UnifiedStore>,
@@ -43,7 +38,6 @@ impl BatchBuilder {
         }
     }
 
-    /// Add a node to the batch
     pub fn add_node(
         mut self,
         collection: impl Into<String>,
@@ -63,7 +57,6 @@ impl BatchBuilder {
         self
     }
 
-    /// Add a node with an explicit node type to the batch.
     pub fn add_node_with_type(
         mut self,
         collection: impl Into<String>,
@@ -90,7 +83,6 @@ impl BatchBuilder {
         self
     }
 
-    /// Add an edge to the batch.
     pub fn add_edge(
         mut self,
         collection: impl Into<String>,
@@ -128,7 +120,6 @@ impl BatchBuilder {
         self
     }
 
-    /// Add a vector to the batch
     pub fn add_vector(
         mut self,
         collection: impl Into<String>,
@@ -152,7 +143,6 @@ impl BatchBuilder {
         self
     }
 
-    /// Add a table row to the batch.
     pub fn add_row(
         mut self,
         collection: impl Into<String>,
@@ -192,7 +182,6 @@ impl BatchBuilder {
         self
     }
 
-    /// Stamp graph entities before their first storage and WAL publication.
     pub(crate) fn with_graph_xmin(mut self, xmin: Option<u64>) -> Self {
         if let Some(xmin) = xmin {
             for (_, entity, _) in self.nodes.iter_mut().chain(self.edges.iter_mut()) {
@@ -211,7 +200,6 @@ impl BatchBuilder {
         self
     }
 
-    /// Execute the batch
     pub fn execute(mut self) -> Result<BatchResult, DevXError> {
         let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
         let store = self.store.clone();
@@ -248,7 +236,6 @@ impl BatchBuilder {
     }
 
     fn execute_inner(mut self) -> Result<BatchResult, DevXError> {
-        // Admission is over the complete projected graph, before the first chunk.
         for (_, entity, _) in self.nodes.iter_mut().chain(self.edges.iter_mut()) {
             run_preprocessors(&self.preprocessors, entity)?;
         }
@@ -267,8 +254,6 @@ impl BatchBuilder {
         let mut inserted_edges = Vec::new();
         let mut inserted_vectors = Vec::new();
         let mut inserted_rows = Vec::new();
-
-        // Insert nodes
         let mut nodes = self.nodes.into_iter().peekable();
         while let Some((collection, first_entity, first_metadata)) = nodes.next() {
             let mut entities = Vec::new();
@@ -310,8 +295,6 @@ impl BatchBuilder {
                 inserted_nodes.push(*id);
             }
         }
-
-        // Insert vectors
         for (collection, mut entity, metadata) in self.vectors {
             let id = entity.id;
             run_preprocessors(&self.preprocessors, &mut entity)?;
@@ -324,8 +307,6 @@ impl BatchBuilder {
                 inserted_vectors.push(id);
             }
         }
-
-        // Insert edges
         let mut edges = self.edges.into_iter().peekable();
         while let Some((collection, first_entity, first_metadata)) = edges.next() {
             let mut entities = Vec::new();
@@ -362,10 +343,6 @@ impl BatchBuilder {
                 inserted_edges.push(*id);
             }
         }
-
-        // Insert rows. Keep them on the same physical bulk-insert path used by
-        // other frontends, while still running preprocessors and post-insert
-        // metadata/context/cross-ref maintenance exactly once per row.
         let mut rows = self.rows.into_iter().peekable();
         while let Some((collection, mut first_entity, first_metadata)) = rows.next() {
             let mut entities = Vec::new();
@@ -414,7 +391,6 @@ impl BatchBuilder {
     }
 }
 
-/// Result of batch operations
 #[derive(Debug)]
 pub struct BatchResult {
     pub nodes: Vec<EntityId>,

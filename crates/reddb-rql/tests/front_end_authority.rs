@@ -1,23 +1,3 @@
-//! Authority fence for the RQL language front-end (ADR 0053, PRD #1098).
-//!
-//! `reddb-io-rql` is the front-end crate that owns the RQL language pipeline —
-//! the lexer (`Lexer`/`Token`/`Spanned`/`LexerError`), the parser
-//! (`Parser`/`ParseErrorKind`/`SafeTokenDisplay`), the canonical AST
-//! (`QueryExpr`/`ExprSubquery`), the SQL frontend command surface
-//! (`SqlCommand`/`FrontendStatement`/`parse_frontend`), the DDL analyzer
-//! (`analyze_create_table`/`resolve_sql_type_name`/`resolve_declared_data_type`),
-//! the expression typer (`TypedExpr`/`TypedExprKind`/`type_expr`), the
-//! Filter⇄Expr lowering (`filter_to_expr`/`expr_to_filter`), and the
-//! storage-agnostic optimizer (`FilterRanker`/`RankedFilter`/`RankingConfig`/
-//! `Decorrelator`/`SubqueryAnalysis`/`StatsCollector`). The server tree may
-//! only *re-export* those items through its `storage::query::*` shims; it must
-//! never *declare* them again.
-//!
-//! This mirrors the type-authority prior art in `reddb-types`'s test suite
-//! (`tests/type_authority.rs`) and the layout-authority fence in `reddb-file`:
-//! a mechanical fence that fails the instant a forbidden redeclaration
-//! reappears in the server source tree.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,8 +14,6 @@ fn read(path: impl AsRef<Path>) -> String {
         .unwrap_or_else(|err| panic!("read {}: {err}", path.as_ref().display()))
 }
 
-/// Drop the `#[cfg(test)]` tail so a test module's local fixtures never trip
-/// the fence. Matches the `reddb-types`/`reddb-file` prior art's helper.
 fn non_test_source(text: &str) -> &str {
     text.split("#[cfg(test)]").next().unwrap_or(text)
 }
@@ -58,9 +36,6 @@ fn rust_files_under(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// True when `text` *declares* a type named `name` (as opposed to re-exporting
-/// it via `pub use`). Trailing-delimiter forms give a cheap word boundary so a
-/// longer identifier like `RankedFilterSet` does not match `RankedFilter`.
 fn declares_type(text: &str, name: &str) -> bool {
     ["enum", "struct"].iter().any(|kind| {
         [" ", "{", "<", "("]
@@ -69,15 +44,10 @@ fn declares_type(text: &str, name: &str) -> bool {
     })
 }
 
-/// True when `text` declares a free function (or method) named `name`.
-/// Re-exports use `pub use`, never `fn name(`, so this only fires on a real
-/// redeclaration of a front-end entry point.
 fn declares_fn(text: &str, name: &str) -> bool {
     text.contains(&format!("fn {name}("))
 }
 
-/// The rql crate is the sole declaration site for the language front-end.
-/// Anchors the positive side of the boundary so the fence below has meaning.
 #[test]
 fn rql_crate_owns_the_query_front_end() {
     let root = repo_root();
@@ -179,36 +149,22 @@ fn rql_crate_owns_the_query_front_end() {
     );
 }
 
-/// The fence: the server source tree must never redeclare a language
-/// front-end item. Reintroduce any declaration below and this test fails.
 #[test]
 fn server_must_not_redeclare_the_query_front_end() {
     let root = repo_root();
     let server_src = root.join("crates/reddb-server/src");
-
-    // Distinctive front-end type names — they have zero legitimate collisions
-    // in the server tree, so the fence applies tree-wide. (`Parser`,
-    // `ParseError`, `ColumnStats`, and `TableStats` are deliberately omitted:
-    // they collide with the CLI/MCP parsers and the cost-based planner's own
-    // stats structs, which legitimately stayed in `reddb-server`.)
     const TYPE_NAMES: &[&str] = &[
-        // lexer
         "Lexer",
         "LexerError",
         "Spanned",
-        // parser
         "ParseErrorKind",
         "SafeTokenDisplay",
-        // canonical AST
         "QueryExpr",
         "ExprSubquery",
-        // sql frontend command surface
         "SqlCommand",
         "FrontendStatement",
-        // expression typer
         "TypedExpr",
         "TypedExprKind",
-        // storage-agnostic optimizer
         "FilterRanker",
         "RankedFilter",
         "RankingConfig",
@@ -216,7 +172,6 @@ fn server_must_not_redeclare_the_query_front_end() {
         "SubqueryAnalysis",
         "StatsCollector",
     ];
-    // Front-end entry points re-homed into reddb-io-rql (ADR 0053).
     const FRONT_END_FNS: &[&str] = &[
         "parse_frontend",
         "analyze_create_table",
@@ -249,8 +204,6 @@ fn server_must_not_redeclare_the_query_front_end() {
     }
 }
 
-/// The retired `storage::query` front-end shims must stay deleted, and imports
-/// must name the `reddb-rql` authority crate directly.
 #[test]
 fn server_has_no_query_front_end_shims() {
     let root = repo_root();

@@ -43,12 +43,7 @@ pub struct EcTransaction {
     pub source: Option<String>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use crate::utils::now_unix_millis as now_ms;
 
 fn cohort_hour_from_ms(ms: u64) -> String {
     let secs = ms / 1000;
@@ -121,14 +116,12 @@ pub(crate) fn transaction_row(
             row_id: store.get_or_create_collection(tx_collection).next_row_id(),
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(named)),
-            schema: None,
+            ..Default::default()
         }),
     )
 }
 
-/// Transactions that are not applied yet, in memory and on disk.
 pub fn query_pending_transactions(
     store: &UnifiedStore,
     tx_collection: &str,
@@ -254,7 +247,6 @@ pub(crate) fn pending_ids(
     Ok(ids)
 }
 
-/// Set the `applied` flag of transactions.
 pub fn mark_transactions_applied(
     store: &UnifiedStore,
     tx_collection: &str,
@@ -309,9 +301,8 @@ pub(crate) fn set_applied(
         .collect();
     named.insert("applied".to_string(), Value::Boolean(applied));
     *row = RowData {
-        columns: Vec::new(),
         named: Some(Box::new(named)),
-        schema: None,
+        ..Default::default()
     };
     Ok(())
 }

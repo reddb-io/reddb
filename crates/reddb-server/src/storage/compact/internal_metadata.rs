@@ -1,4 +1,3 @@
-//! Relocate only physical addresses inside the authoritative catalog record.
 use super::*;
 use crate::runtime::{table_projection_key, verify_table_projection};
 use crate::storage::{unified::UnifiedStore, UnifiedEntity};
@@ -7,8 +6,6 @@ use crate::storage::{unified::UnifiedStore, UnifiedEntity};
 pub(super) struct InternalMetadata {
     pub root: u32,
     pub physical: Option<Record>,
-    // Projection addresses belong to the old file. A compacted primary
-    // generates its own frames on the next eligible checkpoint.
     pub cleared_projections: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
@@ -36,8 +33,6 @@ pub(super) fn read(source: &Arc<Source>, catalog: &Catalog) -> Result<InternalMe
         root: root.root_page,
         ..Default::default()
     };
-    // Keep only keys until we know the winning row. Never claim retired
-    // frames from an older copy left by an interrupted metadata upsert.
     let mut projections: BTreeMap<_, _> = catalog
         .roots
         .iter()
@@ -59,8 +54,6 @@ pub(super) fn read(source: &Arc<Source>, catalog: &Catalog) -> Result<InternalMe
         if &**name != "physical" {
             continue;
         }
-        // Physical identities are monotonically ordered; latest record wins,
-        // matching the runtime's interrupted upsert recovery semantics.
         latest.physical = Some(Record {
             key,
             entity,

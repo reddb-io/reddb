@@ -68,8 +68,6 @@ fn named_snapshot_recovery_does_not_expand_the_resident_working_set() {
             "compaction must preserve named native records for another reopen"
         );
     }
-    // Dynamic schemas must keep every field, including fields absent in the
-    // first restored row. Compaction must never silently drop one.
     let changed = named_row(4097, true);
     recovered
         .restore_snapshot_entity(changed.clone())
@@ -338,7 +336,6 @@ fn non_alphabetical_declared_schema_realigns_recovered_rows_to_declared_order() 
             )
             .expect("restore");
     }
-    // Before declared schema is set, recovery compacted rows alphabetically (`grp`, `id`, `payload`, `val`).
     let pre = manager.get(EntityId::new(1)).expect("row 1");
     assert_eq!(
         pre.data
@@ -357,9 +354,6 @@ fn non_alphabetical_declared_schema_realigns_recovered_rows_to_declared_order() 
         )
     );
     manager.set_column_schema_if_empty(declared.clone());
-    // Rows were already compacted from named maps during recovery (so 0 new
-    // named->columnar compactions), and `compact_recovered_rows` realigns them
-    // in place from the temporary sorted recovery schema to the declared order.
     assert_eq!(manager.compact_recovered_rows(), 0);
     let schema_arc = manager.column_schema().expect("declared schema");
     for id in 1..=64u64 {
@@ -376,7 +370,6 @@ fn non_alphabetical_declared_schema_realigns_recovered_rows_to_declared_order() 
         assert_eq!(row.columns[3], Value::text(format!("payload-{id}")));
         assert_eq!(encoded(&entity), originals[(id - 1) as usize]);
     }
-    // Second pass is a no-op once aligned.
     assert_eq!(manager.compact_recovered_rows(), 0);
 }
 
@@ -415,7 +408,6 @@ fn recovered_documents_keep_promoted_fields_in_lean_reads() {
     }
 }
 
-/// A row as v1.26.7 stores it for a multi-row `INSERT`: no column names.
 fn positional_row(id: u64, values: Vec<Value>) -> UnifiedEntity {
     let row = UnifiedEntity::table_row(EntityId::new(id), "accounts", id, values);
     read_entity_binary(&encoded(&row), &mut 0, STORE_VERSION_V11).expect("positional fixture")
@@ -425,7 +417,6 @@ fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
-/// What a scan reads from the resident rows, without the names owned reads add.
 fn resident_field(manager: &SegmentManager, name: &str) -> Vec<Option<Value>> {
     let mut values = Vec::new();
     manager.for_each_entity(|entity| {
@@ -441,14 +432,12 @@ fn resident_field(manager: &SegmentManager, name: &str) -> Vec<Option<Value>> {
 fn positional_rows_get_the_names_of_the_definition() {
     let declared = names(&["key", "tenant_id", "later"]);
     let manager = SegmentManager::new("accounts");
-    // The last column was added after these rows, so they hold two values.
     for id in 1..=4u64 {
         let values = vec![Value::text(format!("k{id}")), Value::text("acme")];
         manager
             .restore_snapshot_entity(positional_row(id, values))
             .expect("restored row");
     }
-    // A named row with a larger key: the segment summaries know only this one.
     let mut named = UnifiedEntity::table_row(EntityId::new(5), "accounts", 5, vec![]);
     named.data = EntityData::Row(RowData::with_names(
         vec![Value::text("z"), Value::text("acme"), Value::Integer(1)],

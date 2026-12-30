@@ -1,37 +1,19 @@
-//! #861 — columnar migration read-bridge, end-to-end.
-//!
-//! The migration/compat path under the chunk model: when columnar projection is
-//! enabled on a collection that ALREADY holds row-stored data, the
-//! pre-existing row chunks keep serving through the row path and only NEW
-//! chunks seal columnar (`RDCC`). The two coexist in one collection,
-//! disambiguated by format version (`ChunkMeta.format()` /
-//! `ChunkMeta.columnar_page`), and a read bridges across the boundary so
-//! no prior data is lost or stranded — with no mass rewrite.
-//!
-//! This pins the three acceptance criteria:
-//!   1. After enabling columnar, all prior row-stored data stays readable.
-//!   2. New chunks seal columnar; old row + new columnar coexist,
-//!      disambiguated by format version.
-//!   3. No data is lost or stranded across the upgrade.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::catalog::AnalyticalStorageConfig;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
-/// 1-hour chunk interval, in nanoseconds — matches `CHUNK_INTERVAL '1h'`.
 const HOUR_NS: u64 = 3_600 * 1_000_000_000;
 const GRANULE_ROWS_PLUS_ONE: u64 = 8_193;
 
-/// Pre-existing (row-stored) data: lands wholly in the chunk starting at 0.
 const OLD_ROW: &[(u64, i64)] = &[
     (1_000_000_000, 10),
     (2_000_000_000, 20),
     (3_000_000_000, 30),
 ];
 
-/// Post-upgrade data: lands in the SECOND chunk (`[1h, 2h)`), sealed
-/// columnar after columnar projection is turned on. Four rows crosses
-/// the automatic projection size floor.
 const NEW_PROJECTED: &[(u64, i64)] = &[
     (HOUR_NS + 1_000_000_000, 40),
     (HOUR_NS + 2_000_000_000, 50),
@@ -41,10 +23,9 @@ const NEW_PROJECTED: &[(u64, i64)] = &[
 
 fn insert(rt: &RedDBRuntime, collection: &str, rows: &[(u64, i64)]) {
     for (ts, value) in rows {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO {collection} (ts, value) VALUES ({ts}, {value})"
-        ))
-        .unwrap_or_else(|e| panic!("insert ({ts}, {value}): {e}"));
+        ));
     }
 }
 
@@ -83,7 +64,6 @@ fn open_paged_runtime(path: &std::path::Path) -> RedDBRuntime {
     RedDBRuntime::with_options(options).expect("persistent runtime boots")
 }
 
-/// Flip an existing collection's contract to columnar projection.
 fn enable_columnar(rt: &RedDBRuntime, collection: &str, time_key: &str) {
     let db = rt.db();
     let mut contract = db
@@ -103,11 +83,9 @@ fn want(rows: &[(u64, i64)]) -> Vec<(u64, f64)> {
 }
 
 fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, want_rows: usize) {
-    let result = rt
-        .execute_query(&format!(
-            "SELECT ts, value FROM {collection} WHERE ts >= {start_ns} ORDER BY ts ASC"
-        ))
-        .expect("recent row query");
+    let result = rt.exec(&format!(
+        "SELECT ts, value FROM {collection} WHERE ts >= {start_ns} ORDER BY ts ASC"
+    ));
     assert_eq!(result.result.records.len(), want_rows);
     if let Some(row) = result.result.records.first() {
         let ts = match row.get("ts") {
@@ -120,14 +98,9 @@ fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, wa
 
 #[test]
 fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-
-    // --- Before the upgrade: an opted-out hypertable with row-stored data ---
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR")
-        .expect("create hypertable");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
     insert(&rt, "cpu", OLD_ROW);
-
-    // Seal the existing chunk row-oriented (the collection opted out).
     assert_eq!(
         rt.seal_hypertable_chunks("cpu").expect("seal row"),
         0,
@@ -138,19 +111,13 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
         0,
         "pre-upgrade chunk is row-stored"
     );
-
-    // --- Enable projection on the collection that already holds data ---
     enable_columnar(&rt, "cpu", "ts");
-
-    // New data lands in a NEW chunk and seals columnar.
     insert(&rt, "cpu", NEW_PROJECTED);
     assert_eq!(
         rt.seal_hypertable_chunks("cpu").expect("seal columnar"),
         1,
         "the new chunk seals columnar; the pre-existing row chunk is skipped"
     );
-
-    // Criterion 2: old row + new columnar coexist, disambiguated by format.
     let chunks = rt.db().hypertables().show_chunks("cpu");
     assert_eq!(chunks.len(), 2, "two chunks: one row, one columnar");
     let row_chunks = chunks.iter().filter(|c| !c.is_columnar()).count();
@@ -158,16 +125,11 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
     assert_eq!(row_chunks, 1, "pre-existing chunk stays row-stored");
     assert_eq!(col_chunks, 1, "new chunk is columnar (RDCC)");
     assert_eq!(rt.columnar_chunk_count("cpu"), 1);
-
-    // No rewrite: the old chunk (start 0) carries no columnar_page.
     let old = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
     assert!(
         old.columnar_page.is_none(),
         "enabling columnar must NOT rewrite the pre-existing row chunk"
     );
-
-    // Criterion 1 + 3: the read-bridge returns ALL data, both formats,
-    // merged in timestamp order — nothing lost or stranded.
     let all = rt
         .read_bridge_points("cpu", 0, u64::MAX)
         .expect("read bridge");
@@ -181,24 +143,18 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
 
 #[test]
 fn read_bridge_prunes_chunks_outside_the_query_range() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR")
-        .expect("create hypertable");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
 
     insert(&rt, "cpu", OLD_ROW);
     rt.seal_hypertable_chunks("cpu").expect("seal row");
     enable_columnar(&rt, "cpu", "ts");
     insert(&rt, "cpu", NEW_PROJECTED);
     rt.seal_hypertable_chunks("cpu").expect("seal columnar");
-
-    // A window covering only the first (row) chunk returns only its points.
     let only_row = rt
         .read_bridge_points("cpu", 0, HOUR_NS - 1)
         .expect("read bridge");
     assert_eq!(only_row, want(OLD_ROW), "row chunk served alone");
-
-    // A window covering only the second (columnar) chunk returns only its
-    // points — proving the columnar reader is exercised in isolation too.
     let only_col = rt
         .read_bridge_points("cpu", HOUR_NS, u64::MAX)
         .expect("read bridge");
@@ -214,8 +170,7 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
     let before_eq;
     {
         let rt = open_paged_runtime(&path);
-        rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-            .expect("create hypertable");
+        rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
         insert_many(&rt, "cpu", GRANULE_ROWS_PLUS_ONE);
         insert(&rt, "cpu", &[(HOUR_NS + 1, 99)]);
 
@@ -289,8 +244,7 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
 fn checkpoint_columnar_budget_defers_closed_chunks_and_keeps_row_tail_fresh() {
     let options = RedDBOptions::in_memory().with_checkpoint_columnar_emission_budget_chunks(1);
     let rt = RedDBRuntime::with_options(options).expect("runtime boots");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create hypertable");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
 
     let mut expected = Vec::new();
     for chunk_index in 0..4 {

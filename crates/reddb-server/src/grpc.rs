@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::{RedDBOptions, RedDBResult};
-use crate::auth::middleware::{check_permission, AuthResult, AuthSource};
+use crate::auth::middleware::{AuthResult, AuthSource};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
 use crate::health::{HealthProvider, HealthState};
@@ -41,9 +41,7 @@ use crate::server::handlers_auth::{
     api_key_deadline, create_api_key_for, create_user_for, delete_user_for, revoke_api_key_for,
     AccountCaller, AuthCaller,
 };
-use crate::storage::unified::devx::refs::{NodeRef, TableRef};
-use crate::storage::unified::{Metadata, MetadataValue};
-use crate::storage::{EntityData, EntityId, UnifiedEntity};
+use crate::storage::{EntityId, UnifiedEntity};
 use crate::transport::ingress_connection::IngressConnection;
 use prost::Message;
 use reddb_types::Value;
@@ -52,15 +50,8 @@ use tonic::metadata::MetadataMap;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::{Request, Response, Status};
 
-// gRPC protobuf types and tonic stubs live in the standalone
-// `reddb-grpc-proto` crate so `reddb-server` and `reddb-client`
-// can both consume them without a dependency cycle. We expose
-// them under the legacy `proto` module path so existing
-// `crate::grpc::proto::…` imports keep resolving.
 pub use reddb_grpc_proto as proto;
 
-/// The CLI asks only whether this listener can process a request. Ordinary
-/// Health and Ready calls still report the state of the database.
 pub(crate) const HEALTH_PROBE: &str = "x-reddb-health-probe";
 
 use proto::red_db_server::{RedDb, RedDbServer};
@@ -104,41 +95,20 @@ impl Connected for IngressConnection {
 #[derive(Debug, Clone)]
 pub struct GrpcServerOptions {
     pub bind_addr: String,
-    /// Optional TLS configuration. When set the server terminates
-    /// TLS for inbound gRPC traffic via `tonic::transport::ServerTlsConfig`.
-    /// When `None`, the listener stays plaintext (back-compat for
-    /// loopback / sidecar deployments where a sidecar terminates TLS).
     pub tls: Option<GrpcTlsOptions>,
 }
 
-/// PEM-encoded TLS material for gRPC's tonic-rustls server.
-///
-/// The server identity is required (cert + key); the optional
-/// client-CA enables mTLS — when present, tonic verifies and
-/// requires a client cert chain that anchors at this CA bundle.
 #[derive(Debug, Clone)]
 pub struct GrpcTlsOptions {
-    /// PEM bytes for the server certificate chain (leaf first).
     pub cert_pem: Vec<u8>,
-    /// PEM bytes for the server private key (PKCS#8 / SEC1 / RSA).
     pub key_pem: Vec<u8>,
-    /// Optional PEM bytes for the trust anchor used to verify
-    /// client certificates. When `Some(_)`, the server requires
-    /// every client to present a cert that chains to this CA;
-    /// when `None`, the server runs one-way TLS only.
     pub client_ca_pem: Option<Vec<u8>>,
 }
 
 impl GrpcTlsOptions {
-    /// Build a `tonic` `ServerTlsConfig` from PEM bytes, applying
-    /// rustls defaults (TLS 1.2 + 1.3 — older versions are not
-    /// negotiable on tokio-rustls 0.26).
     pub fn to_tonic_config(
         &self,
     ) -> Result<tonic::transport::ServerTlsConfig, Box<dyn std::error::Error>> {
-        // With both providers linked, tonic cannot infer a default for a
-        // gRPC-only process. Keep its existing ring default unless an embedder
-        // already installed a provider.
         #[cfg(feature = "http-tls-pq")]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -151,24 +121,13 @@ impl GrpcTlsOptions {
     }
 }
 
-/// Per-connection ceiling on concurrent HTTP/2 streams. tonic's default is
-/// unbounded, so one connection could open arbitrarily many RPCs.
 const GRPC_MAX_CONCURRENT_STREAMS: u32 = 256;
 
-/// Ceiling on concurrent in-flight requests per connection, mirroring the
-/// HTTP edge's in-flight cap.
 const GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
 
-/// Keepalive ping cadence and reply grace. Without these a half-open
-/// connection is only reclaimed when the OS notices.
 const GRPC_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const GRPC_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// The gRPC listener had no timeouts and no concurrency ceiling: a peer could
-/// open a connection, never finish a request, and hold server resources
-/// indefinitely, or open unbounded concurrent streams on one connection.
-/// Every `serve*` entry point builds through here so the three of them cannot
-/// drift apart.
 fn configured_transport_builder() -> tonic::transport::Server {
     tonic::transport::Server::builder()
         .max_concurrent_streams(Some(GRPC_MAX_CONCURRENT_STREAMS))
@@ -195,14 +154,7 @@ pub struct RedDBGrpcServer {
     options: GrpcServerOptions,
     auth_store: Arc<AuthStore>,
     prepared_registry: Arc<PreparedRegistry>,
-    /// Optional OAuth/OIDC JWT validator. When set, the gRPC
-    /// interceptor validates JWT-shaped bearers against the issuer's
-    /// JWKS *before* attempting `AuthStore` session/api-key lookups.
-    /// Build externally via `crate::auth::OAuthValidator::with_verifier`
-    /// and attach with [`Self::with_oauth_validator`].
     oauth_validator: Option<Arc<crate::auth::OAuthValidator>>,
-    /// Optional control-plane supervisor mounted alongside `RedDbServer` on
-    /// the same gRPC listener (`reddb.supervisor.v1.RedDbSupervisor`).
     supervisor: Option<Arc<crate::replication::supervisor::SupervisorNode>>,
 }
 
@@ -217,13 +169,9 @@ impl RedDBGrpcServer {
         db_options: RedDBOptions,
         options: GrpcServerOptions,
     ) -> RedDBResult<Self> {
-        // Create runtime first so we can access the pager for vault pages.
         let runtime = RedDBRuntime::with_options(db_options.clone())?;
 
         let auth_store = if db_options.auth.vault_enabled {
-            // The vault stores its encrypted state in reserved pages inside
-            // the main .rdb file.  Extract the pager reference from the
-            // runtime's underlying store.
             let pager = runtime.db().store().pager().cloned().ok_or_else(|| {
                 crate::api::RedDBError::Internal(
                     "vault requires a paged database (persistent mode)".into(),
@@ -244,8 +192,6 @@ impl RedDBGrpcServer {
         options: GrpcServerOptions,
         auth_store: Arc<AuthStore>,
     ) -> Self {
-        // Inject the auth store into the runtime so that Value::Secret
-        // auto-encrypt/decrypt can read the vault AES key.
         runtime.set_auth_store(Arc::clone(&auth_store));
         Self {
             runtime,
@@ -257,9 +203,6 @@ impl RedDBGrpcServer {
         }
     }
 
-    /// Attach a live [`crate::replication::supervisor::SupervisorNode`] so this
-    /// gRPC listener also mounts `reddb.supervisor.v1.RedDbSupervisor` and runs
-    /// the background heartbeat/election/lease loop.
     pub fn with_supervisor(
         mut self,
         supervisor: Arc<crate::replication::supervisor::SupervisorNode>,
@@ -272,17 +215,11 @@ impl RedDBGrpcServer {
         self.supervisor.as_ref()
     }
 
-    /// Attach an externally-constructed OAuth/OIDC JWT validator. Once
-    /// set, JWT-shaped bearer tokens (3-segment) on the
-    /// `authorization` metadata are validated against the issuer's
-    /// JWKS, expiry, audience, etc. Non-JWT bearers fall back to the
-    /// `AuthStore` session/API-key path.
     pub fn with_oauth_validator(mut self, validator: Arc<crate::auth::OAuthValidator>) -> Self {
         self.oauth_validator = Some(validator);
         self
     }
 
-    /// Inspect the active OAuth validator, when one is configured.
     pub fn oauth_validator(&self) -> Option<&Arc<crate::auth::OAuthValidator>> {
         self.oauth_validator.as_ref()
     }
@@ -315,7 +252,6 @@ impl RedDBGrpcServer {
 
     pub async fn serve(&self) -> Result<(), Box<dyn std::error::Error>> {
         let addr = self.options.bind_addr.parse()?;
-        // Keep the socket options previously applied by tonic::Router::serve.
         let incoming = tonic::transport::server::TcpIncoming::bind(addr)?.with_nodelay(Some(true));
         self.serve_incoming(incoming).await
     }
@@ -327,7 +263,6 @@ impl RedDBGrpcServer {
         self.serve_on_with(listener, Vec::new()).await
     }
 
-    /// Serve the connections in `kept` too. They were accepted earlier.
     pub(crate) async fn serve_on_with(
         &self,
         listener: std::net::TcpListener,
@@ -346,7 +281,6 @@ impl RedDBGrpcServer {
             .await
     }
 
-    /// Serve the already-classified sockets delivered by the shared port.
     pub(crate) async fn serve_router_demux(
         &self,
         rx: tokio::sync::mpsc::Receiver<tokio::net::TcpStream>,
@@ -396,8 +330,6 @@ impl RedDBGrpcServer {
     }
 
     fn configured_service(runtime: GrpcRuntime) -> GrpcCatalogService {
-        // Explicitly enable both reply codecs to preserve negotiation with
-        // gzip-only clients as well as clients that advertise zstd.
         use tonic::codec::CompressionEncoding;
         let max_message = crate::transport::grpc_max_message_bytes();
         let service = RedDbServer::new(runtime.clone())
@@ -416,9 +348,6 @@ struct GrpcRuntime {
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
     prepared_registry: Arc<PreparedRegistry>,
-    /// OAuth/OIDC JWT validator built once from `auth_store.config().oauth`
-    /// when the operator enables OAuth. `None` means JWT bearers fall
-    /// back to the AuthStore lookup path.
     oauth_validator: Option<Arc<crate::auth::OAuthValidator>>,
 }
 
@@ -476,11 +405,6 @@ fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Stat
     }
 }
 
-/// RAII guard scoping the runtime's thread-local identity to one gRPC SQL
-/// call. The catalog interceptor resolves the principal (`tenant/user` or
-/// `user`) but the runtime gates read a thread-local; without installing it
-/// every `Query`/`BatchQuery`/`ExecutePrepared` ran with enforcement off.
-/// The executor is synchronous, so the thread-local holds for the call.
 struct GrpcIdentityGuard {
     previous_identity: Option<(String, crate::auth::Role)>,
     previous_principal: Option<crate::auth::UserId>,
@@ -489,9 +413,6 @@ struct GrpcIdentityGuard {
 }
 
 impl GrpcIdentityGuard {
-    /// `auth_enabled`: a call without identity on a server whose auth store
-    /// is enabled is an anonymous request, never trusted like an embedded
-    /// call.
     fn install(
         identity: Option<(crate::auth::UserId, crate::auth::Role)>,
         auth_enabled: bool,
@@ -541,8 +462,6 @@ impl Drop for GrpcIdentityGuard {
     }
 }
 
-/// Resolve the `(UserId, Role)` a gRPC request executes as from the typed
-/// dispatch context installed by the catalog interceptor.
 fn grpc_request_identity<T>(
     request: &Request<T>,
 ) -> Option<(crate::auth::UserId, crate::auth::Role)> {
@@ -601,8 +520,6 @@ where
     .map_err(|error| Status::internal(format!("engine execution task failed: {error}")))
 }
 
-/// Call this after the last statement of a gRPC call, inside
-/// [`grpc_spawn_blocking`].
 fn refuse_open_transaction(runtime: &RedDBRuntime) -> Result<(), Status> {
     runtime
         .refuse_open_transaction()
@@ -673,8 +590,6 @@ fn grpc_query_request_error(error: crate::api::RedDBError) -> Status {
         {
             Status::failed_precondition(message)
         }
-        // Client-shaped request errors stay INVALID_ARGUMENT: seam bind
-        // failures and commit-policy floor violations.
         crate::api::RedDBError::Query(message)
             if message.contains("prepared bind failed")
                 || message.contains("weaker than resolved floor") =>
@@ -682,9 +597,6 @@ fn grpc_query_request_error(error: crate::api::RedDBError) -> Status {
             Status::invalid_argument(message)
         }
         crate::api::RedDBError::Validation { message, .. } => Status::invalid_argument(message),
-        // Everything else keeps the pre-migration status surface: to_status
-        // routes the ask_primary_sync_unavailable prefix to UNAVAILABLE and
-        // generic Query errors to INTERNAL.
         other => to_status(other),
     }
 }
@@ -952,8 +864,6 @@ mod grpc_query_value_tests {
         assert!(!reply.result_json.contains("Bob"), "{}", reply.result_json);
     }
 
-    /// Linux and Windows answer on all of 127.0.0.0/8, so a client can pick
-    /// its source address.
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b172_grpc_policies_use_the_socket_address() {
@@ -963,12 +873,8 @@ mod grpc_query_value_tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(
@@ -1038,10 +944,9 @@ mod grpc_query_value_tests {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE typed_users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT = true)",
-            )
-            .expect("create typed table");
+            );
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
 
         let reply = RedDb::create_row_typed(
@@ -1059,9 +964,7 @@ mod grpc_query_value_tests {
         .into_inner();
 
         assert!(reply.ok);
-        let selected = runtime
-            .execute_query("SELECT id, name, active FROM typed_users WHERE id = 7")
-            .expect("select typed row");
+        let selected = runtime.exec("SELECT id, name, active FROM typed_users WHERE id = 7");
         assert_eq!(selected.result.records.len(), 1);
         assert_eq!(
             selected.result.records[0].get("id"),
@@ -1081,11 +984,7 @@ mod grpc_query_value_tests {
     async fn grpc_typed_create_row_rejects_ambiguous_or_invalid_fields_before_write() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE typed_rejects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-            )
-            .expect("create typed table");
+        runtime.exec("CREATE TABLE typed_rejects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
 
         let duplicate = RedDb::create_row_typed(
@@ -1118,9 +1017,7 @@ mod grpc_query_value_tests {
         .expect_err("missing value kind must fail");
         assert_eq!(missing_kind.code(), tonic::Code::InvalidArgument);
 
-        let selected = runtime
-            .execute_query("SELECT id FROM typed_rejects")
-            .expect("select after rejected inserts");
+        let selected = runtime.exec("SELECT id FROM typed_rejects");
         assert!(selected.result.records.is_empty());
     }
 
@@ -1182,9 +1079,7 @@ mod grpc_query_value_tests {
         .expect("prepare query")
         .into_inner();
 
-        runtime
-            .execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)")
-            .expect("execute DDL");
+        runtime.exec("CREATE TABLE grpc_prepared_epoch (id INTEGER)");
 
         RedDb::execute_prepared(
             &service,
@@ -1242,9 +1137,7 @@ mod grpc_query_value_tests {
     async fn a_grpc_transaction_must_end_in_its_call() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE orders (id INTEGER)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE orders (id INTEGER)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let query = |sql: &str| {
             Request::new(QueryRequest {
@@ -1271,7 +1164,6 @@ mod grpc_query_value_tests {
         assert!(error.message().contains("BatchQuery"), "{error}");
         let insert = "INSERT INTO orders (id) VALUES (1)";
         RedDb::query(&service, query(insert)).await.expect("insert");
-        // There is no transaction to end, whatever this answers.
         let _ = RedDb::query(&service, query("ROLLBACK")).await;
         assert_eq!(rows(), 1, "saved outside the refused transaction");
 
@@ -1327,13 +1219,10 @@ mod grpc_query_value_tests {
         .await
         .expect_err("no replica confirms");
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
-        let rows = runtime
-            .execute_query("SELECT id FROM patched WHERE name = 'new'")
-            .expect("rows");
+        let rows = runtime.exec("SELECT id FROM patched WHERE name = 'new'");
         assert_eq!(rows.result.records.len(), 1, "the change is stored");
     }
 
-    /// B-1074: the items before the refused one stayed.
     #[tokio::test]
     async fn grpc_bulk_calls_store_a_whole_list_or_nothing() {
         let runtime =
@@ -1420,9 +1309,7 @@ mod grpc_query_value_tests {
         .await
         .expect_err("the name belongs into `fields`");
         assert!(error.message().contains("'name'"), "{error:?}");
-        let rows = runtime
-            .execute_query("SELECT id FROM patched WHERE name = 'old'")
-            .expect("rows");
+        let rows = runtime.exec("SELECT id FROM patched WHERE name = 'old'");
         assert_eq!(rows.result.records.len(), 1, "nothing has changed");
     }
 
@@ -1436,9 +1323,7 @@ mod grpc_query_value_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE grpc_request_policy (id INTEGER)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE grpc_request_policy (id INTEGER)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let mut request = Request::new(QueryRequest {
             query: "INSERT INTO grpc_request_policy (id) VALUES (1)".to_string(),
@@ -1456,9 +1341,7 @@ mod grpc_query_value_tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("weaker than resolved floor"));
 
-        let rows = runtime
-            .execute_query("SELECT id FROM grpc_request_policy")
-            .expect("read rows");
+        let rows = runtime.exec("SELECT id FROM grpc_request_policy");
         assert!(rows.result.records.is_empty());
     }
 
@@ -1536,15 +1419,9 @@ mod grpc_query_value_tests {
     }
 
     fn seed_grpc_param_table(runtime: &RedDBRuntime) {
-        runtime
-            .execute_query("CREATE TABLE p (id INTEGER, name TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO p (id, name) VALUES (1, 'Alice')")
-            .expect("insert alice");
-        runtime
-            .execute_query("INSERT INTO p (id, name) VALUES (2, 'Bob')")
-            .expect("insert bob");
+        runtime.exec("CREATE TABLE p (id INTEGER, name TEXT)");
+        runtime.exec("INSERT INTO p (id, name) VALUES (1, 'Alice')");
+        runtime.exec("INSERT INTO p (id, name) VALUES (2, 'Bob')");
     }
 
     fn grpc_param_values() -> Vec<QueryValue> {
@@ -1778,16 +1655,12 @@ mod grpc_ask_query_reply_tests {
     }
 }
 
-/// Emit a single info-level event with the SHA-256 fingerprint of the
-/// active gRPC server cert + an mTLS flag. Never logs PEM bytes.
 fn log_grpc_tls_identity(tls: &GrpcTlsOptions) {
     use sha2::{Digest, Sha256};
     let cert_fp = {
         let mut h = Sha256::new();
         h.update(&tls.cert_pem);
         let digest = h.finalize();
-        // First 16 hex chars are enough for human cross-check; the full
-        // SHA-256 lives in audit logs only.
         let mut buf = String::with_capacity(64);
         for b in digest.iter() {
             buf.push_str(&format!("{b:02x}"));

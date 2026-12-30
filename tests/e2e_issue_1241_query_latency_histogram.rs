@@ -1,30 +1,8 @@
-//! Issue #1241 — query latency histogram rollups.
-//!
-//! Exercises the real statement lifecycle (`execute_query`) and asserts
-//! the recorded latency histogram substrate (ADR 0060 §2 histograms):
-//!
-//! * every executed query is observed under its `kind` (select/insert/…);
-//! * the cross-kind rollup yields monotonic, sane P50/P95/P99;
-//! * cardinality is bounded to `kind` only — no per-collection series.
-
-use reddb::{RedDBOptions, RedDBRuntime};
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 
 #[test]
 fn executed_queries_populate_the_kind_bounded_latency_histogram() {
     let rt = open_runtime();
-
-    // No query has run yet — the rollup has no sample, so percentiles
-    // are absent (honesty rule #738 / ADR 0060 §6), which keeps
-    // `/cluster/status` `latency` an unavailable envelope.
     assert_eq!(rt.query_latency_rollup().count, 0);
     assert_eq!(rt.query_latency_rollup().quantile(0.50), None);
 
@@ -38,9 +16,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
     for _ in 0..10 {
         exec(&rt, "SELECT id, body FROM lat_1241");
     }
-
-    // Per-kind snapshot carries one cell per observed kind. The only
-    // dimension is `kind`; there is no collection/tenant/user label.
     let snap = rt.query_latency_snapshot();
     let by_kind: std::collections::BTreeMap<&str, u64> =
         snap.iter().map(|h| (h.kind, h.count)).collect();
@@ -52,9 +27,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
         by_kind.get("insert").copied().unwrap_or(0) >= 20,
         "expected >=20 insert samples, got {by_kind:?}"
     );
-
-    // Each per-kind histogram is internally consistent: cumulative
-    // buckets are non-decreasing and the +Inf bucket equals count.
     for h in &snap {
         let mut prev = 0u64;
         for &b in &h.bucket_counts {
@@ -63,9 +35,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
             prev = b;
         }
     }
-
-    // The cross-kind rollup (what `/cluster/status` + red-ui read) now
-    // has samples and produces monotonic percentiles.
     let roll = rt.query_latency_rollup();
     assert!(roll.count >= 31, "rollup count = {}", roll.count);
     let p50 = roll.quantile(0.50).expect("p50 available after samples");

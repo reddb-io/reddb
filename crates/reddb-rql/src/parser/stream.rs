@@ -1,8 +1,3 @@
-//! Parser for durable STREAM DDL and operational commands (ADR 0090).
-//!
-//! All `STREAM` keywords are matched contextually so existing identifiers named
-//! `stream` (columns, tables, `ASK '...' STREAM`) continue to parse unchanged.
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
@@ -15,7 +10,6 @@ use crate::lexer::Token;
 use reddb_types::Value;
 
 impl<'a> Parser<'a> {
-    /// Parse `CREATE STREAM [IF NOT EXISTS] name [clauses...]` after `CREATE STREAM`.
     pub fn parse_create_stream_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
@@ -27,9 +21,6 @@ impl<'a> Parser<'a> {
         let mut cleanup_policy = StreamCleanupPolicy::Delete;
         let mut dedup_window_ms = None;
         let mut description = None;
-
-        // Accept either bare clauses (`PARTITIONS 4 RETENTION 7 d`) or an
-        // optional `WITH (...)` block (or a mix of both).
         loop {
             if self.consume(&Token::With)? {
                 if self.consume(&Token::LParen)? {
@@ -213,7 +204,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse `ALTER STREAM name SET ... | UNSET ...` after `ALTER STREAM`.
     pub fn parse_alter_stream_body(&mut self) -> Result<QueryExpr, ParseError> {
         let name = self.parse_collection_name()?;
         let mut alter = AlterStreamQuery {
@@ -341,14 +331,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse `DROP STREAM [IF EXISTS] name` after `DROP STREAM`.
     pub fn parse_drop_stream_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
         Ok(QueryExpr::DropStream(DropStreamQuery { name, if_exists }))
     }
 
-    /// Parse `STREAM <subcommand> ...` starting at the leading `STREAM` identifier.
     pub fn parse_stream_command(&mut self) -> Result<QueryExpr, ParseError> {
         if !self.consume_ident_ci("STREAM")? {
             return Err(ParseError::expected(
@@ -522,10 +510,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse any stream event payload literal:
-    /// - `VECTOR(0.1, 0.2, 0.3)` or `VECTOR([0.1, 0.2, 0.3])` -> `Value::Vector`
-    /// - `X'deadbeef'` / `BLOB('deadbeef')` / `BYTES('deadbeef')` / `HEX('deadbeef')` -> `Value::Blob`
-    /// - JSON objects `{...}`, arrays `[...]`, strings `'...'`, numbers, booleans, `NULL`
     fn parse_stream_payload(&mut self) -> Result<Value, ParseError> {
         let is_vector = matches!(self.peek(), Token::Vector)
             || matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("VECTOR"));
@@ -573,14 +557,11 @@ impl<'a> Parser<'a> {
         }
 
         if let Token::Ident(name) = self.peek().clone() {
-            if name.eq_ignore_ascii_case("X") {
-                // `X'deadbeef'` hex binary literal (only when immediately followed by a string).
-                if matches!(self.peek_next()?, Token::String(_)) {
-                    self.advance()?;
-                    let hex_str = self.parse_string()?;
-                    let bytes = decode_hex_blob(&hex_str, self.position())?;
-                    return Ok(Value::Blob(bytes));
-                }
+            if name.eq_ignore_ascii_case("X") && matches!(self.peek_next()?, Token::String(_)) {
+                self.advance()?;
+                let hex_str = self.parse_string()?;
+                let bytes = decode_hex_blob(&hex_str, self.position())?;
+                return Ok(Value::Blob(bytes));
             }
 
             if name.eq_ignore_ascii_case("BLOB")
@@ -1385,7 +1366,6 @@ mod tests {
         assert!(parse("STREAM READ s CONSUMER c1").is_err());
         assert!(parse("STREAM READ s AUTO_COMMIT").is_err());
         assert!(parse("STREAM APPEND BATCH s ()").is_err());
-        // Contextual keyword safety: plain identifier `stream` still works in SQL.
         assert!(parse("SELECT stream FROM logs WHERE stream = 'a'").is_ok());
     }
 

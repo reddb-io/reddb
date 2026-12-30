@@ -1,6 +1,4 @@
-//! Reproducible SQL comparison. Run with cargo test --profile release-fast
-//! -p reddb-io-server --test cron_agenda_bench -- --ignored --nocapture.
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::time::Instant;
 
@@ -8,7 +6,7 @@ const ROOMS: i64 = 8;
 const RULES_PER_ROOM: i64 = 4;
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 1440 * MINUTE;
-const DAY_START: i64 = 1_798_761_600_000; // 2027-01-01 00:00 UTC
+const DAY_START: i64 = 1_798_761_600_000;
 const SAMPLES: usize = 31;
 
 fn sql(rt: &RedDBRuntime, query: &str) {
@@ -36,7 +34,6 @@ fn load(rt: &RedDBRuntime, dense: bool) -> usize {
                 format!("{minute} {hour} * * *")
             };
             sql(rt, &format!("INSERT INTO jobs (id, room, schedule, duration_ms) VALUES ({id}, {room}, '{cron}', {duration})"));
-            // Independent oracle for the two-day cache (including carry-in).
             for day in [-1, 0] {
                 for slot in 0..1440 {
                     if every_minute || slot == hour * 60 + minute {
@@ -79,7 +76,6 @@ fn measure(
     let mut count = 0;
     for pass in 0..SAMPLES + 2 {
         let mut answers = [Vec::new(), Vec::new()];
-        // Alternate order, with two warmup pairs outside the samples.
         for index in [pass % 2, 1 - pass % 2] {
             let (query, args) = if index == 0 {
                 (
@@ -126,7 +122,7 @@ fn measure(
 #[ignore = "local SQL latency and logical index-entry measurement"]
 fn agenda_queries() {
     for dense in [false, true] {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("memory runtime");
         let slot_count = load(&rt, dense);
         println!(
             "dense={dense} rules={} slots={slot_count} rule_index_entries={} slot_index_entries={}",

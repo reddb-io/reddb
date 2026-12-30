@@ -1,22 +1,3 @@
-//! Drill: chain corruption inside the PITR target window
-//! (PLAN.md Phase 11.3 + 11.7 + 8 slice).
-//!
-//! The trickiest fail-closed case: an attacker (or filesystem
-//! corruption) tampers with a segment that the operator's target
-//! timestamp would have *included*. The naive timestamp-only filter
-//! would skip checking integrity for segments past the cutoff, but
-//! restoring up to `target_time` still has to traverse every
-//! segment the chain points at — so a break must fire before any
-//! record is applied.
-//!
-//! Layout:
-//!   - 5 segments, LSN 1..15 (3 records each), timestamps 200..1600
-//!   - target_time = 1100 → would include segments covering LSN 1..9
-//!   - corrupt segment 3 (covering LSN 7..9, ts 800..1000) by
-//!     overwriting its `prev_hash`
-//!   - restore must fail closed with "chain" error, NOT silently
-//!     restore segments 1+2 and stop.
-
 use reddb::api::REDDB_FORMAT_VERSION;
 use reddb::replication::cdc::ChangeRecord;
 use reddb::storage::backend::LocalBackend;
@@ -50,11 +31,9 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
-
-    // Snapshot at base_lsn = 0, ts = 100.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
-    drop(primary); // Archive the closed checkpoint, including on Windows.
+    drop(primary);
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -77,8 +56,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         },
     )
     .unwrap();
-
-    // 5 segments, 3 records each, LSN 1..15, ts 200..1600.
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut metas = Vec::new();
@@ -86,7 +63,7 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         let start_lsn = seg_idx * 3 + 1;
         let records: Vec<(u64, Vec<u8>)> = (start_lsn..start_lsn + 3)
             .map(|lsn| {
-                let ts = 100 + lsn * 100; // lsn=1 -> 200, lsn=15 -> 1600
+                let ts = 100 + lsn * 100;
                 let r = record_at(lsn, ts, format!("p-{lsn}").as_bytes());
                 (r.lsn, r.encode())
             })
@@ -97,10 +74,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         prev = m.sha256.clone();
         metas.push(m);
     }
-
-    // Corrupt segment 3's prev_hash. It covers LSN 7..9 with
-    // timestamps 800..1000 — fully within the target_time = 1100
-    // window we restore against.
     let mut bad = load_wal_segment_manifest(&LocalBackend, &metas[2].key)
         .unwrap()
         .expect("seg 3 sidecar");
@@ -108,9 +81,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
     publish_wal_segment_manifest(&LocalBackend, &bad).unwrap();
 
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
-    // target_time = 1100 covers segments 1..3 fully; segment 4..5
-    // would be filtered by timestamp but we never get there because
-    // the chain check on segment 3 fires first.
     let err = recovery
         .restore_to(1100, &restore_path)
         .expect_err("chain corruption inside the target window must fail closed");
@@ -119,13 +89,5 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         msg.contains("chain"),
         "error must point at the chain break; got: {msg}"
     );
-    // No partial restore allowed — the destination DB must not be
-    // left in a half-applied state.
-    if restore_path.exists() {
-        // It's acceptable for `RedDB::open` to have already created
-        // the file; the test above already proved the loop bailed
-        // before applying mid-chain records. We don't make stronger
-        // claims about the file's existence — only that the API
-        // surfaced the error.
-    }
+    if restore_path.exists() {}
 }

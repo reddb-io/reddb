@@ -1,14 +1,3 @@
-//! DML target scan: locate the entity ids a DML statement should
-//! mutate.
-//!
-//! Lifts the "find the rows that match WHERE" loop out of the inline
-//! DELETE path into a small testable module. The same Interface will
-//! be reused by UPDATE in a follow-up; this commit covers DELETE only.
-//!
-//! Candidate discovery stays with each scan path. Segment scans apply
-//! visibility through the snapshot API; point/index candidates use the
-//! table-row resolver before reaching UPDATE or DELETE.
-
 use super::{query_exec, RedDBRuntime};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
@@ -99,8 +88,6 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
     }
 }
 
-/// The entries of the indexes of the declared table `table` that can match
-/// `filter`, or `None` if no index helps.
 pub(super) fn table_index_candidates(
     runtime: &RedDBRuntime,
     table: &str,
@@ -173,12 +160,6 @@ impl<'a> DmlTargetScan<'a> {
         self
     }
 
-    /// Walk the source collection, apply the (compiled) WHERE clause,
-    /// and yield the entity ids that match.
-    ///
-    /// Returns `Err(NotFound)` when the table does not exist —
-    /// callers can treat this the same way the inline DELETE path
-    /// did.
     pub(super) fn find_target_ids(&self) -> RedDBResult<Vec<EntityId>> {
         let ddl_epoch = self.runtime.ddl_epoch();
         let db = self.runtime.db();
@@ -187,13 +168,10 @@ impl<'a> DmlTargetScan<'a> {
             .get_collection(self.table)
             .ok_or_else(|| RedDBError::NotFound(self.table.to_string()))?;
         let compiled_filter = self.compiled_filter();
-        // An index and the bounds of a segment know only what the point stores.
         let reads_tags = self.target.is_none()
             && self.filter.is_some_and(|filter| {
                 super::side_values::SideValues::tags_read_by(self.runtime, self.table, filter)
             });
-        // What an index can answer when a row policy asks who the caller is.
-        // Every candidate is still tested with the complete filter.
         let session_lookup = self
             .filter
             .and_then(query_exec::before_session_tests)
@@ -203,18 +181,6 @@ impl<'a> DmlTargetScan<'a> {
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
         }
-
-        // Fast path: WHERE rid = N / WHERE entity_id = N. The resolver maps
-        // stable table-row identity to the version visible to this statement.
-        // Skip for graph node/edge targets — the table-row resolver only
-        // knows TableRow entities, so a graph node whose logical_id == N
-        // would be lost and yield zero matches.
-        // Never treat a document's user JSON `"id"` field as a physical
-        // `EntityId` (B-87): `"id"` may hold a user key that differs from or
-        // collides with another document's internal `rid`, or match multiple
-        // documents. Document `WHERE id = ...` must go through the normal
-        // indexed/scan target selection where body-promoted `"id"` wins over
-        // the logical-id fallback (#1363).
         if !matches!(
             self.target,
             Some(UpdateTarget::Nodes) | Some(UpdateTarget::Edges)
@@ -232,12 +198,6 @@ impl<'a> DmlTargetScan<'a> {
                 if let Some(entity) = entity {
                     return self.target_ids_from_entities([entity], compiled_filter.as_ref());
                 }
-                // Non-table-row entities (e.g. vectors) carry their
-                // physical id as their identity and are invisible to the
-                // table-row logical-id resolver above. Fall back to a
-                // direct physical-id lookup so `DELETE FROM <vector>
-                // WHERE rid = N` actually targets the vector instead of
-                // silently matching nothing.
                 if let Some(entity) = store.try_get(self.table, logical_id, usize::MAX)? {
                     if !matches!(entity.kind, EntityKind::TableRow { .. }) {
                         return self.target_ids_from_entities([entity], compiled_filter.as_ref());
@@ -255,10 +215,6 @@ impl<'a> DmlTargetScan<'a> {
             self.table,
             super::index_store::MutationTestPhase::DmlTargetSelectionStarted,
         );
-        // DML target discovery may run against a retained snapshot even for an
-        // autocommit statement. Current index entries cannot recover old values.
-        // Only retry a pure filter outside stored-function work limits if
-        // publication raced the lookup. Query deadlines still cover both scans.
         let can_retry = lookup.is_some_and(dml_filter_can_retry)
             && (compiled_filter.is_some()
                 || session_lookup
@@ -296,8 +252,6 @@ impl<'a> DmlTargetScan<'a> {
                     self.table,
                     super::index_store::MutationTestPhase::DmlIndexLookupStarted,
                 );
-                // A table on disk keeps its BTREE indexes paged: a target by
-                // such a column is found there before the resident sorted index.
                 let candidates = self.lookup_index(filter)?;
                 let candidates = match candidates {
                     None if manager.has_backing()
@@ -315,8 +269,6 @@ impl<'a> DmlTargetScan<'a> {
                     }
                     candidates => candidates,
                 };
-                // A miss does not rule out rows that equal a value of another
-                // type.
                 let candidates = candidates.filter(|ids| {
                     session_lookup.is_none()
                         || !ids.is_empty()
@@ -339,9 +291,6 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         }
-
-        // The indexes alone cannot answer. Together with the versions that the
-        // writers of this table closed they can.
         if can_retry
             && !reads_tags
             && self.limit.is_none()
@@ -459,10 +408,6 @@ impl<'a> DmlTargetScan<'a> {
         }
     }
 
-    /// DELETE holds the collection topology read guard. While another writer
-    /// publishes, the index can omit an old version, so it can never prove
-    /// absence. A single original row, still live and visible to this exact
-    /// statement, exhausts an equality on a declared unique primary key.
     fn positive_delete_target(
         &self,
         manager: &crate::storage::SegmentManager,
@@ -560,8 +505,6 @@ impl<'a> DmlTargetScan<'a> {
         Ok(Some(*id))
     }
 
-    /// Accept positive evidence for one row of a primary-key equality. A peer
-    /// can be replacing index entries, so a miss is never an answer here.
     pub(super) fn indexed_point_update_target(&self) -> RedDBResult<Option<EntityId>> {
         let Some(filter) = self.filter else {
             return Ok(None);
@@ -599,9 +542,6 @@ impl<'a> DmlTargetScan<'a> {
             {
                 return Ok(Some(ids));
             }
-            // HASH-only index on a schemaless JSON numeric field: probe both
-            // exact integer and f64 encodings so `WHERE score = 10` matches
-            // both `10` and `10.0` documents without a full scan (`B-41`).
             if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
                 return Ok(Some(ids));
             }
@@ -619,9 +559,6 @@ impl<'a> DmlTargetScan<'a> {
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
     }
 
-    /// `column IN (...)`, alone or as one of the conditions of an `AND`, through
-    /// a HASH index on disk. Only when every value has the declared type of the
-    /// column: then a key without an entry means that no row has it.
     fn hash_in_lookup(
         &self,
         filter: &Filter,
@@ -644,7 +581,6 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(None);
         };
         let db = self.runtime.db();
-        // The same bound as SELECT: with more keys the walk costs less.
         let keys_max = db
             .store()
             .get_collection(self.table)
@@ -662,7 +598,6 @@ impl<'a> DmlTargetScan<'a> {
             index_store,
         )?
         .to_vec();
-        // A row whose key changed can be listed under both keys.
         ids.sort_unstable();
         ids.dedup();
         Ok(Some(ids.into()))
@@ -764,7 +699,6 @@ impl<'a> DmlTargetScan<'a> {
         Ok(Some(combined.into()))
     }
 
-    /// Whether the target holds the rows of a declared table and nothing else.
     fn declares_table(&self) -> bool {
         matches!(self.target, None | Some(UpdateTarget::Rows))
             && (self.declared_table
@@ -792,7 +726,6 @@ impl<'a> DmlTargetScan<'a> {
         let Some((column, keys)) = integer_range(filter, self.table) else {
             return Ok(None);
         };
-        // Prefer the sequential walk for small tables and broad ranges.
         let Some(key_count) =
             bounded_integer_range_size(&keys).filter(|count| *count <= row_count / 32)
         else {
@@ -802,8 +735,6 @@ impl<'a> DmlTargetScan<'a> {
         let Some(contract) = db.collection_contract_arc(self.table) else {
             return Ok(None);
         };
-        // Declared columns are normalized to their types on writes. ALTER can
-        // change the catalog without rewriting old rows.
         if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
             || contract.version != 1
             || !contract.table_def.as_ref().is_some_and(|table| {
@@ -855,7 +786,6 @@ impl<'a> DmlTargetScan<'a> {
         self.compile(self.filter?)
     }
 
-    /// `None` when a part of `filter` needs the general evaluator.
     fn compile(&self, filter: &Filter) -> Option<query_exec::CompiledEntityFilter> {
         let db = self.runtime.db();
         let store = db.store();
@@ -894,8 +824,6 @@ impl<'a> DmlTargetScan<'a> {
             Ok(true)
         };
         if manager.has_backing() {
-            // Decode only the current candidate, including when LIMIT stops
-            // before a later unreadable row. The callback owns no manager lock.
             for id in entity_ids {
                 if let Some(entity) = manager.try_get(*id, usize::MAX)? {
                     if !visit(entity)? {
@@ -904,8 +832,6 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         } else {
-            // Retain the resident batched-fetch fast path, with a bounded
-            // number of row copies at a time.
             'batches: for batch in entity_ids.chunks(1024) {
                 for entity in manager.get_many(batch).into_iter().flatten() {
                     if !visit(entity)? {
@@ -939,13 +865,6 @@ impl<'a> DmlTargetScan<'a> {
     }
 
     fn visible_candidate(&self, entity: &crate::storage::UnifiedEntity) -> bool {
-        // Moderation visibility gate (#1274): quarantine-pending and
-        // rejected-tombstone rows are excluded from DML targeting too, so
-        // an UPDATE/DELETE without an explicit moderation override never
-        // re-touches a hidden row. The resolver path below routes through
-        // `entity_visible_under_current_snapshot`, which already applies
-        // the same check; the `live_table_rows` fast path bypasses that
-        // helper, so it must apply the marker check here.
         if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
             return false;
         }
@@ -958,13 +877,6 @@ impl<'a> DmlTargetScan<'a> {
         crate::runtime::impl_core::entity_visible_under_current_snapshot(entity)
     }
 
-    /// DML-target visibility is kind-conditional, which the uniform
-    /// `scan_*` API cannot express (issue #2137 review): under
-    /// `live_table_rows` (the RMW UPDATE path) table rows are targeted at
-    /// their tip version (`xmax == 0`, including rows whose inserting
-    /// transaction has not committed — the lock wants the latest physical
-    /// version), while every other entity kind keeps the full snapshot
-    /// check. The moderation gate applies to all kinds (#1274).
     fn candidate_visible(
         &self,
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
@@ -987,8 +899,6 @@ impl<'a> DmlTargetScan<'a> {
             return true;
         };
         match target {
-            // A declared SQL table may contain JSON/BLOB columns or columns
-            // named key/value. Their payload shape does not change its model.
             UpdateTarget::Rows if self.declared_table => {
                 matches!(entity.kind, EntityKind::TableRow { .. })
             }
@@ -1016,7 +926,6 @@ impl<'a> DmlTargetScan<'a> {
         }
     }
 
-    /// Whether the condition of this scan holds for one row.
     pub(super) fn row_matches(&self, entity: &crate::storage::UnifiedEntity) -> RedDBResult<bool> {
         self.matches_filter(entity, self.compiled_filter().as_ref())
     }
@@ -1157,7 +1066,6 @@ fn entity_row_snapshot(entity: &crate::storage::UnifiedEntity) -> Option<Vec<(St
             if snapshot.is_empty() {
                 return None;
             }
-            // A column of that name keeps its own value.
             let tenant = match row.get_field("tenant") {
                 Some(own) => own,
                 None => row.get_field("tenant_id").unwrap_or(&Value::Null),
@@ -1203,8 +1111,7 @@ mod tests {
     use std::sync::Arc;
 
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-        rt.execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql} failed: {err:?}"))
+        rt.exec(sql)
     }
 
     fn u64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> u64 {
@@ -1253,8 +1160,6 @@ mod tests {
                 .join(",");
             exec(&rt, &format!("INSERT INTO pk_probe (id,v) VALUES {rows}"));
             let (probes, visits) = count_delete_visits(&rt);
-            // Pin the publication window without relying on scheduling. A
-            // single stable hit inside this window used to decode every row.
             let peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
             assert_eq!(
                 exec(&rt, "DELETE FROM pk_probe WHERE id = 1").affected_rows,
@@ -1393,14 +1298,10 @@ mod tests {
             exec(&rt, "DELETE FROM pk_probe WHERE id = 3").affected_rows,
             1
         );
-        // The index alone does not have the old row 1. With the list of closed
-        // versions it does, and nobody reads the table.
         assert_eq!(probes.load(Ordering::Relaxed), 0);
         assert_eq!(visits.load(Ordering::Relaxed), 0);
         assert!(crate::runtime::closed_rows::LISTED_READS.get() >= listed + 3);
         exec(&rt, "ROLLBACK");
-        // The older autocommit frame is eligible to probe, but the current
-        // index cannot substitute a new incarnation for its old target.
         {
             let _peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
             let _guards = frame.install(&rt);
@@ -1421,7 +1322,7 @@ mod tests {
     }
 
     fn document_counters() -> RedDBRuntime {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
         exec(&rt, "CREATE DOCUMENT counters");
         exec(&rt, "CREATE INDEX counters_id ON counters USING HASH (id)");
         exec(
@@ -1445,8 +1346,6 @@ mod tests {
         values
     }
 
-    // A peer commits between statement snapshot capture and the exclusive
-    // lock. Count discovery only on the waiting connection.
     fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
@@ -1622,8 +1521,6 @@ mod tests {
                 &rt,
                 r#"INSERT INTO docs_plain DOCUMENT VALUES ({"id": 307, "doc_id": 103, "score": 30})"#,
             );
-
-            // Standalone unindexed UPDATE by numeric JSON `id = 106`, then by numeric-text `'106'`.
             let upd_num = exec(&rt, "UPDATE docs_plain SET score = 99 WHERE id = 106");
             assert_eq!(upd_num.affected_rows, 1, "numeric id = 106 must update");
             let sel_num = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
@@ -1637,8 +1534,6 @@ mod tests {
             );
             let sel_num2 = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
             assert_eq!(i64_field(&sel_num2.result.records[0], "score"), 109);
-
-            // Standalone unindexed UPDATE on numeric-text JSON `"id": "208"`.
             let upd_txt = exec(&rt, "UPDATE docs_plain SET score = 88 WHERE id = '208'");
             assert_eq!(
                 upd_txt.affected_rows, 1,
@@ -1647,9 +1542,6 @@ mod tests {
             let sel_txt = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 102");
             assert_eq!(sel_txt.result.records.len(), 1);
             assert_eq!(i64_field(&sel_txt.result.records[0], "score"), 88);
-
-            // Indexed (`HASH (id)`) collection pre- and post-reopen, including cross-type
-            // `WHERE id = '106'` on `{"id": 106}` and `WHERE id = 208` on `{"id": "208"}`.
             exec(&rt, "CREATE DOCUMENT docs_hash");
             exec(
                 &rt,
@@ -1687,8 +1579,6 @@ mod tests {
 
             rt.checkpoint().expect("checkpoint before reopen");
         }
-
-        // Reopen and verify persisted values + post-reopen UPDATEs on both collections.
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("reopen persistent runtime");
         let p1 = exec(&rt, "SELECT score FROM docs_plain WHERE id = 106");
@@ -1711,7 +1601,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_duplicate_user_id_updates_all_matches() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
 
         for (coll, indexed) in [("dup_plain", false), ("dup_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1768,7 +1658,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_rid_collision_never_confuses_user_id_with_physical_rid() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
 
         for (coll, indexed) in [("col_plain", false), ("col_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1778,7 +1668,6 @@ mod tests {
                     &format!("CREATE INDEX idx_{coll}_id ON {coll} USING HASH (id)"),
                 );
             }
-            // Doc 1 has real internal `rid = r1` and user JSON `{"id": 50, "score": 50}`.
             exec(
                 &rt,
                 &format!(
@@ -1788,8 +1677,6 @@ mod tests {
             let doc1_sel = exec(&rt, &format!("SELECT rid FROM {coll} WHERE name = 'doc1'"));
             assert_eq!(doc1_sel.result.records.len(), 1);
             let r1 = u64_field(&doc1_sel.result.records[0], "rid");
-
-            // Docs 2 and 3 have user JSON `{"id": r1}` colliding with Doc 1's physical `rid`.
             exec(
                 &rt,
                 &format!(
@@ -1802,16 +1689,12 @@ mod tests {
                     r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": {r1}, "name": "doc3", "score": 20}})"#
                 ),
             );
-
-            // `SELECT WHERE id = r1` returns Docs 2 & 3.
             let sel = exec(&rt, &format!("SELECT name FROM {coll} WHERE id = {r1}"));
             assert_eq!(
                 sel.result.records.len(),
                 2,
                 "{coll}: SELECT must match Docs 2 & 3"
             );
-
-            // `UPDATE WHERE id = r1` MUST update ONLY Docs 2 & 3 and leave Doc 1 untouched!
             let upd_by_user_id = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 77 WHERE id = {r1}"),
@@ -1840,8 +1723,6 @@ mod tests {
             );
             assert_eq!(i64_field(&d2.result.records[0], "score"), 77);
             assert_eq!(i64_field(&d3.result.records[0], "score"), 77);
-
-            // Positive control: `WHERE rid = r1` targets ONLY Doc 1 by physical identity!
             let upd_by_rid = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 555 WHERE rid = {r1}"),
@@ -1865,8 +1746,6 @@ mod tests {
             assert_eq!(i64_field(&d1_after.result.records[0], "score"), 555);
             assert_eq!(i64_field(&d2_after.result.records[0], "score"), 77);
             assert_eq!(i64_field(&d3_after.result.records[0], "score"), 77);
-
-            // Positive control: `WHERE entity_id = r1` targets ONLY Doc 1 too.
             let upd_by_eid = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 666 WHERE entity_id = {r1}"),
@@ -1882,10 +1761,7 @@ mod tests {
 
     #[test]
     fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
-
-        // 1. #1363/#1366 compatibility: documents WITHOUT a body `id` field still fall back
-        //    to logical id for `UPDATE ... WHERE id = <rid>` and `DELETE ... WHERE id = <rid>`.
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
         exec(&rt, "CREATE DOCUMENT idless_docs");
         exec(
             &rt,
@@ -1927,8 +1803,6 @@ mod tests {
                 .len(),
             1
         );
-
-        // 2. Vector `DELETE ... WHERE rid = N` & `WHERE entity_id = N` stay intact.
         exec(&rt, "CREATE VECTOR vecs DIM 3 METRIC cosine");
         exec(
             &rt,

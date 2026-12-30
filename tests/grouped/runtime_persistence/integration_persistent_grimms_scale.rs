@@ -1,9 +1,9 @@
+use crate::runtime_ext::exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
 use support::{checkpoint_and_reopen, PersistentDbPath};
 
-use reddb::application::ExecuteQueryInput;
 use reddb::runtime::RuntimeQueryResult;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -13,7 +13,6 @@ const EDGE_COUNT: usize = 46_202;
 const TABLE_ROWS: usize = 53_946;
 const NODE_BATCH: usize = 512;
 const EDGE_BATCH: usize = 512;
-// Keep each INSERT within the parser token budget without reducing TABLE_ROWS.
 const TABLE_BATCH: usize = 512;
 
 #[test]
@@ -137,13 +136,6 @@ fn insert_word_rows(rt: &RedDBRuntime, table: &str, count: usize, batch_size: us
         );
         assert_eq!(result.affected_rows, (end - start) as u64);
     }
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn text_at(result: &RuntimeQueryResult, row: usize, column: &str) -> String {

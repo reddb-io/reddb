@@ -1,13 +1,3 @@
-//! `red query --param` ergonomics (issue #375).
-//!
-//! Boots the real `red` binary against a persistent scratch DB and pins:
-//!   - repeatable `--param` covers `$1`, `$2`, …
-//!   - implicit JSON auto-typing (int / string)
-//!   - `--param-type` overrides (text)
-//!   - `@file` loads JSON content (used for vectors)
-//!   - the legacy no-param path still works
-//!   - arity errors surface clearly
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -101,14 +91,12 @@ fn multiple_params_bind_positional_order() {
 fn param_type_text_keeps_numeric_string_as_text() {
     let path = support::temp_db_file("cli-param-ty-text");
     seed(&path);
-    // Insert a row whose name is the digit string "42".
     let (_o, e, c) = run_query(
         &path,
         "INSERT INTO t (id, name) VALUES (42, '42')",
         &["--json"],
     );
     assert_eq!(c, 0, "insert: {e}");
-    // Force the bind to be Text("42") so the predicate matches `name`.
     let (stdout, stderr, code) = run_query(
         &path,
         "SELECT * FROM t WHERE name = $1",
@@ -125,7 +113,6 @@ fn param_type_text_keeps_numeric_string_as_text() {
 fn param_at_file_loads_json_content() {
     let path = support::temp_db_file("cli-param-file");
     seed(&path);
-    // Drop the value into a JSON file (`@file` form).
     let pf = path.parent().unwrap().join("val.json");
     std::fs::write(&pf, "1").unwrap();
     let at = format!("@{}", pf.display());

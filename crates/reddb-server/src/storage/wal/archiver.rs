@@ -1,8 +1,3 @@
-//! WAL Archiver — copies WAL segments to remote backend before truncation.
-//!
-//! Enables Point-in-Time Recovery (PITR) by preserving WAL history.
-//! Integrates with the checkpoint flow to archive segments before they are truncated.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,29 +11,21 @@ pub use reddb_file::{
     WalSegmentMeta,
 };
 
-/// Stream-hash a local file to a hex SHA-256. Shared by snapshot and
-/// WAL segment archival. Streamed in 8 KiB chunks so multi-GiB files
-/// don't peak memory.
 pub fn sha256_file_hex(path: &Path) -> Result<String, BackendError> {
     reddb_file::sha256_file_hex(path)
         .map_err(|err| BackendError::Internal(format!("hash file {path:?}: {err}")))
 }
 
-/// Compute SHA-256 over a byte slice and return the hex digest.
-/// Convenience for in-memory payloads (logical WAL segment buffer
-/// before upload).
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
     reddb_file::sha256_bytes_hex(bytes)
 }
 
-/// WAL Archiver — copies WAL segments to a remote backend.
 pub struct WalArchiver {
     backend: Arc<dyn RemoteBackend>,
     prefix: String,
 }
 
 impl WalArchiver {
-    /// Create a new archiver with a remote backend and key prefix.
     pub fn new(backend: Arc<dyn RemoteBackend>, prefix: impl Into<String>) -> Self {
         Self {
             backend,
@@ -46,12 +33,6 @@ impl WalArchiver {
         }
     }
 
-    /// Archive a WAL file as a named segment.
-    /// Call this BEFORE truncating the WAL.
-    /// `prev_hash` links this segment to the prior one in the
-    /// timeline (PLAN.md Phase 11.3) — pass the sha256 of the last
-    /// successfully archived segment, or `None` if this is the first
-    /// segment in a fresh timeline.
     pub fn archive_segment(
         &self,
         wal_path: &Path,
@@ -60,10 +41,6 @@ impl WalArchiver {
         prev_hash: Option<String>,
     ) -> Result<WalSegmentMeta, BackendError> {
         let size_bytes = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
-
-        // Hash *before* upload so a torn upload (partial PUT) is
-        // caught by the post-restore verification. The digest covers
-        // the on-disk bytes, not whatever the backend ends up holding.
         let sha = sha256_file_hex(wal_path).ok();
 
         let key = reddb_file::archived_wal_segment_key(&self.prefix, lsn_start, lsn_end);
@@ -97,13 +74,10 @@ impl WalArchiver {
         Ok(meta)
     }
 
-    /// Download an archived WAL segment to a local path.
     pub fn download_segment(&self, segment_key: &str, dest: &Path) -> Result<bool, BackendError> {
         self.backend.download(segment_key, dest)
     }
 
-    /// Delete archived segments older than the given LSN.
-    /// Returns the number of segments deleted.
     pub fn cleanup_before(&self, lsn: u64) -> Result<usize, BackendError> {
         let keys = self.backend.list(&self.prefix)?;
         let mut deleted = 0usize;
@@ -119,18 +93,15 @@ impl WalArchiver {
         Ok(deleted)
     }
 
-    /// Check if a segment exists in the remote backend.
     pub fn segment_exists(&self, segment_key: &str) -> Result<bool, BackendError> {
         self.backend.exists(segment_key)
     }
 
-    /// Get the backend name for logging.
     pub fn backend_name(&self) -> &str {
         self.backend.name()
     }
 }
 
-/// Archive a snapshot file to a remote backend.
 pub fn archive_snapshot(
     backend: &dyn RemoteBackend,
     snapshot_path: &Path,
@@ -148,14 +119,6 @@ pub fn archive_snapshot(
     Ok(key)
 }
 
-/// Atomic publish via temp+rename semantics. Per backend behaviour:
-///   * Filesystem backend renames the temp key, so concurrent readers
-///     see either the old manifest or the new one — never a torn one.
-///   * S3-compatible backends without conditional PUT can't fully
-///     guarantee that, but the fresh-temp-then-replace pattern is the
-///     best the trait surface offers today. PLAN.md Phase 2.4 calls
-///     out PUT-if-match as a follow-up once `RemoteBackend` grows
-///     conditional methods.
 pub fn publish_unified_manifest(
     backend: &dyn RemoteBackend,
     prefix: &str,
@@ -180,16 +143,6 @@ pub fn load_unified_manifest(
         .map_err(|err| BackendError::Internal(format!("decode unified manifest failed: {err}")))
 }
 
-/// Build the unified manifest by listing the configured backup root
-/// and reading per-artifact sidecars in parallel-safe sequence. The
-/// resulting `MANIFEST.json` is published atomically (temp + rename
-/// on FS, fresh-temp-then-replace on S3-compatible).
-///
-/// `snapshot_prefix` here is the *backup root* prefix (the parent of
-/// `snapshots/` and `wal/`); the unified manifest is always written
-/// at `<root>/MANIFEST.json`. When the runtime hands us a more
-/// specific prefix (e.g. `snapshots/clusters/dev/`), we walk back to
-/// the parent before publishing.
 pub fn publish_unified_manifest_for_prefix(
     backend: &dyn RemoteBackend,
     snapshot_prefix: &str,
@@ -213,8 +166,6 @@ fn collect_unified_snapshots(
     let keys = backend.list(snapshot_prefix)?;
     let mut out = Vec::new();
     for key in keys {
-        // Skip sidecars themselves — we only want the snapshot
-        // payload keys, then we read each one's sidecar for metadata.
         if is_backup_manifest_sidecar_key(&key) {
             continue;
         }
@@ -319,7 +270,6 @@ pub fn publish_snapshot_manifest(
     Ok(artifact.key)
 }
 
-/// Like [`publish_snapshot_manifest`], for a backup that the schedule made.
 pub fn publish_scheduled_snapshot_manifest(
     backend: &dyn RemoteBackend,
     manifest: &SnapshotManifest,
@@ -329,7 +279,6 @@ pub fn publish_scheduled_snapshot_manifest(
     write_json_bytes(backend, &artifact.key, &artifact.body)
 }
 
-/// The manifest of a snapshot that the schedule made, `None` for every other.
 pub fn load_scheduled_snapshot_manifest(
     backend: &dyn RemoteBackend,
     snapshot_key: &str,
@@ -375,8 +324,6 @@ pub fn archive_change_records(
     let body = reddb_file::encode_archived_logical_wal_records(records).map_err(|err| {
         BackendError::Internal(format!("encode archived logical wal failed: {err}"))
     })?;
-    // Hash the encoded payload before persisting so the digest
-    // matches what gets uploaded byte-for-byte.
     let sha = sha256_bytes_hex(&body);
 
     let temp = reddb_file::BackupTempJsonFile::archived_change_records(*lsn_start, *lsn_end);
@@ -398,11 +345,6 @@ pub fn archive_change_records(
         size_bytes,
         sha256: Some(sha),
     };
-
-    // Per-segment sidecar manifest. Best-effort — a failure to publish
-    // the manifest leaves the segment without a checksum, which restore
-    // tolerates with a warning, so this is non-fatal. We still log so
-    // operators can flag that backup integrity coverage is degraded.
     if let Err(err) =
         publish_wal_segment_manifest(backend, &WalSegmentManifest::from_meta(&meta, prev_hash))
     {
@@ -425,10 +367,6 @@ pub fn load_archived_change_records(
     Ok(records)
 }
 
-/// Same as `load_archived_change_records` but also returns the
-/// SHA-256 of the downloaded payload bytes so the caller can verify
-/// it against the segment's manifest digest. Restore flows pair this
-/// with `load_wal_segment_manifest` to fail closed on tampering.
 pub fn load_archived_change_records_with_sha256(
     backend: &dyn RemoteBackend,
     segment_key: &str,
@@ -489,8 +427,6 @@ mod tests {
 
     #[test]
     fn test_archive_and_download() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-archiver-test-")
             .tempdir()
@@ -500,13 +436,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&backend_dir);
 
         let backend = Arc::new(LocalBackend);
-        // Anchor the archive prefix inside the temp dir. `backup_wal_prefix("")`
-        // yields a cwd-relative `wal/` directory, which leaks archived segments
-        // into the working tree (`crates/reddb-server/wal/`) and is never cleaned.
         let wal_prefix = reddb_file::backup_wal_prefix(&format!("{}/", temp_dir.to_string_lossy()));
         let archiver = WalArchiver::new(backend, &wal_prefix);
-
-        // Create a fake WAL file
         let wal_path = reddb_file::layout::wal_component_temp_path(
             &temp_dir,
             "archiver",
@@ -517,15 +448,11 @@ mod tests {
             let mut f = std::fs::File::create(&wal_path).unwrap();
             f.write_all(b"fake wal data").unwrap();
         }
-
-        // Archive it
         let meta = archiver.archive_segment(&wal_path, 8, 500, None).unwrap();
         assert_eq!(meta.lsn_start, 8);
         assert_eq!(meta.lsn_end, 500);
         assert!(meta.key.starts_with(&wal_prefix));
         assert!(is_archived_wal_segment_key(&meta.key));
-
-        // Download it
         let dest = reddb_file::layout::wal_component_temp_path(
             &temp_dir,
             "archiver",
@@ -535,14 +462,10 @@ mod tests {
         let found = archiver.download_segment(&meta.key, &dest).unwrap();
         assert!(found);
         assert!(dest.exists());
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
     fn test_backup_head_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-backup-head-test-")
             .tempdir()
@@ -571,14 +494,10 @@ mod tests {
             .unwrap()
             .expect("head");
         assert_eq!(loaded, head);
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
     fn test_snapshot_manifest_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-snapshot-manifest-test-")
             .tempdir()
@@ -606,14 +525,10 @@ mod tests {
             .unwrap()
             .expect("manifest");
         assert_eq!(loaded, manifest);
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
     fn test_archived_change_records_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-archived-change-records-test-")
             .tempdir()
@@ -631,12 +546,7 @@ mod tests {
             entity_id: 42,
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
 
         let meta =
@@ -646,14 +556,10 @@ mod tests {
         let loaded = load_archived_change_records(&backend, &meta.key).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].lsn, 7);
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
     fn archive_change_records_writes_sidecar_with_sha256() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-archiver-sidecar-")
             .tempdir()
@@ -671,12 +577,7 @@ mod tests {
             entity_id: 1,
             entity_kind: "row".to_string(),
             entity_bytes: Some(b"x".to_vec()),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         let meta =
             archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
@@ -695,8 +596,6 @@ mod tests {
         let (_records, computed) =
             load_archived_change_records_with_sha256(&backend, &meta.key).unwrap();
         assert_eq!(computed, meta.sha256, "computed sha must match sidecar");
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
@@ -732,19 +631,12 @@ mod tests {
         let parsed = reddb_file::decode_unified_manifest_json(&json).unwrap();
         assert_eq!(parsed, manifest);
         assert_eq!(parsed.latest_lsn, 250);
-
-        // prev_hash must round-trip with `sha256:` prefix on the wire
-        // (PLAN.md Phase 11.3) so external verifiers can validate
-        // the chain end-to-end without parsing the per-segment sidecar.
         assert_eq!(parsed.wal_segments[0].prev_hash.as_deref(), Some("9f8b"));
         let wal_wire = String::from_utf8(json.clone()).unwrap();
         assert!(
             wal_wire.contains("\"prev_hash\":\"sha256:9f8b\""),
             "wire form must include sha256: prefix on prev_hash; got: {wal_wire}"
         );
-
-        // Checksum should round-trip with the `sha256:` prefix in the
-        // wire form but parse back to the bare hex.
         let body = String::from_utf8(json).unwrap();
         assert!(
             body.contains("\"sha256:9f8b\""),
@@ -755,8 +647,6 @@ mod tests {
 
     #[test]
     fn unified_manifest_publish_load_roundtrip() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-unified-manifest-")
             .tempdir()
@@ -772,14 +662,10 @@ mod tests {
             .expect("manifest");
         assert_eq!(loaded.version, "1.0");
         assert_eq!(loaded.latest_lsn, 0);
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]
     fn archive_change_records_chains_prev_hash() {
-        // Auto-cleaning temp dir: removed on drop (incl. panic), so the test
-        // leaves no residue even if an assertion fails.
         let dir = tempfile::Builder::new()
             .prefix("reddb-archive-chain-")
             .tempdir()
@@ -798,12 +684,7 @@ mod tests {
             entity_id: lsn,
             entity_kind: "row".to_string(),
             entity_bytes: Some(format!("payload-{lsn}").into_bytes()),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
 
         let r1 = mk(10);
@@ -841,8 +722,6 @@ mod tests {
         assert!(s1.prev_hash.is_none(), "first segment has no prev_hash");
         assert_eq!(s2.prev_hash, m1.sha256, "seg 2 links to seg 1 sha256");
         assert_eq!(s3.prev_hash, m2.sha256, "seg 3 links to seg 2 sha256");
-
-        // `dir` (TempDir) auto-removes the whole tree on drop.
     }
 
     #[test]

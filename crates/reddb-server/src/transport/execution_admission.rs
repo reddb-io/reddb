@@ -1,10 +1,3 @@
-//! Bounded admission for synchronous engine work reached from async transports.
-//!
-//! Connections remain cheap Tokio tasks. Requests that need the synchronous
-//! engine acquire one execution permit, while excess admitted requests wait in
-//! a bounded FIFO queue. The embedded API does not use this component: it is a
-//! server-transport boundary, not an engine primitive.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -14,10 +7,6 @@ use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-/// Independent rollback switch (`v1.62.12`) for the transport-wired
-/// transaction-grain and pre-auth admission gates. Defaults to enabled (`false`);
-/// setting `REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1|true|yes|on` bypasses both
-/// gates cleanly with a single relaxed atomic load on the hot path.
 pub const DISABLE_EXECUTION_ADMISSION_GATE_ENV: &str = "REDDB_DISABLE_EXECUTION_ADMISSION_GATE";
 
 #[inline]
@@ -28,8 +17,6 @@ pub(crate) fn parse_gate_disabled_flag(value: &str) -> bool {
     )
 }
 
-/// Returns `true` when `REDDB_DISABLE_EXECUTION_ADMISSION_GATE` is explicitly
-/// set to a truthy value (`1`, `true`, `yes`, `on`).
 pub fn execution_admission_gate_disabled() -> bool {
     std::env::var(DISABLE_EXECUTION_ADMISSION_GATE_ENV)
         .map(|raw| parse_gate_disabled_flag(&raw))
@@ -42,7 +29,6 @@ pub enum ExecutionAdmissionError {
     Closed,
 }
 
-/// Point-in-time telemetry snapshot for [`TransactionAdmissionGate`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransactionAdmissionSnapshot {
     pub active: usize,
@@ -55,7 +41,6 @@ pub struct TransactionAdmissionSnapshot {
     pub rejected_total: u64,
 }
 
-/// Point-in-time telemetry snapshot for [`PreAuthAdmission`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreAuthAdmissionSnapshot {
     pub active: usize,
@@ -66,36 +51,20 @@ pub struct PreAuthAdmissionSnapshot {
     pub shed_total: u64,
 }
 
-/// Combined Wave 5F-C admission shield snapshot exported to `/metrics`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdmissionShieldSnapshot {
     pub transaction: TransactionAdmissionSnapshot,
     pub pre_auth: PreAuthAdmissionSnapshot,
 }
 
-/// Config key controlling the opt-in cap on concurrent analytics/bulk
-/// executions (`0` = disabled / legacy `(active_max - 1).max(1)`).
 pub const ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY: &str =
     "runtime.execution_admission.analytics_max_concurrency";
 
-/// Config key controlling the opt-in minimum number of execution slots reserved
-/// for latency-sensitive OLTP requests (`0` = disabled / legacy 1-slot reserve).
 pub const OLTP_RESERVED_SLOTS_CONFIG_KEY: &str = "runtime.execution_admission.oltp_reserved_slots";
 
-/// Opt-in concurrency reserve policy for [`ExecutionAdmission`] (`B-84b`).
-///
-/// Strictly **default-OFF** (`0, 0`): when both fields are `0`, `ExecutionAdmission`
-/// keeps its historical `(active_max - 1).max(1)` bulk limit with zero behavior change.
-/// When enabled, analytics/bulk (`latency == false`) concurrency is bounded so OLTP
-/// writes and point reads (`latency == true`) keep dedicated immediate capacity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnalyticsReservePolicy {
-    /// Explicit cap on concurrent non-latency (analytics/bulk) executions.
-    /// `0` disables this cap.
     pub analytics_max_concurrency: usize,
-    /// Explicit minimum slots reserved for latency-sensitive (OLTP) executions.
-    /// `0` disables this explicit reserve (retaining the legacy 1-slot reserve
-    /// when `active_max > 1`).
     pub oltp_reserved_slots: usize,
 }
 
@@ -106,13 +75,11 @@ impl AnalyticsReservePolicy {
             oltp_reserved_slots: 0,
         }
     }
-
     #[inline]
     pub const fn is_enabled(self) -> bool {
         self.analytics_max_concurrency > 0 || self.oltp_reserved_slots > 0
     }
 
-    /// Validate that this policy is coherent for an admission gate of width `active_max`.
     pub fn validate_for_active_max(self, active_max: usize) -> Result<(), String> {
         if self.analytics_max_concurrency > active_max {
             return Err(format!(
@@ -129,8 +96,6 @@ impl AnalyticsReservePolicy {
         Ok(())
     }
 
-    /// Clamp an active policy so it remains valid after resizing an admission
-    /// gate down to a narrower `active_max` while preserving the opt-in posture.
     pub fn clamped_for_active_max(self, active_max: usize) -> Self {
         let analytics_max_concurrency = if self.analytics_max_concurrency > active_max {
             active_max
@@ -148,8 +113,6 @@ impl AnalyticsReservePolicy {
             oltp_reserved_slots,
         }
     }
-
-    /// Compute the effective upper bound on concurrent analytics/bulk executions.
     #[inline]
     pub fn effective_bulk_limit(self, active_max: usize) -> usize {
         let legacy = active_max.saturating_sub(1).max(1);
@@ -166,7 +129,6 @@ impl AnalyticsReservePolicy {
         cap
     }
 
-    /// Parse a non-negative integer config value for admission reserve settings.
     pub fn parse_config_value(key: &str, value: &reddb_types::Value) -> Result<usize, String> {
         match value {
             reddb_types::Value::Integer(n) | reddb_types::Value::BigInt(n) => usize::try_from(*n)
@@ -190,7 +152,6 @@ impl AnalyticsReservePolicy {
     }
 }
 
-/// Phase-local per-class counters for [`ExecutionAdmission`] (`B-84b`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdmissionClassMetrics {
     pub active: usize,
@@ -203,7 +164,6 @@ pub struct AdmissionClassMetrics {
     pub wait_us_max: u64,
 }
 
-/// Point-in-time snapshot of [`ExecutionAdmission`] class-level telemetry (`B-84b`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutionAdmissionMetricsSnapshot {
     pub active_max: usize,
@@ -222,8 +182,6 @@ struct TxnGateInner {
     queued_max: AtomicUsize,
     admin_reserve: AtomicUsize,
     disabled: AtomicBool,
-    /// Packed `(waiters: u32 << 32) | (active: u32)` for lock-free uncontended
-    /// fast-path acquire & drop (zero mutex contention on happy path).
     fast_state: AtomicU64,
     admin_active: AtomicUsize,
     admitted_total: AtomicU64,
@@ -243,17 +201,6 @@ struct TxnWaiter {
     tx: oneshot::Sender<TransactionPermit>,
 }
 
-/// FIFO transaction-grain admission gate (`Wave 5F-C` / `v1.62.12` wired).
-///
-/// Acquires one permit at transaction start (*before* MVCC snapshot or row/table
-/// lock acquisition) and holds it until commit/rollback/disconnect so active
-/// transactions can never deadlock behind newly arriving transactions waiting
-/// on their locks. Dedicated `admin_reserve` slots guarantee health probes,
-/// supervisors, and emergency operator queries bypass saturated tenant queues.
-///
-/// The uncontended fast path (`queued == 0 && active < active_max`) is 100%
-/// lock-free via a packed `AtomicU64`, touching the mutex only when queueing or
-/// waking FIFO waiters.
 #[derive(Clone)]
 pub struct TransactionAdmissionGate {
     inner: Arc<TxnGateInner>,
@@ -274,8 +221,6 @@ impl std::fmt::Debug for TransactionAdmissionGate {
     }
 }
 
-/// Held for the full lifetime of an admitted transaction (from `BEGIN` before
-/// snapshot/locks until `COMMIT`/`ROLLBACK`/disconnect).
 #[derive(Debug)]
 pub struct TransactionPermit {
     gate: TransactionAdmissionGate,
@@ -285,18 +230,14 @@ pub struct TransactionPermit {
 }
 
 impl TransactionPermit {
-    /// Time spent waiting in the FIFO admission queue before admission.
     #[inline]
     pub fn wait(&self) -> Duration {
         self.wait
     }
-
-    /// Whether this permit was granted from the reserved admin/health bypass pool.
     #[inline]
     pub fn is_admin_bypass(&self) -> bool {
         self.admin_bypass
     }
-
     #[inline]
     fn disarm_drop(&mut self) {
         self.armed = false;
@@ -365,8 +306,6 @@ impl Drop for TxnWaiterGuard {
 }
 
 impl TransactionAdmissionGate {
-    /// Construct a transaction-grain gate with explicit tenant active/queue
-    /// bounds and a dedicated admin/health bypass reserve.
     pub fn new(active_max: usize, queued_max: usize, admin_reserve: usize) -> Self {
         Self::with_disabled(
             active_max,
@@ -397,30 +336,21 @@ impl TransactionAdmissionGate {
         }
     }
 
-    /// Auto-size transaction-grain concurrency & admin bypass from
-    /// [`crate::utils::AutoTuningPlan`] (`HardwareEnvelope`).
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let active_max = plan.io_execution_workers.clamp(8, 128);
         let queued_max = plan.http_max_handlers.saturating_mul(2).clamp(32, 1024);
         let admin_reserve = (plan.tokio_workers / 2).clamp(4, 8);
         Self::new(active_max, queued_max, admin_reserve)
     }
-
-    /// Returns `true` when the gate is active (not bypassed via rollback env).
     #[inline]
     pub fn is_enabled(&self) -> bool {
         !self.inner.disabled.load(Ordering::Relaxed)
     }
 
-    /// Enable or disable gate enforcement live (used by tests verifying the
-    /// `REDDB_DISABLE_EXECUTION_ADMISSION_GATE` rollback path without mutating
-    /// process-global environment variables).
     pub(crate) fn set_disabled(&self, disabled: bool) {
         self.inner.disabled.store(disabled, Ordering::Release);
     }
 
-    /// Reconfigure tenant/queue/admin bounds live (waking FIFO waiters if
-    /// capacity increased).
     pub(crate) fn reconfigure(&self, active_max: usize, queued_max: usize, admin_reserve: usize) {
         let state = self.inner.state.lock();
         self.inner
@@ -433,12 +363,10 @@ impl TransactionAdmissionGate {
         self.wake_next_fifo(state);
     }
 
-    /// Record a rejection caused by a caller-side admission wait timeout.
     pub(crate) fn record_timeout_rejection(&self) {
         self.inner.rejected_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Non-blocking attempt to acquire a tenant transaction permit (lock-free).
     pub fn try_acquire(&self) -> Option<TransactionPermit> {
         let active_max = self.inner.active_max.load(Ordering::Acquire);
         loop {
@@ -465,9 +393,6 @@ impl TransactionAdmissionGate {
         }
     }
 
-    /// Acquire a tenant transaction permit when enabled, or return `Ok(None)`
-    /// immediately with zero contention when bypassed via
-    /// `REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1`.
     pub async fn acquire_if_enabled(
         &self,
     ) -> Result<Option<TransactionPermit>, ExecutionAdmissionError> {
@@ -477,9 +402,6 @@ impl TransactionAdmissionGate {
         self.acquire().await.map(Some)
     }
 
-    /// Acquire a tenant transaction permit in strict FIFO order. Rejects
-    /// immediately with [`ExecutionAdmissionError::QueueFull`] when the bounded
-    /// queue is saturated.
     pub async fn acquire(&self) -> Result<TransactionPermit, ExecutionAdmissionError> {
         if let Some(permit) = self.try_acquire() {
             return Ok(permit);
@@ -515,16 +437,12 @@ impl TransactionAdmissionGate {
                 self.inner.rejected_total.fetch_add(1, Ordering::Relaxed);
                 return Err(ExecutionAdmissionError::QueueFull);
             }
-            // Publish our waiter increment before checking whether an active
-            // slot freed concurrently. Any concurrent Drop that observes
-            // `waiters > 0` must acquire `state.lock()` before deciding.
             let prev = self
                 .inner
                 .fast_state
                 .fetch_add(WAITER_BIT, Ordering::AcqRel);
             let prev_active = (prev & ACTIVE_MASK) as usize;
             if state.waiting.is_empty() && prev_active < active_max {
-                // Convert our +1 waiter directly into +1 active: net -(1<<32)+1.
                 self.inner
                     .fast_state
                     .fetch_sub(WAITER_BIT - 1, Ordering::AcqRel);
@@ -557,8 +475,6 @@ impl TransactionAdmissionGate {
         res.map_err(|_| ExecutionAdmissionError::Closed)
     }
 
-    /// Acquire a reserved admin/health bypass permit immediately without
-    /// waiting behind saturated tenant transactions (lock-free).
     pub fn try_acquire_admin_bypass(&self) -> Option<TransactionPermit> {
         let reserve = self.inner.admin_reserve.load(Ordering::Acquire);
         loop {
@@ -584,8 +500,6 @@ impl TransactionAdmissionGate {
         }
     }
 
-    /// Acquire a reserved admin/health bypass permit when the gate is enabled,
-    /// or return `Ok(None)` when bypassed via rollback switch.
     pub fn try_acquire_admin_bypass_if_enabled(
         &self,
     ) -> Result<Option<TransactionPermit>, ExecutionAdmissionError> {
@@ -597,7 +511,6 @@ impl TransactionAdmissionGate {
             .ok_or(ExecutionAdmissionError::QueueFull)
     }
 
-    /// Lock-free point-in-time snapshot of transaction-grain admission pressure.
     pub fn snapshot(&self) -> TransactionAdmissionSnapshot {
         let cur = self.inner.fast_state.load(Ordering::Acquire);
         TransactionAdmissionSnapshot {
@@ -629,7 +542,6 @@ impl TransactionAdmissionGate {
                     .fetch_sub(WAITER_BIT, Ordering::AcqRel);
                 continue;
             }
-            // Atomically transfer 1 waiter -> 1 active: net -(1<<32)+1.
             self.inner
                 .fast_state
                 .fetch_sub(WAITER_BIT - 1, Ordering::AcqRel);
@@ -680,11 +592,6 @@ struct PreAuthWaiter {
     tx: oneshot::Sender<PreAuthPermit>,
 }
 
-/// Bounded FIFO pre-auth handshake admission shield (`Wave 5F-C` / `v1.62.12` wired).
-///
-/// Caps concurrent TLS/SCRAM/PBKDF2 handshakes and bounds the waiting queue so
-/// 1,000-connection reconnect storms shed cleanly before burning CPU and
-/// starving already-authenticated query sessions.
 #[derive(Clone)]
 pub struct PreAuthAdmission {
     inner: Arc<PreAuthInner>,
@@ -704,8 +611,6 @@ impl std::fmt::Debug for PreAuthAdmission {
     }
 }
 
-/// Held during one in-flight pre-auth handshake; dropped once authentication
-/// succeeds or fails.
 #[derive(Debug)]
 pub struct PreAuthPermit {
     admission: PreAuthAdmission,
@@ -714,12 +619,10 @@ pub struct PreAuthPermit {
 }
 
 impl PreAuthPermit {
-    /// Time spent waiting in the bounded pre-auth handshake queue.
     #[inline]
     pub fn wait(&self) -> Duration {
         self.wait
     }
-
     #[inline]
     fn disarm_drop(&mut self) {
         self.armed = false;
@@ -787,7 +690,6 @@ impl Drop for PreAuthWaiterGuard {
 }
 
 impl PreAuthAdmission {
-    /// Create a bounded pre-auth handshake gate.
     pub fn new(active_max: usize, queued_max: usize) -> Self {
         Self::with_disabled(active_max, queued_max, execution_admission_gate_disabled())
     }
@@ -806,25 +708,20 @@ impl PreAuthAdmission {
         }
     }
 
-    /// Auto-size pre-auth handshake limits from [`crate::utils::AutoTuningPlan`].
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let active_max = plan.io_execution_workers.clamp(8, 64);
         let queued_max = plan.io_execution_workers.saturating_mul(4).clamp(32, 256);
         Self::new(active_max, queued_max)
     }
-
-    /// Returns `true` when pre-auth storm shielding is active.
     #[inline]
     pub fn is_enabled(&self) -> bool {
         !self.inner.disabled.load(Ordering::Relaxed)
     }
 
-    /// Toggle bypass mode live (used for deterministic rollback testing).
     pub(crate) fn set_disabled(&self, disabled: bool) {
         self.inner.disabled.store(disabled, Ordering::Release);
     }
 
-    /// Reconfigure pre-auth bounds live.
     pub(crate) fn reconfigure(&self, active_max: usize, queued_max: usize) {
         let state = self.inner.state.lock();
         self.inner
@@ -834,12 +731,10 @@ impl PreAuthAdmission {
         self.wake_next_fifo(state);
     }
 
-    /// Record a shed handshake caused by a caller-side admission timeout.
     pub(crate) fn record_timeout_shed(&self) {
         self.inner.shed_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Non-blocking attempt to acquire a pre-auth handshake slot (lock-free).
     pub fn try_acquire(&self) -> Option<PreAuthPermit> {
         let active_max = self.inner.active_max.load(Ordering::Acquire);
         loop {
@@ -865,8 +760,6 @@ impl PreAuthAdmission {
         }
     }
 
-    /// Acquire a pre-auth handshake slot when enabled, or return `Ok(None)`
-    /// immediately when bypassed via `REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1`.
     pub async fn acquire_if_enabled(
         &self,
     ) -> Result<Option<PreAuthPermit>, ExecutionAdmissionError> {
@@ -876,8 +769,6 @@ impl PreAuthAdmission {
         self.acquire().await.map(Some)
     }
 
-    /// Acquire a pre-auth handshake slot in FIFO order, immediately shedding
-    /// excess storm arrivals with [`ExecutionAdmissionError::QueueFull`].
     pub async fn acquire(&self) -> Result<PreAuthPermit, ExecutionAdmissionError> {
         if let Some(permit) = self.try_acquire() {
             return Ok(permit);
@@ -949,7 +840,6 @@ impl PreAuthAdmission {
         res.map_err(|_| ExecutionAdmissionError::Closed)
     }
 
-    /// Lock-free point-in-time snapshot of pre-auth storm shielding.
     pub fn snapshot(&self) -> PreAuthAdmissionSnapshot {
         let cur = self.inner.fast_state.load(Ordering::Acquire);
         PreAuthAdmissionSnapshot {
@@ -1069,19 +959,9 @@ impl AdmitStatStripe {
 struct Inner {
     active_max: usize,
     queued_max: usize,
-    /// Packed `(waiting: u24 << 40) | (bulk_active: u20 << 20) | (active: u20)`
-    /// on a dedicated 128-byte cache line for lock-free uncontended
-    /// `try_acquire_classified` and `ExecutionPermit::drop` (`B-105`).
     fast_state: PaddedAtomicU64,
-    /// Lock-free mirror of `state.reserve_policy.effective_bulk_limit(active_max)`,
-    /// updated under `state.lock()` on every policy change (`B-84b` / `B-105`).
     effective_bulk_limit: PaddedAtomicUsize,
-    /// Slots of statements that wait for another client ([`LentSlot`]). Both
-    /// limits are higher by as many.
     lent: PaddedAtomicUsize,
-    /// Thread-striped immediate-admission counters eliminating cross-core MESI
-    /// bouncing on uncontended point-read bursts (`B-105`). Heap-boxed so
-    /// `ExecutionAdmission::new` keeps a tiny debug stack frame.
     admit_stripes: Box<[AdmitStatStripe]>,
     txn_gate: TransactionAdmissionGate,
     pre_auth: PreAuthAdmission,
@@ -1122,7 +1002,6 @@ struct State {
     bulk_waiting: usize,
     next_id: u64,
     waiting: VecDeque<Waiter>,
-    // Workers starting or returning for another job. They hold no execution permit.
     picking: usize,
     reserve_policy: AnalyticsReservePolicy,
     oltp_counters: ClassCounters,
@@ -1141,7 +1020,6 @@ enum Target {
     Blocking(Handle, Box<dyn FnOnce(ExecutionPermit) + Send>),
 }
 
-/// One active synchronous-engine slot. The permit follows the work until return.
 #[derive(Debug)]
 pub(crate) struct ExecutionPermit {
     admission: ExecutionAdmission,
@@ -1157,14 +1035,12 @@ impl ExecutionPermit {
         self.wait
     }
 
-    /// Original arrival/scheduling timestamp preserved across queue wait and wakeup.
     #[cfg(test)]
     #[inline]
     pub(crate) fn scheduled_at(&self) -> Instant {
         self.scheduled_at
     }
 
-    /// Returns `true` for latency-sensitive (OLTP) permits and `false` for analytics/bulk.
     #[cfg(test)]
     #[inline]
     pub(crate) fn is_latency(&self) -> bool {
@@ -1211,9 +1087,6 @@ impl Drop for ExecutionPermit {
     }
 }
 
-/// While it exists, one more statement can run. For a statement that waits
-/// until another client ends its transaction: with all slots taken by such
-/// waits, that client could not run the statement that ends them (B-1022).
 pub(crate) struct LentSlot(ExecutionAdmission);
 
 impl Drop for LentSlot {
@@ -1222,8 +1095,6 @@ impl Drop for LentSlot {
     }
 }
 
-/// Removes a waiter synchronously on timeout or disconnect. Once a worker
-/// has taken it, only dropping the execution permit can release the slot.
 pub(crate) struct Registration {
     admission: ExecutionAdmission,
     id: Option<u64>,
@@ -1252,7 +1123,6 @@ impl Registration {
                 state.analytics_counters.cancelled_total.saturating_add(1);
         }
         self.admission.progress(state);
-        // Captures can own a server and its executor. Never drop them under the lock.
         drop(removed);
         true
     }
@@ -1293,8 +1163,6 @@ impl std::fmt::Debug for ExecutionAdmission {
 }
 
 impl ExecutionAdmission {
-    /// Host-sized default shared by every server transport attached to one
-    /// runtime. Embedded calls do not acquire it.
     pub(crate) fn for_host() -> Self {
         let cores = std::thread::available_parallelism()
             .map(|parallelism| parallelism.get())
@@ -1303,8 +1171,6 @@ impl ExecutionAdmission {
         Self::new(cores.min(total), total.saturating_sub(cores))
     }
 
-    /// Size execution admission directly from the boot-time [`AutoTuningPlan`]
-    /// so containerized nodes scale concurrency to their real cgroup vCPU quota.
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let active = plan.io_execution_workers.max(1);
         let queued = plan.http_max_handlers.saturating_sub(active);
@@ -1366,25 +1232,19 @@ impl ExecutionAdmission {
         }
     }
 
-    /// FIFO transaction-grain admission gate (with reserved admin/health bypass).
     pub(crate) fn transaction_gate(&self) -> &TransactionAdmissionGate {
         &self.inner.txn_gate
     }
 
-    /// Bounded pre-auth handshake queue shielding live queries from reconnect storms.
     pub(crate) fn pre_auth(&self) -> &PreAuthAdmission {
         &self.inner.pre_auth
     }
 
-    /// Toggle the `REDDB_DISABLE_EXECUTION_ADMISSION_GATE` rollback bypass live
-    /// on both the transaction-grain and pre-auth gates.
     pub(crate) fn set_gate_disabled(&self, disabled: bool) {
         self.inner.txn_gate.set_disabled(disabled);
         self.inner.pre_auth.set_disabled(disabled);
     }
 
-    /// Attach this runtime's opt-in `B-84a` same-cut dashboard aggregate dedupe
-    /// coordinator so `/metrics` reflects its live mode and counters.
     pub(crate) fn attach_dashboard_dedupe(
         &self,
         coordinator: Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>,
@@ -1392,14 +1252,12 @@ impl ExecutionAdmission {
         *self.inner.dashboard_dedupe.write() = Some(coordinator);
     }
 
-    /// Return the currently attached `B-84a` dashboard dedupe coordinator, if any.
     pub(crate) fn dashboard_dedupe(
         &self,
     ) -> Option<Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>> {
         self.inner.dashboard_dedupe.read().clone()
     }
 
-    /// Snapshot of both transaction-grain and pre-auth admission shields.
     pub(crate) fn shield_snapshot(&self) -> AdmissionShieldSnapshot {
         AdmissionShieldSnapshot {
             transaction: self.transaction_gate().snapshot(),
@@ -1407,10 +1265,6 @@ impl ExecutionAdmission {
         }
     }
 
-    /// Render live transport admission gate metrics (`v1.62.12`) for `/metrics`
-    /// without duplicating the `reddb_admission_txn_{active,limit,queued,
-    /// admin_active,rejected_total}` and `reddb_admission_pre_auth_{active,
-    /// queued,shed_total}` series already emitted by `resource_metrics.rs`.
     pub(crate) fn render_gate_metrics(&self, body: &mut String) {
         use std::fmt::Write as _;
         let txn = self.transaction_gate().snapshot();
@@ -1698,12 +1552,10 @@ impl ExecutionAdmission {
             ),
         }
     }
-
     #[inline]
     const fn permit_delta(latency: bool) -> u64 {
         1u64 + if latency { 0 } else { 1u64 << EXEC_BULK_SHIFT }
     }
-
     #[inline]
     fn load_counts(&self) -> (usize, usize) {
         let cur = self.inner.fast_state.0.load(Ordering::Acquire);
@@ -1711,7 +1563,6 @@ impl ExecutionAdmission {
         let bulk_active = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
         (active, bulk_active)
     }
-
     #[inline]
     fn record_fast_admitted(&self, latency: bool) {
         let stripe = &self.inner.admit_stripes[current_admission_stat_stripe()];
@@ -1736,14 +1587,12 @@ impl ExecutionAdmission {
         self.inner.active_max
     }
 
-    /// Lets another statement run while the caller waits.
     pub(crate) fn lend_slot(&self) -> LentSlot {
         let state = self.inner.state.lock();
         self.inner.lent.0.fetch_add(1, Ordering::AcqRel);
         self.progress(state);
         LentSlot(self.clone())
     }
-
     #[inline]
     fn lent(&self) -> usize {
         self.inner.lent.0.load(Ordering::Acquire)
@@ -1762,19 +1611,15 @@ impl ExecutionAdmission {
             .min(self.queued_max())
     }
 
-    /// Return the current opt-in analytics concurrency reserve policy.
     pub(crate) fn analytics_reserve_policy(&self) -> AnalyticsReservePolicy {
         self.inner.state.lock().reserve_policy
     }
 
-    /// Return the current effective upper bound on concurrent analytics/bulk executions.
     #[cfg(test)]
     pub(crate) fn effective_analytics_max(&self) -> usize {
         self.inner.effective_bulk_limit.0.load(Ordering::Acquire)
     }
 
-    /// Reconfigure the opt-in analytics reserve policy live, waking queued
-    /// waiters immediately when capacity expands (`B-84b`).
     pub(crate) fn set_analytics_reserve_policy(
         &self,
         policy: AnalyticsReservePolicy,
@@ -1790,7 +1635,6 @@ impl ExecutionAdmission {
         Ok(())
     }
 
-    /// Update only `analytics_max_concurrency` (`0` = disable cap).
     pub(crate) fn set_analytics_max_concurrency(&self, max: usize) -> Result<(), String> {
         let mut state = self.inner.state.lock();
         let next = AnalyticsReservePolicy {
@@ -1807,7 +1651,6 @@ impl ExecutionAdmission {
         Ok(())
     }
 
-    /// Update only `oltp_reserved_slots` (`0` = disable explicit reserve).
     pub(crate) fn set_oltp_reserved_slots(&self, reserved: usize) -> Result<(), String> {
         let mut state = self.inner.state.lock();
         let next = AnalyticsReservePolicy {
@@ -1824,8 +1667,6 @@ impl ExecutionAdmission {
         Ok(())
     }
 
-    /// Snapshot per-class (`oltp` vs `analytics`) active, queued, and cumulative
-    /// admission telemetry (`B-84b`).
     pub(crate) fn metrics_snapshot(&self) -> ExecutionAdmissionMetricsSnapshot {
         let state = self.inner.state.lock();
         let (active, bulk_active) = self.load_counts();
@@ -1863,8 +1704,6 @@ impl ExecutionAdmission {
         }
     }
 
-    /// Reset cumulative per-class phase counters while leaving live active/queued
-    /// gauges and reserve policy untouched.
     #[cfg(test)]
     pub(crate) fn reset_phase_metrics(&self) {
         let mut state = self.inner.state.lock();
@@ -1875,15 +1714,11 @@ impl ExecutionAdmission {
             stripe.analytics_admitted.store(0, Ordering::Relaxed);
         }
     }
-
     #[inline]
     fn bulk_limit_locked(&self, state: &State) -> usize {
         state.reserve_policy.effective_bulk_limit(self.active_max()) + self.lent()
     }
 
-    // The only exception to FIFO is the OLTP slot reserve (legacy last-slot
-    // reserve when default-OFF, or the configured opt-in analytics cap / OLTP
-    // reserve). Within either class, never skip an older job.
     fn next(
         &self,
         state: &State,
@@ -1894,13 +1729,9 @@ impl ExecutionAdmission {
         if active >= self.active_max() + self.lent() || state.waiting.is_empty() {
             return None;
         }
-        // When analytics/bulk is at or above its cap while total active slots
-        // remain open for OLTP, admit the oldest waiting OLTP request directly.
         if bulk_active >= bulk_limit {
             return state.waiting.iter().position(|w| w.latency);
         }
-        // Keep the reserved query eligible when a bulk worker returns before
-        // the extra thread wakes. Within either class, never skip an older job.
         if self.active_max() > 1
             && bulk_active == active
             && bulk_active + state.bulk_waiting >= bulk_limit
@@ -1919,9 +1750,6 @@ impl ExecutionAdmission {
         #[cfg_attr(not(test), allow(unused_variables))] scheduled_at: Instant,
         wait: Duration,
     ) -> ExecutionPermit {
-        // Atomically transition one waiter slot into one active permit in a
-        // single instruction so lock-free `try_acquire_classified` can never
-        // observe `waiting == 0` before `active` reflects the woken permit.
         let delta = Self::permit_delta(latency);
         self.inner
             .fast_state
@@ -1953,9 +1781,6 @@ impl ExecutionAdmission {
             let active = (cur & EXEC_ACTIVE_MASK) as usize;
             let bulk_active = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
             if waiting != 0 {
-                // Waiters are present: fall through to the mutex slow path so
-                // OLTP requests can still bypass analytics-only queues when
-                // reserved slots are open, preserving exact `B-84b` parity.
                 break;
             }
             if active >= active_max || (!latency && bulk_active >= bulk_limit) {
@@ -2038,7 +1863,6 @@ impl ExecutionAdmission {
         result.map_err(|_| ExecutionAdmissionError::Closed)
     }
 
-    /// Register before dispatch, exactly where other transports queue.
     pub(crate) fn submit(
         &self,
         latency: bool,
@@ -2055,18 +1879,12 @@ impl ExecutionAdmission {
     ) -> Result<Registration, ExecutionAdmissionError> {
         let started = Instant::now();
         let mut state = self.inner.state.lock();
-        // Publish our waiter bit BEFORE checking `active` / `bulk_active` so
-        // concurrent lock-free drops observe `waiting > 0` and serialize on
-        // `state.lock()`, eliminating lost wakeups, and concurrent lock-free
-        // acquires cannot sneak past our capacity check.
         self.inner
             .fast_state
             .0
             .fetch_add(EXEC_WAITING_ONE, Ordering::AcqRel);
         let (active, bulk_active) = self.load_counts();
         let bulk_limit = self.bulk_limit_locked(&state);
-        // Include jobs whose thread has not started, even when the operator
-        // has configured zero overflow slots. They are not active calls.
         if active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
             || (!latency
                 && bulk_active + state.bulk_waiting >= bulk_limit.saturating_add(self.queued_max()))
@@ -2106,8 +1924,6 @@ impl ExecutionAdmission {
         })
     }
 
-    // Move only async permits here. A blocking head stays visible to every
-    // transport until a worker is actually running and takes it under the lock.
     fn progress<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, State>) {
         loop {
             let bulk_limit = self.bulk_limit_locked(&state);
@@ -2159,8 +1975,6 @@ impl ExecutionAdmission {
             let permit =
                 self.take_from_waiter(&mut state, waiter.latency, true, waiter.started, wait);
             self.progress(state);
-            // Isolate unwinding jobs as spawn_blocking does. The permit's
-            // destructor makes this worker available for the next iteration.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(permit)));
         }
     }
@@ -2203,8 +2017,6 @@ mod tests {
                 .unwrap(),
             );
         }
-        // A bulk call finishes after the probe became eligible, but before
-        // its worker started. The returning thread can serve the probe now.
         drop(returning);
         assert_eq!((gate.active(), gate.queued()), (1, 3));
         release.send(()).unwrap();
@@ -2214,8 +2026,6 @@ mod tests {
         assert_eq!((gate.active(), gate.queued()), (0, 0));
     }
 
-    /// Two statements wait for a client that has locked a row. The statement
-    /// that lets them go on gets a slot, also when it queued before the wait.
     #[tokio::test]
     async fn a_waiting_statement_lends_its_slot() {
         let gate = ExecutionAdmission::new(2, 4);
@@ -2485,8 +2295,6 @@ mod tests {
         let first = admission.acquire().await.expect("first bulk slot");
         let second = admission.acquire().await.expect("second bulk slot");
         assert_eq!(admission.active(), 2);
-
-        // Register both waiters in a known order, independently of task scheduling.
         let peer = admission.clone();
         let mut earlier = std::pin::pin!(peer.acquire());
         let mut later = std::pin::pin!(admission.acquire());
@@ -2505,7 +2313,6 @@ mod tests {
         assert!(earlier.as_mut().poll(&mut cx).is_pending());
 
         drop(first);
-        // Poll the later waiter first. It cannot steal the earlier waiter's slot.
         assert!(later.as_mut().poll(&mut cx).is_pending());
         let third = earlier.await.expect("third bulk slot");
         assert_eq!(peer.queued(), 1);
@@ -2520,8 +2327,6 @@ mod tests {
     #[tokio::test]
     async fn transaction_gate_enforces_fifo_and_reserves_admin_bypass_under_saturation() {
         let gate = TransactionAdmissionGate::new(2, 2, 2);
-
-        // Saturate both tenant active slots + both tenant FIFO queue slots.
         let t1 = gate.acquire().await.expect("txn 1");
         let t2 = gate.acquire().await.expect("txn 2");
         assert!(!t1.is_admin_bypass());
@@ -2533,15 +2338,11 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(t3_fut.as_mut().poll(&mut cx).is_pending());
         assert!(t4_fut.as_mut().poll(&mut cx).is_pending());
-
-        // 5th tenant transaction is rejected immediately (QueueFull).
         assert_eq!(
             gate.acquire().await.unwrap_err(),
             ExecutionAdmissionError::QueueFull
         );
         assert_eq!(gate.snapshot().rejected_total, 1);
-
-        // Admin/health bypass STILL succeeds immediately despite 100% tenant saturation!
         let admin1 = gate
             .try_acquire_admin_bypass()
             .expect("admin bypass slot 1 must succeed under tenant saturation");
@@ -2554,8 +2355,6 @@ mod tests {
         drop(admin1);
         drop(admin2);
         assert_eq!(gate.snapshot().admin_active, 0);
-
-        // Strict FIFO release: t3 must wake before t4.
         drop(t1);
         assert!(t4_fut.as_mut().poll(&mut cx).is_pending());
         let t3 = t3_fut.await.expect("txn 3 wakes first");
@@ -2571,8 +2370,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn transaction_gate_eliminates_deadlock_under_64_concurrent_multistatement_txns() {
-        // Holding the transaction permit across multiple statements inside a
-        // transaction prevents admission-vs-lock-inversion deadlocks.
         let gate = TransactionAdmissionGate::new(4, 128, 2);
         let shared_row_lock = Arc::new(tokio::sync::Mutex::new(0u64));
         let mut tasks = Vec::new();
@@ -2580,7 +2377,6 @@ mod tests {
             let g = gate.clone();
             let row = Arc::clone(&shared_row_lock);
             tasks.push(tokio::spawn(async move {
-                // Acquire transaction-grain permit BEFORE acquiring row lock.
                 let _txn_permit = g.acquire().await.expect("admitted txn");
                 let mut guard = row.lock().await;
                 *guard += 1;
@@ -2681,8 +2477,6 @@ mod tests {
             .await
             .expect("first pre-auth")
             .expect("enabled pre-auth permit");
-
-        // Saturated while enabled -> immediate QueueFull & nonzero rejection counters.
         assert_eq!(
             admission
                 .transaction_gate()
@@ -2704,8 +2498,6 @@ mod tests {
         assert!(enabled_metrics.contains("reddb_execution_admission_rejected_total 1\n"));
         assert!(enabled_metrics.contains("reddb_admission_txn_admitted_total 1\n"));
         assert!(enabled_metrics.contains("reddb_admission_pre_auth_admitted_total 1\n"));
-
-        // Engage rollback switch: bypasses BOTH gates even while permits are held.
         admission.set_gate_disabled(true);
         assert!(admission
             .transaction_gate()
@@ -2723,7 +2515,6 @@ mod tests {
         let mut bypassed_metrics = String::new();
         admission.render_gate_metrics(&mut bypassed_metrics);
         assert!(bypassed_metrics.contains("reddb_execution_admission_gate_enabled 0\n"));
-        // Bypass did not touch admitted or rejected totals.
         assert!(bypassed_metrics.contains("reddb_execution_admission_admitted_total 1\n"));
         assert!(bypassed_metrics.contains("reddb_execution_admission_rejected_total 1\n"));
 
@@ -2754,8 +2545,6 @@ mod tests {
             assert!(cancelled_pre.as_mut().poll(&mut cx).is_pending());
             assert_eq!(pre.snapshot().queued, 1);
         }
-
-        // Dropped futures must immediately decrement queued counters and wake cleanly.
         assert_eq!(txn.snapshot().queued, 0);
         assert_eq!(pre.snapshot().queued, 0);
         drop(t1);
@@ -2778,8 +2567,6 @@ mod tests {
         );
         assert!(!gate.analytics_reserve_policy().is_enabled());
         assert_eq!(gate.effective_analytics_max(), 3);
-
-        // Legacy default allows (active_max - 1) = 3 analytics permits and keeps 1 OLTP slot.
         let a1 = gate.try_acquire_classified(false).expect("a1");
         let a2 = gate.try_acquire_classified(false).expect("a2");
         let a3 = gate.try_acquire_classified(false).expect("a3");
@@ -2842,9 +2629,6 @@ mod tests {
             let analytics_peak = Arc::new(AtomicUsize::new(0));
             let first_two_ready = Arc::new(Barrier::new(3));
             let release_scans = Arc::new(tokio::sync::Notify::new());
-
-            // Launch 8 concurrent heavy analytics scans; only 2 may run concurrently,
-            // leaving 2 dedicated slots immediately open for OLTP requests!
             let mut scan_handles = Vec::with_capacity(8);
             for i in 0..8usize {
                 let g = gate.clone();
@@ -2873,8 +2657,6 @@ mod tests {
                     drop(permit);
                 }));
             }
-
-            // Wait until 2 analytics scans are active and the other 6 are queued.
             first_two_ready.wait().await;
             tokio::task::yield_now().await;
             for _ in 0..50 {
@@ -2886,9 +2668,6 @@ mod tests {
             let mid = gate.metrics_snapshot();
             assert_eq!(mid.analytics.active, 2, "{label}");
             assert_eq!(mid.analytics.queued, 6, "{label}");
-
-            // While all 8 heavy scans are active/queued, OLTP must acquire BOTH reserved
-            // slots immediately without waiting behind the 6 queued analytics scans!
             let o1 = gate
                 .try_acquire_classified(true)
                 .expect("OLTP slot 1 must be immediately available");
@@ -2896,7 +2675,6 @@ mod tests {
                 .try_acquire_classified(true)
                 .expect("OLTP slot 2 must be immediately available");
             assert_eq!(gate.metrics_snapshot().oltp.active, 2, "{label}");
-            // 3rd OLTP queues and wakes as soon as o1 drops — BEFORE any queued analytics!
             let g_oltp3 = gate.clone();
             let oltp3_task = tokio::spawn(async move {
                 let t0 = Instant::now();
@@ -2917,8 +2695,6 @@ mod tests {
                 .expect("oltp3 must not starve behind queued analytics")
                 .expect("oltp3 join");
             drop((o2, o3));
-
-            // Release the held analytics scans and confirm all 8 complete cleanly.
             release_scans.notify_waiters();
             for h in scan_handles {
                 h.await.expect("scan join");
@@ -2944,7 +2720,6 @@ mod tests {
     #[tokio::test]
     async fn b84b_cancellation_drop_and_live_reconfigure_never_leak_permits() {
         let gate = ExecutionAdmission::new(4, 4);
-        // Start with legacy cap (3 analytics active), then tighten live to 1!
         let a1 = gate.try_acquire_classified(false).expect("a1");
         let a2 = gate.try_acquire_classified(false).expect("a2");
         let a3 = gate.try_acquire_classified(false).expect("a3");
@@ -2952,16 +2727,11 @@ mod tests {
             .expect("live tighten while 3 active must succeed gracefully");
         assert_eq!(gate.effective_analytics_max(), 1);
         assert!(gate.try_acquire_classified(false).is_none());
-
-        // Dropping 1 of 3 active still leaves 2 >= 1, so new analytics must remain blocked
-        // while OLTP still has 2 free slots!
         drop(a3);
         assert!(gate.try_acquire_classified(false).is_none());
         let o1 = gate.try_acquire_classified(true).expect("o1");
         let o2 = gate.try_acquire_classified(true).expect("o2");
         drop((o1, o2));
-
-        // Queue an analytics waiter and drop/cancel its future before wakeup -> RAII release.
         let mut cx = Context::from_waker(Waker::noop());
         {
             let g = gate.clone();
@@ -2971,8 +2741,6 @@ mod tests {
         }
         assert_eq!(gate.metrics_snapshot().analytics.queued, 0);
         assert_eq!(gate.metrics_snapshot().analytics.cancelled_total, 1);
-
-        // Queue another analytics waiter, then loosen cap live from 1 -> 3: waiter wakes immediately!
         let g2 = gate.clone();
         let wake_task = tokio::spawn(async move { g2.acquire_classified(false).await });
         for _ in 0..50 {
@@ -2989,8 +2757,6 @@ mod tests {
             .expect("join")
             .expect("permit");
         drop((a1, a2, a4));
-
-        // Saturation QueueFull increments rejected_total cleanly without leaking permits.
         let tiny = ExecutionAdmission::new(2, 0);
         tiny.set_analytics_max_concurrency(1).expect("cap=1");
         let hold = tiny.try_acquire_classified(false).expect("hold");
@@ -3007,15 +2773,12 @@ mod tests {
     #[test]
     fn b84b_config_validation_rejects_invalid_and_overflow_bounds() {
         let gate = ExecutionAdmission::new(4, 8);
-        // Valid boundaries.
         assert!(gate.set_analytics_max_concurrency(4).is_ok());
         assert!(gate.set_analytics_max_concurrency(0).is_ok());
         assert!(gate.set_oltp_reserved_slots(3).is_ok());
         assert_eq!(gate.effective_analytics_max(), 1);
         assert!(gate.set_oltp_reserved_slots(0).is_ok());
         assert_eq!(gate.effective_analytics_max(), 3);
-
-        // Invalid bounds must fail without mutating current policy.
         assert!(gate.set_analytics_max_concurrency(5).is_err());
         assert!(gate.set_oltp_reserved_slots(4).is_err());
         assert!(gate.set_oltp_reserved_slots(99).is_err());
@@ -3023,14 +2786,10 @@ mod tests {
             gate.analytics_reserve_policy(),
             AnalyticsReservePolicy::disabled()
         );
-
-        // Single-worker host rejects any positive oltp_reserved_slots.
         let single = ExecutionAdmission::new(1, 4);
         assert!(single.set_oltp_reserved_slots(1).is_err());
         assert!(single.set_analytics_max_concurrency(2).is_err());
         assert!(single.set_analytics_max_concurrency(1).is_ok());
-
-        // Value parser checks.
         assert_eq!(
             AnalyticsReservePolicy::parse_config_value(
                 ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY,
@@ -3077,12 +2836,9 @@ mod tests {
                 "B-84b reserve must be strictly OFF by default"
             );
             let active_max = admission.active_max();
-
-            // Enable opt-in analytics cap via live SET CONFIG.
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 1"
-            ))
-            .expect("set analytics_max_concurrency=1");
+            ));
             assert_eq!(
                 rt.execution_admission().analytics_reserve_policy(),
                 AnalyticsReservePolicy {
@@ -3091,8 +2847,6 @@ mod tests {
                 }
             );
             assert_eq!(rt.execution_admission().effective_analytics_max(), 1);
-
-            // Out-of-range / negative values must fail cleanly and leave live policy intact.
             assert!(rt
                 .execute_query(&format!(
                     "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = {}",
@@ -3118,8 +2872,6 @@ mod tests {
 
             rt.flush().expect("flush");
         }
-
-        // Reopen must restore the persisted opt-in policy cleanly, and setting 0 disables it.
         {
             let rt2 = crate::RedDBRuntime::with_options(opts).expect("open 2");
             assert_eq!(
@@ -3131,10 +2883,9 @@ mod tests {
             );
             assert_eq!(rt2.execution_admission().effective_analytics_max(), 1);
 
-            rt2.execute_query(&format!(
+            rt2.exec(&format!(
                 "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 0"
-            ))
-            .expect("disable back to 0");
+            ));
             assert_eq!(
                 rt2.execution_admission().analytics_reserve_policy(),
                 AnalyticsReservePolicy::disabled()
@@ -3151,9 +2902,6 @@ mod tests {
         })
         .expect("set reserve policy");
         assert_eq!(gate.effective_analytics_max(), 3);
-
-        // 1. 8-thread lock-free contention stress verifying strict active/analytics bounds
-        //    and exact striped admitted_total parity.
         let live_total = Arc::new(AtomicUsize::new(0));
         let max_total = Arc::new(AtomicUsize::new(0));
         let live_analytics = Arc::new(AtomicUsize::new(0));
@@ -3209,8 +2957,6 @@ mod tests {
             snap.analytics.admitted_total,
             analytics_ok.load(Ordering::Acquire)
         );
-
-        // 2. Analytics cap saturation + OLTP fast-path bypass + live policy expansion wakeup.
         let a1 = gate.try_acquire_classified(false).expect("a1");
         let a2 = gate.try_acquire_classified(false).expect("a2");
         let a3 = gate.try_acquire_classified(false).expect("a3");
@@ -3228,17 +2974,12 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(gate.queued(), 1);
-
-        // Even while an analytics waiter is queued, OLTP must still admit immediately
-        // into the reserved slots without blocking behind analytics.
         let o1 = gate
             .try_acquire_classified(true)
             .expect("OLTP must bypass analytics-only queue");
         assert_eq!(gate.active(), 4);
         assert_eq!(gate.queued(), 1);
         drop(o1);
-
-        // Expanding analytics cap live from 3 -> 4 must immediately wake the queued waiter.
         gate.set_analytics_max_concurrency(4)
             .expect("expand analytics cap live");
         let a4 = tokio::time::timeout(Duration::from_secs(2), queued_analytics)

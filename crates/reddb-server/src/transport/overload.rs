@@ -1,10 +1,3 @@
-//! Transport-neutral overload vocabulary.
-//!
-//! Human prose is deliberately not the contract here. Callers branch on the
-//! stable `error_code`, while the remaining fields explain which bounded
-//! resource refused the operation and expose a point-in-time admission
-//! snapshot for operators.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::json::{Map, Value as JsonValue};
@@ -83,11 +76,6 @@ pub(crate) struct OverloadSnapshot {
     pub(crate) execution_queued: usize,
 }
 
-/// Build the additive HTTP problem body used by the REST edge.
-///
-/// `error` retains the pre-existing contract. Retry hints are preserved for
-/// admission saturation but omitted for handler deadlines. New clients should
-/// branch on `error_code`; all other fields are diagnostic.
 pub(crate) fn problem_json(
     reason: OverloadReason,
     snapshot: OverloadSnapshot,
@@ -169,8 +157,6 @@ fn insert_usize(map: &mut Map<String, JsonValue>, key: &str, value: usize) {
     map.insert(key.to_string(), JsonValue::Number(value as f64));
 }
 
-/// Render a canonical HTTP 503 overload problem body for a saturated
-/// transaction-grain admission queue (`error_code = "transaction_queue_full"`).
 pub fn render_transaction_overload_problem(
     txn: super::execution_admission::TransactionAdmissionSnapshot,
     retry_after_secs: u64,
@@ -189,8 +175,6 @@ pub fn render_transaction_overload_problem(
     )
 }
 
-/// Render a canonical HTTP 503 overload problem body for a shed pre-auth
-/// reconnect storm (`error_code = "pre_auth_storm_shed"`).
 pub fn render_pre_auth_overload_problem(
     pre_auth: super::execution_admission::PreAuthAdmissionSnapshot,
     retry_after_secs: u64,

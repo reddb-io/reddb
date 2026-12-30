@@ -1,32 +1,9 @@
-//! Persistence abstraction for the ML subsystem.
-//!
-//! The registry and job queue call into a small [`MlPersistence`]
-//! trait rather than touching the storage engine directly. That
-//! keeps this module independent of `RedDBRuntime` / `StorageService`
-//! so it stays unit-testable and so a runtime binding can be plugged
-//! in later without reshaping callers.
-//!
-//! The default in-crate backend is [`InMemoryMlPersistence`] — a
-//! thread-safe hashmap. A future sprint adds a `RedConfigMlPersistence`
-//! that writes to the `red.ml.*` KV tree so state survives restart,
-//! backup, and replica sync.
-//!
-//! The surface is intentionally small: three namespaces
-//! (`"models"`, `"model_versions"`, `"jobs"`), CRUD by string key,
-//! and a list operation per namespace. All values are encoded as
-//! JSON strings; the registry / queue own the schema inside each
-//! value.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Errors surfaced by a persistence backend. Intentionally small —
-/// callers convert into their own error types.
 #[derive(Debug, Clone)]
 pub enum MlPersistenceError {
-    /// Underlying store returned an error. Message is backend-specific.
     Backend(String),
-    /// Value was expected to parse as JSON but did not.
     Corruption(String),
 }
 
@@ -45,32 +22,16 @@ impl std::error::Error for MlPersistenceError {}
 
 pub type MlPersistenceResult<T> = Result<T, MlPersistenceError>;
 
-/// Backend-agnostic storage surface the registry and job queue use.
-///
-/// Implementations must be `Send + Sync` because multiple worker
-/// threads touch the same instance concurrently. Writes must be
-/// at-least-once durable — the caller will re-issue a write on a
-/// re-transition rather than relying on partial success semantics.
 pub trait MlPersistence: Send + Sync + std::fmt::Debug {
-    /// Store `value` under `(namespace, key)`. Overwrites any
-    /// existing value.
     fn put(&self, namespace: &str, key: &str, value: &str) -> MlPersistenceResult<()>;
 
-    /// Fetch the value at `(namespace, key)`, if any.
     fn get(&self, namespace: &str, key: &str) -> MlPersistenceResult<Option<String>>;
 
-    /// Drop the entry at `(namespace, key)`. Returns `Ok(())` whether
-    /// the key existed or not — callers do not distinguish.
     fn delete(&self, namespace: &str, key: &str) -> MlPersistenceResult<()>;
 
-    /// Enumerate every `(key, value)` in `namespace`. Ordering is
-    /// implementation-defined. Callers that need deterministic order
-    /// sort the result themselves.
     fn list(&self, namespace: &str) -> MlPersistenceResult<Vec<(String, String)>>;
 }
 
-/// Test / default backend. Pure in-memory hashmap keyed by
-/// `(namespace, key)`. Cloning the handle shares state.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryMlPersistence {
     inner: Arc<Mutex<HashMap<(String, String), String>>>,
@@ -120,17 +81,12 @@ impl MlPersistence for InMemoryMlPersistence {
     }
 }
 
-/// Namespace names — kept as `pub const` so the registry and queue
-/// modules can share them and a future backend can map them
-/// onto the `red.ml.*` KV tree.
 pub mod ns {
     pub const MODELS: &str = "models";
     pub const MODEL_VERSIONS: &str = "model_versions";
     pub const JOBS: &str = "jobs";
 }
 
-/// Composite key helpers. Callers build keys via these helpers so a
-/// future schema migration only needs to update one place.
 pub mod key {
     pub fn model(name: &str) -> String {
         name.to_string()
@@ -141,14 +97,9 @@ pub mod key {
     }
 
     pub fn job(id: u128) -> String {
-        // Zero-padded hex — sort order is deterministic without extra
-        // allocations, and u128 fits in 32 hex characters exactly.
         format!("{id:032x}")
     }
 
-    /// Parse a `job(id)` key back into an id. Returns `None` on any
-    /// malformed key — callers skip rather than error out so a single
-    /// poisoned record cannot poison a startup sweep.
     pub fn parse_job(raw: &str) -> Option<u128> {
         if raw.len() != 32 {
             return None;
@@ -156,7 +107,6 @@ pub mod key {
         u128::from_str_radix(raw, 16).ok()
     }
 
-    /// Parse a `model_version` key back into `(model, version)`.
     pub fn parse_model_version(raw: &str) -> Option<(String, u32)> {
         let (model, rest) = raw.rsplit_once("@v")?;
         let version = rest.parse::<u32>().ok()?;
@@ -238,8 +188,6 @@ mod tests {
 
     #[test]
     fn model_version_key_survives_at_in_name() {
-        // Model names could in theory contain '@' — rsplit_once picks
-        // the *last* occurrence, which is the `@v` prefix.
         let raw = "weird@name@v7";
         assert_eq!(
             key::parse_model_version(raw),

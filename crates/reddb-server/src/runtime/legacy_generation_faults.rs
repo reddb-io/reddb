@@ -28,8 +28,6 @@ fn log_contents(log: &mut std::fs::File) -> String {
 }
 
 fn run_child(path: &Path, phase: &str, expected: i32) {
-    // A slow-query log can include the overflow INSERT. File-backed output
-    // keeps logging from blocking on a full pipe while the parent polls exit.
     let mut log = tempfile::tempfile().expect("child output");
     let mut child = Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", TEST, "--nocapture"])
@@ -230,8 +228,6 @@ fn assert_missing_retired_proof_is_rejected(path: &Path) {
     page.content_mut()[..data.len()].copy_from_slice(&data);
     page.update_checksum();
     bytes[offset..offset + PAGE_SIZE].copy_from_slice(page.as_bytes());
-    // Re-seal both catalog references: the malformed generation must fail its
-    // ownership contract even though page CRCs and catalog authority are valid.
     for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
         let start = copy * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE;
         let slot = &mut bytes[start..start + reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE];

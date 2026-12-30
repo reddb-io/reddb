@@ -1,18 +1,3 @@
-//! Direct typed embedded KV binary C ABI (`reddb_kv_*`).
-//!
-//! Bypasses SQL string formatting, RQL parsing, JSON-RPC framing, and
-//! `RuntimeQueryResult` boxing while routing directly through RedDB's
-//! authoritative [`RedDBRuntime::execute_typed_kv_get`],
-//! [`RedDBRuntime::execute_typed_kv_put`], and
-//! [`RedDBRuntime::execute_typed_kv_delete`] paths:
-//! - Strictly excludes `VAULT` and non-`KV` collections with explicit errors.
-//! - Preserves full transaction (`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT` /
-//!   `BEGIN READ ONLY`), MVCC snapshot visibility, exact-ms TTL, versioned KV,
-//!   and security/scope/audit invariants.
-//! - Each [`ReddbKvSlot`] is owned by one caller thread at a time against a
-//!   shared [`ReddbHandle`], enabling lock-free concurrent autocommit reads and
-//!   group-commit writes across cores.
-
 use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -26,9 +11,6 @@ use crate::prepared::{
 };
 use crate::{clear_output, ffi_status, write_error, OpenEngine, ReddbHandle, ReddbStatus};
 
-/// Opaque reusable typed KV collection slot owned by one thread/caller at a
-/// time. Multiple threads may hold distinct `ReddbKvSlot` handles against one
-/// shared `ReddbHandle` and execute concurrently.
 #[repr(C)]
 pub struct ReddbKvSlot {
     engine: Weak<OpenEngine>,
@@ -36,8 +18,6 @@ pub struct ReddbKvSlot {
     ddl_epoch: u64,
     has_manager: bool,
     token: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// Value produced by the most recent `reddb_kv_get` hit (`None` on miss or
-    /// before the first `get`).
     current_value: Option<Value>,
 }
 
@@ -227,7 +207,6 @@ impl ReddbKvSlot {
 
         engine.mark_dirty();
         if !self.has_manager {
-            // Pick up the newly created SegmentManager handle on the next step.
             self.token = None;
         }
         Ok(())
@@ -295,8 +274,6 @@ impl ReddbKvSlot {
     }
 }
 
-/// Decode a C UTF-8 string argument where `len == usize::MAX` denotes
-/// NUL-terminated input.
 unsafe fn read_utf8_arg<'a>(
     ptr: *const c_char,
     len: usize,
@@ -312,7 +289,6 @@ unsafe fn read_utf8_arg<'a>(
         ));
     }
     if len == usize::MAX {
-        // SAFETY: caller passed `SIZE_MAX`, guaranteeing NUL termination.
         unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| {
             (
                 ReddbStatus::InvalidArgument,
@@ -320,7 +296,6 @@ unsafe fn read_utf8_arg<'a>(
             )
         })
     } else {
-        // SAFETY: caller guaranteed `len` readable bytes at `ptr`.
         let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
         std::str::from_utf8(bytes).map_err(|_| {
             (
@@ -336,20 +311,6 @@ fn normalize_ttl_ms(ttl_ms: u64) -> Option<u64> {
     (ttl_ms > 0).then_some(ttl_ms)
 }
 
-// ---------------------------------------------------------------------------
-// Additive C ABI Exports (100% backward-compatible with REDDB_ABI_VERSION 1)
-// ---------------------------------------------------------------------------
-
-/// Open a reusable typed KV collection slot pinned to `collection`.
-///
-/// Rejects `VAULT`, `red.config`, system collections, and collections declared
-/// with non-`KV` models (`TABLE`, `DOCUMENT`, etc.) with `REDDB_CALL_ERROR`.
-///
-/// # Safety
-///
-/// `handle` must be a live handle from `reddb_open`, `collection` a
-/// NUL-terminated UTF-8 string, `out_slot` writable, and `out_error` NULL or
-/// writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_open(
     handle: *mut ReddbHandle,
@@ -365,9 +326,7 @@ pub unsafe extern "C" fn reddb_kv_open(
                 "handle, collection, and out_slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by C ABI contract.
         let handle = unsafe { &*handle };
-        // SAFETY: guaranteed by C ABI contract.
         let collection = unsafe { CStr::from_ptr(collection) }
             .to_str()
             .map_err(|_| {
@@ -378,22 +337,11 @@ pub unsafe extern "C" fn reddb_kv_open(
             })?;
         let engine = handle.get_engine()?;
         let slot = ReddbKvSlot::open(&engine, collection)?;
-        // SAFETY: `out_slot` was validated non-null above.
         unsafe { ptr::write(out_slot, Box::into_raw(Box::new(slot))) };
         Ok(())
     }) as c_int
 }
 
-/// Look up `key` in `slot`'s KV collection.
-///
-/// Returns `REDDB_ROW` (`100`) on hit (value readable via `reddb_kv_value_*`),
-/// `REDDB_DONE` (`101`) on miss or TTL expiry, or a `ReddbStatus` error code
-/// (`1..4`) with optional `*out_error`.
-///
-/// # Safety
-///
-/// `slot` must be live; when `key_len == usize::MAX`, `key` must be
-/// NUL-terminated; otherwise `key` must point to `key_len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_get(
     slot: *mut ReddbKvSlot,
@@ -409,9 +357,7 @@ pub unsafe extern "C" fn reddb_kv_get(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *slot).get(key_str) }
     })) {
         Ok(Ok(code)) => code,
@@ -426,143 +372,88 @@ pub unsafe extern "C" fn reddb_kv_get(
     }
 }
 
-/// Return the [`ReddbValueType`] of the value returned by the most recent
-/// `reddb_kv_get` hit on `slot` (or `REDDB_TYPE_NULL` when absent/miss).
-///
-/// # Safety
-///
-/// `slot` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_type(slot: *const ReddbKvSlot) -> c_int {
     if slot.is_null() {
         return ReddbValueType::Null as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&*slot).current_value.as_ref() }.map_or(ReddbValueType::Null, value_type_code)
         as c_int
 }
 
-/// Read the last `reddb_kv_get` value as a boolean (`0` or `1`).
-///
-/// # Safety
-///
-/// `slot` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_bool(slot: *const ReddbKvSlot) -> i32 {
     if slot.is_null() {
         return 0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&*slot).current_value.as_ref() }.map_or(0, value_as_bool)
 }
 
-/// Read the last `reddb_kv_get` value as a signed 64-bit integer.
-///
-/// # Safety
-///
-/// `slot` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_int64(slot: *const ReddbKvSlot) -> i64 {
     if slot.is_null() {
         return 0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&*slot).current_value.as_ref() }.map_or(0, value_as_int64)
 }
 
-/// Read the last `reddb_kv_get` value as an unsigned 64-bit integer.
-///
-/// # Safety
-///
-/// `slot` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_uint64(slot: *const ReddbKvSlot) -> u64 {
     if slot.is_null() {
         return 0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&*slot).current_value.as_ref() }.map_or(0, value_as_uint64)
 }
 
-/// Read the last `reddb_kv_get` value as an IEEE-754 `f64`.
-///
-/// # Safety
-///
-/// `slot` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_double(slot: *const ReddbKvSlot) -> f64 {
     if slot.is_null() {
         return 0.0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&*slot).current_value.as_ref() }.map_or(0.0, value_as_double)
 }
 
-/// Borrow UTF-8 bytes directly from the last `reddb_kv_get` value with zero
-/// allocations. Valid until the next `get`/`put`/`delete`/`close` on `slot`.
-///
-/// # Safety
-///
-/// `slot` must be NULL or live; `out_len` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_text(
     slot: *const ReddbKvSlot,
     out_len: *mut usize,
 ) -> *const c_char {
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, 0) };
     }
     if slot.is_null() {
         return ptr::null();
     }
-    // SAFETY: guaranteed by C ABI contract.
     let Some(text) = unsafe { (&*slot).current_value.as_ref() }.and_then(value_borrowed_str) else {
         return ptr::null();
     };
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, text.len()) };
     }
     text.as_ptr().cast::<c_char>()
 }
 
-/// Borrow raw bytes directly from the last `reddb_kv_get` value with zero
-/// allocations. Valid until the next `get`/`put`/`delete`/`close` on `slot`.
-///
-/// # Safety
-///
-/// `slot` must be NULL or live; `out_len` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_value_blob(
     slot: *const ReddbKvSlot,
     out_len: *mut usize,
 ) -> *const u8 {
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, 0) };
     }
     if slot.is_null() {
         return ptr::null();
     }
-    // SAFETY: guaranteed by C ABI contract.
     let Some(bytes) = unsafe { (&*slot).current_value.as_ref() }.and_then(value_borrowed_bytes)
     else {
         return ptr::null();
     };
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, bytes.len()) };
     }
     bytes.as_ptr()
 }
 
-/// Write a UTF-8 text value to `key` with optional exact-ms TTL (`0` = no TTL).
-///
-/// # Safety
-///
-/// `slot` must be live; `key`/`utf8` must satisfy the UTF-8 slice contract
-/// (`SIZE_MAX` for NUL-terminated); `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_put_text(
     slot: *mut ReddbKvSlot,
@@ -580,21 +471,12 @@ pub unsafe extern "C" fn reddb_kv_put_text(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: validated above.
         let val_str = unsafe { read_utf8_arg(utf8, val_len, "value") }?;
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *slot).put(key_str, Value::text(val_str), normalize_ttl_ms(ttl_ms)) }
     }) as c_int
 }
 
-/// Write raw bytes (`BLOB`) to `key` with optional exact-ms TTL (`0` = no TTL).
-///
-/// # Safety
-///
-/// `slot` must be live; `bytes` must point to `val_len` readable bytes (or be
-/// NULL when `val_len == 0`); `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_put_blob(
     slot: *mut ReddbKvSlot,
@@ -612,7 +494,6 @@ pub unsafe extern "C" fn reddb_kv_put_blob(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
         let payload = if bytes.is_null() {
             if val_len == 0 {
@@ -624,19 +505,12 @@ pub unsafe extern "C" fn reddb_kv_put_blob(
                 ));
             }
         } else {
-            // SAFETY: caller guaranteed `val_len` readable bytes at `bytes`.
             unsafe { std::slice::from_raw_parts(bytes, val_len) }.to_vec()
         };
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *slot).put(key_str, Value::Blob(payload), normalize_ttl_ms(ttl_ms)) }
     }) as c_int
 }
 
-/// Write a signed 64-bit integer to `key` with optional exact-ms TTL (`0` = no TTL).
-///
-/// # Safety
-///
-/// `slot` must be live; `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_put_int64(
     slot: *mut ReddbKvSlot,
@@ -653,18 +527,11 @@ pub unsafe extern "C" fn reddb_kv_put_int64(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *slot).put(key_str, Value::Integer(value), normalize_ttl_ms(ttl_ms)) }
     }) as c_int
 }
 
-/// Write an IEEE-754 `f64` to `key` with optional exact-ms TTL (`0` = no TTL).
-///
-/// # Safety
-///
-/// `slot` must be live; `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_put_double(
     slot: *mut ReddbKvSlot,
@@ -681,18 +548,11 @@ pub unsafe extern "C" fn reddb_kv_put_double(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *slot).put(key_str, Value::Float(value), normalize_ttl_ms(ttl_ms)) }
     }) as c_int
 }
 
-/// Write a boolean (`0` = false, non-zero = true) to `key` with optional exact-ms TTL.
-///
-/// # Safety
-///
-/// `slot` must be live; `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_put_bool(
     slot: *mut ReddbKvSlot,
@@ -709,9 +569,7 @@ pub unsafe extern "C" fn reddb_kv_put_bool(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: guaranteed by C ABI contract.
         unsafe {
             (&mut *slot).put(
                 key_str,
@@ -722,11 +580,6 @@ pub unsafe extern "C" fn reddb_kv_put_bool(
     }) as c_int
 }
 
-/// Write `NULL` to `key` with optional exact-ms TTL (`0` = no TTL).
-///
-/// # Safety
-///
-/// `slot` must be live; `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_put_null(
     slot: *mut ReddbKvSlot,
@@ -742,19 +595,11 @@ pub unsafe extern "C" fn reddb_kv_put_null(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *slot).put(key_str, Value::Null, normalize_ttl_ms(ttl_ms)) }
     }) as c_int
 }
 
-/// Delete `key` from `slot`'s KV collection. When `out_deleted` is non-NULL,
-/// writes `1` if the key existed and `0` on miss.
-///
-/// # Safety
-///
-/// `slot` must be live; `out_deleted` and `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_delete(
     slot: *mut ReddbKvSlot,
@@ -764,7 +609,6 @@ pub unsafe extern "C" fn reddb_kv_delete(
     out_error: *mut *mut c_char,
 ) -> c_int {
     if !out_deleted.is_null() {
-        // SAFETY: caller supplied writable `out_deleted`.
         unsafe { ptr::write(out_deleted, 0) };
     }
     ffi_status(out_error, || {
@@ -774,28 +618,18 @@ pub unsafe extern "C" fn reddb_kv_delete(
                 "slot must not be NULL".to_string(),
             ));
         }
-        // SAFETY: validated above.
         let key_str = unsafe { read_utf8_arg(key, key_len, "key") }?;
-        // SAFETY: guaranteed by C ABI contract.
         let deleted = unsafe { (&mut *slot).delete(key_str) }?;
         if !out_deleted.is_null() {
-            // SAFETY: caller supplied writable `out_deleted`.
             unsafe { ptr::write(out_deleted, i32::from(deleted)) };
         }
         Ok(())
     }) as c_int
 }
 
-/// Destroy a typed KV slot handle. Passing NULL is safe.
-///
-/// # Safety
-///
-/// `slot` must be NULL or a live pointer returned by `reddb_kv_open`, passed at
-/// most once.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_kv_close(slot: *mut ReddbKvSlot) {
     if !slot.is_null() {
-        // SAFETY: ownership transfers back to Rust for destruction.
         drop(unsafe { Box::from_raw(slot) });
     }
 }

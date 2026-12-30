@@ -1,38 +1,3 @@
-//! OpenTelemetry tracing scaffold (PLAN.md Phase 5.3).
-//!
-//! This module is gated on `--features otel` so the default build
-//! stays lean (no OTLP / opentelemetry crate dependency tree).
-//! Operators who want OTLP export to Jaeger / Tempo / Honeycomb /
-//! Datadog / NewRelic compile the engine with `--features otel` and
-//! configure via the standard W3C / OTel env vars:
-//!
-//!   * `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4317`)
-//!   * `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` or `http/protobuf`)
-//!   * `OTEL_SERVICE_NAME` (default `reddb`)
-//!   * `OTEL_RESOURCE_ATTRIBUTES` (comma-separated `k=v` list)
-//!
-//! ## Why a foundation module instead of full integration
-//!
-//! Pulling `opentelemetry`, `opentelemetry-otlp`, `tonic`, and the
-//! tracing-subscriber bridge layers in adds ~30 transitive crates
-//! and changes the binary size envelope materially. The PLAN.md
-//! release gate (`< 30 MB static`) needs that decision validated
-//! against the static-binary build first. This module documents
-//! the contract; the live OTLP exporter wiring lands in a separate
-//! commit that includes the dep-tree audit + size measurement.
-//!
-//! ## What's wired today
-//!
-//! - `OtelConfig::from_env()` reads the standard env vars and
-//!   returns the parsed config.
-//! - `init()` is a no-op stub that logs the parsed config so
-//!   operators can confirm the engine *would* export to the right
-//!   place once the integration ships.
-//!
-//! Code paths that already use the `tracing` crate continue to
-//! work unchanged. Span context propagation through gRPC / HTTP
-//! headers (`traceparent`) is the next deliverable.
-
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -109,10 +74,6 @@ fn parse_resource_attributes(raw: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Initialise OTLP export. **Stub** today — logs the parsed config
-/// so the operator can verify their env vars are correct, but does
-/// not yet ship spans. The live exporter wires here once the
-/// dep-tree review passes.
 pub fn init(cfg: &OtelConfig) {
     tracing::info!(
         target: "reddb::telemetry::otel",

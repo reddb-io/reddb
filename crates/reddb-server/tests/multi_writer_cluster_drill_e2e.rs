@@ -1,34 +1,3 @@
-//! End-to-end multi-writer cluster drill (issue #1005, PRD #987).
-//!
-//! This is the *final verification slice* for the multi-writer cluster: where
-//! the per-slice tests (#994/#998/#999/#1000/#1002/#1004) each exercise one rule
-//! in isolation, this suite drives the public cluster API end-to-end the way a
-//! control plane would, asserting that join, the ownership catalog, routing,
-//! leases, failover, forced recovery, drain, rebalancing, and cross-range
-//! behaviour compose into one coherent architecture.
-//!
-//! Acceptance criteria (issue #1005), one test each plus a cohesive whole-drill
-//! diagnostics test at the end:
-//!
-//!  1. A three-data-member cluster joins, advertises topology, creates ranges,
-//!     and accepts writes through any-node routing.
-//!  2. Different ranges can have different owners while preserving single-writer
-//!     authority per range.
-//!  3. A stale client receives routing correction or safe forwarding.
-//!  4. A range owner failure promotes a replica only when the range commit
-//!     watermark is covered.
-//!  5. A forced recovery path fences an old owner and emits audit evidence.
-//!  6. Drain and rebalancing move ownership without violating write authority.
-//!  7. Cross-range write transactions are rejected; simple cross-range read
-//!     fanout works.
-//!  8. The drill records enough diagnostics to debug membership, ownership
-//!     epoch, lease, and WAL/catch-up failures.
-//!
-//! The model is pure: no clock, no network, no engine. Health, watermarks,
-//! catch-up evidence, capacity, and load are injected through the public
-//! [`ClusterSignals`]/[`PlacementSignals`] traits, so every assertion is
-//! deterministic.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -53,8 +22,6 @@ use reddb_server::replication::{
     SignalPlane, SignalPlaneLimits, SignalPlaneMessage, TransportSignalPlane,
 };
 
-// --- shared cluster vocabulary ------------------------------------------------
-
 const CLUSTER: &str = "drill-cluster";
 const NODE_A: &str = "CN=data-a,O=reddb";
 const NODE_B: &str = "CN=data-b,O=reddb";
@@ -72,28 +39,17 @@ fn coll(name: &str) -> CollectionId {
     CollectionId::new(name).expect("valid collection id")
 }
 
-/// Lower half of the keyspace `[Min, 0x80)`.
 fn lower_half() -> RangeBounds {
     RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).expect("valid bounds")
 }
 
-/// Upper half of the keyspace `[0x80, Max)`.
 fn upper_half() -> RangeBounds {
     RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).expect("valid bounds")
 }
 
-/// A key that routes into the lower-half range.
 const KEY_LOW: [u8; 1] = [0x10];
-/// A key that routes into the upper-half range.
 const KEY_HIGH: [u8; 1] = [0x90];
 
-// --- injected, scriptable signals --------------------------------------------
-
-/// One scriptable signal source standing in for the live cluster state the
-/// control plane would read: per-member health, per-range commit watermarks,
-/// per-(range, candidate) catch-up evidence, and per-member capacity / per-range
-/// load for the rebalancer. Mutating it between scan steps is how the drill
-/// "moves time forward" (a member fails, a replica catches up) without a clock.
 struct DrillSignals {
     members: HashMap<NodeIdentity, MemberSignals>,
     watermarks: HashMap<(CollectionId, RangeId), CommitWatermark>,
@@ -193,8 +149,6 @@ impl PlacementSignals for DrillSignals {
     }
 }
 
-/// Signals for a failed-and-past-grace owner: no heartbeat for a long time,
-/// well over the default grace period, with high lag and errors.
 fn failed_health() -> MemberSignals {
     MemberSignals {
         since_last_heartbeat: Duration::from_secs(60),
@@ -221,11 +175,6 @@ fn compressed_archive(
     )
 }
 
-// --- shared cluster builders --------------------------------------------------
-
-/// Drive a real join: node-a founds the cluster; node-b and node-c join through
-/// the [`SeedAuthority`] against an allowlist. Returns the resulting authorised
-/// 3-data-member membership catalog.
 fn join_three_member_cluster() -> MembershipCatalog {
     let founders = [ClusterMember::joined_empty(ident(NODE_A), MemberKind::Data)];
     let catalog = MembershipCatalog::new(cluster_id(), founders);
@@ -251,8 +200,6 @@ fn join_three_member_cluster() -> MembershipCatalog {
     seed.catalog().clone()
 }
 
-/// One range over `bounds`, owned by `owner` with `replicas`, at the initial
-/// epoch/version.
 fn range(
     collection: &CollectionId,
     id: u64,
@@ -271,9 +218,6 @@ fn range(
     )
 }
 
-/// The drill's standard placement: `orders` split into a lower-half range owned
-/// by node-a (replicas b, c) and an upper-half range owned by node-b
-/// (replicas a, c) — two ranges, two distinct owners, one keyspace.
 fn ownership_two_ranges() -> (ShardOwnershipCatalog, CollectionId) {
     let orders = coll("orders");
     let mut catalog = ShardOwnershipCatalog::new();
@@ -289,11 +233,8 @@ fn ownership_two_ranges() -> (ShardOwnershipCatalog, CollectionId) {
     (catalog, orders)
 }
 
-// --- criterion 1: join, advertise topology, create ranges, any-node routing ---
-
 #[test]
 fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
-    // Join: a founds, b and c join through the seed authority.
     let membership = join_three_member_cluster();
     assert_eq!(
         membership.data_member_count(),
@@ -306,8 +247,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
             "{cn} is an authorised member"
         );
     }
-
-    // Create ranges and advertise the topology a client would consume.
     let (catalog, orders) = ownership_two_ranges();
     let snapshot = catalog.topology_snapshot();
     assert_eq!(snapshot.ranges().len(), 2, "two ranges advertised");
@@ -319,9 +258,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
         &ident(NODE_B),
         "advertised owner of high range"
     );
-
-    // Any-node routing: a write for the low-range key that lands on node-b (not
-    // the owner) is routed to node-a rather than served locally.
     let policy = RoutingPolicy::forwarding();
     let write = RoutedRequest::new(
         orders.clone(),
@@ -339,8 +275,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
         }
         other => panic!("expected redirect to owner, got {other:?}"),
     }
-
-    // At the owner the same write routes Local and is admitted at the live epoch.
     let at_owner = catalog.plan_route(&ident(NODE_A), &write, &policy);
     assert!(at_owner.is_local(), "the owner serves the write locally");
     let admitted = catalog
@@ -349,13 +283,9 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
     assert_eq!(admitted.owner(), &ident(NODE_A));
 }
 
-// --- criterion 2: per-range owners, single-writer authority -------------------
-
 #[test]
 fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
     let (catalog, orders) = ownership_two_ranges();
-
-    // Two ranges, two different owners.
     assert_eq!(
         catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
         &ident(NODE_A)
@@ -364,8 +294,6 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
         catalog.range(&orders, RangeId::new(2)).unwrap().owner(),
         &ident(NODE_B)
     );
-
-    // Roles are exclusive per range: A owns range 1 and is only a replica of 2.
     assert_eq!(
         catalog.role_at(&ident(NODE_A), &orders, RangeId::new(1)),
         Some(RangeRole::Owner)
@@ -382,8 +310,6 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
         catalog.role_at(&ident(NODE_B), &orders, RangeId::new(2)),
         Some(RangeRole::Owner)
     );
-
-    // The owner of a range admits writes to it...
     assert!(catalog
         .admit_public_write(&ident(NODE_A), &orders, &KEY_LOW, OwnershipEpoch::initial())
         .is_ok());
@@ -395,9 +321,6 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
             OwnershipEpoch::initial()
         )
         .is_ok());
-
-    // ...but a replica may not write to a range it does not own — single-writer
-    // authority holds even though both nodes carry both ranges.
     match catalog.admit_public_write(&ident(NODE_B), &orders, &KEY_LOW, OwnershipEpoch::initial()) {
         Err(RangeWriteReject::NotOwner { role, owner, .. }) => {
             assert_eq!(role, RangeRole::Replica);
@@ -416,28 +339,20 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
     }
 }
 
-// --- criterion 3: stale client gets correction or safe forwarding -------------
-
 #[test]
 fn stale_client_is_corrected_by_redirect_and_safe_reads_are_forwarded() {
     let (mut catalog, orders) = ownership_two_ranges();
-    // A client caches the topology, then ownership of the low range moves a -> b.
     let mut client =
         reddb_server::cluster::ClientTopology::from_snapshot(catalog.topology_snapshot());
     let current = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
     catalog
         .apply_update(current.transfer_to(ident(NODE_B), [ident(NODE_A), ident(NODE_C)]))
         .expect("ownership transfer applied");
-
-    // The stale client still resolves the low key to the old owner (node-a).
     let stale_owner = client
         .resolve(&orders, &KEY_LOW)
         .expect("stale resolve")
         .clone();
     assert_eq!(stale_owner, ident(NODE_A), "client cache is stale");
-
-    // A transaction sent to the stale owner is redirected; the hint names the
-    // true owner and bumped epoch, and applying it corrects the cache.
     let txn = RoutedRequest::new(
         orders.clone(),
         KEY_LOW.to_vec(),
@@ -459,9 +374,6 @@ fn stale_client_is_corrected_by_redirect_and_safe_reads_are_forwarded() {
         "cache corrected"
     );
     assert!(client.needs_refresh(), "a hint flags the cache as advisory");
-
-    // Safe forwarding: a small safe-point read that lands on a non-owner is
-    // forwarded to the owner rather than redirected back to the client.
     let read = RoutedRequest::new(
         orders.clone(),
         KEY_LOW.to_vec(),
@@ -503,8 +415,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         new_epoch.value() > old_epoch.value(),
         "ownership transition bumped the fencing epoch"
     );
-
-    // The cached topology is stale and still targets the old owner.
     let stale_owner = client
         .resolve(&orders, &KEY_LOW)
         .expect("stale topology resolves low key")
@@ -514,8 +424,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         ident(NODE_A),
         "stale topology targets old owner"
     );
-
-    // Routing through the live cluster seam returns a refreshable correction.
     let write = RoutedRequest::new(
         orders.clone(),
         KEY_LOW.to_vec(),
@@ -532,9 +440,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
     assert_eq!(hint.epoch(), new_epoch);
     assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
     assert!(client.needs_refresh(), "hint is enough to trigger refresh");
-
-    // Even if the stale topology sends the write to the old owner, the old
-    // owner's lease is behind the current epoch and fences durable writes.
     match old_owner.admit_request(RangeRequest::DurableWrite, term, new_epoch, 500) {
         Err(err) => match err.reason {
             FenceReason::EpochSuperseded {
@@ -548,9 +453,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         },
         Ok(()) => panic!("old owner accepted a durable write after epoch bump"),
     }
-
-    // The combined durable-write gate also rejects the old owner and carries the
-    // current owner/epoch/version facts needed for safe retry.
     match admit_durable_write(
         &catalog,
         &old_owner,
@@ -574,9 +476,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         }
         other => panic!("expected stale owner durable-write rejection, got {other:?}"),
     }
-
-    // The new owner, holding a lease for the bumped epoch, is the only node that
-    // can accept the durable write.
     let new_owner = LeasedOwner::with_lease(OwnershipLease::grant(
         term,
         orders.clone(),
@@ -600,18 +499,11 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
     assert_eq!(admitted.epoch(), new_epoch);
 }
 
-// --- criterion 4: failover only when commit watermark is covered --------------
-
 #[test]
 fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
     let orders = coll("orders");
     let supervisor = ClusterSupervisor::new(HealthPolicy::default());
-
-    // The range's commit watermark the candidate must cover.
     let watermark = CommitWatermark::new(3, 1_000);
-
-    // Scenario A: owner a fails; replica b has caught up past the watermark,
-    // replica c has not. The supervisor must promote b, never c.
     {
         let membership = join_three_member_cluster();
         let mut catalog = ShardOwnershipCatalog::new();
@@ -631,8 +523,8 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
         let mut signals = DrillSignals::new();
         signals.set_health(NODE_A, failed_health());
         signals.set_watermark(&orders, RangeId::new(1), watermark);
-        signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 3, 1_000); // covers
-        signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200); // behind
+        signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 3, 1_000);
+        signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200);
 
         let (outcomes, plan) = supervisor.run_failovers(&membership, &mut catalog, &signals);
         assert_eq!(plan.promotions.len(), 1, "exactly one safe promotion");
@@ -654,16 +546,10 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
             outcome.fenced_old_owner(),
             "promotion fences the failed owner via the epoch bump"
         );
-
-        // The catalog now reflects b as the single writer at the new epoch.
         let now = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(now.owner(), &ident(NODE_B));
         assert!(now.epoch().value() > OwnershipEpoch::initial().value());
     }
-
-    // Scenario B: owner a fails but the only replica (c) is behind the
-    // watermark. Promoting it could lose committed writes, so the supervisor
-    // refuses and surfaces the range as blocked rather than failing over unsafely.
     {
         let membership = join_three_member_cluster();
         let mut catalog = ShardOwnershipCatalog::new();
@@ -677,7 +563,7 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
         let mut signals = DrillSignals::new();
         signals.set_health(NODE_A, failed_health());
         signals.set_watermark(&orders, RangeId::new(1), watermark);
-        signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200); // behind
+        signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200);
 
         let plan = supervisor.plan_failovers(&membership, &catalog, &signals);
         assert!(
@@ -693,7 +579,6 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
             plan.blocked[0].reason,
             reddb_server::cluster::BlockedReason::NoSafeCandidate
         );
-        // Authority is untouched: a stays the owner, no silent data loss.
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident(NODE_A)
@@ -837,15 +722,10 @@ fn drain_peer_gossip(
     }
 }
 
-// --- criterion 5: forced recovery fences old owner + emits audit evidence -----
-
 #[test]
 fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
     let (mut catalog, orders) = ownership_two_ranges();
     let operator = ident("CN=operator,O=reddb");
-
-    // An unauthorised force (no capability) is denied and the catalog untouched,
-    // but it still produces an audit record — the evidence trail covers refusals.
     let denied = force_transition(
         &mut catalog,
         &ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident(NODE_C)),
@@ -860,9 +740,6 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
         catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
         &ident(NODE_A)
     );
-
-    // An authorised force (capability + operator reason) recovers range 1 onto
-    // node-c, fencing the old owner a.
     let request = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident(NODE_C))
         .with_capability(ForceTransitionCapability::granted_to(operator.clone()))
         .with_reason(OperatorReason::new("node-a unreachable; manual recovery").unwrap())
@@ -903,21 +780,15 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
         new_epoch.value() > prev_epoch.value(),
         "epoch bumped — the fence"
     );
-
-    // The fence is real: the old owner a, still believing it holds the prior
-    // epoch, is rejected with a stale epoch when it tries to write.
     match catalog.admit_public_write(&ident(NODE_A), &orders, &KEY_LOW, prev_epoch) {
         Err(RangeWriteReject::NotOwner { owner, .. }) => assert_eq!(owner, ident(NODE_C)),
         Err(RangeWriteReject::StaleEpoch { .. }) => {}
         other => panic!("expected the fenced old owner to be rejected, got {other:?}"),
     }
-    // The new owner c writes at the new epoch.
     assert!(catalog
         .admit_public_write(&ident(NODE_C), &orders, &KEY_LOW, new_epoch)
         .is_ok());
 }
-
-// --- criterion 6: drain + rebalance preserve write authority ------------------
 
 #[test]
 fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
@@ -929,7 +800,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     let id = RangeId::new(1);
     let epoch = OwnershipEpoch::initial();
     let mut signals = DrillSignals::new();
-    // Model a commit only after the actual range write gate accepts the request.
     let write = |catalog: &ShardOwnershipCatalog, signals: &mut DrillSignals, owner, epoch| {
         let range = catalog
             .admit_public_write(owner, &orders, &KEY_LOW, epoch)
@@ -948,8 +818,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     );
     let mut members = seed.catalog().clone();
     assert_eq!(members.data_member_count(), 4);
-
-    // Stage a fourth copy so the range keeps RF3 when its owner leaves.
     let staged = catalog.range(&orders, id).unwrap().update_replicas([
         ident(NODE_B),
         ident(NODE_C),
@@ -959,8 +827,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     signals.set_catch_up(&orders, id, NODE_D, 1, at_join);
     assert_eq!(members.begin_drain(&a), Some(true));
     assert!(plan_drain(&a, &members, &catalog, &signals).is_complete());
-
-    // One more acknowledged write makes the previously eligible handoff unsafe.
     write(&catalog, &mut signals, &a, epoch);
     let blocked = run_drain(&a, &members, &mut catalog, &signals);
     assert!(!blocked.is_drained());
@@ -1000,11 +866,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
 
 #[test]
 fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
-    // Drain node-b: its owned range must hand off to a safe replica, and the
-    // resulting catalog must still have exactly one owner per range. Range 1 is
-    // owned by a (replica c only) and range 2 by b (replicas a, c); b owns one
-    // range and replicates none, so a clean evacuation is possible in a
-    // 3-member cluster (no replica slot needs a non-existent 4th replacement).
     let mut membership = join_three_member_cluster();
     let orders = coll("orders");
     let mut catalog = ShardOwnershipCatalog::new();
@@ -1019,8 +880,6 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
         .expect("range 2 applied");
 
     let mut signals = DrillSignals::new();
-    // All members healthy; the handoff targets are caught up to the watermark so
-    // the handoff is safe.
     signals.set_watermark(&orders, RangeId::new(2), CommitWatermark::new(1, 500));
     signals.set_catch_up(&orders, RangeId::new(2), NODE_A, 1, 500);
     signals.set_catch_up(&orders, RangeId::new(2), NODE_C, 1, 500);
@@ -1041,9 +900,6 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
 
     let outcome = run_drain(&ident(NODE_B), &membership, &mut catalog, &signals);
     assert!(outcome.is_drained(), "b's ranges are fully evacuated");
-
-    // Single-writer authority survives the drain: range 2 has exactly one owner,
-    // and it is no longer the drained node b.
     let range2 = catalog.range(&orders, RangeId::new(2)).unwrap();
     assert_ne!(
         range2.owner(),
@@ -1054,19 +910,13 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
         range2.epoch().value() > OwnershipEpoch::initial().value(),
         "handoff bumped the epoch"
     );
-    // No range anywhere is still owned by the drained node.
     assert!(
         catalog.entries().all(|r| r.owner() != &ident(NODE_B)),
         "drained node owns nothing"
     );
-
-    // Rebalance: on a fresh, all-active cluster, a hot, oversized range on a
-    // capacity-starved owner must produce a move that respects ownership (it
-    // moves *from* the current owner) and never invents a second writer.
     let membership = join_three_member_cluster();
     let (catalog, orders) = ownership_two_ranges();
     let mut signals = DrillSignals::new();
-    // node-a is starved for capacity and its range is hot; node-c is roomy.
     signals.set_capacity(NODE_A, MemberCapacity::new(10_000_000, 1));
     signals.set_capacity(NODE_B, MemberCapacity::new(10_000_000, 1));
     signals.set_capacity(NODE_C, MemberCapacity::new(10_000_000_000, 1));
@@ -1100,20 +950,13 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
     }
 }
 
-// --- criterion 7: cross-range write rejected, read fanout works ---------------
-
 #[test]
 fn cross_range_writes_are_rejected_and_read_fanout_spans_owners() {
     let (catalog, orders) = ownership_two_ranges();
-
-    // A write transaction touching one writer's range(s) is admissible.
     let single = catalog
         .plan_write_transaction(&[KeyTarget::new(orders.clone(), KEY_LOW.to_vec())])
         .expect("a single-writer transaction is plannable");
     assert_eq!(single.writer(), &ident(NODE_A));
-
-    // A write transaction spanning two different owners' ranges is rejected:
-    // this cut has no atomic cross-writer commit.
     match catalog.plan_write_transaction(&[
         KeyTarget::new(orders.clone(), KEY_LOW.to_vec()),
         KeyTarget::new(orders.clone(), KEY_HIGH.to_vec()),
@@ -1125,9 +968,6 @@ fn cross_range_writes_are_rejected_and_read_fanout_spans_owners() {
         }
         other => panic!("expected a CrossRange rejection, got {other:?}"),
     }
-
-    // A best-effort cross-range read fanout over the same two keys succeeds,
-    // with one leg per owner.
     let fanout = catalog
         .plan_read_fanout(
             &[
@@ -1150,12 +990,6 @@ fn cross_range_writes_are_rejected_and_read_fanout_spans_owners() {
     assert!(leg_owners.contains(&ident(NODE_A)) && leg_owners.contains(&ident(NODE_B)));
 }
 
-// --- criterion 8: the whole drill records debuggable diagnostics --------------
-
-/// A structured diagnostics ledger the drill writes as it advances. The point of
-/// the criterion is operability: after the drill, the ledger must carry enough
-/// to reconstruct *why* each membership / ownership-epoch / lease / catch-up
-/// decision went the way it did.
 #[derive(Default)]
 struct DrillDiagnostics {
     lines: Vec<String>,
@@ -1180,8 +1014,6 @@ impl DrillDiagnostics {
 #[test]
 fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
     let mut diag = DrillDiagnostics::new_default();
-
-    // --- membership ---------------------------------------------------------
     let mut membership = join_three_member_cluster();
     diag.record(
         "membership",
@@ -1191,8 +1023,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             membership.data_member_count()
         ),
     );
-
-    // --- ownership epoch ----------------------------------------------------
     let (mut catalog, orders) = ownership_two_ranges();
     for entry in catalog.entries() {
         diag.record(
@@ -1206,10 +1036,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             ),
         );
     }
-
-    // --- lease --------------------------------------------------------------
-    // node-a holds a valid lease for range 1 and writes durably; once the lease
-    // lapses it self-fences, which the ledger captures with the fence reason.
     let lease = OwnershipLease::grant(
         SupervisorTerm::genesis(),
         orders.clone(),
@@ -1247,7 +1073,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
         }
         other => panic!("expected an expired self-fence, got {other:?}"),
     }
-    // A durable write past lease expiry is fenced — the ledger explains why.
     match admit_durable_write(
         &catalog,
         &holder,
@@ -1265,17 +1090,12 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
         }
         other => panic!("expected a fenced durable write past expiry, got {other:?}"),
     }
-
-    // --- WAL / catch-up -----------------------------------------------------
-    // Fail node-a and fail over range 1; the ledger records the commit watermark
-    // and each candidate's catch-up position — exactly what is needed to debug a
-    // WAL/catch-up failover.
     let watermark = CommitWatermark::new(3, 1_000);
     let mut signals = DrillSignals::new();
     signals.set_health(NODE_A, failed_health());
     signals.set_watermark(&orders, RangeId::new(1), watermark);
-    signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 3, 1_000); // covers
-    signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200); // behind
+    signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 3, 1_000);
+    signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200);
     diag.record(
         "wal-catchup",
         format!(
@@ -1299,13 +1119,8 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             outcome.watermark.term,
         ),
     );
-
-    // Keep the membership value used (and assert it stays a 3-member cluster) so
-    // the diagnostics genuinely tie back to live state.
     assert_eq!(membership.len(), 3);
     let _ = membership.member_mut(&ident(NODE_A));
-
-    // --- the criterion: all four debug dimensions are present and non-empty --
     for dimension in ["membership", "ownership-epoch", "lease", "wal-catchup"] {
         assert!(
             diag.has(dimension),
@@ -1313,9 +1128,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             diag.dump()
         );
     }
-    // The epoch dimension must show an actual transition (a "->"), and the
-    // catch-up dimension must record the watermark — the two failure modes the
-    // criterion calls out by name.
     assert!(
         diag.dump().contains("epoch 1->"),
         "epoch transition is recorded:\n{}",

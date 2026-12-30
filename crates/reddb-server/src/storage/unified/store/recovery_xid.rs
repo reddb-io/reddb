@@ -1,6 +1,3 @@
-//! The XID upper bound belongs to the same checksummed catalog as its roots.
-//! Unknown or replaced bases require a physical scan; resident WAL overlays
-//! remain part of bootstrap and of every subsequent summary publication.
 use super::*;
 
 pub(super) struct RecoveryXidSummary {
@@ -9,8 +6,6 @@ pub(super) struct RecoveryXidSummary {
 }
 
 impl UnifiedStore {
-    /// `reserved`: bases a checkpoint holds locked for installation, whose
-    /// roots are read through the reservation.
     pub(super) fn base_xid_high_water_mark(
         &self,
         collections: &HashMap<String, Arc<SegmentManager>>,
@@ -39,9 +34,6 @@ impl UnifiedStore {
         self.base_xid_high_water_mark(&self.resident.collections.read(), &HashMap::new())
     }
 
-    /// Exclusive constructor recovery has visited every physical header before
-    /// handing this store to a live transaction manager. This changes no disk
-    /// bytes: only a later fenced catalog publication can make it durable.
     pub(crate) fn remember_startup_xid_high_water_mark(&self, high_water_mark: u64) {
         assert!(self.snapshot_manager.get().is_none());
         let roots = self
@@ -69,7 +61,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("legacy XID fixture");
         let path = directory.path().join("legacy.rdb");
         {
-            // The resident profile publishes a catalog without resume metadata.
             let store = UnifiedStore::open(&path).expect("legacy store");
             store.create_collection("rows").expect("rows");
             store.create_collection("other").expect("other");

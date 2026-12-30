@@ -1,22 +1,3 @@
-/**
- * SDK Helper Spec — conformance harness (JS driver).
- *
- * Ports the reference case list from `docs/legacy/spec/sdk-helpers.md` §12 (mirroring
- * the Rust harness at `crates/reddb-client/tests/conformance.rs`). Case IDs are
- * preserved verbatim (dots kept in the test label) so cross-driver CI
- * dashboards line up.
- *
- * The JS SDK embeds the engine via `red rpc --stdio`, so the harness runs every
- * case against a fresh `memory://` connection using the locally built binary.
- * It self-skips with exit 0 when the binary is absent so CI on machines without
- * a prior `cargo build` is not blocked (same contract as smoke.test.mjs).
- *
- * Run:
- *   cargo build                              # produces target/debug/red
- *   node drivers/js/test/conformance.test.mjs
- *   # or: REDDB_BINARY_PATH=/path/to/red node drivers/js/test/conformance.test.mjs
- */
-
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
@@ -72,15 +53,10 @@ async function expectCode(fn, code, msg) {
   assertEqual(raised.code, code, `${msg}: error code`)
 }
 
-// --- meta.* -----------------------------------------------------------
-
 await test('meta.spec_version', async (db) => {
-  // Spec §14: every driver exposes the helper spec version it implements.
   assertEqual(HELPER_SPEC_VERSION, '1.0', 'HELPER_SPEC_VERSION constant')
   assertEqual(db.helperSpecVersion, '1.0', 'db.helperSpecVersion')
 })
-
-// --- generic.* --------------------------------------------------------
 
 await test('generic.query.quoted_identifiers', async (db) => {
   await db.query('CREATE TABLE "select" ("key name" INT, "text value" TEXT)')
@@ -110,7 +86,6 @@ await test('generic.insert.rid', async (db) => {
 })
 
 await test('generic.bulk_insert.rids', async (db) => {
-  // Touch the collection first.
   await db.insert('conf_bulk', { seed: true })
   const empty = await db.bulkInsert('conf_bulk', [])
   assertEqual(empty.affected, 0, 'empty bulk affected = 0')
@@ -128,8 +103,6 @@ await test('generic.delete', async (db) => {
   assertEqual(r.deleted, true, 'delete deleted = true')
 })
 
-// --- documents.* ------------------------------------------------------
-
 await test('documents.crud_nested_patch', async (db) => {
   const ins = await db.documents.insert('conf_doc', {
     event_type: 'login',
@@ -145,7 +118,6 @@ await test('documents.crud_nested_patch', async (db) => {
   assert(Array.isArray(list.items) && list.items.length > 0, 'list returns items')
 
   const patched = await db.documents.patch('conf_doc', ins.rid, { attempts: 3 })
-  // Spec §4.4: top-level merge MUST preserve unrelated fields.
   assertEqual(patched.event_type, 'login', 'patch preserves unrelated fields')
 
   const del = await db.documents.delete('conf_doc', ins.rid)
@@ -169,8 +141,6 @@ await test('documents.patch_empty_rejects', async (db) => {
     'empty patch',
   )
 })
-
-// --- kv.* -------------------------------------------------------------
 
 await test('kv.exact_key_round_trip', async (db) => {
   await db.query('CREATE KV conf_kv')
@@ -200,8 +170,6 @@ await test('kv.delete_returns_envelope', async (db) => {
   assertEqual(second.deleted, false, 'second delete deleted = false')
 })
 
-// --- queues.* ---------------------------------------------------------
-
 await test('queues.fifo_peek_pop_len', async (db) => {
   await db.queues.create('conf_q_fifo')
   await db.queues.push('conf_q_fifo', { n: 1 })
@@ -209,7 +177,6 @@ await test('queues.fifo_peek_pop_len', async (db) => {
   assertEqual(await db.queues.len('conf_q_fifo'), 2, 'len after push')
   const peeked = await db.queues.peek('conf_q_fifo', 1)
   assertEqual(peeked.length, 1, 'peek returns one')
-  // Peek MUST NOT decrement length.
   assertEqual(await db.queues.len('conf_q_fifo'), 2, 'len unchanged after peek')
   const popped = await db.queues.pop('conf_q_fifo', 1)
   assertEqual(popped.length, 1, 'pop returns one')
@@ -260,8 +227,6 @@ await test('queues.push_key_rejects_delay', async (db) => {
   )
 })
 
-// --- tx.* -------------------------------------------------------------
-
 await test('tx.commit_persists', async (db) => {
   await db.query('CREATE TABLE conf_tx_commit (name TEXT)')
   const tx = db.tx()
@@ -282,8 +247,6 @@ await test('tx.rollback_discards', async (db) => {
   assert(!(r.rows ?? []).some((row) => row.name === 'drop'), 'rolled-back row gone')
 })
 
-// --- errors.* ---------------------------------------------------------
-
 await test('errors.invalid_argument.empty_sql', async (db) => {
   await expectCode(() => db.query(''), 'INVALID_ARGUMENT', 'empty SQL')
 })
@@ -298,20 +261,11 @@ await test('errors.not_found.document_get', async (db) => {
   )
 })
 
-// --- wire.* (provisional namespaces — SQL only in v1.0) --------------
-//
-// As in the Rust/Go/Dart reference harnesses, only the probabilistic HLL
-// round trip is asserted here. The vectors / graph / timeseries wire surfaces
-// are reachable via `db.query` (documented in the README matrix) but their SQL
-// grammar is still stabilising, so they are not pinned as conformance cases in
-// v1.0; helper APIs for all four namespaces land in v1.1.
-
 await test('wire.probabilistic.hll_round_trip', async (db) => {
   await db.query('CREATE HLL conf_hll')
   await db.query("HLL ADD conf_hll 'alice' 'bob' 'alice'")
   const r = await db.query('HLL COUNT conf_hll')
   const row = r.rows?.[0] ?? {}
-  // Spec accepts either `count` or `cardinality` as the projected column.
   assert('count' in row || 'cardinality' in row, `expected count/cardinality column in ${JSON.stringify(row)}`)
 })
 

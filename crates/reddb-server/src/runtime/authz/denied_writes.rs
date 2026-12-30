@@ -1,14 +1,8 @@
-//! Fields that a policy lets the caller not write, where the statement does not
-//! name them: a new value for `home` also changes a denied `home.city`, and a
-//! new `body` changes every field of a document.
-
 use super::*;
 use reddb_rql::ast::{Expr, FieldRef, QueryExpr, UpdateQuery};
 use reddb_wire::legacy::WireValue;
 
 impl RedDBRuntime {
-    /// Refuse an `UPDATE` that changes a denied field without naming it. The
-    /// caller has already been checked for the names themselves.
     pub(in crate::runtime) fn check_update_fields(&self, update: &UpdateQuery) -> RedDBResult<()> {
         let Some(denied) = self.denied_columns_for("update", &update.table) else {
             return Ok(());
@@ -29,15 +23,12 @@ impl RedDBRuntime {
                 } => {
                     copied.insert(column.clone());
                 }
-                // `check_results` looks into the value.
                 _ => {}
             }
         }
         denied.check_written(self, &written, &copied)
     }
 
-    /// The denied fields to look for in the values that an `UPDATE` calculates,
-    /// which nobody knows before: `SET extra = CAST(note AS JSON)`.
     pub(in crate::runtime) fn denied_in_results(
         &self,
         update: &UpdateQuery,
@@ -53,8 +44,6 @@ impl RedDBRuntime {
         self.denied_columns_for("update", &update.table)
     }
 
-    /// Whether a policy can deny a field inside one of `values`, which
-    /// `statement` writes and the check of its text has not seen.
     pub(in crate::runtime) fn values_need_check<'a>(
         &self,
         statement: &QueryExpr,
@@ -72,7 +61,6 @@ impl RedDBRuntime {
         }) && self.denied_columns_for(action, table).is_some()
     }
 
-    /// The same for the fields that a change by row id replaces.
     pub(in crate::runtime) fn check_fields_replaced(
         &self,
         collection: &str,
@@ -84,9 +72,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse new rows with a denied field inside a value: `home.city` in
-    /// `home`, or any field in the `body` of a document. The names of the
-    /// columns have a check of their own, before defaults are filled in.
     pub(crate) fn check_fields_inserted<'a>(
         &self,
         collection: &str,
@@ -108,8 +93,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// [`Self::check_fields_inserted`] for rows that still have the types of the
-    /// binary protocol. Only a text or bytes can hold fields there.
     pub(crate) fn check_wire_fields_inserted(
         &self,
         collection: &str,
@@ -137,7 +120,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// [`Self::check_fields_inserted`] for the body of a new document.
     pub(crate) fn check_document_inserted(
         &self,
         collection: &str,
@@ -157,8 +139,6 @@ impl DeniedColumns {
             .is_some_and(|container| name.eq_ignore_ascii_case(container))
     }
 
-    /// Refuse calculated values with a denied field inside. The error doesn't
-    /// name it, because a value can come from a row.
     pub(in crate::runtime) fn check_results(&self, values: &[(String, Value)]) -> RedDBResult<()> {
         for (name, value) in values {
             let json = as_json(value);
@@ -169,9 +149,6 @@ impl DeniedColumns {
         Ok(())
     }
 
-    /// Each name in `written` gets a new value, so everything inside it is
-    /// written too. `copied` are the columns that these values come from. The
-    /// answer is the same for every row and says nothing about its values.
     fn check_written(
         &self,
         runtime: &RedDBRuntime,
@@ -186,7 +163,6 @@ impl DeniedColumns {
                 return Err(not_written(&self.collection, Some(name)));
             }
         }
-        // A pattern like `*.city` can deny a field that only the rows show.
         let within: Vec<String> = written
             .iter()
             .chain(copied)
@@ -200,8 +176,6 @@ impl DeniedColumns {
     }
 }
 
-/// Adds the path of every field inside `value`, which is stored as `above`.
-/// Items of a list have the path of the list.
 pub(in crate::runtime) fn add_fields(names: &mut BTreeSet<String>, above: &str, value: &JsonValue) {
     match value {
         JsonValue::Object(fields) => {
@@ -223,7 +197,6 @@ pub(in crate::runtime) fn add_fields(names: &mut BTreeSet<String>, above: &str, 
     }
 }
 
-/// [`add_fields`], and the fields of the JSON in each text.
 pub(in crate::runtime) fn add_fields_and_texts(
     names: &mut BTreeSet<String>,
     above: &str,
@@ -254,8 +227,6 @@ pub(in crate::runtime) fn add_fields_and_texts(
     }
 }
 
-/// `field` is one that the caller wrote. A whole document names none, and a
-/// field that only the rows show is not theirs to know.
 fn not_written(collection: &str, field: Option<&str>) -> RedDBError {
     let denied = match field {
         Some(field) => format!("to write column `{field}`"),

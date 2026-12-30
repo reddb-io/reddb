@@ -1,30 +1,3 @@
-//! Journal-repaired narrow SQL projection accelerator (`M-14` Stage 2).
-//!
-//! Stores disposable, fixed-width `64 B` projected rows (`1,024` rows per
-//! `64 KiB` [`ElasticTile`], zero tail slack) for repeated unfiltered backed
-//! single-column `GROUP BY` numeric aggregations, backed by [`ElasticSlabPool`].
-//!
-//! # Production Invariants
-//! 1. **Zero references to `backing.source`**: certified cuts store only copied
-//!    value-type metadata (`sealed_primary_image: (u32, [u8; 32])`,
-//!    `backing_revision`, `format_version`, `total_base_entities`, `ddl_epoch`,
-//!    `schema_fingerprint`, and sorted `removed_ids`). Never holds an `Arc` or
-//!    `Weak` reference to `backing.source`, so `SegmentManager::backing_is_free`
-//!    and incremental delta checkpoints remain completely unimpeded.
-//! 2. **Bitmap-free hot scan + single-pass journal repair**: dirty bitmaps
-//!    (`[u64; 16]` per dirty tile) are constructed ONLY during a repair pass
-//!    from `SegmentManager::checkpoint_mutations_since`, enumerated with
-//!    `trailing_zeros()` and `word &= word - 1`, applied exclusively to freshly
-//!    pre-charged replacement [`ElasticTileMut`] slabs, and discarded before
-//!    publication. Hot scans run linearly over clean `64 B` rows with zero
-//!    dirty-mask checks and zero B-tree / `RER2` decoding.
-//! 3. **Exact MVCC & fail-closed safety**: every projected row carries its
-//!    exact `(entity_id, xmin, xmax)` and evaluates full MVCC visibility
-//!    (`visibility_check`, `is_aborted`, `hides_contested_predecessor`) on
-//!    every scan. RLS, dynamic PII masking, timed visibility/TTL, branches,
-//!    transaction-local writes, SSI readers, unsupported types, or tight memory
-//!    headroom bypass immediately to the exact reader.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -48,52 +21,32 @@ use crate::storage::elastic_slab::{
     ElasticTileMut, ELASTIC_TILE_BYTES,
 };
 
-/// Maximum numeric value columns materialized inside one `64 B` [`CompactProjRow`].
 pub const MAX_ELASTIC_AGG_SLOTS: usize = 3;
 
-/// Fixed byte width of one projected row (`64 B` = one CPU cache line).
 pub const COMPACT_PROJ_ROW_BYTES: usize = 64;
 
-/// Exact number of [`CompactProjRow`] entries per `64 KiB` [`ElasticTile`]
-/// (`65,536 / 64 = 1,024`, zero tail slack).
 pub const ROWS_PER_ELASTIC_TILE: usize = ELASTIC_TILE_BYTES / COMPACT_PROJ_ROW_BYTES;
 
 const _: () = assert!(std::mem::size_of::<CompactProjRow>() == COMPACT_PROJ_ROW_BYTES);
 const _: () = assert!(ELASTIC_TILE_BYTES.is_multiple_of(COMPACT_PROJ_ROW_BYTES));
 const _: () = assert!(ROWS_PER_ELASTIC_TILE == 1024);
 
-/// Default minimum repeat observations on the same `(collection, spec, cut)`
-/// before building a projection (keeps one-off ad-hoc scans at zero build cost).
 const DEFAULT_MIN_OBSERVATIONS_TO_BUILD: u32 = 2;
 
-/// Minimum backed rows required before caching a projection in production.
 const DEFAULT_MIN_BACKED_ROWS: u64 = 1_024;
 
-/// Maximum distinct changed physical IDs eligible for sparse bitmap repair
-/// before preferring full refill or exact fallback.
 const REPAIR_MAX_DIRTY_ROWS: usize = 16_384;
 
-/// Maximum bounded micro-catch-up passes executed at the end of a full
-/// projection build when concurrent background MVCC reclamation or sparse
-/// writes advance `checkpoint_revisions` / `backing_removed_rows` mid-scan.
 const MAX_BUILD_CATCHUP_PASSES: usize = 3;
 
-/// Locks shared by all projections for repairing one after another.
 const REPAIR_TURNS: usize = 16;
 
-/// Dirty-row percentage threshold (`>= 35%`) at which full refill beats sparse
-/// tile-by-tile repair.
 const REPAIR_DENSE_THRESHOLD_PCT: usize = 35;
 
-/// Cap on interned distinct text group keys per projection generation so high-
-/// cardinality string groupings fail closed cleanly without bloating metadata.
 const MAX_INTERNED_TEXT_GROUPS: usize = 65_536;
 
-/// Cap on total cached projection artifacts retained simultaneously.
 const MAX_CACHED_PROJECTIONS: usize = 32;
 
-/// Minimum projected rows before fanning out clean integer tile scans across
-/// multiple HTAP workers.
 const PARALLEL_TILE_SCAN_MIN_ROWS: usize = 16_384;
 
 const FLAG_PRESENT: u64 = 1 << 0;
@@ -106,31 +59,19 @@ const GROUP_KIND_BIGINT: u64 = 3;
 const GROUP_KIND_UINT: u64 = 4;
 const GROUP_KIND_TEXT: u64 = 5;
 
-const AGG_VALID_SHIFT: u32 = 4; // bits 4, 5, 6
-const AGG_IS_INT_SHIFT: u32 = 7; // bits 7, 8, 9
-const AGG_IS_BIGINT_SHIFT: u32 = 10; // bits 10, 11, 12
-const AGG_IS_UINT_SHIFT: u32 = 13; // bits 13, 14, 15
+const AGG_VALID_SHIFT: u32 = 4;
+const AGG_IS_INT_SHIFT: u32 = 7;
+const AGG_IS_BIGINT_SHIFT: u32 = 10;
+const AGG_IS_UINT_SHIFT: u32 = 13;
 
-/// Fixed-width `64 B` cache-line-aligned projected row packed inside `64 KiB`
-/// [`ElasticTile`] slabs (`1,024` rows/tile).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompactProjRow {
     pub entity_id: u64,
     pub xmin: u64,
     pub xmax: u64,
-    /// `i64` for `Int`/`BigInt`, `0/1` for `Bool`, `u64 as i64` for `UInt`,
-    /// `u32` dictionary index for `Text`, `0` for `Null`.
     pub group_raw: i64,
-    /// Up to 3 projected numeric columns: exact `i64 as u64` when the
-    /// corresponding `AGG_IS_INT` bit is set, or `f64::to_bits()` otherwise.
     pub val_bits: [u64; MAX_ELASTIC_AGG_SLOTS],
-    /// Bit 0: present (`false` for removed / moderation-hidden slots).
-    /// Bits 1..4: `GROUP_KIND_*`.
-    /// Bits 4..7: `agg_valid` mask for slots `0..3`.
-    /// Bits 7..10: `agg_is_int` mask for slots `0..3`.
-    /// Bits 10..13 and 13..16: which of those integers are stored as `BIGINT`
-    /// and as unsigned, for answers that return a stored value.
     pub flags: u64,
 }
 
@@ -146,27 +87,22 @@ impl CompactProjRow {
             flags: 0,
         }
     }
-
     #[inline]
     pub const fn is_present(self) -> bool {
         (self.flags & FLAG_PRESENT) != 0
     }
-
     #[inline]
     pub const fn group_kind(self) -> u64 {
         (self.flags >> GROUP_KIND_SHIFT) & GROUP_KIND_MASK
     }
-
     #[inline]
     pub const fn agg_is_valid(self, slot: usize) -> bool {
         ((self.flags >> (AGG_VALID_SHIFT + slot as u32)) & 1) != 0
     }
-
     #[inline]
     pub const fn agg_is_int(self, slot: usize) -> bool {
         ((self.flags >> (AGG_IS_INT_SHIFT + slot as u32)) & 1) != 0
     }
-
     #[inline]
     pub fn agg_as_f64(self, slot: usize) -> Option<f64> {
         if !self.agg_is_valid(slot) {
@@ -178,7 +114,6 @@ impl CompactProjRow {
             Some(f64::from_bits(self.val_bits[slot]))
         }
     }
-
     #[inline]
     pub fn agg_as_value(self, slot: usize) -> Value {
         if !self.agg_is_valid(slot) {
@@ -195,7 +130,6 @@ impl CompactProjRow {
             Value::Float(f64::from_bits(self.val_bits[slot]))
         }
     }
-
     #[inline]
     pub fn encode_into(&self, dst: &mut [u8]) {
         debug_assert_eq!(dst.len(), COMPACT_PROJ_ROW_BYTES);
@@ -208,7 +142,6 @@ impl CompactProjRow {
         dst[48..56].copy_from_slice(&self.val_bits[2].to_ne_bytes());
         dst[56..64].copy_from_slice(&self.flags.to_ne_bytes());
     }
-
     #[inline]
     pub fn decode_from(src: &[u8]) -> Self {
         debug_assert_eq!(src.len(), COMPACT_PROJ_ROW_BYTES);
@@ -227,10 +160,6 @@ impl CompactProjRow {
     }
 }
 
-/// One integer condition on a projected slot: `low <= value <= high`.
-///
-/// `low` and `high` are below 2^53, or the end of `i64` for an open side, so
-/// comparing an integer that was read as `f64` gives the exact answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectedRange {
     pub slot: usize,
@@ -239,13 +168,10 @@ pub struct ProjectedRange {
 }
 
 impl ProjectedRange {
-    /// NULL never matches.
     #[inline]
     pub fn admits_projected(&self, value: Option<f64>) -> bool {
         value.is_some_and(|value| value >= self.low as f64 && value <= self.high as f64)
     }
-
-    /// `None` when the value is no integer: only the full reader compares those.
     #[inline]
     pub fn admits_value(&self, value: Option<&Value>) -> Option<bool> {
         match value {
@@ -254,8 +180,6 @@ impl ProjectedRange {
             Some(_) => None,
         }
     }
-
-    /// `None` when the stored value is no exact integer.
     #[inline]
     pub fn admits_row(&self, row: &CompactProjRow) -> Option<bool> {
         if !row.agg_is_valid(self.slot) {
@@ -269,7 +193,6 @@ impl ProjectedRange {
     }
 }
 
-/// Whether a row meets every condition. `None` asks for the full reader.
 #[inline]
 pub fn row_in_ranges(row: &CompactProjRow, ranges: &[ProjectedRange]) -> Option<bool> {
     for range in ranges {
@@ -298,7 +221,6 @@ fn tile_entity_id_at(tile: &ElasticTile, slot: usize) -> u64 {
     u64::from_ne_bytes(tile.as_slice()[offset..offset + 8].try_into().unwrap())
 }
 
-/// Canonical cache lookup key for one narrow SQL projection specification.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SqlProjectionKey {
     pub manager_addr: usize,
@@ -336,8 +258,6 @@ impl SqlProjectionKey {
     }
 }
 
-/// Copied value-type certified backing cut identity (ZERO `Arc`/`Weak` refs to
-/// `backing.source`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CertifiedBaseCut {
     sealed_image: (u32, [u8; 32]),
@@ -347,7 +267,6 @@ struct CertifiedBaseCut {
     total_base_entities: u64,
 }
 
-/// Per-generation interned string dictionary for `TEXT` group keys.
 #[derive(Debug, Clone, Default)]
 struct TextGroupDict {
     strings: Vec<Arc<str>>,
@@ -371,85 +290,26 @@ impl TextGroupDict {
         self.bytes_estimated = self.bytes_estimated.saturating_add(added);
         Some(idx)
     }
-
     #[inline]
     fn get(&self, idx: u32) -> Option<&Arc<str>> {
         self.strings.get(idx as usize)
     }
 }
 
-/// Immutable published projection generation pinned by readers via `Arc`.
 struct SqlProjectionGeneration {
     cut: CertifiedBaseCut,
-    /// Position on [`ElasticSqlProjectionCache::clock`] from before
-    /// `overlay_revisions` was read. A reader that took its snapshot earlier
-    /// finds every row version it may see in this generation, and a repair for
-    /// a reader with a snapshot may keep rows that changed while it ran.
-    ///
-    /// Two facts make this right.
-    ///
-    /// **A change is in the change list before a new snapshot shows it.** Each
-    /// change of a row in memory enters the list of its segment in the same hold
-    /// of the segment's write lock (`mark_checkpoint_entity_dirty`, or
-    /// `mark_checkpoint_mutations_overflow`, which makes the next query build
-    /// again), and `SegmentManager::checkpoint_revisions` reads the list under
-    /// that lock. Only later does `SnapshotManager` show the change:
-    /// - `UPDATE` outside a transaction: `AutocommitUpdate`, together or alone, or the
-    ///   commit of the fast path, after `install_versioned_table_row_update…`;
-    /// - `DELETE` outside a transaction: `delete_entities_batch` and
-    ///   `DeletePublication::commit`, after the last row is marked;
-    /// - `COMMIT`, for all tables of the transaction, here or replayed from a
-    ///   primary: `TransactionState::commit` and `LogicalChangeApplier`. The
-    ///   statements before it made the changes;
-    /// - `INSERT`, `COPY` and batches: `allocate_committed_xid` gives an id that
-    ///   counts as committed before the rows exist. A snapshot that shows the id
-    ///   but misses the rows is from before the end of the statement, so an
-    ///   answer without them is right. An insert has no second half;
-    /// - a change that a replica replays on its own also has such an id, and an
-    ///   update has two halves. `SnapshotManager::replays_changes` tells, and
-    ///   then a change during a repair discards it, as for a reader without a
-    ///   snapshot.
-    ///
-    /// Rows that a checkpoint moves to disk change `cut`, not the list.
-    ///
-    /// **A version that a running reader may see stays, with its values.** An
-    /// `UPDATE` adds a version and only sets `xmax` in the old one. A patch by
-    /// id changes one row in place, at once for every reader. Reclamation and
-    /// `VACUUM` remove versions with `xmax` below
-    /// `RedDBRuntime::mvcc_vacuum_cutoff_xid_for`, which is never above
-    /// `SnapshotManager::oldest_live_required_xid`. A `SELECT` outside a
-    /// transaction is in there too: `SnapshotManager::fresh_retained_snapshot`
-    /// takes and registers its snapshot under one lock, and the statement frame
-    /// holds the registration to the end, also while the statement waits for its
-    /// turn to repair. A changed version stays in its segment
-    /// (`SegmentManager::update`), so a repair finds it at any moment.
     captured_at: u64,
-    /// Segment journal cut `(segment_id, checkpoint_revision)` proven applied
-    /// to `base_tiles` + `overlay_tiles`. Rows may be newer than this cut, never
-    /// older.
     overlay_revisions: Vec<(u64, u64)>,
-    /// Exact sorted set of `backing.removed` IDs proven applied at this cut.
     removed_ids: Vec<EntityId>,
-    /// Immutable `64 KiB` slabs storing base rows in ascending `entity_id` order.
     base_tiles: Vec<ElasticTile>,
     base_row_count: usize,
-    /// Highest `entity_id` in each base tile for O(log T) binary slot location.
     base_tile_max_ids: Vec<u64>,
-    /// Immutable `64 KiB` slabs storing overlay-only rows (IDs not present in
-    /// `base_tiles`) in ascending `entity_id` order.
     overlay_tiles: Vec<ElasticTile>,
     overlay_row_count: usize,
-    /// Interned `TEXT` group dictionary (empty for integer/bool/null groups).
     text_dict: TextGroupDict,
-    /// Minimum nonzero transaction ID across all present rows (`xmin` and
-    /// `xmax`), or `0` when all rows carry `xid == 0`.
     min_xid: u64,
-    /// Maximum transaction ID across all present rows (`xmin` and `xmax`).
     max_xid: u64,
-    /// True when every non-null projected numeric value across all slots is
-    /// an exact `i64` (enabling zero-drift deterministic parallel `i128` folds).
     all_agg_values_int: bool,
-    /// Auxiliary metadata reservation charged into [`ElasticSlabPool`].
     _aux_guard: ElasticBytesGuard,
 }
 
@@ -458,7 +318,6 @@ impl SqlProjectionGeneration {
     fn total_rows(&self) -> usize {
         self.base_row_count.saturating_add(self.overlay_row_count)
     }
-
     #[inline]
     fn base_tile_rows(&self, tile_idx: usize) -> usize {
         let start = tile_idx * ROWS_PER_ELASTIC_TILE;
@@ -466,7 +325,6 @@ impl SqlProjectionGeneration {
             .saturating_sub(start)
             .min(ROWS_PER_ELASTIC_TILE)
     }
-
     #[inline]
     fn overlay_tile_rows(&self, tile_idx: usize) -> usize {
         let start = tile_idx * ROWS_PER_ELASTIC_TILE;
@@ -475,8 +333,6 @@ impl SqlProjectionGeneration {
             .min(ROWS_PER_ELASTIC_TILE)
     }
 
-    /// Locate `entity_id` inside `base_tiles` via O(log T + log 1024) binary
-    /// search. Returns `Some((tile_idx, slot_in_tile))` if found.
     fn locate_base_slot(&self, entity_id: u64) -> Option<(usize, usize)> {
         if self.base_row_count == 0 {
             return None;
@@ -516,15 +372,10 @@ struct CachedProjectionEntry {
 struct PendingObservation {
     cut: CertifiedBaseCut,
     count: u32,
-    /// Builds that failed in a row. A table that changes too fast to build a
-    /// projection, or holds a value that none can store, must not pay for a
-    /// new attempt on every query.
     failures: u32,
 }
 
 impl PendingObservation {
-    /// The first retry comes with the next query. Later ones wait for 2, 4, …
-    /// and at most 64 more queries.
     fn is_due(&self, min_observations: u32) -> bool {
         let extra = match self.failures {
             0 | 1 => 0,
@@ -537,8 +388,6 @@ impl PendingObservation {
 struct CacheState {
     entries: HashMap<SqlProjectionKey, CachedProjectionEntry>,
     observations: HashMap<SqlProjectionKey, PendingObservation>,
-    /// Projections that a query is building now. Other queries read the table
-    /// meanwhile instead of building the same projection again.
     building: HashSet<SqlProjectionKey>,
     access_clock: u64,
 }
@@ -554,9 +403,6 @@ impl Drop for BuildTurn<'_> {
     }
 }
 
-/// Exact reason an accelerated SQL projection request fell back to the exact
-/// reader (`M-14` `c5` observability). Every fallback increments both the
-/// aggregate `fallbacks` counter and exactly one reason counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FallbackReason {
     UnsupportedShape,
@@ -573,7 +419,6 @@ enum FallbackReason {
     RepairAborted,
 }
 
-/// Cumulative telemetry snapshot for [`ElasticSqlProjectionCache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ElasticSqlProjectionStats {
     pub cached_entries: u64,
@@ -582,10 +427,7 @@ pub struct ElasticSqlProjectionStats {
     pub parallel_hits: u64,
     pub serial_hits: u64,
     pub covered_snapshot_scans: u64,
-    /// Scans that had to check the transactions of each row version.
     pub checked_snapshot_scans: u64,
-    /// Those of them where only a rolled back transaction was in the way. It
-    /// stays there until a checkpoint makes the next query build again.
     pub aborted_range_scans: u64,
     pub repairs: u64,
     pub repaired_base_slots: u64,
@@ -613,16 +455,11 @@ pub struct ElasticSqlProjectionStats {
     pub fallback_repair_aborted: u64,
 }
 
-/// Outcome of attempting an accelerated projection scan.
 pub enum ElasticProjectionScanOutcome<T> {
-    /// Served directly from a validated clean (or freshly repaired) projection.
     Handled(T),
-    /// Bypassed or failed closed — caller must execute the exact reader.
     Fallback,
 }
 
-/// Scan item yielded by [`ElasticSqlProjectionCache::try_scan_or_build`] for
-/// integration with any single-column `GROUP BY` accumulator.
 pub struct ElasticProjectedRow<'a> {
     pub entity_id: EntityId,
     pub group_value: BorrowedGroupValue<'a>,
@@ -630,7 +467,6 @@ pub struct ElasticProjectedRow<'a> {
     pub raw: CompactProjRow,
 }
 
-/// Narrow projection execution request validated against the live collection.
 pub struct ElasticProjectionRequest<'a> {
     pub collection: &'a str,
     pub group_col_name: &'a str,
@@ -641,8 +477,6 @@ pub struct ElasticProjectionRequest<'a> {
     pub ddl_epoch: u64,
 }
 
-/// Clean parallel-fold accumulator result for exact `i64` single-column
-/// `COUNT(*) / SUM / AVG` aggregations (`M-14` Stage 2).
 #[derive(Debug, Clone)]
 pub struct ElasticParallelIntGroupState {
     pub rows: u64,
@@ -672,7 +506,6 @@ impl ElasticParallelIntGroupState {
             }
         }
     }
-
     #[inline]
     fn merge(&mut self, other: &Self, agg_slot_count: usize) {
         self.rows += other.rows;
@@ -683,7 +516,6 @@ impl ElasticParallelIntGroupState {
     }
 }
 
-/// Group key produced by parallel integer tile folds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ElasticFoldGroupKey {
     Null,
@@ -700,10 +532,7 @@ type TestChange = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHooks {
-    /// Runs once, after the next repair read the change list and before it
-    /// reads the rows.
     change_after_cut: Mutex<Option<TestChange>>,
-    /// Leaves out the wait for the change list, to show that a test sees it.
     pub(crate) ignore_changes: std::sync::atomic::AtomicBool,
 }
 
@@ -718,15 +547,10 @@ impl TestHooks {
     }
 }
 
-/// Unified disposable SQL projection cache owned by [`MemoryAccounting`] and
-/// backed by [`ElasticSlabPool`].
 pub struct ElasticSqlProjectionCache {
     pool: Arc<ElasticSlabPool>,
     state: Mutex<CacheState>,
-    /// Orders the snapshots of readers and the cuts of generations.
     clock: AtomicU64,
-    /// Queries that find the same outdated projection repair it one after
-    /// another, so that each changed row is applied once and not once per query.
     repair_turns: [Mutex<()>; REPAIR_TURNS],
     #[cfg(test)]
     pub(crate) test_hooks: TestHooks,
@@ -822,7 +646,6 @@ impl ElasticSqlProjectionCache {
             fallback_repair_aborted: AtomicU64::new(0),
         }
     }
-
     #[inline]
     fn record_fallback(&self, reason: FallbackReason) {
         self.fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -883,8 +706,6 @@ impl ElasticSqlProjectionCache {
         }
     }
 
-    /// Evict coldest cached projections under memory or governor pressure and
-    /// immediately retire their `64 KiB` slabs back to [`ElasticSlabPool`].
     pub fn shed_under_pressure(&self, quarters: u64, drop_all: bool) {
         let evicted_gens: Vec<Arc<SqlProjectionGeneration>> = {
             let mut state = self.state.lock();
@@ -934,9 +755,6 @@ impl ElasticSqlProjectionCache {
         self.retire_replaced_generation(gen, None);
     }
 
-    /// Retire ONLY tiles in `old_gen` that are NOT shared with `replacement`.
-    /// Unchanged tiles shared with `replacement` simply drop their `old_gen`
-    /// clone without entering the pool's retired queue.
     fn retire_replaced_generation(
         &self,
         old_gen: Arc<SqlProjectionGeneration>,
@@ -964,12 +782,6 @@ impl ElasticSqlProjectionCache {
         }
     }
 
-    /// Validate, repair if needed, or build a clean [`SqlProjectionGeneration`]
-    /// for `request` against `manager`.
-    ///
-    /// Returns `Ok(None)` whenever the request is ineligible, fails passive
-    /// repeat admission, hits tight memory headroom, or encounters an
-    /// unsupported value/cut — caller must execute the exact reader.
     fn acquire_or_build_generation(
         &self,
         manager: &SegmentManager,
@@ -982,9 +794,7 @@ impl ElasticSqlProjectionCache {
             self.record_fallback(FallbackReason::UnsupportedShape);
             return Ok(None);
         }
-        // The reader took its snapshot before this call.
         let entered_at = self.clock.fetch_add(1, Ordering::SeqCst);
-        // Strict bypass for branches, transaction-local writes, or SSI readers.
         if let Some(ctx) = snapshot {
             if ctx.branch.is_some() || !ctx.own_xids.is_empty() || ctx.serializable_reader.is_some()
             {
@@ -992,7 +802,6 @@ impl ElasticSqlProjectionCache {
                 return Ok(None);
             }
         }
-        // See `captured_at`.
         let hides_later_changes = snapshot.is_some_and(|ctx| !ctx.manager.replays_changes());
         if !self.pool.is_enabled() {
             self.record_fallback(FallbackReason::PoolDisabled);
@@ -1015,7 +824,6 @@ impl ElasticSqlProjectionCache {
         let min_rows = self.min_backed_rows.load(Ordering::Relaxed);
         let min_obs = self.min_observations_to_build.load(Ordering::Relaxed) as u32;
 
-        // Inspect current certified cut under a brief `backing.read()` guard.
         enum Action {
             Serve(Arc<SqlProjectionGeneration>),
             Repair {
@@ -1068,9 +876,6 @@ impl ElasticSqlProjectionCache {
 
                 if let Some(prev) = existing {
                     if prev.cut == current_cut {
-                        // A cut from after this reader took its snapshot holds
-                        // every version it may see. Later changes are invisible to
-                        // it, and its scan checks each version.
                         let holds_all_versions =
                             hides_later_changes && prev.captured_at > entered_at;
                         #[cfg(test)]
@@ -1083,13 +888,10 @@ impl ElasticSqlProjectionCache {
                             self.hits.fetch_add(1, Ordering::Relaxed);
                             return Ok(Action::Serve(prev));
                         }
-                        // Base cut matches, overlay or base removals advanced: try
-                        // bounded single-pass journal bitmap repair!
                         if self.pool.is_accepting_admissions() {
                             if let Some(mut changed_ids) =
                                 manager.checkpoint_mutations_since(&prev.overlay_revisions)
                             {
-                                // Include any base physical removal differences.
                                 extend_symmetric_diff(
                                     &prev.removed_ids,
                                     &current_removed,
@@ -1124,11 +926,8 @@ impl ElasticSqlProjectionCache {
                                 retired_prev: removed_prev,
                             });
                         }
-                        // Tight headroom or frozen: bypass repair and fall back cleanly.
                         return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                     }
-
-                    // Base publication changed: default to invalidation on publication.
                     self.invalidations.fetch_add(1, Ordering::Relaxed);
                     let removed_prev = {
                         let mut state = self.state.lock();
@@ -1147,9 +946,6 @@ impl ElasticSqlProjectionCache {
                         retired_prev: removed_prev,
                     });
                 }
-
-                // No cached projection yet: enforce passive repeat admission gate
-                // so one-off ad-hoc GROUP BY queries pay zero build overhead.
                 if !self.pool.is_accepting_admissions() {
                     return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                 }
@@ -1165,7 +961,6 @@ impl ElasticSqlProjectionCache {
                         });
                     if obs.cut != current_cut {
                         obs.cut = current_cut.clone();
-                        // After failures the wait goes on across checkpoints.
                         obs.count = if obs.failures > 1 {
                             obs.count.saturating_add(1)
                         } else {
@@ -1192,7 +987,6 @@ impl ElasticSqlProjectionCache {
                 return Ok(None);
             };
             if repair_turn.is_none() && matches!(action, Action::Repair { .. }) {
-                // Look again after the wait: another query may have repaired it.
                 repair_turn = Some(self.repair_turn(&key).lock());
                 continue;
             }
@@ -1289,10 +1083,6 @@ impl ElasticSqlProjectionCache {
                         Ok(Some(new_gen))
                     }
                     Some(Err(reason)) => {
-                        // Keep an already-hot query warm across a transient
-                        // abort: the very next query retries building instead of
-                        // wasting an extra `WarmingObservations` cold pass. Only
-                        // repeated failures make it wait.
                         if self.pool.is_accepting_admissions() {
                             let mut state = self.state.lock();
                             let failures = state
@@ -1328,7 +1118,6 @@ impl ElasticSqlProjectionCache {
         &self.repair_turns[(hasher.finish() % REPAIR_TURNS as u64) as usize]
     }
 
-    /// `None` when another query builds this projection or has just built it.
     fn take_build_turn(&self, key: &SqlProjectionKey) -> Option<BuildTurn<'_>> {
         let mut state = self.state.lock();
         if state.entries.contains_key(key) || !state.building.insert(key.clone()) {
@@ -1348,7 +1137,6 @@ impl ElasticSqlProjectionCache {
         let mut evicted = Vec::new();
         let replaced = {
             let mut state = self.state.lock();
-            // No query asks for an older schema of this table any more.
             state.entries.retain(|old, entry| {
                 let stale = old.manager_addr == key.manager_addr && old.ddl_epoch < key.ddl_epoch;
                 if stale {
@@ -1386,15 +1174,6 @@ impl ElasticSqlProjectionCache {
         replaced
     }
 
-    /// Build a brand-new clean [`SqlProjectionGeneration`] from the pinned base
-    /// plus current resident overlay, charging every tile and metadata byte
-    /// strictly BEFORE allocation.
-    ///
-    /// If concurrent background MVCC reclamation or sparse foreground writes
-    /// advance `checkpoint_revisions` / `backing_removed_rows` while scanning
-    /// the pinned base, performs up to [`MAX_BUILD_CATCHUP_PASSES`] bounded
-    /// linearizable delta catch-up micro-passes in place instead of discarding
-    /// the entire build (`M-14` `c5`).
     fn build_generation_pinned(
         &self,
         manager: &SegmentManager,
@@ -1415,15 +1194,9 @@ impl ElasticSqlProjectionCache {
         };
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
-
-        // Capture overlay journal & physical-removal watermarks BEFORE scanning
-        // so any concurrent mutation or MVCC GC deletion during build is caught
-        // and reconciled deterministically.
         let mut captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
         let mut revisions_cur = manager.checkpoint_revisions();
         let mut removed_cur = sorted_dedup_removed(manager);
-
-        // Pre-charge base tiles before scanning.
         let expected_base_rows = usize::try_from(view.total_entities()).unwrap_or(usize::MAX);
         if expected_base_rows == usize::MAX {
             return Ok(Err(FallbackReason::BudgetDenied));
@@ -1439,12 +1212,6 @@ impl ElasticSqlProjectionCache {
         let mut text_dict = TextGroupDict::default();
         let mut all_agg_values_int = true;
         let mut prev_entity_id: Option<u64> = None;
-
-        // Walk authoritative immutable base rows in strict ascending `EntityId`
-        // order using only public `PinnedBackingView` methods (zero `Arc`/`Weak`
-        // reference to `backing.source`, exact 64-bit integer precision, exact
-        // non-numeric bailout). Each row decodes only the projected columns,
-        // unless one of them holds a value that needs the full row.
         let mut base_rows = BaseRowReader::new(request);
         let mut cursor = view.source().cursor()?;
         while let Some(rec_id) = cursor.peek_id()? {
@@ -1505,17 +1272,12 @@ impl ElasticSqlProjectionCache {
             }
             base_row_count += 1;
         }
-
-        // Trim any unused pre-allocated trailing tiles cleanly.
         let used_base_tiles = base_row_count.div_ceil(ROWS_PER_ELASTIC_TILE);
         while base_tiles_mut.len() > used_base_tiles {
             if let Some(extra) = base_tiles_mut.pop() {
                 self.pool.retire_mut(extra);
             }
         }
-
-        // Apply resident overlay rows: patch shadowed base slots in place and
-        // collect new overlay-only rows in ascending EntityId order.
         let resident_ids = view.resident_identities();
         let mut overlay_rows: BTreeMap<u64, CompactProjRow> = BTreeMap::new();
         for id in resident_ids {
@@ -1553,20 +1315,12 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
-
-        // Verify linearizability against BOTH overlay revisions AND physical
-        // base removals. If background MVCC GC or sparse writers touched rows
-        // during the scan, reconcile ONLY the changed IDs in up to
-        // `MAX_BUILD_CATCHUP_PASSES` micro-passes instead of discarding the build.
         let mut revisions_after = manager.checkpoint_revisions();
         let mut removed_after = sorted_dedup_removed(manager);
         let mut catchup_pass = 0usize;
         let mut catchup_rows_total = 0u64;
         while revisions_after != revisions_cur || removed_after != removed_cur {
             if catchup_pass >= MAX_BUILD_CATCHUP_PASSES {
-                // A reader with a snapshot can use the last cut: it holds every
-                // version that the snapshot shows. The next query applies the
-                // changes since then.
                 if hides_later_changes {
                     break;
                 }
@@ -1576,8 +1330,6 @@ impl ElasticSqlProjectionCache {
                 return Ok(Err(FallbackReason::RacedMutation));
             }
             catchup_pass += 1;
-            // Capture target watermark BEFORE collecting `checkpoint_mutations_since`
-            // so `delta_ids` is guaranteed to be a superset of `(revisions_cur, target_revisions]`.
             let target_captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
             let target_revisions = manager.checkpoint_revisions();
             let target_removed = sorted_dedup_removed(manager);
@@ -1660,8 +1412,6 @@ impl ElasticSqlProjectionCache {
             self.build_catchup_rows
                 .fetch_add(catchup_rows_total, Ordering::Relaxed);
         }
-
-        // Pack sorted `overlay_rows` into `64 KiB` `ElasticTile`s.
         let overlay_row_count = overlay_rows.len();
         let overlay_tile_count = overlay_row_count.div_ceil(ROWS_PER_ELASTIC_TILE);
         let Some(mut overlay_tiles_mut) = self.pool.try_acquire_tiles(overlay_tile_count, boundary)
@@ -1678,8 +1428,6 @@ impl ElasticSqlProjectionCache {
                 row,
             );
         }
-
-        // Charge auxiliary metadata (tile_max_ids + removed_ids + overlay_revisions + text_dict).
         let aux_bytes = estimate_generation_aux_bytes(
             base_tile_max_ids.len(),
             removed_cur.len(),
@@ -1728,15 +1476,6 @@ impl ElasticSqlProjectionCache {
             _aux_guard: aux_guard,
         })))
     }
-
-    /// Single-pass journal-driven bitmap repair (`M-14` Stage 2 / Experiment 2).
-    ///
-    /// Maps `changed_ids` to exact `(tile_idx, slot)` positions, builds
-    /// temporary `[u64; 16]` dirty bitmaps ONLY for dirty tiles, pre-charges
-    /// replacement `ElasticTileMut` copies (never mutating published tiles in
-    /// place while readers may pin them), enumerates dirty slots via
-    /// `trailing_zeros()` and `word &= word - 1`, repairs `overlay_tiles` for
-    /// overlay-only IDs, and publishes a brand-new bitmap-free generation.
     #[allow(clippy::too_many_arguments)]
     fn repair_generation_pinned(
         &self,
@@ -1751,7 +1490,6 @@ impl ElasticSqlProjectionCache {
         expected_removed: &[EntityId],
         hides_later_changes: bool,
     ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
-        // Re-verify base cut identity before copying any tiles.
         let Some(sealed_image) = view.source().sealed_primary_image() else {
             return Ok(Err(FallbackReason::NoSealedImage));
         };
@@ -1766,10 +1504,7 @@ impl ElasticSqlProjectionCache {
 
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
-
-        // Phase 1: Locate dirty base slots and build per-dirty-tile 1024-bit
-        // masks (`[u64; 16]`) + separate overlay-only dirty IDs.
-        const WORDS_PER_TILE: usize = ROWS_PER_ELASTIC_TILE / 64; // 16
+        const WORDS_PER_TILE: usize = ROWS_PER_ELASTIC_TILE / 64;
         let mut dirty_tile_masks: HashMap<usize, [u64; WORDS_PER_TILE]> = HashMap::new();
         let mut dirty_overlay_ids: Vec<EntityId> = Vec::new();
         for &id in changed_ids {
@@ -1782,9 +1517,6 @@ impl ElasticSqlProjectionCache {
                 dirty_overlay_ids.push(id);
             }
         }
-
-        // Pre-charge replacement tiles for all dirty base tiles strictly BEFORE
-        // mutating or copying any bytes. Under tight headroom, bypass repair.
         let dirty_tile_count = dirty_tile_masks.len();
         let Some(mut replacement_base_muts) =
             self.pool.try_acquire_tiles(dirty_tile_count, boundary)
@@ -1797,14 +1529,9 @@ impl ElasticSqlProjectionCache {
         let mut xid_bounds = (prev.min_xid, prev.max_xid);
         let mut new_base_tiles = prev.base_tiles.clone();
         let mut repaired_slots_count = 0u64;
-
-        // Sort dirty tile indices for deterministic cache-friendly traversal.
         let mut dirty_tiles_sorted: Vec<(usize, [u64; WORDS_PER_TILE])> =
             dirty_tile_masks.into_iter().collect();
         dirty_tiles_sorted.sort_unstable_by_key(|(tile_idx, _)| *tile_idx);
-
-        // Phase 2: Copy-on-write each dirty base tile and patch ONLY dirty slots
-        // via `trailing_zeros()` + `word &= word - 1`.
         for (tile_idx, words) in dirty_tiles_sorted {
             let mut tile_mut = replacement_base_muts
                 .pop()
@@ -1833,7 +1560,6 @@ impl ElasticSqlProjectionCache {
                         for unused in replacement_base_muts {
                             self.pool.retire_mut(unused);
                         }
-                        // Retire any replacement tiles already placed into `new_base_tiles`.
                         retire_newly_allocated_base_tiles(
                             &self.pool,
                             &prev.base_tiles,
@@ -1848,8 +1574,6 @@ impl ElasticSqlProjectionCache {
             }
             new_base_tiles[tile_idx] = tile_mut.freeze();
         }
-
-        // Phase 3: Repair `overlay_tiles` if any overlay-only IDs changed.
         let mut repaired_overlay_count = 0u64;
         let (new_overlay_tiles, new_overlay_row_count) = if dirty_overlay_ids.is_empty() {
             (prev.overlay_tiles.clone(), prev.overlay_row_count)
@@ -1857,8 +1581,6 @@ impl ElasticSqlProjectionCache {
             let dirty_set: HashSet<EntityId> = dirty_overlay_ids.iter().copied().collect();
             let mut merged_overlay: Vec<CompactProjRow> =
                 Vec::with_capacity(prev.overlay_row_count + dirty_overlay_ids.len());
-
-            // Keep unchanged overlay rows in ascending entity_id order.
             for (t_idx, tile) in prev.overlay_tiles.iter().enumerate() {
                 let count = prev.overlay_tile_rows(t_idx);
                 for slot in 0..count {
@@ -1868,8 +1590,6 @@ impl ElasticSqlProjectionCache {
                     }
                 }
             }
-
-            // Re-read dirty overlay-only IDs from authoritative resident segments.
             for id in dirty_overlay_ids {
                 let mut row_opt: Option<CompactProjRow> = None;
                 let mut row_unsupported = false;
@@ -1917,10 +1637,6 @@ impl ElasticSqlProjectionCache {
                 new_count,
             )
         };
-
-        // Phase 4: Without a snapshot, a change during the repair could show one
-        // half of an `UPDATE`. A snapshot hides such a change, and because the
-        // new generation keeps the cut from before it, the next query applies it.
         if !hides_later_changes
             && (manager.checkpoint_revisions() != expected_revisions
                 || sorted_dedup_removed(manager).as_slice() != expected_removed)
@@ -1931,7 +1647,6 @@ impl ElasticSqlProjectionCache {
             }
             return Ok(Err(FallbackReason::RacedMutation));
         }
-
         let aux_bytes = estimate_generation_aux_bytes(
             prev.base_tile_max_ids.len(),
             expected_removed.len(),
@@ -1971,11 +1686,6 @@ impl ElasticSqlProjectionCache {
         })))
     }
 
-    /// Execute a clean, bitmap-free serial streaming scan over the validated
-    /// projection generation, evaluating full MVCC visibility on every row.
-    ///
-    /// Used for `aggregate_pushdown_dispatch` (`MIN`/`MAX`/`COUNT(col)`/`SUM`/
-    /// `AVG`) and single-worker scans.
     pub fn try_scan_projected(
         &self,
         manager: &SegmentManager,
@@ -2008,20 +1718,6 @@ impl ElasticSqlProjectionCache {
         }
         Ok(outcome)
     }
-
-    /// Unified single-lookup execution for backed single-column `GROUP BY`
-    /// numeric aggregations (`aggregate.rs`).
-    ///
-    /// Acquires/builds/repairs the certified generation ONCE per query:
-    /// - Evaluates `SnapshotManager::snapshot_covers_count(min_xid..=max_xid)`
-    ///   ONCE per scan so clean committed scans skip per-row `state.read()`
-    ///   locks entirely while preserving 100% exact MVCC semantics.
-    /// - When `workers > 1`, `all_agg_values_int`, `total_rows >= 16,384`, and
-    ///   `allow_parallel`, executes a lock-free parallel exact `i128` fold
-    ///   directly across pinned `64 KiB` tiles (returning `Handled(Some(folded))`).
-    /// - Otherwise executes the linear bitmap-free `64 B` tile scan via `visit`
-    ///   (returning `Handled(None)`).
-    /// - When ineligible, passive-gated, or under pressure, returns `Fallback`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_execute_backed_agg(
         &self,
@@ -2102,7 +1798,6 @@ impl ElasticSqlProjectionCache {
         }
     }
 
-    /// Whether the scan can skip the check of each version, counted.
     fn note_coverage(
         &self,
         gen: &SqlProjectionGeneration,
@@ -2178,9 +1873,6 @@ impl ElasticSqlProjectionCache {
         }
         Ok(ElasticProjectionScanOutcome::Handled(()))
     }
-
-    /// Every value in `gen` is an exact integer or NULL, so each condition has
-    /// an answer here.
     #[allow(clippy::too_many_arguments)]
     fn fold_generation_parallel_exact_int(
         gen: &SqlProjectionGeneration,
@@ -2195,9 +1887,6 @@ impl ElasticSqlProjectionCache {
     {
         let base_tile_count = gen.base_tiles.len();
         let mut merged = HashMap::<ElasticFoldGroupKey, ElasticParallelIntGroupState>::new();
-
-        // Partition immutable `base_tiles` disjointly across `effective_workers`
-        // scoped threads with zero locks during the hot 64 B tile loop.
         let part_results: Vec<
             Result<HashMap<ElasticFoldGroupKey, ElasticParallelIntGroupState>, RedDBError>,
         > = std::thread::scope(|scope| {
@@ -2282,8 +1971,6 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
-
-        // Fold any overlay-only tiles serially after base partition merge.
         for (tile_idx, tile) in gen.overlay_tiles.iter().enumerate() {
             let count = gen.overlay_tile_rows(tile_idx);
             let slice = tile.as_slice();
@@ -2324,10 +2011,6 @@ impl ElasticSqlProjectionCache {
     }
 }
 
-/// Compute `(min_nonzero_xid, max_xid)` across every present row's `xmin` and
-/// `xmax` in a clean generation so reads can validate snapshot coverage in O(1)
-/// via `SnapshotManager::snapshot_covers_count` (eliminating per-row
-/// `state.read()` `RwLock` acquisitions during hot tile scans).
 fn compute_generation_xid_bounds(
     base_tiles: &[ElasticTile],
     base_row_count: usize,
@@ -2369,9 +2052,6 @@ fn compute_generation_xid_bounds(
     }
 }
 
-/// Bounds that also cover `row`. They only grow, so that a repair doesn't read
-/// every row again. Wider bounds make a scan check versions one by one, which
-/// gives the same answer.
 fn widen_xid_bounds((min_xid, max_xid): &mut (u64, u64), row: &CompactProjRow) {
     if !row.is_present() {
         return;
@@ -2388,12 +2068,6 @@ fn widen_xid_bounds((min_xid, max_xid): &mut (u64, u64), row: &CompactProjRow) {
     }
 }
 
-/// True when `snapshot` is proven to cover every nonzero `xmin` and `xmax` in
-/// `gen` with zero aborted or in-progress transactions in `[min_xid..=max_xid]`.
-///
-/// Under that proof (and with `own_xids.is_empty()` and `branch.is_none()`
-/// already enforced at entry), `visibility_check(ctx, xmin, xmax)` reduces
-/// identically to `row.xmax == 0` with zero per-row `SnapshotManager` locking.
 #[inline]
 fn generation_covered_by_snapshot(
     gen: &SqlProjectionGeneration,
@@ -2410,8 +2084,6 @@ fn generation_covered_by_snapshot(
     }
 }
 
-/// Exact MVCC visibility check matching `SegmentManager::try_scan_projected_for_group_agg`
-/// (`backing.rs:1386-1406`). A matching projection generation NEVER grants visibility.
 #[inline]
 fn row_visible_at_snapshot(snapshot: Option<&SnapshotContext>, row: &CompactProjRow) -> bool {
     match snapshot {
@@ -2462,7 +2134,6 @@ fn decode_fold_group_key(
     }
 }
 
-/// Packs saved rows into projected rows for one build.
 struct BaseRowReader<'a> {
     request: &'a ElasticProjectionRequest<'a>,
     spec: GroupAggProjectionSpec<'a>,
@@ -2491,7 +2162,6 @@ impl<'a> BaseRowReader<'a> {
         }
     }
 
-    /// `None` when a projection cannot store one of the values.
     fn pack(
         &mut self,
         view: &PinnedBackingView<'_>,
@@ -2556,8 +2226,6 @@ fn compact_row_from_projected(
     for slot in 0..agg_slot_count {
         if let Some(f) = agg_values[slot] {
             flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
-            // Exact integer representation when lossless in `f64` (<= 2^53).
-            // A stored float stays a float, also when it has no fraction.
             if float_slots & (1u8 << slot) == 0
                 && f.is_finite()
                 && f.fract() == 0.0
@@ -2629,7 +2297,6 @@ fn compact_row_from_entity(
                     val_bits[slot] = *n as u64;
                 }
                 Value::UnsignedInteger(u) => {
-                    // A larger one has no exact form here.
                     let n = i64::try_from(*u).ok()?;
                     flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
                     flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
@@ -2664,7 +2331,6 @@ fn resolve_repaired_base_row(
     text_dict: &mut TextGroupDict,
     all_agg_values_int: &mut bool,
 ) -> Result<Option<CompactProjRow>, StoreError> {
-    // 1. Authoritative resident overlay shadows base.
     let mut overlay_row: Option<CompactProjRow> = None;
     let mut unsupported = false;
     let in_overlay = view
@@ -2682,11 +2348,9 @@ fn resolve_repaired_base_row(
     if in_overlay {
         return Ok(overlay_row);
     }
-    // 2. Removed physical base row -> mark slot absent.
     if view.is_removed(entity_id) {
         return Ok(Some(CompactProjRow::absent(entity_id.raw())));
     }
-    // 3. Otherwise re-decode from authoritative immutable base.
     let Some(record) = view.source().get_record(entity_id, limit_bytes)? else {
         return Ok(Some(CompactProjRow::absent(entity_id.raw())));
     };
@@ -2828,8 +2492,6 @@ fn estimate_generation_aux_bytes(
     dir.saturating_add(text_dict_bytes)
 }
 
-/// Compute a stable 64-bit schema fingerprint from the collection's declared
-/// column names.
 pub fn schema_fingerprint(cols: Option<&[String]>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let Some(cols) = cols else {
@@ -2865,7 +2527,7 @@ mod tests {
     }
 
     fn run_group_agg_map(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, (i64, i64)> {
-        let res = rt.execute_query(sql).expect("group query");
+        let res = rt.exec(sql);
         let cols = &res.result.columns;
         let mut out = BTreeMap::new();
         for rec in &res.result.records {
@@ -2924,10 +2586,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("stage2 fixture");
         let rt = open_persistent_runtime(&dir, "stage2.rdb", 512 * 1024 * 1024);
 
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)",
-        )
-        .expect("create table");
+        );
         let mut batch = Vec::new();
         for i in 1..=2_500i64 {
             let tenant = if i % 50 == 0 {
@@ -2946,7 +2607,7 @@ mod tests {
                     "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
                     batch.join(", ")
                 );
-                rt.execute_query(&sql).expect("insert batch");
+                rt.exec(&sql);
                 batch.clear();
             }
         }
@@ -2964,15 +2625,12 @@ mod tests {
 
         let sql =
             "SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant ORDER BY tenant";
-        // Query 1: passive repeat gate (observation #1 -> exact reader).
         let oracle_initial = run_group_agg_map(&rt, sql);
         let stats1 = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
             .expect("projection cache initialized");
         assert_eq!(stats1.builds, 0);
-
-        // Query 2: builds clean projection from pinned base.
         let run2 = run_group_agg_map(&rt, sql);
         assert_eq!(run2, oracle_initial);
         let stats2 = rt
@@ -2982,16 +2640,11 @@ mod tests {
         assert_eq!(stats2.builds, 1);
         assert_eq!(stats2.hits, 1);
         assert!(stats2.covered_snapshot_scans >= 1);
-
-        // CRITICAL TRAP #2 CHECK: cached projection holds ZERO Arc/Weak ref to
-        // `backing.source`, so `backing_is_free()` MUST remain true!
         assert!(
             manager.backing_is_free(),
             "elastic projection must never retain any Arc/Weak handle to backing.source"
         );
         assert!(rt.memory_accounting().elastic_accel_bytes() > 0);
-
-        // Query 3: clean bitmap-free hit without rebuilding or repairing.
         let run3 = run_group_agg_map(&rt, sql);
         assert_eq!(run3, oracle_initial);
         let stats3 = rt
@@ -3001,25 +2654,18 @@ mod tests {
         assert_eq!(stats3.builds, 1);
         assert_eq!(stats3.repairs, 0);
         assert_eq!(stats3.hits, 2);
-
-        // Apply sparse edits: UPDATE (changed group membership + balance), DELETE, and INSERT!
         for i in (1..=64i64).step_by(2) {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE accounts SET tenant = 't{}', balance = {} WHERE id = {}",
                 (i + 5) % 16,
                 i * 100,
                 i
-            ))
-            .expect("sparse update");
+            ));
         }
-        rt.execute_query("DELETE FROM accounts WHERE id IN (2, 4, 6, 50)")
-            .expect("sparse delete");
-        rt.execute_query(
+        rt.exec("DELETE FROM accounts WHERE id IN (2, 4, 6, 50)");
+        rt.exec(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (9001, 't_new', 5000, 'p'), (9002, NULL, 777, 'p')",
-        )
-        .expect("sparse insert");
-
-        // Query 4: triggers single-pass journal bitmap repair (NOT full rebuild)!
+        );
         let after_repair = run_group_agg_map(&rt, sql);
         let stats_after_repair = rt
             .memory_accounting()
@@ -3029,8 +2675,6 @@ mod tests {
         assert!(stats_after_repair.repaired_base_slots > 0);
         assert!(stats_after_repair.repaired_overlay_rows > 0);
         assert!(manager.backing_is_free());
-
-        // Compare against exact unaccelerated oracle (shed cache + freeze pool).
         rt.memory_accounting()
             .shed_elastic_accelerators_under_pressure(1, Some((95, 100)), true, 0);
         assert_eq!(rt.memory_accounting().elastic_accel_bytes(), 0);
@@ -3044,30 +2688,23 @@ mod tests {
 
     #[test]
     fn stage2_projection_bypasses_edge_256mib_and_tx_local_writes_and_preserves_mvcc_snapshots() {
-        // 1. Edge 256 MiB profile strictly bypasses with 0 elastic bytes.
         let dir_edge = tempfile::tempdir().expect("edge fixture");
         let rt_edge = open_persistent_runtime(&dir_edge, "edge.rdb", 256 * 1024 * 1024);
-        rt_edge
-            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")
-            .unwrap();
+        rt_edge.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)");
         let mut batch = Vec::with_capacity(250);
         for i in 1..=1_200 {
             batch.push(format!("({i}, {}, {})", i % 5, i * 10));
             if batch.len() == 250 || i == 1_200 {
-                rt_edge
-                    .execute_query(&format!(
-                        "INSERT INTO t (id, g, v) VALUES {}",
-                        batch.join(", ")
-                    ))
-                    .unwrap();
+                rt_edge.exec(&format!(
+                    "INSERT INTO t (id, g, v) VALUES {}",
+                    batch.join(", ")
+                ));
                 batch.clear();
             }
         }
         rt_edge.checkpoint().unwrap();
         for _ in 0..3 {
-            let r = rt_edge
-                .execute_query("SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g")
-                .unwrap();
+            let r = rt_edge.exec("SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g");
             assert_eq!(r.result.records.len(), 5);
         }
         assert_eq!(
@@ -3078,28 +2715,19 @@ mod tests {
             0
         );
         assert_eq!(rt_edge.memory_accounting().elastic_accel_bytes(), 0);
-
-        // 2. Transaction-local writes see own uncommitted changes without polluting cache,
-        //    and aborted writes stay hidden after rollback.
         let dir_tx = tempfile::tempdir().expect("tx fixture");
         let rt_tx = open_persistent_runtime(&dir_tx, "tx.rdb", 512 * 1024 * 1024);
-        rt_tx
-            .execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .unwrap();
+        rt_tx.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for chunk in 0..5 {
             let start = chunk * 250 + 1;
             let end = start + 249;
-            // 10 distinct groups (> 5-row ResultBlobCache ceiling) so repeated
-            // SELECTs enter `aggregate.rs` directly instead of short-circuiting.
             let vals: Vec<String> = (start..=end)
                 .map(|i| format!("({i}, {}, 10)", i % 10))
                 .collect();
-            rt_tx
-                .execute_query(&format!(
-                    "INSERT INTO items (id, grp, amt) VALUES {}",
-                    vals.join(", ")
-                ))
-                .unwrap();
+            rt_tx.exec(&format!(
+                "INSERT INTO items (id, grp, amt) VALUES {}",
+                vals.join(", ")
+            ));
         }
         rt_tx.checkpoint().unwrap();
 
@@ -3114,27 +2742,16 @@ mod tests {
                 .builds,
             1
         );
-
-        // Open explicit transaction with uncommitted write; query must bypass and see own write.
-        rt_tx.execute_query("BEGIN").unwrap();
-        rt_tx
-            .execute_query("INSERT INTO items (id, grp, amt) VALUES (9000, 0, 9000)")
-            .unwrap();
+        rt_tx.exec("BEGIN");
+        rt_tx.exec("INSERT INTO items (id, grp, amt) VALUES (9000, 0, 9000)");
         let res_tx = run_group_agg_map(&rt_tx, sql);
         let before_g0 = before.get("Integer(0)").copied().unwrap();
         let tx_g0 = res_tx.get("Integer(0)").copied().unwrap();
         assert_eq!(tx_g0, (before_g0.0 + 1, before_g0.1 + 9000));
-        rt_tx.execute_query("ROLLBACK").unwrap();
-
-        // After rollback, committed readers still see exact original totals (aborted row hidden!).
+        rt_tx.exec("ROLLBACK");
         let after_rb = run_group_agg_map(&rt_tx, sql);
         assert_eq!(after_rb, before);
-
-        // Dense-refill crossover check: updating >= 40% of rows triggers refill
-        // (recycling freed `64 KiB` slabs) and matches exact oracle 100%.
-        rt_tx
-            .execute_query("UPDATE items SET amt = 25 WHERE id <= 600")
-            .unwrap();
+        rt_tx.exec("UPDATE items SET amt = 25 WHERE id <= 600");
         let after_dense = run_group_agg_map(&rt_tx, sql);
         let st_dense = rt_tx
             .memory_accounting()
@@ -3162,10 +2779,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("stage2 parallel fixture");
         let rt = open_persistent_runtime(&dir, "stage2_par.rdb", 1024 * 1024 * 1024);
 
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, pad TEXT)",
-        )
-        .expect("create table");
+        );
         let pad = "x".repeat(96);
         let total_rows = 18_000i64;
         let mut batch = Vec::with_capacity(500);
@@ -3176,19 +2792,14 @@ mod tests {
                 (i * 13) % 5000 - 1000
             ));
             if batch.len() == 500 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO ledger (id, region, amount, pad) VALUES {}",
                     batch.join(", ")
-                ))
-                .expect("bulk insert");
+                ));
                 batch.clear();
             }
         }
         rt.checkpoint().expect("checkpoint");
-
-        // 1. Repeated `COUNT(*) + SUM` over >= 16,384 backed rows triggers
-        //    build on query #2 and parallel/clean hits on subsequent runs,
-        //    matching exact unaccelerated oracle bit-for-bit.
         let sum_sql =
             "SELECT region, COUNT(*), SUM(amount) FROM ledger GROUP BY region ORDER BY region";
         let t_oracle_start = std::time::Instant::now();
@@ -3221,10 +2832,6 @@ mod tests {
         }
         let avg_hit_us = t_hit_start.elapsed().as_micros() / 4;
         assert_eq!(hit_res, oracle);
-
-        // Also measure 1-worker serial clean-tile control via
-        // `aggregate_pushdown_dispatch` (`COUNT(amount), SUM(amount)`) reusing
-        // the EXACT same cached 18-tile generation (`builds` stays 1!).
         let serial_sql = "SELECT region, COUNT(amount), SUM(amount) FROM ledger GROUP BY region";
         let t_serial_start = std::time::Instant::now();
         let mut serial_res = BTreeMap::new();
@@ -3264,13 +2871,11 @@ mod tests {
             st.covered_snapshot_scans,
             rt.memory_accounting().elastic_slab_pool_stats()
         );
-
-        // 2. Pushdown `MIN` / `MAX` / `COUNT(amount)` shape through `aggregate_pushdown_dispatch`.
         let minmax_sql =
             "SELECT region, COUNT(amount), MIN(amount), MAX(amount) FROM ledger GROUP BY region";
-        let mm1 = rt.execute_query(minmax_sql).expect("minmax 1");
-        let mm2 = rt.execute_query(minmax_sql).expect("minmax 2");
-        let mm3 = rt.execute_query(minmax_sql).expect("minmax 3");
+        let mm1 = rt.exec(minmax_sql);
+        let mm2 = rt.exec(minmax_sql);
+        let mm3 = rt.exec(minmax_sql);
         let to_map = |res: crate::runtime::RuntimeQueryResult| {
             let cols = &res.result.columns;
             let mut m = BTreeMap::new();
@@ -3289,10 +2894,7 @@ mod tests {
         let mm1_map = to_map(mm1);
         assert_eq!(mm1_map, to_map(mm2));
         assert_eq!(mm1_map, to_map(mm3));
-
-        // 3. Re-checkpoint after updates invalidates previous base cut cleanly.
-        rt.execute_query("UPDATE ledger SET amount = amount + 500 WHERE id <= 20")
-            .expect("update 20");
+        rt.exec("UPDATE ledger SET amount = amount + 500 WHERE id <= 20");
         rt.checkpoint().expect("re-checkpoint");
         let after_ckpt = run_group_agg_map(&rt, sum_sql);
         assert!(
@@ -3302,8 +2904,6 @@ mod tests {
                 .invalidations
                 >= 1
         );
-
-        // 4. Cold reopen parity check against freshly opened database.
         drop(rt);
         let rt2 = open_persistent_runtime(&dir, "stage2_par.rdb", 256 * 1024 * 1024);
         let reopen_oracle = run_group_agg_map(&rt2, sum_sql);
@@ -3330,22 +2930,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 2 * 1024 * 1024 * 1024);
 
-        rt.execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .expect("create orders");
+        rt.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..2_400i64).step_by(300) {
             let values = (start..start + 300)
                 .map(|id| format!("({id}, {}, {})", id % 12, (id * 11) % 1_000))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO orders (id, grp, amt) VALUES {values}"
-            ))
-            .expect("insert orders");
+            ));
         }
         rt.checkpoint().expect("initial checkpoint");
 
         let sql = "SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp";
-        // Query 1: warming observation -> exact fallback reason recorded.
         let expected = run_group_agg_map(&rt, sql);
         let st1 = rt
             .memory_accounting()
@@ -3354,8 +2951,6 @@ mod tests {
         assert_eq!(st1.fallbacks, 1);
         assert_eq!(st1.fallback_warming_observations, 1);
         assert_eq!(sum_fallback_reasons(&st1), st1.fallbacks);
-
-        // Query 2 & 3: build + hit.
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let st2 = rt
@@ -3367,17 +2962,8 @@ mod tests {
         assert_eq!(st2.serial_hits + st2.parallel_hits, st2.hits);
         assert!(st2.last_effective_workers >= 1);
         assert_eq!(sum_fallback_reasons(&st2), st2.fallbacks);
-
-        // Simulate c4 updates leaving dead MVCC versions, then forced checkpoint
-        // invalidating the prior base cut.
-        rt.execute_query("UPDATE orders SET amt = amt + 5 WHERE id < 400")
-            .expect("update 400");
+        rt.exec("UPDATE orders SET amt = amt + 5 WHERE id < 400");
         rt.checkpoint().expect("forced checkpoint after updates");
-
-        // Race concurrent overlay writes (simulating background MVCC reclaim /
-        // sparse writes advancing `checkpoint_revisions` mid-build) against the
-        // post-checkpoint GROUP BY: bounded micro-catch-up must build cleanly
-        // without falling into a 6-query fallback cliff!
         let rt_bg = rt.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -3406,9 +2992,6 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().expect("join writer");
-
-        // Verify post-settlement exact parity against fresh exact reader and
-        // confirm projection recovered cleanly (zero prolonged fallback cliff).
         let final_agg = run_group_agg_map(&rt, sql);
         let st_final = rt
             .memory_accounting()
@@ -3439,8 +3022,6 @@ mod tests {
                 .backing_is_free(),
             "projection must keep backing_is_free() == true"
         );
-
-        // Compare final result with exact cold-reopen oracle.
         drop(rt);
         let rt_oracle = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 256 * 1024 * 1024);
         assert_eq!(final_agg, run_group_agg_map(&rt_oracle, sql));
@@ -3455,15 +3036,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = open_persistent_runtime(&dir, "c5_cpu_yield.rdb", 2 * 1024 * 1024 * 1024);
 
-        rt.execute_query("CREATE TABLE sales (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .expect("create sales");
+        rt.exec("CREATE TABLE sales (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..1_500i64).step_by(300) {
             let values = (start..start + 300)
                 .map(|id| format!("({id}, {}, {})", id % 10, (id * 3) % 500))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!("INSERT INTO sales (id, grp, amt) VALUES {values}"))
-                .expect("insert sales");
+            rt.exec(&format!("INSERT INTO sales (id, grp, amt) VALUES {values}"));
         }
         rt.checkpoint().expect("checkpoint");
 
@@ -3476,10 +3055,6 @@ mod tests {
             .expect("stats");
         assert_eq!(before.cached_entries, 1);
         assert_eq!(before.hits, 1);
-
-        // 1. Feed pure CPU CFS throttling with abundant free RAM (8% used, 0 mem PSI):
-        //    governor enters Yielding for CPU background shedding, but MUST NOT
-        //    freeze elastic borrowing or wipe warm projections!
         let gov = rt.hardware_governor();
         let vcpus = rt.hardware_envelope().effective_vcpus.max(1.0);
         let budget_usec = (2.0 * vcpus * 1_000_000.0) as u64;
@@ -3487,8 +3062,7 @@ mod tests {
             HostPressureSample {
                 cgroup_cpu: Some(CgroupCpuTick {
                     usage_usec: 1_000_000,
-                    throttled_usec: 0,
-                    nr_throttled: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -3540,9 +3114,6 @@ mod tests {
         assert_eq!(after_cpu.cached_entries, 1);
         assert_eq!(after_cpu.hits, 2);
         assert_eq!(after_cpu.pressure_evictions, 0);
-
-        // 2. Feed real memory pressure (88% utilization + mem PSI):
-        //    governor MUST pause elastic borrowing and evict cached projections immediately!
         let mem_posture = gov.evaluate_sample(
             HostPressureSample {
                 memory_psi: Some(PsiMetric {
@@ -3586,8 +3157,6 @@ mod tests {
             .expect("stats");
         assert_eq!(after_mem.cached_entries, 0);
         assert!(after_mem.pressure_evictions >= 1);
-
-        // Subsequent query while frozen must fail closed cleanly with exact reason.
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let after_frozen = rt
             .memory_accounting()

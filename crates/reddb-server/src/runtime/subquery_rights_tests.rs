@@ -1,7 +1,3 @@
-//! A subquery shows its caller what the same SELECT shows on its own: with the
-//! same rights, row policies and masks, whether it reads a table, a document
-//! collection or a view over one of them.
-
 use super::tests::{as_user, seen, setup_auth_runtime, RAW};
 use crate::auth::policies::Policy;
 use crate::auth::store::PrincipalRef;
@@ -10,7 +6,6 @@ use crate::runtime::RedDBRuntime;
 
 const BOSS: &str = "boss@example.com";
 
-/// Boss and Ana in `t`, and three views over it. `v_part` leaves `email` out.
 const SOURCES: [(&str, &str); 4] = [
     ("t", ""),
     ("v_list", "SELECT n, name, email FROM t"),
@@ -38,11 +33,8 @@ const SIDE: &str = "INSERT INTO side (n, tag) VALUES (1, 'one'), (2, 'two'), (3,
 
 const POLICIES: [Option<&str>; 2] = [None, Some("email <> 'boss@example.com'")];
 
-/// `trusted` sees `email`, `writer` sees its mask, `narrow` may not read
-/// `email`, and `stranger` may not read `t`.
 const USERS: [&str; 4] = ["trusted", "writer", "narrow", "stranger"];
 
-/// What `narrow` and `stranger` may do: all but read these.
 const DENIALS: [(&str, &str); 2] = [
     ("narrow", r#""column:t.email","column:t.body.email""#),
     ("stranger", r#""table:t","collection:t","column:t.*""#),
@@ -137,7 +129,6 @@ fn setup((_, create, insert): (&str, &str, &str), policy: Option<&str>) -> RedDB
     runtime
 }
 
-/// The four users differ, or the tests below compare nothing.
 #[test]
 fn the_users_have_different_rights() {
     for create in CREATE {
@@ -166,7 +157,6 @@ fn the_users_have_different_rights() {
     }
 }
 
-/// Runs `check` for each kind of collection, policy, user and source.
 fn for_each(check: impl Fn(&RedDBRuntime, &str, &str, &str, &mut Vec<String>)) {
     let mut wrong = Vec::new();
     let mut refused = Vec::new();
@@ -208,7 +198,6 @@ fn has_tag(rows: &str, tag: &str) -> bool {
     rows.contains(&format!("tag=\"{tag}\""))
 }
 
-/// Whether each row of `side` has a partner, from one SELECT for each of them.
 fn partners(
     runtime: &RedDBRuntime,
     user: &str,
@@ -334,8 +323,6 @@ fn exists_reads_no_more_of_the_outer_row_than_a_condition_on_it() {
     });
 }
 
-/// Runs a DELETE on `t`. Returns its answer and whether Boss and Ana are left,
-/// and puts both back.
 fn delete_people(
     runtime: &RedDBRuntime,
     (_, _, insert): (&str, &str, &str),
@@ -367,7 +354,6 @@ fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
     let mut cases = 0;
     for create in CREATE {
         for policy in POLICIES {
-            // Every database costs seconds, so all cases share it.
             let runtime = setup(create, policy);
             for user in USERS {
                 for (source, _) in SOURCES {
@@ -412,7 +398,6 @@ fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
                         }
                     }
                 }
-                // Its own rows, chosen by a column that the caller may not see.
                 for not in ["", "NOT "] {
                     for (field, guess) in [("t.n", "g.n"), ("t.email", "g.v")] {
                         cases += 1;

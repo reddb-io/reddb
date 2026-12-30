@@ -29,9 +29,7 @@ pub struct SearchSimilarInput {
     pub vector: Vec<f32>,
     pub k: usize,
     pub min_score: f32,
-    /// Optional text for semantic search (generates embedding on-the-fly)
     pub text: Option<String>,
-    /// AI provider for semantic search (default: "openai")
     pub provider: Option<String>,
 }
 
@@ -90,7 +88,7 @@ pub struct SearchHybridInput {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchContextInput {
     pub query: String,
     pub field: Option<String>,
@@ -130,7 +128,6 @@ impl RedDBRuntime {
         &self,
         mut input: SearchSimilarInput,
     ) -> RedDBResult<Vec<SimilarResult>> {
-        // Semantic search: if text provided, generate embedding on-the-fly
         if let Some(text) = input.text.take() {
             if input.vector.is_empty() {
                 let provider = match input.provider.as_deref() {
@@ -142,14 +139,7 @@ impl RedDBRuntime {
                         crate::ai::parse_provider(&name)?
                     }
                 };
-                // S3 / #711: planner-level provider gate runs before the
-                // compatibility check + key resolver so neither emits
-                // side-effects for a policy-denied query.
                 crate::runtime::ai::provider_gate::enforce(self, &provider)?;
-                // Gate non-OpenAI-compatible providers before we spend
-                // cycles resolving a key — Anthropic has no embeddings
-                // endpoint, HuggingFace uses a different wire shape,
-                // Local needs the `local-models` feature flag.
                 if matches!(provider, crate::ai::AiProvider::Local) {
                     return Err(crate::ai::local_embeddings_unavailable_error());
                 }

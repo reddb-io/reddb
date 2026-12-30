@@ -18,7 +18,6 @@ impl SecondaryIndexProjector for IdentityProjection {
                 "injected projection failure",
             )));
         }
-        // Repeated logical values must retain distinct physical/MVCC versions.
         key[..8].copy_from_slice(&(entity.id.raw() % 3).to_be_bytes());
         Ok(Some(8))
     }
@@ -412,9 +411,6 @@ fn secondary_sparse_projection_failure_keeps_published_generation() {
     );
 }
 
-/// A rebuild that does not fit one run of postings sorts each run into a
-/// tree of its own and merges them. Everything past the first run used to be
-/// loaded one posting at a time.
 #[test]
 fn secondary_rebuild_larger_than_one_run_merges_its_sorted_runs() {
     const ROWS: u64 = 24_000;
@@ -437,7 +433,6 @@ fn secondary_rebuild_larger_than_one_run_merges_its_sorted_runs() {
                 store.persist().expect("publish rows");
             }
         }
-        // The index is declared over rows already on disk: one rebuild.
         register(&store, &visits, usize::MAX);
         POSTING_RUNS_SPILLED.with(|spilled| spilled.set(0));
         store.persist().expect("publish index");
@@ -488,8 +483,6 @@ fn secondary_cold_reopen_keeps_postings_without_backfill() {
     drop(store);
     for _ in 0..3 {
         let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
-        // A projector that always fails proves cold open and a no-op checkpoint
-        // reuse the published roots, rather than rebuilding source payloads.
         register(&store, &visits, 513);
         let index = store
             .secondary_index("rows", "by_remainder", &identity())
@@ -564,8 +557,6 @@ fn secondary_failed_build_never_publishes_partial_postings() {
     }
     register(&store, &visits, usize::MAX);
     store.persist().expect("first checkpoint");
-    // Keep this failure in the immutable replacement path: an old reader
-    // pins the generation while the new projector fails partway through it.
     let pinned = store
         .secondary_index("rows", "by_remainder", &identity())
         .unwrap();
@@ -839,8 +830,6 @@ fn secondary_rebuild_larger_than_one_run_keeps_every_posting_in_key_order() {
     let visits = Arc::new(AtomicUsize::new(0));
     let store = UnifiedStore::open_with_config(&path, config()).expect("open");
     store.create_collection("rows").expect("collection");
-    // The fixture's memory limit holds about twelve thousand postings a run:
-    // the first is loaded sorted, the rest land among it.
     let rows = 30_000;
     for id in 1..=rows {
         insert(&store, id);

@@ -1,63 +1,37 @@
-//! Backup Scheduler — automatic periodic snapshots with optional remote upload.
-//!
-//! Runs as a background thread. `runtime::backup_schedule` decides from the
-//! environment and `red.config` whether it runs, and how often.
-
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
-/// Said when a backup succeeds without a remote store.
 pub(crate) const NOT_UPLOADED: &str = "no remote store is configured, so no copy left this server";
 
-/// After a start, the store is asked for its newest backup only after this
-/// time, so that the start stays fast. An interval that is shorter wins.
 const FIRST_LOOK: Duration = Duration::from_secs(60);
 
-/// Result of a backup operation.
 #[derive(Debug, Clone)]
 pub struct BackupResult {
-    /// Snapshot identifier
     pub snapshot_id: u64,
-    /// Whether the snapshot was uploaded to remote backend
     pub uploaded: bool,
-    /// Where the uploaded snapshot is: its full path in a file store, or the
-    /// store's name and the object key
     pub uploaded_to: Option<String>,
-    /// Duration of the backup in milliseconds
     pub duration_ms: u64,
-    /// When the backup was taken (unix ms)
     pub timestamp: u64,
 }
 
-/// Backup history and status.
 #[derive(Debug, Clone)]
 pub struct BackupStatus {
-    /// Whether the scheduler is running
     pub running: bool,
-    /// Interval in seconds between backups
     pub interval_secs: u64,
-    /// Last backup result
     pub last_backup: Option<BackupResult>,
-    /// Total backups completed since start
     pub total_backups: u64,
-    /// Total backup failures since start
     pub total_failures: u64,
-    /// Recent backup history
     pub history: Vec<BackupResult>,
 }
 
-/// What one scheduled backup did: the backup and, if older ones could not be
-/// removed, why. Or why there is no backup.
 pub(crate) type ScheduledBackup = Result<(BackupResult, Option<String>), String>;
 
 struct Schedule {
     running: bool,
-    /// The thread exists. It ends only while `running` is false.
     thread: bool,
     interval: Duration,
 }
 
-/// Backup scheduler that runs periodic snapshots in a background thread.
 pub struct BackupScheduler {
     schedule: Arc<(Mutex<Schedule>, Condvar)>,
     last_backup: Arc<RwLock<Option<BackupResult>>>,
@@ -69,7 +43,6 @@ pub struct BackupScheduler {
 }
 
 impl BackupScheduler {
-    /// Create a new scheduler (not yet started).
     pub fn new(interval_secs: u64) -> Self {
         Self {
             schedule: Arc::new((
@@ -93,12 +66,6 @@ impl BackupScheduler {
         self.schedule.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Start the scheduler background thread, if it doesn't run.
-    ///
-    /// `newest_age` tells how old the newest backup in the store is, and `None`
-    /// if there is none. The first backup is due one interval after that one,
-    /// so restarts neither put backups off for ever nor add extra ones.
-    /// `backup` makes one backup. `None` ends the thread: the server is gone.
     pub(crate) fn start<N, F>(&self, newest_age: N, backup: F)
     where
         N: Fn() -> Option<Duration> + Send + 'static,
@@ -127,7 +94,6 @@ impl BackupScheduler {
             .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 let mut since = Instant::now();
-                // Age of the newest backup at `since`; `None` until the store was asked.
                 let mut age = None;
                 let mut reported = None;
                 while wait_until_due(&schedule, since, age, first_look) {
@@ -170,19 +136,16 @@ impl BackupScheduler {
         }
     }
 
-    /// Stop the scheduler.
     pub fn stop(&self) {
         self.schedule().running = false;
         self.schedule.1.notify_all();
     }
 
-    /// Update the backup interval. It counts from the last backup, not from now.
     pub fn set_interval(&self, secs: u64) {
         self.schedule().interval = Duration::from_secs(secs.max(1));
         self.schedule.1.notify_all();
     }
 
-    /// Record a manual backup result.
     pub fn record_backup(&self, result: BackupResult) {
         *self.last_backup.write().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
         *self
@@ -196,7 +159,6 @@ impl BackupScheduler {
         }
     }
 
-    /// Get current status.
     pub fn status(&self) -> BackupStatus {
         let (running, interval_secs) = {
             let schedule = self.schedule();
@@ -223,7 +185,6 @@ impl BackupScheduler {
         }
     }
 
-    /// Check if scheduler is running.
     pub fn is_running(&self) -> bool {
         self.schedule().running
     }
@@ -241,7 +202,6 @@ impl Drop for BackupScheduler {
     }
 }
 
-/// Sleep until the next step is due. False: the scheduler was stopped.
 fn wait_until_due(
     schedule: &(Mutex<Schedule>, Condvar),
     since: Instant,
@@ -270,7 +230,6 @@ fn wait_until_due(
     }
 }
 
-/// Log what went wrong, but not the same problem after every interval.
 fn report(result: &ScheduledBackup, reported: &mut Option<String>) {
     let problem = match result {
         Err(error) => Some(format!("a scheduled backup failed: {error}")),
@@ -280,7 +239,6 @@ fn report(result: &ScheduledBackup, reported: &mut Option<String>) {
         }
         Ok(_) => None,
     };
-    // Names of files and times differ each time, the problem doesn't.
     let same = problem
         .as_ref()
         .map(|text| text.replace(|c: char| c.is_ascii_digit(), ""));
@@ -315,7 +273,6 @@ mod tests {
         Ok((result, None))
     }
 
-    /// How many backups an hourly schedule makes shortly after a start.
     fn backups_after_start(newest_age: Option<Duration>) -> usize {
         let mut scheduler = BackupScheduler::new(HOUR.as_secs());
         scheduler.first_look = Duration::from_millis(10);
@@ -365,7 +322,6 @@ mod tests {
             .expect("the new interval counts at once");
         scheduler.stop();
         assert!(!scheduler.is_running());
-        // The thread gives its sender back when it ends.
         while backups.recv_timeout(Duration::from_secs(30)).is_ok() {}
         assert!(matches!(
             backups.try_recv(),

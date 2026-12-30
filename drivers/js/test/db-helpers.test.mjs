@@ -95,7 +95,6 @@ test('documents.insert emits the inline JSON literal form (ADR 0067 #1709)', asy
     insertSql,
     'INSERT INTO events DOCUMENT VALUES ({"level":"info"}) RETURNING *',
   )
-  // Clean break: no (body) column list and no quoted-string body coercion.
   assert.ok(!insertSql.includes('(body)'))
   assert.ok(!insertSql.includes("('{"))
 })

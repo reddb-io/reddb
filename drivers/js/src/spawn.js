@@ -1,29 +1,11 @@
-/**
- * Runtime-agnostic subprocess spawn.
- *
- * Returns a uniform handle exposing:
- *   - `stdin`  WritableStream-like (has `write(buf)`, `end()`)
- *   - `stdout` AsyncIterable<Uint8Array> for line-buffered reading
- *   - `kill()` terminate the process
- *   - `wait()` resolve when the process exits
- *
- * Detects Bun and Deno first because they ship native, Node-incompatible
- * spawn APIs that are faster than their `node:child_process` shims.
- */
-
 const isBun = typeof globalThis.Bun !== 'undefined' && typeof globalThis.Bun.spawn === 'function'
 const isDeno = typeof globalThis.Deno !== 'undefined' && typeof globalThis.Deno.Command === 'function'
 
-/** @returns {Promise<RedProcess>} */
 export async function spawnRed(binary, args) {
   if (isBun) return spawnBun(binary, args)
   if (isDeno) return spawnDeno(binary, args)
   return spawnNode(binary, args)
 }
-
-// ---------------------------------------------------------------------------
-// Node
-// ---------------------------------------------------------------------------
 
 async function spawnNode(binary, args) {
   const { spawn } = await import('node:child_process')
@@ -53,10 +35,6 @@ async function spawnNode(binary, args) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Bun
-// ---------------------------------------------------------------------------
-
 function spawnBun(binary, args) {
   const child = globalThis.Bun.spawn({
     cmd: [binary, ...args],
@@ -74,7 +52,6 @@ function spawnBun(binary, args) {
         if (writer) {
           await writer.write(buf)
         } else {
-          // Older Bun: stdin is a FileSink
           child.stdin.write(buf)
           await child.stdin.flush()
         }
@@ -110,10 +87,6 @@ async function* bunStdoutToAsyncIterable(stream) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Deno
-// ---------------------------------------------------------------------------
-
 async function spawnDeno(binary, args) {
   const cmd = new globalThis.Deno.Command(binary, {
     args,
@@ -134,7 +107,6 @@ async function spawnDeno(binary, args) {
         try {
           writer.close()
         } catch {
-          // already closed
         }
       },
     },
@@ -143,7 +115,6 @@ async function spawnDeno(binary, args) {
       try {
         child.kill('SIGTERM')
       } catch {
-        // process may already be gone
       }
     },
     async wait() {
@@ -165,13 +136,3 @@ async function* denoStdoutToAsyncIterable(stream) {
     reader.releaseLock()
   }
 }
-
-/**
- * @typedef {{
- *   runtime: 'node' | 'bun' | 'deno',
- *   stdin: { write(buf: Uint8Array): Promise<void>, end(): void },
- *   stdout: AsyncIterable<Uint8Array>,
- *   kill(): void,
- *   wait(): Promise<number>,
- * }} RedProcess
- */

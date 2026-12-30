@@ -1,12 +1,7 @@
-//! Reproduction for bug #4 ("the big one"): typed table column names not
-//! persisted across a file-backed close + reopen once the row count crosses
-//! a snapshot/WAL boundary (~500 rows).
-//!
-//! Externally observable assertions only — we never touch private internals.
-//! We assert on what `SELECT` actually returns: the projected column names,
-//! the `SELECT *` column set, and the row contents of a filtered query.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 const ROWS: usize = 2500;
 const CHUNK: usize = 300;
@@ -17,8 +12,6 @@ fn insert_chunks(rt: &RedDBRuntime) {
         let end = (inserted + CHUNK).min(ROWS);
         let values: Vec<String> = (inserted..end)
             .map(|i| {
-                // Make exactly one row carry word='ring' so the filtered
-                // SELECT below has a deterministic single-row expectation.
                 let word = if i == 7 { "ring" } else { "other" };
                 format!("('chapter{}', '{}', {})", i % 10, word, i as i64)
             })
@@ -37,20 +30,13 @@ fn insert_chunks(rt: &RedDBRuntime) {
 fn issue4_typed_column_names_survive_persistent_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chapter_words.rdb");
-
-    // ---- First connection: create + bulk insert ----
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime boots");
-        rt.execute_query("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)")
-            .expect("create table");
+        rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
 
         insert_chunks(&rt);
-
-        // Same-connection sanity: named columns must work right after insert.
-        let same = rt
-            .execute_query("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'")
-            .expect("same-connection select");
+        let same = rt.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
         assert_eq!(
             same.result.columns,
             vec!["chapter".to_string(), "freq".to_string()],
@@ -61,24 +47,14 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
             1,
             "same-connection filtered query must find the one word='ring' row"
         );
-
-        // Drop the runtime to release the pager + file lock so the same
-        // process can reopen the persistent file (see impl_core.rs comment
-        // about the maintenance thread holding only a Weak ref).
         drop(rt);
     }
-
-    // ---- Second connection: reopen the SAME file ----
     let rt2 =
         RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime reopens");
 
-    let reopened = rt2
-        .execute_query("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'")
-        .expect("reopened select executes");
+    let reopened = rt2.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
 
-    let star = rt2
-        .execute_query("SELECT * FROM chapter_words")
-        .expect("reopened select-star executes");
+    let star = rt2.exec("SELECT * FROM chapter_words");
 
     eprintln!("REOPEN projection columns = {:?}", reopened.result.columns);
     eprintln!(
@@ -86,9 +62,6 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
         reopened.result.records.len()
     );
     eprintln!("REOPEN select-* columns    = {:?}", star.result.columns);
-
-    // The bug report: after reopen these degrade to c0/c1/c2 and the
-    // filtered query returns no rows.
     assert_eq!(
         reopened.result.columns,
         vec!["chapter".to_string(), "freq".to_string()],

@@ -3,24 +3,16 @@ import 'dart:typed_data';
 import '../errors.dart';
 import 'codec.dart' show ZstdCodec;
 
-/// Magic byte that identifies a RedWire connection on the shared
-/// listener.
 const int MAGIC = 0xFE;
 
-/// Highest minor protocol version this driver implements.
 const int SUPPORTED_VERSION = 0x01;
 
-/// Fixed header size in bytes.
 const int FRAME_HEADER_SIZE = 16;
 
-/// Hard cap — anything above gets rejected on encode and decode.
 const int MAX_FRAME_SIZE = 16 * 1024 * 1024;
 
-/// Bits that are valid in the `flags` field. Anything else is a
-/// protocol error.
 const int KNOWN_FLAGS = 0x03;
 
-/// Frame kind constants. Match `wire::redwire::frame::MessageKind`.
 class MessageKind {
   static const int query = 0x01;
   static const int result = 0x02;
@@ -44,7 +36,6 @@ class MessageKind {
   static const int deleteOk = 0x1B;
   static const int queryWithParams = 0x28;
 
-  /// Reverse map for human-readable error messages.
   static String name(int kind) {
     switch (kind) {
       case query:
@@ -95,16 +86,13 @@ class MessageKind {
   }
 }
 
-/// Server feature bitmask: QueryWithParams frame support.
 const int FEATURE_PARAMS = 0x00000001;
 
-/// Bit values for the frame `flags` byte.
 class Flags {
   static const int compressed = 0x01;
   static const int moreFrames = 0x02;
 }
 
-/// Decoded view of a frame's fixed header.
 class FrameHeader {
   const FrameHeader({
     required this.length,
@@ -114,15 +102,12 @@ class FrameHeader {
     required this.correlationId,
   });
 
-  /// Total frame length (header + payload), little-endian u32.
   final int length;
   final int kind;
   final int flags;
   final int streamId;
   final int correlationId;
 
-  /// Parse a 16-byte buffer into a header. Caller must pass exactly
-  /// [FRAME_HEADER_SIZE] bytes.
   factory FrameHeader.fromBytes(Uint8List header) {
     if (header.length < FRAME_HEADER_SIZE) {
       throw ProtocolError('frame header truncated: ${header.length} bytes');
@@ -142,7 +127,6 @@ class FrameHeader {
   }
 }
 
-/// Decoded RedWire frame.
 class Frame {
   Frame({
     required this.kind,
@@ -159,12 +143,6 @@ class Frame {
   final Uint8List payload;
 }
 
-/// Encode `frame` to bytes.
-///
-/// When [Flags.compressed] is set on the input frame and the optional
-/// [zstd] codec accepts the input, the payload is compressed and the
-/// flag is preserved. Otherwise the payload is shipped plain and the
-/// flag is cleared (server still accepts plaintext frames regardless).
 Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
   Uint8List onWire = frame.payload;
   int outFlags = frame.flags & KNOWN_FLAGS;
@@ -173,7 +151,6 @@ Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
     if (compressed != null) {
       onWire = compressed;
     } else {
-      // Pure-Dart fallback: no zstd available, ship plain.
       outFlags &= ~Flags.compressed;
     }
   }
@@ -192,11 +169,6 @@ Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
   return buf;
 }
 
-/// Try to decode a frame from `bytes`. Returns `null` when more bytes
-/// are needed (incomplete frame) — caller buffers and retries.
-///
-/// Throws [ProtocolError] / [UnknownFlags] / [CompressedButNoZstd] on
-/// malformed input.
 ({Frame frame, int consumed})? decodeFrame(
   Uint8List bytes, {
   ZstdCodec? zstd,
@@ -224,7 +196,6 @@ Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
     }
     payload = plain;
   } else {
-    // Detach from the underlying buffer so callers can reuse it.
     payload = Uint8List.fromList(payload);
   }
 

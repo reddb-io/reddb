@@ -1,4 +1,3 @@
-// Run against a dedicated RedDB. Each arm writes its own keys with a TTL.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
@@ -19,7 +18,6 @@ const kv = db.kv(collection)
 const expireMs = 120_000
 
 async function measure(arm, concurrency, pattern, round) {
-  // The minute is fixed for each measurement so a rollover cannot change contention.
   const minute = Math.floor(Date.now() / 60_000)
   const keyFor = (user) => `${prefix}:${round}:${arm}:${concurrency}:${pattern}:${user}:${minute}`
   const keys = Array.from({ length: pattern === 'hot' ? 1 : concurrency }, (_, i) => keyFor(i))
@@ -29,7 +27,6 @@ async function measure(arm, concurrency, pattern, round) {
     ? (key) => kv.incr(key, { expireMs })
     : async (key) => (await db.query(`KV INCR ${collection}.'${key}' BY 1 EXPIRE ${expireMs} ms`)).rows[0].value
 
-  // Warm the connection with separate counters so timed values start at 1.
   await Promise.all(Array.from({ length: concurrency }, (_, i) => increment(keyFor(`warm-${i}`))))
   const startedUnixMs = Date.now()
   const start = performance.now()
@@ -45,7 +42,6 @@ async function measure(arm, concurrency, pattern, round) {
   }))
   const elapsedMs = performance.now() - start
 
-  // Check each key's whole sequence, including duplicates, gaps and quota decisions.
   let admitted = 0
   for (let k = 0; k < keys.length; k++) {
     const expected = Math.ceil((ops - k) / keys.length)

@@ -5,10 +5,6 @@ pub(crate) const RESERVED_PUBLIC_ITEM_FIELDS: &[&str] = &[
     "rtenant",
     "rcreated_at",
     "rupdated_at",
-    // Moderation visibility marker (#1274, ADR 0057). The moderation gate
-    // and re-moderation lane set this to hide quarantine-pending and
-    // rejected-tombstone rows from normal reads; users cannot declare or
-    // set it as a top-level field.
     crate::runtime::ai::moderation::MODERATION_STATUS_FIELD,
 ];
 
@@ -21,7 +17,6 @@ pub(crate) fn is_reserved_public_item_field(field: &str) -> bool {
         .any(|reserved| field.eq_ignore_ascii_case(reserved))
 }
 
-/// Declared SQL timestamp columns live in row data, independently of the item envelope.
 pub(crate) fn is_sql_timestamp_column(name: &str) -> bool {
     name.eq_ignore_ascii_case("created_at") || name.eq_ignore_ascii_case("updated_at")
 }
@@ -49,7 +44,6 @@ where
     Ok(())
 }
 
-/// Refuse a change that names the moderation mark: only the server sets it.
 pub(crate) fn ensure_not_moderation_mark<'a>(
     names: impl IntoIterator<Item = &'a str>,
     collection: &str,
@@ -60,8 +54,6 @@ pub(crate) fn ensure_not_moderation_mark<'a>(
     }
 }
 
-/// The same for new rows. A row that passed its review keeps an empty mark, so
-/// a copy of it can have one too.
 pub(crate) fn ensure_no_moderation_mark_set<'a>(
     fields: impl IntoIterator<Item = (&'a str, &'a reddb_types::Value)>,
     collection: &str,

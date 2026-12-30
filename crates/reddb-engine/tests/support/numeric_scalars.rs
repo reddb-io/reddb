@@ -1,4 +1,3 @@
-//! Preserve native projection-scalar semantics across native and WASM.
 use reddb_engine::query::runtime::numeric::{arith_binop, cast_value_to, value_as_number};
 use reddb_types::{DataType, Value};
 
@@ -119,8 +118,6 @@ fn null_and_zero() {
         arith_binop("unknown", Value::Integer(1), Value::Integer(2)),
         Value::Null
     );
-    // The legacy projection dispatcher returns NULL; typed expression evaluation
-    // retains its distinct DivisionByZero error, tested in the shared fixtures.
 }
 
 fn timestamp_ms() {
@@ -173,8 +170,6 @@ fn timestamp_ms() {
 }
 
 fn legacy_precision() {
-    // Characterization of existing projection coercion, not a new precision
-    // guarantee: relocating this dispatcher must not change native results.
     let operand =
         value_as_number(&Value::UnsignedInteger(u64::MAX)).expect("native unsigned coercion");
     assert_eq!(operand.int_val, -1);
@@ -183,8 +178,6 @@ fn legacy_precision() {
         arith_binop("ADD", Value::UnsignedInteger(u64::MAX), Value::Integer(1)),
         Value::Null
     );
-    // Integers stay exact above 2^53. A result that does not fit has no value
-    // (B-744): this function can't report an error.
     assert_eq!(
         arith_binop(
             "ADD",

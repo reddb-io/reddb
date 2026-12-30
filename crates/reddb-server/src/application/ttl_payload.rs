@@ -8,7 +8,6 @@ pub(crate) use reddb_engine::catalog::enforcement::{
     INTERNAL_TTL_SECONDS_KEY,
 };
 
-/// The names at the top of a payload that set how long an entity lives.
 pub(crate) const LIFETIME_NAMES: [&str; 6] = [
     "ttl",
     "ttl_ms",
@@ -65,7 +64,6 @@ pub(crate) fn parse_top_level_ttl_metadata_entries(
     parse_lifetime_orders(payload, &LIFETIME_NAMES)
 }
 
-/// How many milliseconds from now the payload lets an entity live.
 pub(crate) fn parse_lifetime_ms(payload: &JsonValue, now_ms: u64) -> RedDBResult<Option<u64>> {
     let mut lifetime: Option<u64> = None;
     for (key, value) in parse_top_level_ttl_metadata_entries(payload)? {
@@ -84,8 +82,6 @@ pub(crate) fn parse_lifetime_ms(payload: &JsonValue, now_ms: u64) -> RedDBResult
     Ok(lifetime)
 }
 
-/// The metadata that `names` in the payload set. Another name for the lifetime
-/// is a field there and stays out.
 pub(crate) fn parse_lifetime_orders(
     payload: &JsonValue,
     names: &[&str],

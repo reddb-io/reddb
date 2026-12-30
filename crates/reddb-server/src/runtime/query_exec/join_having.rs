@@ -1,5 +1,3 @@
-//! Bind HAVING to group keys and aggregate slots, then evaluate it before projection.
-
 use super::{join_aggregate_argument, JoinAggregateGroup, JoinAggregateInput, JoinGroupColumn};
 use crate::storage::query::evaluator::EvalError;
 use crate::{RedDBError, RedDBResult};
@@ -71,8 +69,6 @@ impl<'a> JoinHaving<'a> {
                 let position = visible_count + self.aggregates.len();
                 self.aggregates.push(projection);
                 self.arguments.push(argument);
-                // Arithmetic on AVG retains its existing floating behavior.
-                // Comparisons consume the exact decimal result.
                 HavingValue::Aggregate {
                     index: position,
                     as_float: arithmetic && name.eq_ignore_ascii_case("AVG"),
@@ -150,9 +146,6 @@ impl<'a> JoinHaving<'a> {
                 ))
             }
         };
-
-        // Every original column or aggregate reference is bound above. The
-        // rewritten expression addresses only these slots, never SELECT aliases.
         let slot = self.references.len().to_string();
         self.references.push(reference);
         Ok(Expr::col(FieldRef::column("", &slot)))

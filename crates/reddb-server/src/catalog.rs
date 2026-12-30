@@ -1,5 +1,3 @@
-//! Logical catalog structures for the unified multi-structure model.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
@@ -19,11 +17,6 @@ pub use reddb_engine::catalog::{
     GraphVertexContract, SchemaMode,
 };
 
-// Catalog AST-leaf descriptors re-homed to the neutral keystone crate (ADR
-// 0053, RQL Phase 2 S4b) so the canonical SQL AST
-// (`CreateTableQuery.{subscriptions, analytics_config}`) resolves them without a
-// `reddb-server` edge. This shim keeps `crate::catalog::{...}` valid for
-// existing call-sites.
 pub use reddb_types::catalog::{
     AiPolicy, AnalyticsOutput, AnalyticsViewDescriptor, CollectionModel, EmbedPolicy, GraphProfile,
     KvProfile, ModerateDegradedMode, ModeratePolicy, ModerateRejectAction, StreamCleanupPolicy,
@@ -43,28 +36,14 @@ pub struct CollectionDescriptor {
     pub declared_model: Option<CollectionModel>,
     pub observed_model: CollectionModel,
     pub queue_mode: Option<QueueMode>,
-    /// MAX_ATTEMPTS per-queue policy. Hot-fields tier — populated for
-    /// `model = queue` from the catalog snapshot for sub-ms reads by
-    /// `QueueLifecycle`. `None` for non-queue collections.
     pub queue_max_attempts: Option<u32>,
-    /// LOCK_DEADLINE_MS per-queue policy. Hot-fields tier.
     pub queue_lock_deadline_ms: Option<u64>,
-    /// IN_FLIGHT_CAP_PER_GROUP per-queue policy. Hot-fields tier.
     pub queue_in_flight_cap_per_group: Option<u32>,
-    /// DLQ target collection name. `None` means on-max drop.
     pub queue_dlq_target: Option<String>,
     pub vector_dimension: Option<usize>,
     pub vector_metric: Option<crate::storage::engine::distance::DistanceMetric>,
-    /// `WITH SESSION_KEY <col>` declared on the timeseries collection.
-    /// `None` for non-timeseries and for timeseries without the clause.
-    /// Issue #576 slice 1.
     pub session_key: Option<String>,
-    /// `SESSION_GAP <duration>` in milliseconds declared on the
-    /// timeseries collection. Issue #576 slice 1.
     pub session_gap_ms: Option<u64>,
-    /// Declarative retention duration in milliseconds. `None` means no
-    /// retention policy is enforced. Set via `ALTER COLLECTION ... SET
-    /// RETENTION <duration>`. Issue #580 slice 1.
     pub retention_duration_ms: Option<u64>,
     pub declared_schema_mode: Option<SchemaMode>,
     pub observed_schema_mode: SchemaMode,
@@ -84,16 +63,8 @@ pub struct CollectionDescriptor {
     pub executable_analytics_job_count: usize,
     pub analytics_jobs_requiring_rerun_count: usize,
     pub subscriptions: Vec<SubscriptionDescriptor>,
-    /// Analytics views declared by `WITH ANALYTICS (...)`. Empty for
-    /// collections without the clause. Sourced from the persisted
-    /// `CollectionContract` so it survives restarts (issue #800).
     pub analytics_config: Vec<AnalyticsViewDescriptor>,
-    /// Per-collection AI policy declared by `WITH (EMBED|MODERATE|VISION
-    /// (...))`. `None` when no AI clause is present. Sourced from the
-    /// persisted `CollectionContract` so introspection survives restarts
-    /// (issue #1271).
     pub ai_policy: Option<AiPolicy>,
-    /// Durable stream configuration (ADR 0090). `None` for non-stream collections.
     pub stream_config: Option<StreamConfig>,
     pub resources_in_sync: bool,
     pub attention_required: bool,
@@ -101,8 +72,6 @@ pub struct CollectionDescriptor {
     pub attention_reasons: Vec<String>,
 }
 
-/// In a catalog for one caller: a count that the caller may not know. Answers
-/// show it as `null`.
 pub(crate) const COUNT_LEFT_OUT: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
@@ -249,7 +218,6 @@ pub fn snapshot_store_with_declarations(
     )
 }
 
-/// The settings of the queues that are in memory.
 pub(crate) fn resident_queue_policies(
     store: &UnifiedStore,
 ) -> HashMap<String, QueuePolicySnapshot> {
@@ -259,8 +227,6 @@ pub(crate) fn resident_queue_policies(
         .unwrap_or_default()
 }
 
-/// Every queue's settings, also those that a restart left only on disk. Reads all
-/// deliveries that are not finished, so it is not for each statement.
 pub(crate) fn stored_queue_policies(
     store: &UnifiedStore,
 ) -> Result<HashMap<String, QueuePolicySnapshot>, crate::storage::StoreError> {
@@ -298,8 +264,6 @@ pub(crate) fn snapshot_store_with_queue_policies(
     }
 }
 
-/// Authoritative catalog reads include the immutable disk base and the resident
-/// overlay. The caller admits the per-row decode allowance before scanning.
 pub fn try_snapshot_store_with_declarations(
     name: &str,
     store: &UnifiedStore,
@@ -308,8 +272,6 @@ pub fn try_snapshot_store_with_declarations(
     contracts: Option<&[CollectionContract]>,
     read_bytes_max: usize,
 ) -> Result<CatalogModelSnapshot, crate::storage::StoreError> {
-    // Keep base/overlay shadowing stable without an O(dirty IDs) workspace.
-    // Admission is performed by the caller before taking the publication fence.
     let _publication = store.vault_publication_lock.lock();
     let mut queue_policies = HashMap::new();
     if let Some(manager) = store.get_collection("red.queue.meta") {
@@ -339,13 +301,6 @@ pub fn try_snapshot_store_with_declarations(
     )
 }
 
-/// Catalog inventory for every collection, or for a known subset of names.
-///
-/// Declared collections already carry their model and schema contract, while
-/// entity/segment counts are maintained by the segment manager. Avoid decoding
-/// their payload rows merely to serve a metadata query. Legacy contract-less
-/// collections retain the observation fallback, and only when the caller
-/// needs a payload-derived column.
 pub fn try_snapshot_store_inventory_with_declarations(
     name: &str,
     store: &UnifiedStore,
@@ -677,9 +632,6 @@ fn snapshot_store_observations<E>(
     })
 }
 
-/// Hot-fields snapshot of per-queue policy, materialised at catalog
-/// snapshot time so `QueueLifecycle` (and the descriptor) can read
-/// values without re-scanning `red.queue.meta`.
 #[derive(Debug, Clone)]
 pub struct QueuePolicySnapshot {
     pub mode: QueueMode,
@@ -794,15 +746,11 @@ pub(crate) fn take_observed_entities_for_test() -> usize {
     OBSERVED_ENTITIES.with(|count| count.replace(0))
 }
 
-/// The number of entities comes from the manager's counter, which includes those
-/// that are only on disk. They are not read here: this runs for many statements.
 fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize, usize) {
     let mut summary = manager.resident_summary();
     #[cfg(test)]
     note_observed_entities_for_test(summary.visited);
     if summary.kinds.is_empty() && manager.count() > 0 {
-        // The kind of one entity tells the model. If it can't be read, the
-        // collection counts as a table, as an empty one does.
         let _ = manager.try_for_each_entity(usize::MAX, |entity| {
             summary.kinds.insert(EntityKinds::of(&entity.kind));
             summary.cross_refs += entity.cross_refs().len();
@@ -812,7 +760,6 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
     (model_of(summary.kinds), manager.count(), summary.cross_refs)
 }
 
-/// The model that the entities of a collection show.
 pub(crate) fn observed_model(manager: &SegmentManager) -> CollectionModel {
     collection_observations(manager).0
 }
@@ -1141,7 +1088,6 @@ pub(crate) fn index_statuses(
     declared: &[PhysicalIndexState],
     operational: &[PhysicalIndexState],
 ) -> Vec<CatalogIndexStatus> {
-    // If a name is there twice, the first entry counts.
     let mut by_name: BTreeMap<&str, [Option<&PhysicalIndexState>; 2]> = BTreeMap::new();
     for (side, indexes) in [declared, operational].into_iter().enumerate() {
         for index in indexes {

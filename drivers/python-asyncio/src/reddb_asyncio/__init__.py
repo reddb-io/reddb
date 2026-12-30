@@ -57,22 +57,18 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
-    # Top-level facade.
     "connect",
     "Reddb",
     "DocumentClient",
     "KvClient",
     "QueueClient",
     "SecretsClient",
-    # URL parsing.
     "ParsedUri",
     "parse_uri",
     "default_port_for",
-    # Transports.
     "RedwireClient",
     "RedwireOptions",
     "HttpClient",
-    # Wire constants + helpers.
     "MAGIC",
     "SUPPORTED_VERSION",
     "FEATURE_PARAMS",
@@ -84,7 +80,6 @@ __all__ = [
     "encode_query_with_params",
     "decode_frame",
     "kind_name",
-    # Errors.
     "RedDBError",
     "ProtocolError",
     "AuthRefused",

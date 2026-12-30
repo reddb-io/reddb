@@ -13,7 +13,6 @@ void main() {
         payload: Uint8List.fromList(utf8.encode('SELECT 1')),
       );
       final wire = encodeFrame(f);
-      // header + payload = 16 + 8 = 24
       expect(wire.length, FRAME_HEADER_SIZE + 'SELECT 1'.length);
       final decoded = decodeFrame(wire);
       expect(decoded, isNotNull);
@@ -39,13 +38,11 @@ void main() {
         correlationId: 1,
         payload: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
       ));
-      // chop off last 4 bytes of payload
       final partial = Uint8List.sublistView(wire, 0, wire.length - 4);
       expect(decodeFrame(partial), isNull);
     });
 
     test('rejects unknown flag bits', () {
-      // Hand-craft a frame with flags=0x80 (no known bit).
       final buf = Uint8List(FRAME_HEADER_SIZE);
       final view = ByteData.sublistView(buf);
       view.setUint32(0, FRAME_HEADER_SIZE, Endian.little);
@@ -57,7 +54,7 @@ void main() {
     });
 
     test('rejects too-large encode', () {
-      final huge = Uint8List(MAX_FRAME_SIZE); // header + this overflows
+      final huge = Uint8List(MAX_FRAME_SIZE);
       final f = Frame(
         kind: MessageKind.query,
         correlationId: 1,
@@ -69,7 +66,6 @@ void main() {
     test('rejects too-large length on decode', () {
       final buf = Uint8List(FRAME_HEADER_SIZE);
       final view = ByteData.sublistView(buf);
-      // length = MAX_FRAME_SIZE + 1
       view.setUint32(0, MAX_FRAME_SIZE + 1, Endian.little);
       buf[4] = MessageKind.query;
       buf[5] = 0;
@@ -84,7 +80,6 @@ void main() {
         payload: Uint8List.fromList([0xDE, 0xAD]),
       );
       final wire = encodeFrame(f);
-      // length
       expect(wire[0], FRAME_HEADER_SIZE + 2);
       expect(wire[1], 0);
       expect(wire[2], 0);
@@ -111,14 +106,12 @@ void main() {
         payload: Uint8List.fromList(utf8.encode('hello')),
       );
       final wire = encodeFrame(f);
-      // Flag should have been cleared since no codec is registered.
       expect(wire[5], 0);
       final decoded = decodeFrame(wire)!;
       expect(utf8.decode(decoded.frame.payload), 'hello');
     });
 
     test('compressed flag without zstd → throws on decode', () {
-      // Build a frame manually with flag set.
       final payload = Uint8List.fromList(utf8.encode('x'));
       final length = FRAME_HEADER_SIZE + payload.length;
       final buf = Uint8List(length);

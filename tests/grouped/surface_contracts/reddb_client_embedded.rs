@@ -1,5 +1,3 @@
-//! Smoke test for the embedded backend.
-
 use reddb_client::{ErrorCode, JsonValue, Reddb};
 
 fn temp_file_uri(tag: &str) -> (super::support::TempDbFile, String) {
@@ -73,7 +71,6 @@ async fn bad_sql_returns_query_error() {
 
 #[tokio::test]
 async fn grpc_uri_returns_io_error_when_no_server() {
-    // Connecting to a dead endpoint should surface as IO_ERROR.
     let result = Reddb::connect("grpc://127.0.0.1:1").await;
     let err = result.unwrap_err();
     assert_eq!(err.code, ErrorCode::IoError);
@@ -91,7 +88,6 @@ async fn json_value_to_json_string_round_trip() {
         ),
     ]);
     let s = v.to_json_string();
-    // Order of keys is insertion-preserving for our Vec-backed object.
     assert!(s.contains("\"name\":\"Alice\""));
     assert!(s.contains("\"active\":true"));
     assert!(s.contains("\"tags\":[\"a\",\"b\"]"));

@@ -1,13 +1,3 @@
-//! Seed-looped power-cut + fault-injection recovery suite (DST Fatia 0, #1351).
-//!
-//! Each seed drives the representative WAL workload as a separate process under
-//! the `unreliable-libc` `LD_PRELOAD` shim, faults/kills at randomized points,
-//! then reopens and asserts the shared recovery-invariant oracle. A failing seed
-//! is printed and reproducible via `SEED=<n>`.
-//!
-//! The shim is `LD_PRELOAD`-based (Linux/glibc), so this whole suite only
-//! compiles and runs on Linux; on other targets it is an empty test binary.
-
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used)]
 
@@ -15,12 +5,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use unreliable_libc::{recover_and_check, RecoveryReport};
 
-/// Absolute path to the shim `.so`, baked in by `build.rs`.
 const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
-/// The workload binary, provided by cargo.
 const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_wal_workload");
 
-/// How many seeds to enumerate when `SEED` is not pinned.
 const SEED_COUNT: u64 = 32;
 
 #[derive(Clone, Copy)]
@@ -31,8 +18,6 @@ struct FaultConfig {
     max_syscalls: u64,
 }
 
-/// Run the workload for one seed under the shim, then assert the oracle. Panics
-/// with the seed embedded so any failure is reproducible via `SEED=<n>`.
 fn run_seed(seed: u64, cfg: FaultConfig) -> (RecoveryReport, std::process::ExitStatus) {
     let dir = tempfile::tempdir().unwrap();
     let status = spawn_workload(seed, dir.path(), cfg);
@@ -56,7 +41,6 @@ fn spawn_workload(seed: u64, dir: &Path, cfg: FaultConfig) -> std::process::Exit
         .env("UNRELIABLE_EIO_PPM", cfg.eio_ppm.to_string())
         .env("UNRELIABLE_SHORT_PPM", cfg.short_ppm.to_string())
         .env("UNRELIABLE_MAX_SYSCALLS", cfg.max_syscalls.to_string())
-        // Keep stdout/stderr off regular files so the shim never faults them.
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if cfg.powercut {
@@ -66,8 +50,6 @@ fn spawn_workload(seed: u64, dir: &Path, cfg: FaultConfig) -> std::process::Exit
         .unwrap_or_else(|e| panic!("failed to spawn workload for SEED={seed}: {e}"))
 }
 
-/// Seeds to enumerate: a single pinned seed when `SEED` is set (reproduction),
-/// otherwise the full sweep.
 fn seeds() -> Vec<u64> {
     match std::env::var("SEED") {
         Ok(raw) => match raw.parse::<u64>() {
@@ -91,12 +73,11 @@ fn power_cut_recovery_holds_across_seeds() {
     let cfg = FaultConfig {
         powercut: true,
         eio_ppm: 0,
-        short_ppm: 200_000, // 20% short writes alongside the kill
+        short_ppm: 200_000,
         max_syscalls: 40,
     };
     for seed in seeds() {
         let (report, _status) = run_seed(seed, cfg);
-        // Recovery must never expose a torn record as committed data.
         assert!(report.records_recovered < u64::MAX);
     }
 }
@@ -105,8 +86,8 @@ fn power_cut_recovery_holds_across_seeds() {
 fn fault_injection_recovery_holds_across_seeds() {
     let cfg = FaultConfig {
         powercut: false,
-        eio_ppm: 80_000,    // 8% EIO
-        short_ppm: 250_000, // 25% short writes
+        eio_ppm: 80_000,
+        short_ppm: 250_000,
         max_syscalls: 64,
     };
     for seed in seeds() {
@@ -116,8 +97,6 @@ fn fault_injection_recovery_holds_across_seeds() {
 
 #[test]
 fn power_cut_actually_kills_the_process() {
-    // Force a deterministic early kill and prove the shim is active: the process
-    // must terminate via SIGKILL rather than exiting normally.
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(WORKLOAD_BIN);
@@ -126,7 +105,7 @@ fn power_cut_actually_kills_the_process() {
         .env("UNRELIABLE_SEED", "1")
         .env("UNRELIABLE_DIR", dir.path())
         .env("UNRELIABLE_POWERCUT", "1")
-        .env("UNRELIABLE_KILL_AFTER", "1") // first eligible durability syscall
+        .env("UNRELIABLE_KILL_AFTER", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let status = cmd.status().unwrap();
@@ -135,14 +114,11 @@ fn power_cut_actually_kills_the_process() {
         Some(9),
         "expected SIGKILL from the power-cut shim, got {status:?}"
     );
-    // Whatever landed on disk must still be recoverable.
     recover_and_check(dir.path()).unwrap();
 }
 
 #[test]
 fn transparent_without_seed_env() {
-    // With no UNRELIABLE_SEED the shim is a pass-through: the workload completes
-    // and recovers every transaction.
     let dir = tempfile::tempdir().unwrap();
     let status = Command::new(WORKLOAD_BIN)
         .arg("314")
@@ -159,8 +135,6 @@ fn transparent_without_seed_env() {
     assert_eq!(report.torn_tail_bytes, 0);
 }
 
-/// Pinned regression: a specific seed whose power-cut interleaving previously
-/// exercised a mid-record kill. Recovery must keep holding for it forever.
 #[test]
 fn pinned_regression_seed_1337() {
     let cfg = FaultConfig {
@@ -170,8 +144,6 @@ fn pinned_regression_seed_1337() {
         max_syscalls: 40,
     };
     let (report, _status) = run_seed(1337, cfg);
-    // Sanity: the recovered superblock (if any) is never ahead of the WAL —
-    // already enforced inside the oracle, asserted here as the regression lock.
     if let (Some(sb_lsn), wal_lsn) = (report.superblock_committed_lsn, report.last_committed_lsn) {
         assert!(sb_lsn <= wal_lsn);
     }

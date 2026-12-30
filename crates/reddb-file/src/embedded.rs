@@ -1,9 +1,3 @@
-//! Embedded single-file `.rdb` artifact.
-//!
-//! This module models the promoted path where one durable database artifact
-//! carries its superblock pair, internal manifest, WAL reservation, and current
-//! store snapshot inside the `.rdb` file itself.
-
 use crate::store_wal::{append_merged_store_wal_payloads, merged_store_wal_payloads_len};
 use crate::vfs::VfsFile;
 use std::io::SeekFrom;
@@ -22,8 +16,6 @@ mod native;
 ))]
 mod native_lock;
 
-/// WASI has no advisory locking syscall. The browser host holds this lock
-/// against the open inode until the pager closes its descriptor.
 #[cfg(all(feature = "full", target_os = "wasi"))]
 pub fn try_lock_pager_file(file: &std::fs::File, read_only: bool) -> std::io::Result<()> {
     if read_only {
@@ -70,9 +62,6 @@ pub enum RdbFileError {
     },
     InvalidOperation(String),
     Io(std::io::Error),
-    /// A named zone of the `.rdb` cannot be trusted, so the store does not
-    /// open. ADR 0074 Â§2 requires the zone be named and Â§4 requires the
-    /// operator be pointed at `red salvage` rather than left with a panic.
     ZoneUnrecoverable {
         zone: &'static str,
         path: PathBuf,
@@ -124,14 +113,6 @@ pub const EMBEDDED_RDB_SUPERBLOCK_SIZE: u64 = 4096;
 pub const EMBEDDED_RDB_SUPERBLOCK_0_OFFSET: u64 = 0;
 pub const EMBEDDED_RDB_SUPERBLOCK_1_OFFSET: u64 = EMBEDDED_RDB_SUPERBLOCK_SIZE;
 
-/// The manifest zone is a ping-pong pair, exactly like the superblock zone.
-///
-/// A single in-place manifest could not satisfy "never torn": overwriting it
-/// leaves a window in which the durable superblock still names the old
-/// checksum while the bytes are already the new ones. Publishing into the
-/// *inactive* slot and only then pointing a fresh superblock at it means every
-/// valid superblock always references an intact manifest â€” pre-update or
-/// post-update, never a mixture.
 pub const EMBEDDED_RDB_MANIFEST_SLOT_SIZE: u64 = 4096;
 pub const EMBEDDED_RDB_MANIFEST_0_OFFSET: u64 = EMBEDDED_RDB_SUPERBLOCK_SIZE * 2;
 pub const EMBEDDED_RDB_MANIFEST_1_OFFSET: u64 =
@@ -193,16 +174,9 @@ pub struct EmbeddedRdbSuperblock {
     pub checksum: u32,
 }
 
-/// A damaged last WAL frame that recovery left out.
-///
-/// This is what a crash or power loss during a commit leaves behind. A last
-/// commit that was confirmed and damaged later looks exactly the same, so the
-/// host must report it instead of dropping it silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IgnoredWalTail {
-    /// File offset where the valid log ends. The next commit starts here.
     pub file_offset: u64,
-    /// Sequence number of the frame that was left out.
     pub sequence: u64,
 }
 
@@ -223,16 +197,11 @@ pub struct EmbeddedRdbOpen {
     pub path: PathBuf,
     pub selected_superblock: EmbeddedRdbSuperblock,
     pub manifest: EmbeddedRdbManifest,
-    /// Set until the next commit overwrites the damaged frame.
     pub ignored_wal_tail: Option<IgnoredWalTail>,
-    /// File offset where the WAL is damaged, when confirmed commits are lost or
-    /// lie beyond it.
     pub wal_damaged_at: Option<u64>,
 }
 
 impl EmbeddedRdbOpen {
-    /// Fails when recovery cannot return every confirmed commit of the WAL.
-    /// A host must call this before it replays the WAL into a store.
     pub fn check_wal(&self) -> RdbFileResult<()> {
         if self.wal_damaged_at.is_some() {
             return Err(RdbFileError::ZoneUnrecoverable {
@@ -250,28 +219,13 @@ struct WalScan {
     next_sequence: u64,
     previous_frame_crc: u32,
     valid_bytes: u64,
-    /// The chain ends in a damaged frame and no complete frame follows it.
     incomplete_tail: bool,
-    /// The chain ends in a damaged frame that a complete frame follows.
     corrupt_tail_detected: bool,
 }
 
 pub struct EmbeddedRdbArtifact;
 
 impl EmbeddedRdbArtifact {
-    /// Read the store's roots through an already-open handle.
-    ///
-    /// The writer path holds an exclusive lock on the data file and must do
-    /// all of its I/O through that one handle: `fs2` maps onto `LockFileEx`
-    /// on Windows, whose byte-range locks are *mandatory* and scoped to the
-    /// handle that took them, so a second `File::open` of the same path is
-    /// denied with `ERROR_LOCK_VIOLATION` (os error 33). That is what made
-    /// every embedded write fail on Windows while reads kept working
-    /// (issues #2265, #2266). POSIX `flock` is advisory and scoped to the
-    /// open file description, which is why it never reproduced on Linux.
-    ///
-    /// Every helper here seeks explicitly, so sharing one cursor across the
-    /// reads and writes of a single operation is safe.
     fn open_inner_with_file(
         file: &mut impl VfsFile,
         path: &Path,
@@ -293,8 +247,6 @@ impl EmbeddedRdbArtifact {
         path: &Path,
         validate_snapshot_refs: bool,
     ) -> RdbFileResult<(EmbeddedRdbOpen, Option<Vec<u8>>)> {
-        // An I/O error propagates as an I/O error; only bytes that were read
-        // and failed to decode count towards "the zone is unrecoverable".
         let mut superblocks: Vec<EmbeddedRdbSuperblock> = [
             read_superblock_copy(file, 0)?,
             read_superblock_copy(file, 1)?,
@@ -312,11 +264,6 @@ impl EmbeddedRdbArtifact {
         }
 
         for selected_superblock in superblocks {
-            // The manifest a valid superblock names is always intact: it was
-            // fsynced into an inactive slot before this generation existed. A
-            // checksum failure here is therefore bit rot, not a torn update,
-            // and ADR 0074 Â§2 says it fails the open by name â€” never falls
-            // back to a stale root that would resurrect superseded state.
             let mut manifest = read_manifest(file, selected_superblock).map_err(|_| {
                 RdbFileError::ZoneUnrecoverable {
                     zone: "manifest",
@@ -329,10 +276,6 @@ impl EmbeddedRdbArtifact {
                 match read_valid_snapshot_reference(file, &manifest)? {
                     Some(snapshot) => (manifest.snapshot_bytes != 0).then_some(snapshot),
                     None => {
-                        // Once V3 single-barrier WAL frames have been committed
-                        // on top of this generation, falling back to an older
-                        // superblock copy would silently resurrect pre-checkpoint
-                        // state and discard acknowledged commits — fail closed.
                         let mut probe = EmbeddedRdbOpen {
                             path: path.to_path_buf(),
                             selected_superblock,
@@ -373,7 +316,6 @@ impl EmbeddedRdbArtifact {
         })
     }
 
-    /// WAL bytes that one append of `payloads` takes.
     pub fn wal_payloads_encoded_len(payloads: &[Vec<u8>]) -> RdbFileResult<u64> {
         if let Some(merged) = merged_store_wal_payloads_len(payloads) {
             return Ok(WAL_FRAME_HEADER_BYTES as u64 + u64::from(merged));
@@ -403,12 +345,6 @@ fn read_superblock_copy(
     Ok(decode_superblock(copy_index, &bytes).ok())
 }
 
-/// The manifest slot the given superblock does not reference.
-///
-/// With two superblock copies and two manifest slots this is always the slot
-/// belonging to the *stale* superblock copy â€” the same copy the update is about
-/// to overwrite. That coincidence is what makes the pair safe: a crash can only
-/// ever clobber the manifest of a superblock that was already being replaced.
 fn inactive_manifest_offset(superblock: EmbeddedRdbSuperblock) -> RdbFileResult<u64> {
     match superblock.manifest_offset {
         EMBEDDED_RDB_MANIFEST_0_OFFSET => Ok(EMBEDDED_RDB_MANIFEST_1_OFFSET),
@@ -431,8 +367,6 @@ fn read_manifest(
             superblock.manifest_len
         )));
     }
-    // A superblock that points outside the manifest zone is a misdirected or
-    // forged write; never chase the pointer.
     if !matches!(
         superblock.manifest_offset,
         EMBEDDED_RDB_MANIFEST_0_OFFSET | EMBEDDED_RDB_MANIFEST_1_OFFSET
@@ -495,13 +429,6 @@ fn grow_wal_region_bytes(current: u64, min_required: u64) -> RdbFileResult<u64> 
     Ok(next)
 }
 
-/// Lowest aligned offset past the WAL region where `snapshot` overlaps no
-/// image either superblock copy still names.
-///
-/// Both images stay intact until the new superblock is durable: the selected
-/// one is the published state, and the other copy's is the fallback when the
-/// newer superblock or its image fails validation. Any other bytes past the
-/// WAL region are unreachable and may be reused.
 fn next_snapshot_offset(
     file: &mut impl VfsFile,
     open: &EmbeddedRdbOpen,
@@ -556,7 +483,6 @@ fn next_snapshot_offset(
             return Ok(candidate);
         }
     }
-    // The largest candidate starts past every live image, so it always fits.
     Ok(candidates[candidates.len() - 1])
 }
 
@@ -573,9 +499,6 @@ fn align_up(value: u64, alignment: u64) -> RdbFileResult<u64> {
         .ok_or_else(|| RdbFileError::InvalidOperation("embedded alignment overflow".into()))
 }
 
-/// Validate the WAL geometry recorded in the manifest and return the region
-/// start. Shared by [`scan_wal`] and the writer path so both reject the same
-/// malformed manifests.
 fn wal_region_start_checked(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<u64>> {
     let wal_start = open.manifest.wal_region_offset;
     let wal_end = wal_start
@@ -599,8 +522,6 @@ fn wal_region_start_checked(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<u64>
     Ok(Some(wal_start))
 }
 
-/// Advance `open.manifest.wal_live_bytes` and `open.manifest.wal_recovery_boundary`
-/// to cover any V3 single-barrier WAL frames committed past `selected_superblock`.
 fn sync_open_with_v3_wal(file: &mut impl VfsFile, open: &mut EmbeddedRdbOpen) -> RdbFileResult<()> {
     let Some(wal_start) = wal_region_start_checked(open)? else {
         return Ok(());
@@ -611,8 +532,6 @@ fn sync_open_with_v3_wal(file: &mut impl VfsFile, open: &mut EmbeddedRdbOpen) ->
         open.manifest.wal_live_bytes = scan.valid_bytes;
         open.manifest.wal_recovery_boundary = boundary;
     }
-    // A chain shorter than the published length lost confirmed frames, so it
-    // is damage and never an interrupted commit.
     if scan.corrupt_tail_detected || scan.valid_bytes < open.manifest.wal_live_bytes {
         open.wal_damaged_at = Some(wal_boundary_after_live_bytes(open, scan.valid_bytes)?);
     } else if scan.incomplete_tail {
@@ -624,9 +543,6 @@ fn sync_open_with_v3_wal(file: &mut impl VfsFile, open: &mut EmbeddedRdbOpen) ->
     Ok(())
 }
 
-/// Circular chunked reader over the embedded WAL ring starting at `live_start`.
-/// Stops reading as soon as the V3 chain terminates so an empty or small WAL
-/// reads at most one 4 KiB page even on a multi-MiB WAL reservation.
 struct CircularWalReader<'a, F: VfsFile> {
     file: &'a mut F,
     wal_start: u64,
@@ -691,9 +607,6 @@ impl<'a, F: VfsFile> CircularWalReader<'a, F> {
     }
 }
 
-/// Scan the WAL through an already-open handle â€” see
-/// [`EmbeddedRdbArtifact::open_inner_with_file`] for why the writer path
-/// cannot open a second one.
 fn scan_wal_with_file(
     file: &mut impl VfsFile,
     open: &EmbeddedRdbOpen,
@@ -815,20 +728,14 @@ fn scan_wal_with_file_mode(
     Ok(scan)
 }
 
-/// Whether a complete frame of this generation lies beyond the damaged frame at
-/// `damaged_at`. An append starts only after the previous one was synced, so
-/// such a frame proves that the damaged one was durable before.
 fn complete_frame_follows<F: VfsFile>(
     reader: &mut CircularWalReader<'_, F>,
     damaged_at: usize,
     base_generation: u64,
     damaged_sequence: u64,
 ) -> RdbFileResult<bool> {
-    // Runs only on a damaged tail. A clean open still reads one page.
     while reader.ensure_len(reader.buf.len().saturating_add(WAL_SCAN_GROWTH_CHUNK_BYTES))? {}
     let bytes = reader.buf.as_slice();
-    // An intact header gives the exact extent of the damaged payload. Skip it:
-    // a stored value may itself contain bytes that look like a frame.
     let next_frame = v3_frame_end_from_intact_header(bytes, damaged_at)
         .unwrap_or(damaged_at + WAL_FRAME_HEADER_BYTES);
     let mut start = next_frame;
@@ -837,8 +744,6 @@ fn complete_frame_follows<F: VfsFile>(
             .position(|window| window == WAL_FRAME_MAGIC)
     }) {
         let candidate = start + found;
-        // The rest of the region holds older values, which may look like a frame
-        // too. Only this many commits fit between the damaged one and this one.
         let commits_between = ((candidate - next_frame) / WAL_FRAME_HEADER_BYTES) as u64;
         if standalone_v3_frame_sequence(bytes, candidate, base_generation).is_some_and(|sequence| {
             sequence > damaged_sequence && sequence - damaged_sequence - 1 <= commits_between
@@ -862,8 +767,6 @@ fn v3_frame_end_from_intact_header(bytes: &[u8], start: usize) -> Option<usize> 
         .checked_add(payload_len)
 }
 
-/// Sequence of the V3 frame at `start` when both of its checksums hold, taking
-/// its place in the chain from the frame itself.
 fn standalone_v3_frame_sequence(bytes: &[u8], start: usize, base_generation: u64) -> Option<u64> {
     let header = bytes.get(start..start.checked_add(WAL_FRAME_HEADER_BYTES)?)?;
     if u16::from_le_bytes(header[8..10].try_into().ok()?) != WAL_FRAME_VERSION {
@@ -1123,8 +1026,6 @@ fn decode_legacy_wal_frame(bytes: &[u8], start: usize) -> Option<DecodedWalFrame
     })
 }
 
-/// Append one frame to `out` and return its checksum, which the next frame
-/// names. `write_payload` writes the payload in place and returns its hash.
 fn append_wal_frame(
     out: &mut Vec<u8>,
     base_generation: u64,
@@ -1153,9 +1054,6 @@ fn append_wal_frame(
     let header_crc = header_hasher.clone().finalize();
     header.extend_from_slice(&header_crc.to_le_bytes());
     out[start..payload_start].copy_from_slice(&header);
-    // Combine the 44-byte header CRC with the already-computed payload CRC so
-    // `payload` is hashed once instead of twice; mathematically identical to
-    // hashing the whole frame.
     header_hasher.update(&header_crc.to_le_bytes());
     header_hasher.combine(&payload_hasher);
     Ok(header_hasher.finalize())
@@ -1345,8 +1243,6 @@ fn crash_inject(point: &str) {
     let _ = point;
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-        // Server integration tests link this crate without cfg(test). They
-        // arm the fault after boot so recovery writes cannot fire it early.
         #[cfg(any(test, debug_assertions))]
         let configured = std::env::var(CRASH_INJECT_ENV).ok();
         #[cfg(not(any(test, debug_assertions)))]
@@ -1493,16 +1389,6 @@ fn checkpoint_file(
     checkpoint_file_with_options(file, path, snapshot, min_wal_bytes, false, None)
 }
 
-/// Crash-safe physical compaction for an embedded single-file `.rdb` (`VACUUM FULL`).
-///
-/// Rewrites both superblock copies with the compact snapshot, shrinks any
-/// temporarily expanded WAL region back to `WAL_REGION_BYTES` once neither
-/// superblock references live WAL bytes, slides both copies to the front of
-/// the file without ever overwriting a referenced superblock/snapshot, and
-/// truncates the trailing dead bytes via `set_len`.
-/// Publish the inactive manifest & superblock copy pointing at the already-durable
-/// snapshot referenced by `open` (`wal_live_bytes = 0`), then truncate any unreachable
-/// tail bytes past both copies. Avoids rewriting snapshot bytes on mirror passes.
 fn mirror_superblock_to_existing_snapshot(
     file: &mut impl VfsFile,
     path: &Path,
@@ -1581,12 +1467,7 @@ fn compact_snapshot_file(
     path: &Path,
     snapshot: &[u8],
 ) -> RdbFileResult<EmbeddedRdbOpen> {
-    // Pass 1: publish the compact snapshot keeping the current WAL region so
-    // any in-flight recovery against the previous superblock stays intact.
     let mut open = checkpoint_file_with_options(file, path, snapshot, 0, true, None)?;
-    // If the fallback superblock copy still points to live WAL bytes or an
-    // older snapshot behind us, mirror copy B to the already-durable snapshot
-    // (0 snapshot bytes rewritten) so neither copy references stale WAL bytes.
     let other_copy = if open.selected_superblock.copy_index == 0 {
         1
     } else {
@@ -1597,9 +1478,6 @@ fn compact_snapshot_file(
     }) {
         open = mirror_superblock_to_existing_snapshot(file, path, &open, None)?;
     }
-
-    // Slide the snapshot to the lowest aligned offset past `WAL_REGION_BYTES`
-    // and mirror copy B once so trailing dead bytes truncate immediately.
     let aligned_snap = align_up(snapshot.len() as u64, SNAPSHOT_ALIGNMENT)?;
     let target_end = align_up(
         open.manifest
@@ -1625,7 +1503,6 @@ fn compact_snapshot_file(
         if open.manifest.snapshot_offset == front_start
             && open.manifest.wal_region_bytes > WAL_REGION_BYTES
         {
-            // Snapshot is already at the front; shrink WAL region via metadata mirror.
             open =
                 mirror_superblock_to_existing_snapshot(file, path, &open, Some(WAL_REGION_BYTES))?;
             continue;
@@ -1647,9 +1524,6 @@ fn checkpoint_file_with_options(
     force_publish: bool,
     target_wal_region_bytes: Option<u64>,
 ) -> RdbFileResult<EmbeddedRdbOpen> {
-    // When `force_publish` is true (e.g. VACUUM FULL compaction passes), we
-    // always publish the new snapshot without comparing byte-for-byte against
-    // the previous snapshot — avoid reading & CRC-verifying the old snapshot.
     let (open, published) = EmbeddedRdbArtifact::open_inner_selected(file, path, !force_publish)?;
     let snapshot_checksum = crc32(snapshot);
     let unchanged = !force_publish
@@ -1677,15 +1551,10 @@ fn checkpoint_file_with_options(
         }
     };
     let checkpoint_boundary = if shrinking_wal {
-        // Shrinking an empty WAL region resets the ring cursor to the start of the region.
         open.manifest.wal_region_offset
     } else {
         wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes)?
     };
-    // Nothing to publish when the WAL is empty, its region need not grow,
-    // and the durable image already holds exactly these bytes. A close
-    // used to checkpoint the same image two or three times, each a full
-    // write plus fsyncs.
     if !force_publish
         && unchanged
         && wal_scan.valid_bytes == 0
@@ -1707,9 +1576,6 @@ fn checkpoint_file_with_options(
     let manifest_bytes = encode_manifest(manifest);
     let manifest_checksum = trailer_checksum(&manifest_bytes);
     manifest.checksum = manifest_checksum;
-
-    // The image may land in a hole below a live snapshot, so only ever
-    // extend here: shrinking before publish would cut a live image.
     let snapshot_end = snapshot_offset + snapshot.len() as u64;
     if file.file_len()? < snapshot_end {
         file.set_len(snapshot_end)?;
@@ -1720,11 +1586,6 @@ fn checkpoint_file_with_options(
     crash_inject("snapshot_after_image_write");
     file.sync_data()?;
     crash_inject("snapshot_after_image_sync");
-
-    // Publish the manifest into the slot the live superblock does NOT
-    // reference, and make it durable before any superblock names it. Until
-    // the superblock write below lands, the durable state still roots
-    // through the old manifest slot, which these bytes never touched.
     let next_manifest_offset = inactive_manifest_offset(open.selected_superblock)?;
     write_at(file, next_manifest_offset, &manifest_bytes)?;
     crash_inject("snapshot_after_manifest_write");
@@ -1756,10 +1617,6 @@ fn checkpoint_file_with_options(
     write_at(file, superblock_offset(next_copy_index)?, &superblock_bytes)?;
     crash_inject("snapshot_after_superblock_write");
     file.sync_all()?;
-
-    // Published: the two superblock copies now name this image and the
-    // previous one. Anything past both (and past the WAL region) is
-    // unreachable, so give it back instead of growing on every checkpoint.
     let retained_end = snapshot_end
         .max(open.manifest.snapshot_offset + open.manifest.snapshot_bytes)
         .max(open.manifest.wal_region_offset + wal_region_bytes);
@@ -1797,8 +1654,6 @@ fn append_file(
     snapshot_validated: bool,
     skip_readback: bool,
 ) -> RdbFileResult<PublishedAppend> {
-    // Overwriting an interrupted last frame is safe. Overwriting damage in the
-    // middle of the log would destroy the confirmed commits after it.
     if wal_scan.valid_bytes != open.manifest.wal_live_bytes || wal_scan.corrupt_tail_detected {
         return Err(RdbFileError::ZoneUnrecoverable {
             zone: "wal",
@@ -1830,9 +1685,6 @@ fn append_file(
     let mut previous_frame_crc = wal_scan.previous_frame_crc;
     let mut encoded = Vec::with_capacity(encoded_len as usize);
     if merged_store_wal_payloads_len(payloads).is_some() {
-        // One durability barrier confirms the whole append, so it shares one
-        // frame. A complete later frame then always belongs to a later append,
-        // and recovery can tell damage from an interrupted commit.
         previous_frame_crc = append_wal_frame(
             &mut encoded,
             base_generation,
@@ -1861,11 +1713,6 @@ fn append_file(
     debug_assert_eq!(encoded.len() as u64, encoded_len);
     let next_live_bytes = wal_scan.valid_bytes + encoded_len;
     let next_boundary = wal_boundary_after_live_bytes(&open, next_live_bytes)?;
-
-    // Single-barrier V3 publication: write chained, base-generation-stamped
-    // WAL frames directly into the preallocated circular WAL ring and issue
-    // ONE durability barrier (`sync_data` / FUA write-through). Zero 4 KiB
-    // alternate-superblock write and zero second `fdatasync` per commit.
     write_circular_wal_bytes(file, &open, &encoded)?;
     crash_inject("wal_after_frame_write");
     file.sync_data()?;
@@ -1874,7 +1721,6 @@ fn append_file(
     let mut next_open = open;
     next_open.manifest.wal_recovery_boundary = next_boundary;
     next_open.manifest.wal_live_bytes = next_live_bytes;
-    // These frames overwrote the damaged one, if there was one.
     next_open.ignored_wal_tail = None;
     Ok(PublishedAppend {
         open: next_open,

@@ -249,11 +249,6 @@ impl RedDBRuntime {
             })
     }
 
-    /// Hydrate a `.redpack` hydration plan from a remote object-storage backend
-    /// using HTTP `Range:` GET (`RemoteBackend::download_range`), validating
-    /// every fetched extent checksum/content-hash and caching it in
-    /// `ServerlessLocalCache` so subsequent reads hit local NVMe with zero
-    /// remote round-trips and zero cache-hit write amplification.
     pub fn hydrate_remote_plan_cached(
         backend: &dyn crate::storage::backend::RemoteBackend,
         remote_generation_prefix: &str,

@@ -10,8 +10,6 @@ import (
 	"github.com/reddb-io/reddb-go/redwire"
 )
 
-// EncodeParams converts Go bind values into the gRPC QueryValue oneof. It
-// mirrors the public Go mapping used by RedWire and HTTP.
 func EncodeParams(params []any) ([]*pb.QueryValue, error) {
 	if len(params) == 0 {
 		return nil, nil

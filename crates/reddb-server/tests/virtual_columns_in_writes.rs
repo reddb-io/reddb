@@ -1,16 +1,12 @@
-//! UPDATE and DELETE read a VIRTUAL generated column as SELECT does
-//! (B-1169, B-1165).
-
 use reddb_server::storage::query::unified::UnifiedResult;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 struct Db(RedDBRuntime);
 
 impl Db {
-    /// `v` with the rows n = 1, 2, 3, NULL, -2, and `w` with some of the values.
     fn new(mode: &str) -> Self {
-        let db = Self(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"));
+        let db = Self(RedDBRuntime::in_memory().expect("runtime"));
         for sql in [
             &format!(
                 "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, \
@@ -41,7 +37,6 @@ impl Db {
         numbers(&self.run(sql), column)
     }
 
-    /// The ids that `sql` gives, sorted.
     fn ids(&self, sql: &str) -> Vec<Option<i64>> {
         let mut ids = self.numbers(sql, "id");
         ids.sort();
@@ -262,11 +257,10 @@ fn a_write_with_a_second_table_reads_the_value() {
     );
 }
 
-/// `part` was added when a row that it cannot compute was there already.
 #[test]
 fn a_value_that_fails_never_hides_a_change() {
     let new = || {
-        let db = Db(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"));
+        let db = Db(RedDBRuntime::in_memory().expect("runtime"));
         for sql in [
             "CREATE TABLE z (id INTEGER PRIMARY KEY, n INTEGER, name TEXT)",
             "INSERT INTO z (id, n) VALUES (1, 5), (2, 0), (3, 2)",
