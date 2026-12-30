@@ -15,6 +15,9 @@ use reddb_types::catalog::{
 };
 use reddb_types::types::{SqlTypeName, TypeModifier, Value};
 
+/// Maximum partition columns accepted in `CREATE VECTOR ... PARTITION BY (...)`.
+const MAX_VECTOR_PARTITION_COLUMNS: usize = 32;
+
 impl<'a> Parser<'a> {
     /// Parse: CREATE TABLE [IF NOT EXISTS] name (col1 TYPE [modifiers], ...)
     pub fn parse_create_table_query(&mut self) -> Result<QueryExpr, ParseError> {
@@ -993,17 +996,70 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
+        let dimension = usize::try_from(dimension).map_err(|_| {
+            ParseError::new(
+                "VECTOR DIM must be a positive integer".to_string(),
+                self.position(),
+            )
+        })?;
         let metric = if self.consume(&Token::Metric)? {
             self.parse_distance_metric()?
         } else {
             reddb_types::distance::DistanceMetric::Cosine
         };
+        let partition_by = if self.consume(&Token::Partition)? {
+            self.expect(Token::By)?;
+            self.parse_vector_partition_columns()?
+        } else {
+            Vec::new()
+        };
         Ok(QueryExpr::CreateVector(CreateVectorQuery {
             name,
-            dimension: dimension as usize,
+            dimension,
             metric,
             if_not_exists,
+            partition_by,
         }))
+    }
+
+    fn parse_vector_partition_columns(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut columns = Vec::new();
+        if self.consume(&Token::LParen)? {
+            if self.check(&Token::RParen) {
+                return Err(ParseError::new(
+                    "PARTITION BY requires at least one column".to_string(),
+                    self.position(),
+                ));
+            }
+            loop {
+                let col = self.expect_column_ident()?;
+                if columns
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&col))
+                {
+                    return Err(ParseError::new(
+                        format!("duplicate column '{col}' in PARTITION BY"),
+                        self.position(),
+                    ));
+                }
+                if columns.len() >= MAX_VECTOR_PARTITION_COLUMNS {
+                    return Err(ParseError::new(
+                        format!(
+                            "PARTITION BY supports at most {MAX_VECTOR_PARTITION_COLUMNS} columns"
+                        ),
+                        self.position(),
+                    ));
+                }
+                columns.push(col);
+                if !self.consume(&Token::Comma)? {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+        } else {
+            columns.push(self.expect_column_ident()?);
+        }
+        Ok(columns)
     }
 
     pub fn parse_drop_keyed_body(
@@ -3408,5 +3464,58 @@ mod tests {
                 if col.name == "backup_email"
                     && col.masking == Some(ColumnMaskingFunction::Email)
         ));
+    }
+
+    #[test]
+    fn parse_create_vector_partition_by_forms_and_rejections() {
+        use reddb_types::distance::DistanceMetric;
+
+        let parse_vector = |sql: &str| -> CreateVectorQuery {
+            match crate::parser::parse(sql).expect(sql).query {
+                QueryExpr::CreateVector(q) => q,
+                other => panic!("expected CreateVector for {sql}, got {other:?}"),
+            }
+        };
+
+        // Backward compatible without PARTITION BY.
+        let plain = parse_vector("CREATE VECTOR embeddings DIM 4 METRIC cosine");
+        assert_eq!(plain.name, "embeddings");
+        assert_eq!(plain.dimension, 4);
+        assert_eq!(plain.metric, DistanceMetric::Cosine);
+        assert!(plain.partition_by.is_empty());
+
+        // Multi-column PARTITION BY (col1, col2).
+        let multi = parse_vector(
+            "CREATE VECTOR agent_memories DIM 4 METRIC cosine PARTITION BY (org_id, space_id)",
+        );
+        assert_eq!(multi.name, "agent_memories");
+        assert_eq!(multi.dimension, 4);
+        assert_eq!(multi.metric, DistanceMetric::Cosine);
+        assert_eq!(multi.partition_by, vec!["org_id", "space_id"]);
+
+        // Single-column parenthesized, case-insensitive, without METRIC.
+        let single_paren = parse_vector("CREATE VECTOR mem DIM 8 partition by (org_id)");
+        assert_eq!(single_paren.metric, DistanceMetric::Cosine);
+        assert_eq!(single_paren.partition_by, vec!["org_id"]);
+
+        // Single-column bare identifier.
+        let single_bare = parse_vector("CREATE VECTOR mem DIM 8 METRIC l2 PARTITION BY org_id");
+        assert_eq!(single_bare.metric, DistanceMetric::L2);
+        assert_eq!(single_bare.partition_by, vec!["org_id"]);
+
+        // Reject empty list, trailing comma, missing BY, and duplicate columns (case-insensitive).
+        for invalid in [
+            "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY ()",
+            "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY",
+            "CREATE VECTOR v DIM 4 METRIC cosine PARTITION (org_id)",
+            "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY (org_id, )",
+            "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY (org_id, org_id)",
+            "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY (org_id, ORG_ID)",
+        ] {
+            assert!(
+                crate::parser::parse(invalid).is_err(),
+                "expected parse error for: {invalid}"
+            );
+        }
     }
 }

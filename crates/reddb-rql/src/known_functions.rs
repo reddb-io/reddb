@@ -78,6 +78,9 @@ const UNCATALOGED: &[(&str, Again)] = {
         ("HLL_COUNT", Same),
         ("TDIGEST_QUANTILE", Same),
         ("JSON_TYPE", Same),
+        ("HISTOGRAM_QUANTILE", Same),
+        ("HISTOGRAM_MEAN", Same),
+        ("HISTOGRAM_COUNT", Same),
         ("MODEL_REGISTER", Anew),
         ("MODEL_DROP", Anew),
         ("RED.LCA", Anew),
@@ -333,7 +336,8 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
     }
     match upper.as_str() {
         "CURRENT_TIME" | "USER" => return Some((0, 0)),
-        "HLL_COUNT" => return Some((1, 1)),
+        "HLL_COUNT" | "HISTOGRAM_MEAN" | "HISTOGRAM_COUNT" => return Some((1, 1)),
+        "HISTOGRAM_QUANTILE" => return Some((2, 2)),
         "CONFIG" | "EMBED" | "TDIGEST_QUANTILE" => return Some((1, 2)),
         "ENDS_WITH" => return Some((2, 2)),
         // `SELECT CONTAINS('a') FROM f` asks a filter.
@@ -660,6 +664,51 @@ mod tests {
             "SELECT JSON_VALID(raw, 1) FROM t",
         ] {
             assert!(parse(sql).is_err(), "{sql} should be rejected");
+        }
+    }
+
+    #[test]
+    fn histogram_functions_are_recognized_with_arity_checks() {
+        for sql in [
+            "SELECT region, HISTOGRAM_STATE(latency_ms, 10, 50, 100) FROM metrics GROUP BY region",
+            "SELECT HISTOGRAM_MERGE(h) FROM rollups",
+            "SELECT HISTOGRAM_QUANTILE(h, 0.95), HISTOGRAM_MEAN(h), HISTOGRAM_COUNT(h) \
+             FROM rollups",
+            "SELECT histogram_quantile(histogram_merge(h), 0.95), \
+                    histogram_mean(histogram_merge(h)), \
+                    histogram_count(histogram_merge(h)) \
+             FROM rollups",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql).err());
+        }
+        for (sql, expected) in [
+            (
+                "SELECT HISTOGRAM_QUANTILE(h) FROM rollups",
+                "function histogram_quantile takes 2 arguments, not 1",
+            ),
+            (
+                "SELECT HISTOGRAM_QUANTILE(h, 0.5, 0.9) FROM rollups",
+                "function histogram_quantile takes 2 arguments, not 3",
+            ),
+            (
+                "SELECT HISTOGRAM_MEAN() FROM rollups",
+                "function histogram_mean takes 1 argument, not 0",
+            ),
+            (
+                "SELECT HISTOGRAM_MEAN(h, 1) FROM rollups",
+                "function histogram_mean takes 1 argument, not 2",
+            ),
+            (
+                "SELECT HISTOGRAM_COUNT() FROM rollups",
+                "function histogram_count takes 1 argument, not 0",
+            ),
+            (
+                "SELECT HISTOGRAM_COUNT(h, 1) FROM rollups",
+                "function histogram_count takes 1 argument, not 2",
+            ),
+        ] {
+            let error = parse(sql).expect_err(sql);
+            assert_eq!(error.to_string(), expected, "{sql}");
         }
     }
 }

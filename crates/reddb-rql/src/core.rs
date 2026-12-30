@@ -2365,13 +2365,15 @@ pub struct CreateCollectionQuery {
     pub allowed_signers: Vec<[u8; 32]>,
 }
 
-/// CREATE VECTOR name DIM n [METRIC metric]
+/// CREATE VECTOR name DIM n [METRIC metric] [PARTITION BY (col1, col2, ...)]
 #[derive(Debug, Clone)]
 pub struct CreateVectorQuery {
     pub name: String,
     pub dimension: usize,
     pub metric: DistanceMetric,
     pub if_not_exists: bool,
+    /// Optional co-location partition columns for cluster vector routing (ADR 0089).
+    pub partition_by: Vec<String>,
 }
 
 /// `PARTITION BY RANGE|LIST|HASH (column)` clause.

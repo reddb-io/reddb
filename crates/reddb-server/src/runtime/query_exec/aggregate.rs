@@ -160,6 +160,9 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
     fn secret_query_output(&self, value: Value) -> RedDBResult<Value> {
         crate::runtime::execution_context::secret_query_output(value)
     }
+    fn aggregate_error(&self, message: String) -> Option<RedDBError> {
+        Some(RedDBError::Query(message))
+    }
 }
 
 enum IndexedAggregateInput {
@@ -3569,6 +3572,122 @@ mod agg_spill_codec {
         Ok(out)
     }
 
+    fn w_vec_histogram_slots<W: Write>(
+        w: &mut W,
+        slots: &[reddb_engine::query::runtime::aggregation::HistogramSlotState],
+    ) -> std::io::Result<usize> {
+        use reddb_engine::query::runtime::aggregation::HistogramSlotState;
+        let len_u32 = u32::try_from(slots.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "histogram spill slot count exceeds u32",
+            )
+        })?;
+        w.write_all(&len_u32.to_le_bytes())?;
+        let mut total = 4usize;
+        for slot in slots {
+            match slot {
+                HistogramSlotState::Empty => {
+                    total += w_u8(w, 0)?;
+                }
+                HistogramSlotState::Configured(hist) => {
+                    total += w_u8(w, 1)?;
+                    let bytes = hist.encode_binary();
+                    let blen = u32::try_from(bytes.len()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "histogram spill payload exceeds u32",
+                        )
+                    })?;
+                    w.write_all(&blen.to_le_bytes())?;
+                    w.write_all(&bytes)?;
+                    total += 4 + bytes.len();
+                }
+                HistogramSlotState::Populated(hist) => {
+                    total += w_u8(w, 2)?;
+                    let bytes = hist.encode_binary();
+                    let blen = u32::try_from(bytes.len()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "histogram spill payload exceeds u32",
+                        )
+                    })?;
+                    w.write_all(&blen.to_le_bytes())?;
+                    w.write_all(&bytes)?;
+                    total += 4 + bytes.len();
+                }
+                HistogramSlotState::Failed(msg) => {
+                    total += w_u8(w, 3)?;
+                    let bytes = msg.as_bytes();
+                    let blen = u32::try_from(bytes.len()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "histogram spill error exceeds u32",
+                        )
+                    })?;
+                    w.write_all(&blen.to_le_bytes())?;
+                    w.write_all(bytes)?;
+                    total += 4 + bytes.len();
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn r_vec_histogram_slots<R: Read>(
+        r: &mut R,
+        budget: &mut SpillDecodeBudget,
+    ) -> std::io::Result<Vec<reddb_engine::query::runtime::aggregation::HistogramSlotState>> {
+        use reddb_engine::query::runtime::aggregation::HistogramSlotState;
+        use reddb_engine::query::runtime::histogram::ExplicitBucketHistogram;
+        let n = r_len(r)?;
+        budget.charge_elements::<HistogramSlotState>(n)?;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let tag = r_u8(r)?;
+            match tag {
+                0 => out.push(HistogramSlotState::Empty),
+                1 | 2 => {
+                    let len = r_len(r)?;
+                    budget.charge_bytes(len)?;
+                    let mut buf = vec![0u8; len];
+                    r.read_exact(&mut buf)?;
+                    let hist = ExplicitBucketHistogram::decode_binary(&buf).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid spilled histogram state: {err}"),
+                        )
+                    })?;
+                    out.push(if tag == 1 {
+                        HistogramSlotState::Configured(hist)
+                    } else {
+                        HistogramSlotState::Populated(hist)
+                    });
+                }
+                3 => {
+                    let len = r_len(r)?;
+                    budget.charge_bytes(len)?;
+                    let mut buf = vec![0u8; len];
+                    r.read_exact(&mut buf)?;
+                    let msg = String::from_utf8(buf).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid UTF-8 in spilled histogram error",
+                        )
+                    })?;
+                    out.push(HistogramSlotState::Failed(msg));
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unknown spilled histogram slot tag: {tag}"),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     impl SpillCodec for AggregateGroup {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
             let mut t = 0;
@@ -3601,6 +3720,8 @@ mod agg_spill_codec {
                 .map_err(SpillError::Io)?;
             t += w_vec_option_bytes(w, &s.approx_top_k, |tk| tk.to_bytes())
                 .map_err(SpillError::Io)?;
+            t += w_vec_histogram_slots(w, &s.histogram_states).map_err(SpillError::Io)?;
+            t += w_vec_histogram_slots(w, &s.merged_histograms).map_err(SpillError::Io)?;
             Ok(t)
         }
 
@@ -3662,6 +3783,8 @@ mod agg_spill_codec {
                 reddb_engine::query::runtime::sketches::SpaceSavingTopK::from_bytes(&b)
             })
             .map_err(SpillError::Io)?;
+            state.histogram_states = r_vec_histogram_slots(r, budget).map_err(SpillError::Io)?;
+            state.merged_histograms = r_vec_histogram_slots(r, budget).map_err(SpillError::Io)?;
             Ok(Some(AggregateGroup {
                 group_values,
                 state,
@@ -12280,6 +12403,283 @@ mod indexed_aggregate_tests {
                 .expect("approx_top_k present")
                 .top_k(2),
             vec![("US".to_string(), 70), ("BR".to_string(), 40)]
+        );
+    }
+
+    #[test]
+    fn sql_histogram_state_merge_quantile_mean_count_end_to_end_and_fail_closed() {
+        use crate::api::RedDBOptions;
+        use crate::runtime::RedDBRuntime;
+        use reddb_engine::query::runtime::histogram::ExplicitBucketHistogram;
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query("CREATE TABLE raw_metrics (region TEXT, latency_ms DOUBLE)")
+            .expect("create raw_metrics");
+        rt.execute_query("CREATE TABLE regional_histograms (region TEXT, hist BLOB)")
+            .expect("create regional_histograms");
+        rt.execute_query("CREATE TABLE empty_metrics (region TEXT, latency_ms DOUBLE)")
+            .expect("create empty_metrics");
+
+        // Unequal region sample sizes: us-east (5), eu-west (37), ap-south (13) = 55 total.
+        for val in [4.0, 9.5, 12.0, 48.0, 120.0] {
+            rt.execute_query(&format!(
+                "INSERT INTO raw_metrics (region, latency_ms) VALUES ('us-east', {val})"
+            ))
+            .expect("insert us-east");
+        }
+        for i in 1..=37u64 {
+            let val = (i as f64) * 15.0;
+            rt.execute_query(&format!(
+                "INSERT INTO raw_metrics (region, latency_ms) VALUES ('eu-west', {val})"
+            ))
+            .expect("insert eu-west");
+        }
+        for val in [
+            1.0, 2.0, 10.0, 50.0, 50.5, 99.0, 100.0, 250.0, 499.0, 500.0, 750.0, 900.0, 1200.0,
+        ] {
+            rt.execute_query(&format!(
+                "INSERT INTO raw_metrics (region, latency_ms) VALUES ('ap-south', {val})"
+            ))
+            .expect("insert ap-south");
+        }
+        // NULL observation must be ignored per SQL aggregate semantics.
+        rt.execute_query("INSERT INTO raw_metrics (region, latency_ms) VALUES ('us-east', NULL)")
+            .expect("insert null");
+
+        // Combined single-pass reference directly over raw_metrics.
+        let combined = rt
+            .execute_query(
+                "SELECT \
+                 HISTOGRAM_QUANTILE(HISTOGRAM_STATE(latency_ms, 10, 50, 100, 500), 0.50) AS p50, \
+                 HISTOGRAM_QUANTILE(HISTOGRAM_STATE(latency_ms, 10, 50, 100, 500), 0.95) AS p95, \
+                 HISTOGRAM_MEAN(HISTOGRAM_STATE(latency_ms, 10, 50, 100, 500)) AS mean_ms, \
+                 HISTOGRAM_COUNT(HISTOGRAM_STATE(latency_ms, 10, 50, 100, 500)) AS cnt \
+                 FROM raw_metrics",
+            )
+            .expect("combined query");
+        assert_eq!(combined.result.records.len(), 1);
+        let combined_row = &combined.result.records[0];
+
+        // Materialize per-region states, then drop raw_metrics completely.
+        rt.execute_query(
+            "INSERT INTO regional_histograms (region, hist) \
+             SELECT region, HISTOGRAM_STATE(latency_ms, 10, 50, 100, 500) \
+             FROM raw_metrics GROUP BY region",
+        )
+        .expect("populate regional_histograms");
+        rt.execute_query("DROP TABLE raw_metrics")
+            .expect("drop raw_metrics");
+
+        // Roll up per-region states via composable HISTOGRAM_MERGE + scalar extractors.
+        let merged = rt
+            .execute_query(
+                "SELECT \
+                    HISTOGRAM_QUANTILE(HISTOGRAM_MERGE(hist), 0.50) AS p50, \
+                    HISTOGRAM_QUANTILE(HISTOGRAM_MERGE(hist), 0.95) AS p95, \
+                    HISTOGRAM_MEAN(HISTOGRAM_MERGE(hist)) AS mean_ms, \
+                    HISTOGRAM_COUNT(HISTOGRAM_MERGE(hist)) AS cnt \
+                 FROM regional_histograms",
+            )
+            .expect("merged rollup query");
+        assert_eq!(merged.result.records.len(), 1);
+        let merged_row = &merged.result.records[0];
+
+        assert_eq!(merged_row.get("cnt"), Some(&Value::Integer(55)));
+        assert_eq!(merged_row.get("cnt"), combined_row.get("cnt"));
+        assert_eq!(merged_row.get("mean_ms"), combined_row.get("mean_ms"));
+        assert_eq!(merged_row.get("p50"), combined_row.get("p50"));
+        assert_eq!(merged_row.get("p95"), combined_row.get("p95"));
+
+        // Empty table returns NULL (never synthesizing 0.0).
+        let empty_agg = rt
+            .execute_query(
+                "SELECT \
+                    HISTOGRAM_STATE(latency_ms, 10, 50) AS state_blob, \
+                    HISTOGRAM_MEAN(HISTOGRAM_STATE(latency_ms, 10, 50)) AS empty_mean, \
+                    HISTOGRAM_QUANTILE(HISTOGRAM_STATE(latency_ms, 10, 50), 0.5) AS empty_p50 \
+                 FROM empty_metrics",
+            )
+            .expect("empty table agg");
+        assert_eq!(
+            empty_agg.result.records[0].get("state_blob"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            empty_agg.result.records[0].get("empty_mean"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            empty_agg.result.records[0].get("empty_p50"),
+            Some(&Value::Null)
+        );
+
+        // Empty RHB1 blob returns NULL for mean/quantile (never 0.0) and 0 for count.
+        let empty_rhb = ExplicitBucketHistogram::new(vec![10.0, 50.0])
+            .expect("empty hist")
+            .encode_binary();
+        rt.execute_query("CREATE TABLE empty_rhb_tbl (h BLOB)")
+            .expect("create empty_rhb_tbl");
+        rt.execute_query_with_params(
+            "INSERT INTO empty_rhb_tbl (h) VALUES ($1)",
+            &[Value::Blob(empty_rhb)],
+        )
+        .expect("insert empty rhb");
+        let empty_scalar = rt
+            .execute_query(
+                "SELECT \
+                    HISTOGRAM_MEAN(h) AS m, \
+                    HISTOGRAM_QUANTILE(h, 0.5) AS q, \
+                    HISTOGRAM_COUNT(h) AS c \
+                 FROM empty_rhb_tbl",
+            )
+            .expect("empty rhb scalars");
+        assert_eq!(empty_scalar.result.records[0].get("m"), Some(&Value::Null));
+        assert_eq!(empty_scalar.result.records[0].get("q"), Some(&Value::Null));
+        assert_eq!(
+            empty_scalar.result.records[0].get("c"),
+            Some(&Value::Integer(0))
+        );
+
+        // Fail-closed on non-monotonic bounds even over an empty table.
+        assert!(rt
+            .execute_query("SELECT HISTOGRAM_STATE(latency_ms, 100, 50) FROM empty_metrics")
+            .is_err());
+        assert!(rt
+            .execute_query(
+                "SELECT region, HISTOGRAM_STATE(latency_ms, 10, 10) \
+                 FROM empty_metrics GROUP BY region"
+            )
+            .is_err());
+
+        // Fail-closed on out-of-range quantile.
+        assert!(rt
+            .execute_query("SELECT HISTOGRAM_QUANTILE(hist, -0.1) FROM regional_histograms")
+            .is_err());
+        assert!(rt
+            .execute_query("SELECT HISTOGRAM_QUANTILE(hist, 1.5) FROM regional_histograms")
+            .is_err());
+
+        // Fail-closed on incompatible bucket schema in HISTOGRAM_MERGE.
+        let mut mismatched =
+            ExplicitBucketHistogram::new(vec![10.0, 60.0, 100.0, 500.0]).expect("mismatched hist");
+        mismatched.observe(25.0).expect("observe mismatched");
+        rt.execute_query_with_params(
+            "INSERT INTO regional_histograms (region, hist) VALUES ('bad-region', $1)",
+            &[Value::Blob(mismatched.encode_binary())],
+        )
+        .expect("insert mismatched");
+        let mismatch_err = rt
+            .execute_query("SELECT HISTOGRAM_MERGE(hist) FROM regional_histograms")
+            .expect_err("mismatched bounds must fail closed");
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("incompatible histogram bound"),
+            "unexpected error: {mismatch_err}"
+        );
+
+        // Fail-closed on corrupt RHB1 bytes in both HISTOGRAM_MERGE and scalar extractors.
+        rt.execute_query("CREATE TABLE corrupt_rhb (h BLOB)")
+            .expect("create corrupt_rhb");
+        rt.execute_query_with_params(
+            "INSERT INTO corrupt_rhb (h) VALUES ($1)",
+            &[Value::Blob(b"CORRUPT_RHB1".to_vec())],
+        )
+        .expect("insert corrupt");
+        for bad_sql in [
+            "SELECT HISTOGRAM_MERGE(h) FROM corrupt_rhb",
+            "SELECT HISTOGRAM_QUANTILE(h, 0.5) FROM corrupt_rhb",
+            "SELECT HISTOGRAM_MEAN(h) FROM corrupt_rhb",
+            "SELECT HISTOGRAM_COUNT(h) FROM corrupt_rhb",
+        ] {
+            assert!(
+                rt.execute_query(bad_sql).is_err(),
+                "expected fail-closed error for: {bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn spill_codec_roundtrips_and_merges_histogram_states() {
+        use super::{AggregateGroup, CompiledAggPlan, GroupKeyPart, SlottedAggState};
+        use crate::storage::query::executors::agg_spill::SpilledHashAgg;
+        use reddb_engine::query::runtime::aggregation::HistogramSlotState;
+        use reddb_engine::query::runtime::histogram::ExplicitBucketHistogram;
+
+        let dir = tempfile::tempdir().expect("spill tempdir");
+        let plan = CompiledAggPlan::compile(&[]).expect("empty plan");
+        let key = vec![GroupKeyPart::Rendered("region-eu".to_string())];
+
+        let mut h1 = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("h1");
+        h1.observe(5.0).expect("obs1");
+        h1.observe(20.0).expect("obs2");
+        let mut h2 = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("h2");
+        h2.observe(75.0).expect("obs3");
+        h2.observe(150.0).expect("obs4");
+
+        let mut state1 = SlottedAggState::new(&plan);
+        state1.count = 2;
+        state1.histogram_states = vec![
+            HistogramSlotState::Populated(h1.clone()),
+            HistogramSlotState::Configured(
+                ExplicitBucketHistogram::new(vec![1.0, 5.0]).expect("cfg"),
+            ),
+        ];
+        state1.merged_histograms = vec![
+            HistogramSlotState::Populated(h1),
+            HistogramSlotState::Failed("bad payload".to_string()),
+        ];
+
+        let mut state2 = SlottedAggState::new(&plan);
+        state2.count = 2;
+        state2.histogram_states = vec![
+            HistogramSlotState::Populated(h2.clone()),
+            HistogramSlotState::Configured(
+                ExplicitBucketHistogram::new(vec![1.0, 5.0]).expect("cfg"),
+            ),
+        ];
+        state2.merged_histograms =
+            vec![HistogramSlotState::Populated(h2), HistogramSlotState::Empty];
+
+        let mut agg: SpilledHashAgg<Vec<GroupKeyPart>, AggregateGroup> =
+            SpilledHashAgg::new(dir.path(), 4096, 64);
+        agg.accumulate(
+            key.clone(),
+            AggregateGroup {
+                group_values: vec![Value::text("region-eu")],
+                state: state1,
+            },
+        )
+        .expect("accumulate part 1");
+        agg.spill_partition().expect("spill part 1");
+        agg.accumulate(
+            key.clone(),
+            AggregateGroup {
+                group_values: vec![Value::text("region-eu")],
+                state: state2,
+            },
+        )
+        .expect("accumulate part 2");
+        agg.spill_partition().expect("spill part 2");
+
+        let mut drained = agg.drain().expect("drain spilled histograms");
+        let merged = drained.remove(&key).expect("merged group present").state;
+        let HistogramSlotState::Populated(ref merged_state) = merged.histogram_states[0] else {
+            panic!("expected populated histogram_states[0]");
+        };
+        assert_eq!(merged_state.total_count(), 4);
+        assert_eq!(merged_state.mean(), Some(62.5));
+        assert!(matches!(
+            merged.histogram_states[1],
+            HistogramSlotState::Configured(_)
+        ));
+        let HistogramSlotState::Populated(ref merged_m) = merged.merged_histograms[0] else {
+            panic!("expected populated merged_histograms[0]");
+        };
+        assert_eq!(merged_m.total_count(), 4);
+        assert_eq!(
+            merged.merged_histograms[1],
+            HistogramSlotState::Failed("bad payload".to_string())
         );
     }
 
