@@ -580,8 +580,10 @@ impl RedDBRuntime {
             }
             let chunks = registry.show_chunks(name);
             let has_sealed_columnar = chunks.iter().any(|c| c.sealed && c.columnar_page.is_some());
+            let reopen_history =
+                matches!(phase, ProjectionRefresh::Reopen) && backing.is_some() && chunks.len() > 1;
             if chunks.is_empty()
-                || !has_sealed_columnar
+                || (!has_sealed_columnar && !reopen_history)
                 || chunks.iter().any(|c| c.ttl_override_ns.is_some())
                 || !chunks
                     .windows(2)
@@ -2191,6 +2193,20 @@ fn verified_projection(
         }
     }
     if sealed_chunks.is_empty() {
+        if let (ProjectionRefresh::Reopen, Some(revision), Some(image)) = (
+            phase,
+            backing_revision,
+            pin.as_ref().and_then(|cut| cut.sealed_primary_image()),
+        ) {
+            hypertable_block_cache::recover_time_bounds(
+                runtime,
+                spec,
+                manager,
+                manager.count() as u64,
+                revision,
+                image,
+            );
+        }
         return None;
     }
     let mut proof = SqlProjection {
@@ -4590,15 +4606,14 @@ mod hydration_tests {
     fn reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible() {
         use hypertable_block_cache::lookup_cached_fence;
 
-        const CHILD: &str = "REDDB_TEST_HYPERTABLE_REPLAY_EXIT";
-        let options = |path: &std::path::Path| {
-            RedDBOptions::persistent(path)
+        let options = |directory: &std::path::Path| {
+            RedDBOptions::persistent(directory.join("history.rdb"))
                 .with_bounded_disk_residency(true)
                 .with_auto_checkpoint(0)
         };
         let name = "replayed_history";
-        if let Some(path) = std::env::var_os(CHILD) {
-            let rt = RedDBRuntime::with_options(options(path.as_ref())).unwrap();
+        let write = |path: &std::path::Path, case: &str| {
+            let rt = RedDBRuntime::with_options(options(path)).unwrap();
             rt.execute_query(
                 "CREATE HYPERTABLE replayed_history TIME_COLUMN ts CHUNK_INTERVAL '1h'",
             )
@@ -4613,56 +4628,71 @@ mod hydration_tests {
                 ))
                 .unwrap();
             }
-            rt.seal_hypertable_chunks(name).unwrap();
-            rt.checkpoint().unwrap();
+            if case == "sealed" {
+                rt.seal_hypertable_chunks(name).unwrap();
+                rt.checkpoint().unwrap();
+            } else if case == "replayed" {
+                rt.checkpoint_local_with_options(Default::default(), None, true, || {})
+                    .unwrap();
+            }
             rt.execute_query(
                 "INSERT INTO replayed_history (ts, park, value) VALUES (3600000000010, 1, 1024), (3600000000020, 0, 1025)",
             )
             .unwrap();
-            std::process::exit(73);
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.rdb");
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "runtime::impl_timeseries::hydration_tests::reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible",
-                "--test-threads=1",
-            ])
-            .env(CHILD, &path)
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(73),
-            "{}",
-            String::from_utf8_lossy(&child.stdout)
-        );
-        let rt = RedDBRuntime::with_options(options(&path)).unwrap();
-        let db = rt.db();
-        let manager = db.store().get_collection(name).unwrap();
-        assert_eq!(manager.count(), 1026);
-        assert!(manager.clean_backing_cut().is_none());
-        assert!(db.hypertables().sql_projection(name).is_none());
-        let cached = || {
-            manager
-                .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
-                .unwrap()
-                .unwrap()
-                .expect("base bounds cached before the first query")
+            if case == "clean" {
+                rt.checkpoint_local_with_options(Default::default(), None, true, || {})
+                    .unwrap();
+            }
+            rt
         };
-        let fence = cached();
-        assert_eq!(fence.total_rows, 1024);
-        assert_eq!(fence.blocks.len(), 4);
-        let rows = rt.execute_query(
-            "SELECT * FROM replayed_history WHERE ts >= 1020 AND park = 1 AND ts < 3600000000030 ORDER BY ts DESC LIMIT 2",
-        ).unwrap().result.records;
-        let ids = rows
-            .iter()
-            .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, [1024, 1023]);
-        assert!(Arc::ptr_eq(&fence, &cached()));
+        for case in ["sealed", "replayed", "clean"] {
+            let dir = crate::runtime::chunk_list::run_hypertable_writer(
+                "runtime::impl_timeseries::hydration_tests::reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible",
+                case, write,
+            );
+            let rt = RedDBRuntime::with_options(options(dir.path())).unwrap();
+            let db = rt.db();
+            let manager = db.store().get_collection(name).unwrap();
+            assert_eq!(manager.count(), 1026);
+            assert_eq!(
+                rt.columnar_chunk_count(name),
+                usize::from(case == "sealed"),
+                "{case}"
+            );
+            assert_eq!(
+                manager.clean_backing_cut().is_some(),
+                case == "clean",
+                "{case}"
+            );
+            assert!(db.hypertables().sql_projection(name).is_none());
+            let cached = || {
+                manager
+                    .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
+                    .unwrap()
+                    .unwrap()
+                    .expect("base bounds cached before the first query")
+            };
+            let fence = cached();
+            assert_eq!(
+                fence.total_rows,
+                if case == "clean" { 1026 } else { 1024 },
+                "{case}"
+            );
+            assert_eq!(
+                fence.blocks.len(),
+                if case == "clean" { 5 } else { 4 },
+                "{case}"
+            );
+            let sql = "SELECT * FROM replayed_history WHERE ts >= 1020 AND park = 1 \
+                       AND ts < 3600000000030 ORDER BY ts DESC LIMIT 2";
+            let rows = rt.execute_query(sql).unwrap().result.records;
+            let ids = rows
+                .iter()
+                .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1024, 1023]);
+            assert!(Arc::ptr_eq(&fence, &cached()));
+        }
     }
 
     #[test]
