@@ -899,6 +899,7 @@ impl RedDBServer {
             "admin.status" => "admin-status",
             "metrics.scrape" => "metrics",
             "ops.backup.status" => "backup-status",
+            "ops.cluster.drain.status" => "cluster-drain-status",
             "ops.cluster.status" => "cluster-status",
             "ops.ec.status" => "eventual-consistency",
             "ops.replication.status" => "replication-status",
