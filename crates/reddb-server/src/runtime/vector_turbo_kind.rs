@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,6 +69,8 @@ pub struct TurboCollectionState {
     ready_signal: Arc<(Mutex<bool>, Condvar)>,
     snapshot_path: Mutex<Option<PathBuf>>,
     prev_snapshot_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    indexed_lsn: AtomicU64,
+    indexed_notify: Arc<tokio::sync::Notify>,
 }
 
 impl TurboCollectionState {
@@ -82,6 +85,54 @@ impl TurboCollectionState {
             ready_signal: Arc::new((Mutex::new(false), Condvar::new())),
             snapshot_path: Mutex::new(None),
             prev_snapshot_join: Mutex::new(None),
+            indexed_lsn: AtomicU64::new(0),
+            indexed_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn indexed_lsn(&self) -> u64 {
+        self.indexed_lsn.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn advance_indexed_lsn(&self, lsn: u64) -> u64 {
+        let prev = self
+            .indexed_lsn
+            .fetch_max(lsn, std::sync::atomic::Ordering::Release);
+        if lsn > prev {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            self.indexed_notify.notify_waiters();
+            lsn
+        } else {
+            prev
+        }
+    }
+
+    pub fn indexed_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.indexed_notify)
+    }
+
+    pub async fn wait_for_indexed_lsn(&self, min_lsn: u64, timeout: Duration) -> bool {
+        if self.indexed_lsn() >= min_lsn {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let wait_fut = async {
+            loop {
+                let notified = self.indexed_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                if self.indexed_lsn() >= min_lsn {
+                    return true;
+                }
+                notified.await;
+            }
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(reached) => reached,
+            Err(_) => self.indexed_lsn() >= min_lsn,
         }
     }
 
@@ -134,10 +185,12 @@ impl TurboCollectionState {
         if self.populated.load(Ordering::Acquire) {
             return Ok(());
         }
+        let mut snapshot_lsn = 0u64;
         if let Some(path) = self.snapshot_path.lock().clone() {
             if path.exists() {
                 match read_snapshot(&path, self.dim as u32, TURBO_CODEC_SEED) {
                     Ok(payload) => {
+                        snapshot_lsn = payload.lsn;
                         for (raw_id, vector) in payload.vectors {
                             index.insert(EntityId::new(raw_id), vector);
                         }
@@ -166,6 +219,10 @@ impl TurboCollectionState {
         }
         store.take_replayed_turbo_inserts(collection);
         self.populated.store(true, Ordering::Release);
+        drop(index);
+        if snapshot_lsn > 0 {
+            self.advance_indexed_lsn(snapshot_lsn);
+        }
         self.mark_ready();
         Ok(())
     }
@@ -301,5 +358,39 @@ mod tests {
         assert!(!is_turbo(&store, "v"));
         mark_as_turbo(&store, "v");
         assert!(is_turbo(&store, "v"));
+    }
+
+    #[test]
+    fn turbo_indexed_lsn_is_monotonic_and_starts_at_zero() {
+        let state = TurboCollectionState::new(4, DistanceMetric::Cosine);
+        assert_eq!(state.indexed_lsn(), 0);
+        assert_eq!(state.advance_indexed_lsn(7), 7);
+        assert_eq!(state.indexed_lsn(), 7);
+        assert_eq!(state.advance_indexed_lsn(5), 7);
+        assert_eq!(state.indexed_lsn(), 7);
+        assert_eq!(state.advance_indexed_lsn(10), 10);
+        assert_eq!(state.indexed_lsn(), 10);
+    }
+
+    #[tokio::test]
+    async fn turbo_wait_for_indexed_lsn_wakes_immediately_and_times_out_when_lagging() {
+        let state = Arc::new(TurboCollectionState::new(4, DistanceMetric::Cosine));
+        assert_eq!(state.advance_indexed_lsn(7), 7);
+
+        assert!(state.wait_for_indexed_lsn(7, Duration::ZERO).await);
+
+        assert!(
+            !state
+                .wait_for_indexed_lsn(10, Duration::from_millis(20))
+                .await
+        );
+
+        let writer = Arc::clone(&state);
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert_eq!(writer.advance_indexed_lsn(10), 10);
+        });
+        assert!(state.wait_for_indexed_lsn(10, Duration::from_secs(2)).await);
+        updater.await.expect("invariant: updater task completed");
     }
 }

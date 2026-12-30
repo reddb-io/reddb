@@ -4014,7 +4014,6 @@ mod tests {
             min_term: term,
             min_ownership_epoch: epoch,
         };
-
         for coalesced_tail in [false, true] {
             let candidate_path = dir
                 .path()
@@ -4025,7 +4024,6 @@ mod tests {
             candidate_rt
                 .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
                 .expect("create kv");
-
             let candidate_applier = LogicalChangeApplier::new(0);
             candidate_applier
                 .apply_range_batch(&candidate_rt.db(), &records[..41], &authority)
@@ -4215,7 +4213,6 @@ mod tests {
         applier
             .apply_range_batch(&rt.db(), &records[..40], &authority)
             .expect("apply 1..=40");
-
         let gapped_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4241,7 +4238,6 @@ mod tests {
                 applied_lsn: 42,
             })
         );
-
         let healthy_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4315,7 +4311,6 @@ mod tests {
             .apply_range_batch(&rt.db(), std::slice::from_ref(&rec41), &authority)
             .expect("apply LSN 41");
         assert_eq!(applier.last_applied_lsn(), 41);
-
         let diverged_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4338,7 +4333,6 @@ mod tests {
             plan_sibling_tail_fetch("kv", 0, "node-c", &diverged_replicas),
             Err(SiblingTailFetchError::TermRegression { .. })
         ));
-
         let plan_term4 = plan_sibling_tail_fetch(
             "kv",
             0,
@@ -4376,7 +4370,6 @@ mod tests {
             Err(SiblingTailFetchError::TermRegression { .. })
         ));
         assert_eq!(applier.last_applied_lsn(), 41);
-
         let mut good_wal = RecoveryWal::default();
         good_wal.retain(
             std::slice::from_ref(&rec42_term4),

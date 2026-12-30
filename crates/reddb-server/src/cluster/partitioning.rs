@@ -6,15 +6,29 @@ use serde::{Deserialize, Serialize};
 
 use super::ownership::{RangeBound, RangeBounds, RangeBoundsError};
 use super::placement_policy::EffectivePlacementPolicy;
+use super::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
 use super::slot::PRODUCTION_HASH_SLOT_COUNT;
 
 pub const DEFAULT_LIST_GROUP: &str = "__default__";
 
+pub const LEG_CUT_V2_PREFIX: &str = "__reddb_leg_cut_v2:";
+
+pub const LEG_CUT_V2_VERSION: u8 = 2;
+
+pub const SCATTER_PREDICATE_MAX_DEPTH: usize = 64;
+
 const MAX_PARTITION_LEVELS: usize = 3;
+const NULL_PARTITION_TAG: u8 = 0x00;
+const NON_NULL_RANGE_TAG: u8 = 0x01;
+const NON_NULL_RANGE_END_TAG: u8 = 0x02;
 
 const _: () = assert!(HASH_SLOT_COUNT == PRODUCTION_HASH_SLOT_COUNT);
 const _: () = assert!(PRODUCTION_HASH_SLOT_COUNT == 16_384);
 const _: () = assert!(MAX_PARTITION_LEVELS == 3);
+const _: () = assert!(LEG_CUT_V2_VERSION == 2);
+const _: () = assert!(SCATTER_PREDICATE_MAX_DEPTH == 64);
+const _: () = assert!(NULL_PARTITION_TAG < NON_NULL_RANGE_TAG);
+const _: () = assert!(NON_NULL_RANGE_TAG < NON_NULL_RANGE_END_TAG);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LogicalPartitionId(pub String);
@@ -265,6 +279,525 @@ pub struct PrunedPartitionPlan {
     pub pruned_logical_partitions: usize,
     pub pruned_ranges: usize,
     pub requires_scatter: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionSpec {
+    Hash {
+        column: String,
+        bucket_count: u16,
+    },
+    Range {
+        column: String,
+        window_ns: Option<i64>,
+        retention_cutoff_ns: Option<i64>,
+        #[serde(default)]
+        has_null_partition: bool,
+    },
+    List {
+        column: String,
+        groups: BTreeMap<String, Vec<String>>,
+        allow_default: bool,
+        #[serde(default)]
+        has_null_partition: bool,
+    },
+    Composite {
+        scheme: CompositePartitionScheme,
+        #[serde(default)]
+        null_partition_columns: BTreeSet<String>,
+    },
+}
+
+impl PartitionSpec {
+    pub fn from_composite(scheme: CompositePartitionScheme) -> Self {
+        Self::Composite {
+            scheme,
+            null_partition_columns: BTreeSet::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PartitionSchemeError> {
+        match self {
+            Self::Hash {
+                column,
+                bucket_count,
+            } => {
+                if column.trim().is_empty() {
+                    return Err(PartitionSchemeError::InvalidLevelConfig(
+                        "hash column must not be empty".to_owned(),
+                    ));
+                }
+                validate_partition_level(&PartitionLevel::Hash {
+                    column: column.clone(),
+                    bucket_count: *bucket_count,
+                })
+            }
+            Self::Range {
+                column, window_ns, ..
+            } => {
+                if column.trim().is_empty() {
+                    return Err(PartitionSchemeError::InvalidLevelConfig(
+                        "range column must not be empty".to_owned(),
+                    ));
+                }
+                if let Some(w) = window_ns {
+                    if *w <= 0 {
+                        return Err(PartitionSchemeError::InvalidLevelConfig(format!(
+                            "range {column:?} window_ns must be > 0, got {w}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::List {
+                column,
+                groups,
+                allow_default,
+                ..
+            } => {
+                if column.trim().is_empty() {
+                    return Err(PartitionSchemeError::InvalidLevelConfig(
+                        "list column must not be empty".to_owned(),
+                    ));
+                }
+                validate_partition_level(&PartitionLevel::List {
+                    column: column.clone(),
+                    groups: groups.clone(),
+                    allow_default: *allow_default,
+                })
+            }
+            Self::Composite { scheme, .. } => {
+                CompositePartitionScheme::new(scheme.levels().to_vec()).map(|_| ())
+            }
+        }
+    }
+
+    pub fn has_null_partition_for(&self, column: &str) -> bool {
+        match self {
+            Self::Hash { .. } => false,
+            Self::Range {
+                column: c,
+                has_null_partition,
+                ..
+            }
+            | Self::List {
+                column: c,
+                has_null_partition,
+                ..
+            } => *has_null_partition && c == column,
+            Self::Composite {
+                null_partition_columns,
+                ..
+            } => null_partition_columns.contains(column),
+        }
+    }
+
+    pub fn partition_columns(&self) -> Vec<&str> {
+        match self {
+            Self::Hash { column, .. } | Self::Range { column, .. } | Self::List { column, .. } => {
+                vec![column.as_str()]
+            }
+            Self::Composite { scheme, .. } => {
+                scheme.levels().iter().map(PartitionLevel::column).collect()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionRangeMapping {
+    pub range_id: u64,
+    pub logical_partition_id: Option<LogicalPartitionId>,
+    pub owner_id: String,
+    pub epoch: u64,
+    pub range_bounds: RangeBounds,
+    pub slot_span: Option<(u16, u16)>,
+    pub list_group: Option<String>,
+    pub int_range: Option<(Option<i64>, Option<i64>)>,
+    pub text_range: Option<(Option<String>, Option<String>)>,
+    #[serde(default)]
+    pub is_null_partition: bool,
+}
+
+impl PartitionRangeMapping {
+    pub fn for_hash_binding(binding: &PhysicalRangeBinding) -> Result<Self, PartitionRouteError> {
+        if binding.owner_id.trim().is_empty() || binding.epoch == 0 {
+            return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                "range {} requires non-empty owner_id and epoch > 0",
+                binding.range_id
+            )));
+        }
+        if binding.slot_start >= binding.slot_end || binding.slot_end > PRODUCTION_HASH_SLOT_COUNT {
+            return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                "range {} invalid slot span [{}, {})",
+                binding.range_id, binding.slot_start, binding.slot_end
+            )));
+        }
+        let lower = if binding.slot_start == 0 {
+            RangeBound::Min
+        } else {
+            RangeBound::key(binding.slot_start.to_be_bytes())
+        };
+        let upper = if binding.slot_end == PRODUCTION_HASH_SLOT_COUNT {
+            RangeBound::Max
+        } else {
+            RangeBound::key(binding.slot_end.to_be_bytes())
+        };
+        let range_bounds = RangeBounds::new(lower, upper).map_err(|_| {
+            PartitionRouteError::InvalidRangeBindings(format!(
+                "range {} invalid hash bounds",
+                binding.range_id
+            ))
+        })?;
+        Ok(Self {
+            range_id: binding.range_id,
+            logical_partition_id: None,
+            owner_id: binding.owner_id.clone(),
+            epoch: binding.epoch,
+            range_bounds,
+            slot_span: Some((binding.slot_start, binding.slot_end)),
+            list_group: None,
+            int_range: None,
+            text_range: None,
+            is_null_partition: false,
+        })
+    }
+
+    pub fn for_int_range(
+        range_id: u64,
+        logical_partition_id: Option<LogicalPartitionId>,
+        owner_id: impl Into<String>,
+        epoch: u64,
+        lower_inclusive: Option<i64>,
+        upper_exclusive: Option<i64>,
+    ) -> Result<Self, PartitionRouteError> {
+        let owner_id = validate_mapping_owner(range_id, owner_id.into(), epoch)?;
+        if let (Some(lo), Some(hi)) = (lower_inclusive, upper_exclusive) {
+            if lo >= hi {
+                return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                    "range {range_id} inverted int bounds [{lo}, {hi})"
+                )));
+            }
+        }
+        let lower = match lower_inclusive {
+            Some(v) => RangeBound::key(tagged_ordered_i64(v)),
+            None => RangeBound::key([NON_NULL_RANGE_TAG]),
+        };
+        let upper = match upper_exclusive {
+            Some(v) => RangeBound::key(tagged_ordered_i64(v)),
+            None => RangeBound::key([NON_NULL_RANGE_END_TAG]),
+        };
+        let range_bounds = RangeBounds::new(lower, upper).map_err(|_| {
+            PartitionRouteError::InvalidRangeBindings(format!(
+                "range {range_id} invalid ordered byte bounds"
+            ))
+        })?;
+        Ok(Self {
+            range_id,
+            logical_partition_id,
+            owner_id,
+            epoch,
+            range_bounds,
+            slot_span: None,
+            list_group: None,
+            int_range: Some((lower_inclusive, upper_exclusive)),
+            text_range: None,
+            is_null_partition: false,
+        })
+    }
+
+    pub fn for_text_range(
+        range_id: u64,
+        logical_partition_id: Option<LogicalPartitionId>,
+        owner_id: impl Into<String>,
+        epoch: u64,
+        lower_inclusive: Option<String>,
+        upper_exclusive: Option<String>,
+    ) -> Result<Self, PartitionRouteError> {
+        let owner_id = validate_mapping_owner(range_id, owner_id.into(), epoch)?;
+        if let (Some(lo), Some(hi)) = (lower_inclusive.as_deref(), upper_exclusive.as_deref()) {
+            if lo >= hi {
+                return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                    "range {range_id} inverted text bounds [{lo:?}, {hi:?})"
+                )));
+            }
+        }
+        let lower = match lower_inclusive.as_deref() {
+            Some(s) => RangeBound::key(tagged_bytes(s.as_bytes())),
+            None => RangeBound::key([NON_NULL_RANGE_TAG]),
+        };
+        let upper = match upper_exclusive.as_deref() {
+            Some(s) => RangeBound::key(tagged_bytes(s.as_bytes())),
+            None => RangeBound::key([NON_NULL_RANGE_END_TAG]),
+        };
+        let range_bounds = RangeBounds::new(lower, upper).map_err(|_| {
+            PartitionRouteError::InvalidRangeBindings(format!(
+                "range {range_id} invalid text byte bounds"
+            ))
+        })?;
+        Ok(Self {
+            range_id,
+            logical_partition_id,
+            owner_id,
+            epoch,
+            range_bounds,
+            slot_span: None,
+            list_group: None,
+            int_range: None,
+            text_range: Some((lower_inclusive, upper_exclusive)),
+            is_null_partition: false,
+        })
+    }
+
+    pub fn for_list_group(
+        range_id: u64,
+        logical_partition_id: LogicalPartitionId,
+        owner_id: impl Into<String>,
+        epoch: u64,
+        list_group: impl Into<String>,
+        slot_span: Option<(u16, u16)>,
+    ) -> Result<Self, PartitionRouteError> {
+        let owner_id = validate_mapping_owner(range_id, owner_id.into(), epoch)?;
+        let group = list_group.into();
+        if group.trim().is_empty() {
+            return Err(PartitionRouteError::InvalidPartition(
+                "list_group must not be empty".to_owned(),
+            ));
+        }
+        let (lo_slot, hi_slot) = slot_span.unwrap_or((0, PRODUCTION_HASH_SLOT_COUNT));
+        if lo_slot >= hi_slot || hi_slot > PRODUCTION_HASH_SLOT_COUNT {
+            return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                "range {range_id} invalid slot span [{lo_slot}, {hi_slot})"
+            )));
+        }
+        let lower = RangeBound::key(tagged_bytes(&encode_partition_key_prefix(
+            Some(&group),
+            None,
+            Some(lo_slot),
+        )));
+        let upper = RangeBound::key(tagged_bytes(&encode_partition_key_prefix(
+            Some(&group),
+            None,
+            Some(hi_slot),
+        )));
+        let range_bounds = RangeBounds::new(lower, upper).map_err(|_| {
+            PartitionRouteError::InvalidRangeBindings(format!(
+                "range {range_id} invalid list byte bounds"
+            ))
+        })?;
+        Ok(Self {
+            range_id,
+            logical_partition_id: Some(logical_partition_id),
+            owner_id,
+            epoch,
+            range_bounds,
+            slot_span,
+            list_group: Some(group),
+            int_range: None,
+            text_range: None,
+            is_null_partition: false,
+        })
+    }
+
+    pub fn for_null_partition(
+        range_id: u64,
+        logical_partition_id: LogicalPartitionId,
+        owner_id: impl Into<String>,
+        epoch: u64,
+    ) -> Result<Self, PartitionRouteError> {
+        let owner_id = validate_mapping_owner(range_id, owner_id.into(), epoch)?;
+        let range_bounds = RangeBounds::new(
+            RangeBound::key([NULL_PARTITION_TAG]),
+            RangeBound::key([NON_NULL_RANGE_TAG]),
+        )
+        .expect("invariant: 0x00 < 0x01");
+        Ok(Self {
+            range_id,
+            logical_partition_id: Some(logical_partition_id),
+            owner_id,
+            epoch,
+            range_bounds,
+            slot_span: None,
+            list_group: None,
+            int_range: None,
+            text_range: None,
+            is_null_partition: true,
+        })
+    }
+
+    pub fn from_composite_binding(
+        logical_partition_id: LogicalPartitionId,
+        prefix: &CompositeKeyPrefix,
+        binding: &PhysicalRangeBinding,
+    ) -> Result<Self, PartitionRouteError> {
+        let owner_id =
+            validate_mapping_owner(binding.range_id, binding.owner_id.clone(), binding.epoch)?;
+        let range_bounds = range_bounds_for_binding(prefix, binding).map_err(|_| {
+            PartitionRouteError::InvalidRangeBindings(format!(
+                "range {} invalid composite bounds",
+                binding.range_id
+            ))
+        })?;
+        let int_range = match (prefix.window_start_ns, prefix.window_end_ns) {
+            (Some(lo), Some(hi)) => Some((Some(lo), Some(hi))),
+            _ => None,
+        };
+        Ok(Self {
+            range_id: binding.range_id,
+            logical_partition_id: Some(logical_partition_id),
+            owner_id,
+            epoch: binding.epoch,
+            range_bounds,
+            slot_span: Some((binding.slot_start, binding.slot_end)),
+            list_group: prefix.list_group.clone(),
+            int_range,
+            text_range: None,
+            is_null_partition: false,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionPartitionRegistration {
+    pub spec: PartitionSpec,
+    pub ranges: Vec<PartitionRangeMapping>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeCompareOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScatterPredicate {
+    Unbounded,
+    Eq {
+        column: String,
+        value: PartitionKeyValue,
+    },
+    InList {
+        column: String,
+        values: Vec<PartitionKeyValue>,
+    },
+    Compare {
+        column: String,
+        op: RangeCompareOp,
+        value: PartitionKeyValue,
+    },
+    Between {
+        column: String,
+        low: PartitionKeyValue,
+        high: PartitionKeyValue,
+    },
+    IsNull {
+        column: String,
+    },
+    NonPrunable {
+        reason: String,
+    },
+    And(Vec<ScatterPredicate>),
+    Or(Vec<ScatterPredicate>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LegCutV2Range {
+    pub range_id: u64,
+    pub logical_partition_id: Option<String>,
+    pub bounds: RangeBounds,
+    pub ownership_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegCutV2 {
+    pub version: u8,
+    pub collection: String,
+    pub owner_id: String,
+    pub pruned: bool,
+    pub ranges: Vec<LegCutV2Range>,
+}
+
+impl LegCutV2 {
+    pub fn encode(&self) -> Result<String, PartitionRouteError> {
+        self.validate()?;
+        let json = ::serde_json::to_string(self).map_err(|err| {
+            PartitionRouteError::InvalidRangeBindings(format!("failed to encode LEG_CUT_V2: {err}"))
+        })?;
+        Ok(format!("{LEG_CUT_V2_PREFIX}{json}"))
+    }
+
+    pub fn decode(encoded: &str) -> Result<Self, PartitionRouteError> {
+        let Some(payload) = encoded.strip_prefix(LEG_CUT_V2_PREFIX) else {
+            return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                "missing LEG_CUT_V2 prefix in {encoded:?}"
+            )));
+        };
+        let cut: Self = ::serde_json::from_str(payload).map_err(|err| {
+            PartitionRouteError::InvalidRangeBindings(format!("invalid LEG_CUT_V2 payload: {err}"))
+        })?;
+        cut.validate()?;
+        Ok(cut)
+    }
+
+    fn validate(&self) -> Result<(), PartitionRouteError> {
+        if self.version != LEG_CUT_V2_VERSION {
+            return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                "unsupported LEG_CUT_V2 version {} (expected {LEG_CUT_V2_VERSION})",
+                self.version
+            )));
+        }
+        if self.collection.trim().is_empty() || self.owner_id.trim().is_empty() {
+            return Err(PartitionRouteError::InvalidRangeBindings(
+                "LEG_CUT_V2 requires non-empty collection and owner_id".to_owned(),
+            ));
+        }
+        if self.ranges.is_empty() {
+            return Err(PartitionRouteError::InvalidRangeBindings(
+                "LEG_CUT_V2 requires >= 1 range cut".to_owned(),
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
+        for range in &self.ranges {
+            if range.ownership_epoch == 0 {
+                return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                    "LEG_CUT_V2 range {} has epoch 0",
+                    range.range_id
+                )));
+            }
+            if !seen_ids.insert(range.range_id) {
+                return Err(PartitionRouteError::InvalidRangeBindings(format!(
+                    "LEG_CUT_V2 duplicate range_id {}",
+                    range.range_id
+                )));
+            }
+            RangeBounds::new(range.bounds.lower().clone(), range.bounds.upper().clone()).map_err(
+                |_| {
+                    PartitionRouteError::InvalidRangeBindings(format!(
+                        "LEG_CUT_V2 range {} has inverted or empty bounds",
+                        range.range_id
+                    ))
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedScatterPlan {
+    pub collection: String,
+    pub target_range_ids: Vec<u64>,
+    pub targets: Vec<PartitionRangeMapping>,
+    pub legs: Vec<LegCutV2>,
+    pub trace: QueryRangeTrace,
+    pub total_ranges: usize,
+    pub pruned_ranges: usize,
+    pub is_full_scatter: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +1060,11 @@ pub fn uniform_slot_bindings(
         .collect()
 }
 
+pub fn encode_ordered_i64(value: i64) -> [u8; 8] {
+    let ordered = u64::from_be_bytes(value.to_be_bytes()) ^ (1u64 << 63);
+    ordered.to_be_bytes()
+}
+
 pub fn encode_partition_key_prefix(
     list_group: Option<&str>,
     window_start_ns: Option<i64>,
@@ -544,8 +1082,7 @@ pub fn encode_partition_key_prefix(
         out.extend_from_slice(&[0x00, 0x00]);
     }
     if let Some(ts_ns) = window_start_ns {
-        let ordered = u64::from_be_bytes(ts_ns.to_be_bytes()) ^ (1u64 << 63);
-        out.extend_from_slice(&ordered.to_be_bytes());
+        out.extend_from_slice(&encode_ordered_i64(ts_ns));
     }
     if let Some(slot) = hash_slot {
         out.extend_from_slice(&slot.to_be_bytes());
@@ -576,6 +1113,13 @@ pub struct PartitionCatalog {
     partitions: BTreeMap<LogicalPartitionId, PartitionEntry>,
     by_prefix: BTreeMap<(Option<String>, Option<i64>), LogicalPartitionId>,
     used_range_ids: BTreeSet<u64>,
+    collections: BTreeMap<String, CollectionPartitionRegistration>,
+}
+
+impl Default for PartitionCatalog {
+    fn default() -> Self {
+        Self::multi_collection()
+    }
 }
 
 impl PartitionCatalog {
@@ -585,7 +1129,111 @@ impl PartitionCatalog {
             partitions: BTreeMap::new(),
             by_prefix: BTreeMap::new(),
             used_range_ids: BTreeSet::new(),
+            collections: BTreeMap::new(),
         }
+    }
+
+    pub fn multi_collection() -> Self {
+        let default_scheme = CompositePartitionScheme {
+            levels: vec![PartitionLevel::Hash {
+                column: "_id".to_owned(),
+                bucket_count: 1,
+            }],
+        };
+        Self::new(default_scheme)
+    }
+
+    pub fn register_collection(
+        &mut self,
+        collection: impl Into<String>,
+        spec: PartitionSpec,
+        mut ranges: Vec<PartitionRangeMapping>,
+    ) -> Result<(), PartitionRouteError> {
+        let collection = collection.into();
+        let trimmed = collection.trim();
+        if trimmed.is_empty() {
+            return Err(PartitionRouteError::InvalidPartition(
+                "collection name must not be empty".to_owned(),
+            ));
+        }
+        spec.validate()
+            .map_err(|err| PartitionRouteError::InvalidPartition(err.to_string()))?;
+        ranges.sort_by(|left, right| {
+            left.range_bounds
+                .cmp(&right.range_bounds)
+                .then_with(|| left.range_id.cmp(&right.range_id))
+        });
+        validate_collection_ranges(&spec, &ranges)?;
+        self.collections.insert(
+            trimmed.to_owned(),
+            CollectionPartitionRegistration { spec, ranges },
+        );
+        Ok(())
+    }
+
+    pub fn collection_spec(&self, collection: &str) -> Option<&PartitionSpec> {
+        self.collections.get(collection).map(|entry| &entry.spec)
+    }
+
+    pub fn collection_ranges(&self, collection: &str) -> Option<&[PartitionRangeMapping]> {
+        self.collections
+            .get(collection)
+            .map(|entry| entry.ranges.as_slice())
+    }
+
+    pub fn route_collection_write(
+        &self,
+        collection: &str,
+        key_values: &BTreeMap<String, Option<PartitionKeyValue>>,
+        now_ns: i64,
+    ) -> Result<&PartitionRangeMapping, PartitionRouteError> {
+        let Some(reg) = self.collections.get(collection) else {
+            return Err(PartitionRouteError::InvalidPartition(format!(
+                "collection {collection:?} is not registered in partition catalog"
+            )));
+        };
+        route_registered_collection_write(reg, key_values, now_ns)
+    }
+
+    pub fn plan_pruned_scatter(
+        &self,
+        collection: &str,
+        predicate: &ScatterPredicate,
+    ) -> Result<PrunedScatterPlan, PartitionRouteError> {
+        if let Some(reg) = self.collections.get(collection) {
+            return plan_pruned_scatter_for_registration(collection, reg, predicate);
+        }
+        if !self.partitions.is_empty() {
+            let synth = self.synthesize_single_collection_registration()?;
+            return plan_pruned_scatter_for_registration(collection, &synth, predicate);
+        }
+        Err(PartitionRouteError::InvalidPartition(format!(
+            "collection {collection:?} is not registered in partition catalog"
+        )))
+    }
+
+    fn synthesize_single_collection_registration(
+        &self,
+    ) -> Result<CollectionPartitionRegistration, PartitionRouteError> {
+        let mut ranges = Vec::new();
+        for entry in self.partitions.values() {
+            for binding in &entry.ranges {
+                ranges.push(PartitionRangeMapping::from_composite_binding(
+                    entry.logical_partition_id.clone(),
+                    &entry.prefix,
+                    binding,
+                )?);
+            }
+        }
+        ranges.sort_by(|left, right| {
+            left.range_bounds
+                .cmp(&right.range_bounds)
+                .then_with(|| left.range_id.cmp(&right.range_id))
+        });
+        Ok(CollectionPartitionRegistration {
+            spec: PartitionSpec::from_composite(self.scheme.clone()),
+            ranges,
+        })
     }
 
     pub fn scheme(&self) -> &CompositePartitionScheme {
@@ -1131,13 +1779,800 @@ fn entry_matches_predicates(
         && predicates.time_max_exclusive_ns.is_none_or(|m| lo < m)
 }
 
+fn validate_mapping_owner(
+    range_id: u64,
+    owner_id: String,
+    epoch: u64,
+) -> Result<String, PartitionRouteError> {
+    if owner_id.trim().is_empty() || epoch == 0 {
+        return Err(PartitionRouteError::InvalidRangeBindings(format!(
+            "range {range_id} requires non-empty owner_id and epoch > 0"
+        )));
+    }
+    Ok(owner_id)
+}
+
+fn tagged_ordered_i64(value: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(NON_NULL_RANGE_TAG);
+    out.extend_from_slice(&encode_ordered_i64(value));
+    out
+}
+
+fn tagged_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.push(NON_NULL_RANGE_TAG);
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn next_lex_key(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    out.push(0x00);
+    out
+}
+
+fn hash_partition_key_value(value: &PartitionKeyValue) -> u16 {
+    match value {
+        PartitionKeyValue::Bytes(b) => hash_key_to_slot(b),
+        PartitionKeyValue::Text(t) => hash_key_to_slot(t.as_bytes()),
+        PartitionKeyValue::TimestampNs(ts) => hash_key_to_slot(&ts.to_be_bytes()),
+    }
+}
+
+fn validate_collection_ranges(
+    spec: &PartitionSpec,
+    sorted_ranges: &[PartitionRangeMapping],
+) -> Result<(), PartitionRouteError> {
+    let bad = PartitionRouteError::InvalidRangeBindings;
+    if sorted_ranges.is_empty() {
+        return Err(bad("collection requires >= 1 physical range".to_owned()));
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut null_count = 0usize;
+    for (idx, range) in sorted_ranges.iter().enumerate() {
+        validate_mapping_owner(range.range_id, range.owner_id.clone(), range.epoch)?;
+        if !seen_ids.insert(range.range_id) {
+            return Err(bad(format!("duplicate range_id {}", range.range_id)));
+        }
+        if idx > 0
+            && sorted_ranges[idx - 1]
+                .range_bounds
+                .overlaps(&range.range_bounds)
+        {
+            return Err(bad(format!(
+                "range {} bounds overlap range {}",
+                range.range_id,
+                sorted_ranges[idx - 1].range_id
+            )));
+        }
+        if range.is_null_partition {
+            null_count += 1;
+        }
+    }
+    match spec {
+        PartitionSpec::Hash { .. } => {
+            let mut bindings: Vec<PhysicalRangeBinding> = Vec::with_capacity(sorted_ranges.len());
+            for range in sorted_ranges {
+                let Some((slot_start, slot_end)) = range.slot_span else {
+                    return Err(bad(format!(
+                        "hash range {} missing slot_span",
+                        range.range_id
+                    )));
+                };
+                bindings.push(PhysicalRangeBinding {
+                    range_id: range.range_id,
+                    owner_id: range.owner_id.clone(),
+                    epoch: range.epoch,
+                    slot_start,
+                    slot_end,
+                });
+            }
+            bindings.sort_by_key(|b| (b.slot_start, b.slot_end));
+            validate_contiguous_range_tiling(&bindings)?;
+        }
+        PartitionSpec::Range {
+            has_null_partition, ..
+        } => {
+            if *has_null_partition && null_count == 0 {
+                return Err(bad(
+                    "spec declares has_null_partition=true but no null range was registered"
+                        .to_owned(),
+                ));
+            }
+        }
+        PartitionSpec::List {
+            groups,
+            allow_default,
+            has_null_partition,
+            ..
+        } => {
+            if *has_null_partition && null_count == 0 {
+                return Err(bad(
+                    "list spec declares has_null_partition=true but no null range was registered"
+                        .to_owned(),
+                ));
+            }
+            for range in sorted_ranges.iter().filter(|r| !r.is_null_partition) {
+                let Some(group) = range.list_group.as_deref() else {
+                    return Err(bad(format!(
+                        "list range {} missing list_group",
+                        range.range_id
+                    )));
+                };
+                let known =
+                    groups.contains_key(group) || (*allow_default && group == DEFAULT_LIST_GROUP);
+                if !known {
+                    return Err(PartitionRouteError::InvalidPartition(format!(
+                        "unknown list group {group:?} on range {}",
+                        range.range_id
+                    )));
+                }
+            }
+        }
+        PartitionSpec::Composite { .. } => {}
+    }
+    Ok(())
+}
+
+fn route_registered_collection_write<'a>(
+    reg: &'a CollectionPartitionRegistration,
+    key_values: &BTreeMap<String, Option<PartitionKeyValue>>,
+    now_ns: i64,
+) -> Result<&'a PartitionRangeMapping, PartitionRouteError> {
+    match &reg.spec {
+        PartitionSpec::Hash { column, .. } => {
+            let value = require_non_null_key(key_values, column)?;
+            let slot = hash_partition_key_value(value);
+            reg.ranges
+                .iter()
+                .find(|r| {
+                    !r.is_null_partition
+                        && r.slot_span.is_some_and(|(lo, hi)| (lo..hi).contains(&slot))
+                })
+                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                    list_group: None,
+                    window_start_ns: None,
+                })
+        }
+        PartitionSpec::Range {
+            column,
+            window_ns,
+            retention_cutoff_ns,
+            has_null_partition,
+        } => {
+            let Some(value) = lookup_optional_key(key_values, column)? else {
+                return route_null_range(reg, column, *has_null_partition);
+            };
+            if let (Some(w), PartitionKeyValue::TimestampNs(ts)) = (window_ns, value) {
+                if let LateArrivalDisposition::RejectedPastRetention {
+                    observed_at_ns,
+                    cutoff_ns,
+                } = classify_time_window(*ts, now_ns, *w, *retention_cutoff_ns)?
+                {
+                    return Err(PartitionRouteError::RejectedPastRetention {
+                        observed_at_ns,
+                        cutoff_ns,
+                    });
+                }
+            }
+            reg.ranges
+                .iter()
+                .find(|r| !r.is_null_partition && range_mapping_contains_value(r, value))
+                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                    list_group: None,
+                    window_start_ns: match value {
+                        PartitionKeyValue::TimestampNs(ts) => Some(*ts),
+                        _ => None,
+                    },
+                })
+        }
+        PartitionSpec::List {
+            column,
+            groups,
+            allow_default,
+            has_null_partition,
+        } => {
+            let Some(value) = lookup_optional_key(key_values, column)? else {
+                return route_null_range(reg, column, *has_null_partition);
+            };
+            let PartitionKeyValue::Text(raw) = value else {
+                return Err(PartitionRouteError::InvalidKey {
+                    column: column.clone(),
+                    reason: "expected text value for LIST partition".to_owned(),
+                });
+            };
+            let group = find_list_group(raw, groups, *allow_default).ok_or_else(|| {
+                PartitionRouteError::UnmappedListValue {
+                    column: column.clone(),
+                    value: raw.clone(),
+                }
+            })?;
+            let slot = hash_key_to_slot(raw.as_bytes());
+            reg.ranges
+                .iter()
+                .find(|r| {
+                    !r.is_null_partition
+                        && r.list_group.as_deref() == Some(group.as_str())
+                        && r.slot_span.is_none_or(|(lo, hi)| (lo..hi).contains(&slot))
+                })
+                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                    list_group: Some(group),
+                    window_start_ns: None,
+                })
+        }
+        PartitionSpec::Composite {
+            scheme,
+            null_partition_columns,
+        } => {
+            let mut non_null = BTreeMap::new();
+            for level in scheme.levels() {
+                let col = level.column();
+                match lookup_optional_key(key_values, col)? {
+                    Some(val) => {
+                        non_null.insert(col.to_owned(), val.clone());
+                    }
+                    None => {
+                        return route_null_range(reg, col, null_partition_columns.contains(col));
+                    }
+                }
+            }
+            let coords = extract_write_coordinates(scheme, &non_null, now_ns)?;
+            let slot = coords.hash_slot.unwrap_or(0);
+            reg.ranges
+                .iter()
+                .find(|r| {
+                    !r.is_null_partition
+                        && r.list_group == coords.list_group
+                        && coords.window_start_ns.is_none_or(|ws| {
+                            r.int_range.is_some_and(|(lo, hi)| {
+                                lo == Some(ws) && hi.is_some_and(|h| h > ws)
+                            })
+                        })
+                        && r.slot_span.is_none_or(|(lo, hi)| (lo..hi).contains(&slot))
+                })
+                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                    list_group: coords.list_group,
+                    window_start_ns: coords.window_start_ns,
+                })
+        }
+    }
+}
+
+fn lookup_optional_key<'a>(
+    key_values: &'a BTreeMap<String, Option<PartitionKeyValue>>,
+    column: &str,
+) -> Result<Option<&'a PartitionKeyValue>, PartitionRouteError> {
+    key_values
+        .get(column)
+        .map(Option::as_ref)
+        .ok_or_else(|| PartitionRouteError::InvalidKey {
+            column: column.to_owned(),
+            reason: "missing partition key".to_owned(),
+        })
+}
+
+fn require_non_null_key<'a>(
+    key_values: &'a BTreeMap<String, Option<PartitionKeyValue>>,
+    column: &str,
+) -> Result<&'a PartitionKeyValue, PartitionRouteError> {
+    lookup_optional_key(key_values, column)?.ok_or_else(|| PartitionRouteError::InvalidKey {
+        column: column.to_owned(),
+        reason: "null value not permitted for partition column".to_owned(),
+    })
+}
+
+fn route_null_range<'a>(
+    reg: &'a CollectionPartitionRegistration,
+    column: &str,
+    has_null_partition: bool,
+) -> Result<&'a PartitionRangeMapping, PartitionRouteError> {
+    if !has_null_partition {
+        return Err(PartitionRouteError::InvalidKey {
+            column: column.to_owned(),
+            reason: "null value rejected without a declared null partition".to_owned(),
+        });
+    }
+    reg.ranges
+        .iter()
+        .find(|r| r.is_null_partition)
+        .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+            list_group: None,
+            window_start_ns: None,
+        })
+}
+
+fn range_mapping_contains_value(range: &PartitionRangeMapping, value: &PartitionKeyValue) -> bool {
+    match value {
+        PartitionKeyValue::TimestampNs(ts) => {
+            if let Some((lo, hi)) = range.int_range {
+                lo.is_none_or(|l| *ts >= l) && hi.is_none_or(|h| *ts < h)
+            } else {
+                range.range_bounds.contains(&tagged_ordered_i64(*ts))
+            }
+        }
+        PartitionKeyValue::Text(s) => {
+            if let Some((lo, hi)) = range.text_range.as_ref() {
+                lo.as_deref().is_none_or(|l| s.as_str() >= l)
+                    && hi.as_deref().is_none_or(|h| s.as_str() < h)
+            } else {
+                range.range_bounds.contains(&tagged_bytes(s.as_bytes()))
+            }
+        }
+        PartitionKeyValue::Bytes(b) => range.range_bounds.contains(b),
+    }
+}
+
+struct ScatterEvalResult {
+    matched: BTreeSet<usize>,
+    used_full_scatter: bool,
+}
+
+fn all_range_indices(count: usize) -> BTreeSet<usize> {
+    (0..count).collect()
+}
+
+fn full_scatter_result(count: usize) -> ScatterEvalResult {
+    ScatterEvalResult {
+        matched: all_range_indices(count),
+        used_full_scatter: true,
+    }
+}
+
+fn plan_pruned_scatter_for_registration(
+    collection: &str,
+    reg: &CollectionPartitionRegistration,
+    predicate: &ScatterPredicate,
+) -> Result<PrunedScatterPlan, PartitionRouteError> {
+    let eval = eval_scatter_predicate(reg, predicate, 0)?;
+    let total_ranges = reg.ranges.len();
+    let mut targets = Vec::with_capacity(eval.matched.len());
+    for idx in eval.matched {
+        targets.push(reg.ranges[idx].clone());
+    }
+    targets.sort_by(|left, right| {
+        left.range_bounds
+            .cmp(&right.range_bounds)
+            .then_with(|| left.range_id.cmp(&right.range_id))
+    });
+    let target_range_ids: Vec<u64> = targets.iter().map(|r| r.range_id).collect();
+    let pruned_ranges = total_ranges.saturating_sub(targets.len());
+    let is_full_scatter = eval.used_full_scatter;
+
+    let touch_kind = if is_full_scatter {
+        RangeTouchKind::ScatterRead
+    } else if targets.len() == 1 && predicate_is_point_lookup(predicate) {
+        RangeTouchKind::PointRead
+    } else {
+        RangeTouchKind::PrunedScan
+    };
+
+    let mut trace = QueryRangeTrace::new();
+    for target in &targets {
+        trace.record(RangeTouch {
+            collection: collection.to_owned(),
+            logical_partition_id: target
+                .logical_partition_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            range_id: target.range_id,
+            owner_id: target.owner_id.clone(),
+            ownership_epoch: target.epoch,
+            kind: touch_kind,
+        });
+    }
+    let legs = build_leg_cuts_v2(collection, !is_full_scatter, &targets);
+
+    assert_eq!(
+        targets.len(),
+        target_range_ids.len(),
+        "invariant: target_range_ids matches targets"
+    );
+    assert_eq!(
+        targets.len() + pruned_ranges,
+        total_ranges,
+        "invariant: targets + pruned == total_ranges"
+    );
+    assert!(
+        trace.touches_exact_ranges(&target_range_ids),
+        "invariant: QueryRangeTrace must match exact planned target range IDs"
+    );
+
+    Ok(PrunedScatterPlan {
+        collection: collection.to_owned(),
+        target_range_ids,
+        targets,
+        legs,
+        trace,
+        total_ranges,
+        pruned_ranges,
+        is_full_scatter,
+    })
+}
+
+fn predicate_is_point_lookup(predicate: &ScatterPredicate) -> bool {
+    match predicate {
+        ScatterPredicate::Eq { .. } | ScatterPredicate::IsNull { .. } => true,
+        ScatterPredicate::And(children) => {
+            !children.is_empty() && children.iter().all(predicate_is_point_lookup)
+        }
+        _ => false,
+    }
+}
+
+fn build_leg_cuts_v2(
+    collection: &str,
+    pruned: bool,
+    targets: &[PartitionRangeMapping],
+) -> Vec<LegCutV2> {
+    let mut by_owner: BTreeMap<&str, Vec<LegCutV2Range>> = BTreeMap::new();
+    for target in targets {
+        by_owner
+            .entry(target.owner_id.as_str())
+            .or_default()
+            .push(LegCutV2Range {
+                range_id: target.range_id,
+                logical_partition_id: target
+                    .logical_partition_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned()),
+                bounds: target.range_bounds.clone(),
+                ownership_epoch: target.epoch,
+            });
+    }
+    by_owner
+        .into_iter()
+        .map(|(owner_id, mut ranges)| {
+            ranges.sort();
+            LegCutV2 {
+                version: LEG_CUT_V2_VERSION,
+                collection: collection.to_owned(),
+                owner_id: owner_id.to_owned(),
+                pruned,
+                ranges,
+            }
+        })
+        .collect()
+}
+
+fn eval_scatter_predicate(
+    reg: &CollectionPartitionRegistration,
+    predicate: &ScatterPredicate,
+    depth: usize,
+) -> Result<ScatterEvalResult, PartitionRouteError> {
+    if depth > SCATTER_PREDICATE_MAX_DEPTH {
+        return Err(PartitionRouteError::InvalidPartition(format!(
+            "scatter predicate exceeds max depth {SCATTER_PREDICATE_MAX_DEPTH}"
+        )));
+    }
+    let count = reg.ranges.len();
+    match predicate {
+        ScatterPredicate::Unbounded | ScatterPredicate::NonPrunable { .. } => {
+            Ok(full_scatter_result(count))
+        }
+        ScatterPredicate::Eq { column, value } => Ok(eval_eq_predicate(reg, column, value)),
+        ScatterPredicate::InList { column, values } => eval_in_list_predicate(reg, column, values),
+        ScatterPredicate::Compare { column, op, value } => {
+            Ok(eval_compare_predicate(reg, column, *op, value))
+        }
+        ScatterPredicate::Between { column, low, high } => {
+            Ok(eval_between_predicate(reg, column, low, high))
+        }
+        ScatterPredicate::IsNull { column } => Ok(eval_is_null_predicate(reg, column)),
+        ScatterPredicate::And(children) => {
+            if children.is_empty() {
+                return Ok(full_scatter_result(count));
+            }
+            let mut acc = all_range_indices(count);
+            let mut any_pruned = false;
+            for child in children {
+                let res = eval_scatter_predicate(reg, child, depth + 1)?;
+                acc = acc.intersection(&res.matched).copied().collect();
+                if !res.used_full_scatter {
+                    any_pruned = true;
+                }
+            }
+            Ok(ScatterEvalResult {
+                matched: acc,
+                used_full_scatter: !any_pruned,
+            })
+        }
+        ScatterPredicate::Or(children) => {
+            if children.is_empty() {
+                return Ok(ScatterEvalResult {
+                    matched: BTreeSet::new(),
+                    used_full_scatter: false,
+                });
+            }
+            let mut acc = BTreeSet::new();
+            let mut any_full_scatter = false;
+            for child in children {
+                let res = eval_scatter_predicate(reg, child, depth + 1)?;
+                acc.extend(res.matched);
+                if res.used_full_scatter {
+                    any_full_scatter = true;
+                }
+            }
+            Ok(ScatterEvalResult {
+                matched: acc,
+                used_full_scatter: any_full_scatter,
+            })
+        }
+    }
+}
+
+fn eval_eq_predicate(
+    reg: &CollectionPartitionRegistration,
+    column: &str,
+    value: &PartitionKeyValue,
+) -> ScatterEvalResult {
+    let count = reg.ranges.len();
+    if let Some((list_col, groups, allow_default)) = spec_list_axis(&reg.spec) {
+        if list_col == column {
+            let PartitionKeyValue::Text(raw) = value else {
+                return full_scatter_result(count);
+            };
+            let Some(group) = find_list_group(raw, groups, allow_default) else {
+                return ScatterEvalResult {
+                    matched: BTreeSet::new(),
+                    used_full_scatter: false,
+                };
+            };
+            let matched = reg
+                .ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    !r.is_null_partition && r.list_group.as_deref() == Some(group.as_str())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            return ScatterEvalResult {
+                matched,
+                used_full_scatter: false,
+            };
+        }
+    }
+    if let Some(range_col) = spec_range_axis(&reg.spec) {
+        if range_col == column {
+            let matched = reg
+                .ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.is_null_partition && range_mapping_contains_value(r, value))
+                .map(|(i, _)| i)
+                .collect();
+            return ScatterEvalResult {
+                matched,
+                used_full_scatter: false,
+            };
+        }
+    }
+    if let Some(hash_col) = spec_hash_axis(&reg.spec) {
+        if hash_col == column {
+            let slot = hash_partition_key_value(value);
+            let matched = reg
+                .ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    !r.is_null_partition
+                        && r.slot_span.is_some_and(|(lo, hi)| (lo..hi).contains(&slot))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            return ScatterEvalResult {
+                matched,
+                used_full_scatter: false,
+            };
+        }
+    }
+    full_scatter_result(count)
+}
+
+fn eval_in_list_predicate(
+    reg: &CollectionPartitionRegistration,
+    column: &str,
+    values: &[PartitionKeyValue],
+) -> Result<ScatterEvalResult, PartitionRouteError> {
+    let count = reg.ranges.len();
+    if !reg.spec.partition_columns().contains(&column) {
+        return Ok(full_scatter_result(count));
+    }
+    if values.is_empty() {
+        return Ok(ScatterEvalResult {
+            matched: BTreeSet::new(),
+            used_full_scatter: false,
+        });
+    }
+    let mut acc = BTreeSet::new();
+    let mut any_full_scatter = false;
+    for value in values {
+        let res = eval_eq_predicate(reg, column, value);
+        acc.extend(res.matched);
+        if res.used_full_scatter {
+            any_full_scatter = true;
+        }
+    }
+    Ok(ScatterEvalResult {
+        matched: acc,
+        used_full_scatter: any_full_scatter,
+    })
+}
+
+fn eval_compare_predicate(
+    reg: &CollectionPartitionRegistration,
+    column: &str,
+    op: RangeCompareOp,
+    value: &PartitionKeyValue,
+) -> ScatterEvalResult {
+    let count = reg.ranges.len();
+    if spec_range_axis(&reg.spec) != Some(column) {
+        return full_scatter_result(count);
+    }
+    let matched = reg
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.is_null_partition && range_matches_compare(r, op, value))
+        .map(|(i, _)| i)
+        .collect();
+    ScatterEvalResult {
+        matched,
+        used_full_scatter: false,
+    }
+}
+
+fn eval_between_predicate(
+    reg: &CollectionPartitionRegistration,
+    column: &str,
+    low: &PartitionKeyValue,
+    high: &PartitionKeyValue,
+) -> ScatterEvalResult {
+    let count = reg.ranges.len();
+    if spec_range_axis(&reg.spec) != Some(column) {
+        return full_scatter_result(count);
+    }
+    let same_kind = matches!(
+        (low, high),
+        (
+            PartitionKeyValue::TimestampNs(_),
+            PartitionKeyValue::TimestampNs(_)
+        ) | (PartitionKeyValue::Text(_), PartitionKeyValue::Text(_))
+            | (PartitionKeyValue::Bytes(_), PartitionKeyValue::Bytes(_))
+    );
+    if !same_kind {
+        return full_scatter_result(count);
+    }
+    if low > high {
+        return ScatterEvalResult {
+            matched: BTreeSet::new(),
+            used_full_scatter: false,
+        };
+    }
+    let ge = eval_compare_predicate(reg, column, RangeCompareOp::Ge, low);
+    let le = eval_compare_predicate(reg, column, RangeCompareOp::Le, high);
+    ScatterEvalResult {
+        matched: ge.matched.intersection(&le.matched).copied().collect(),
+        used_full_scatter: false,
+    }
+}
+
+fn eval_is_null_predicate(
+    reg: &CollectionPartitionRegistration,
+    column: &str,
+) -> ScatterEvalResult {
+    if !reg.spec.has_null_partition_for(column) {
+        return full_scatter_result(reg.ranges.len());
+    }
+    let matched: BTreeSet<usize> = reg
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_null_partition)
+        .map(|(i, _)| i)
+        .collect();
+    if matched.is_empty() {
+        return full_scatter_result(reg.ranges.len());
+    }
+    ScatterEvalResult {
+        matched,
+        used_full_scatter: false,
+    }
+}
+
+fn range_matches_compare(
+    range: &PartitionRangeMapping,
+    op: RangeCompareOp,
+    value: &PartitionKeyValue,
+) -> bool {
+    match value {
+        PartitionKeyValue::TimestampNs(v) => {
+            if let Some((lo, hi)) = range.int_range {
+                match op {
+                    RangeCompareOp::Ge => hi.is_none_or(|h| h > *v),
+                    RangeCompareOp::Gt => v
+                        .checked_add(1)
+                        .is_some_and(|next| hi.is_none_or(|h| h > next)),
+                    RangeCompareOp::Lt => lo.is_none_or(|l| l < *v),
+                    RangeCompareOp::Le => match v.checked_add(1) {
+                        Some(next) => lo.is_none_or(|l| l < next),
+                        None => true,
+                    },
+                }
+            } else {
+                let encoded = tagged_ordered_i64(*v);
+                bytes_range_matches_compare(&range.range_bounds, op, &encoded)
+            }
+        }
+        PartitionKeyValue::Text(s) => {
+            if let Some((lo, hi)) = range.text_range.as_ref() {
+                match op {
+                    RangeCompareOp::Ge => hi.as_deref().is_none_or(|h| h > s.as_str()),
+                    RangeCompareOp::Gt => {
+                        let succ = next_lex_key(s.as_bytes());
+                        hi.as_deref().is_none_or(|h| h.as_bytes() > succ.as_slice())
+                    }
+                    RangeCompareOp::Lt => lo.as_deref().is_none_or(|l| l < s.as_str()),
+                    RangeCompareOp::Le => lo.as_deref().is_none_or(|l| l <= s.as_str()),
+                }
+            } else {
+                let encoded = tagged_bytes(s.as_bytes());
+                bytes_range_matches_compare(&range.range_bounds, op, &encoded)
+            }
+        }
+        PartitionKeyValue::Bytes(b) => bytes_range_matches_compare(&range.range_bounds, op, b),
+    }
+}
+
+fn bytes_range_matches_compare(bounds: &RangeBounds, op: RangeCompareOp, key: &[u8]) -> bool {
+    let query = match op {
+        RangeCompareOp::Ge => RangeBounds::new(RangeBound::key(key.to_vec()), RangeBound::Max),
+        RangeCompareOp::Gt => RangeBounds::new(RangeBound::key(next_lex_key(key)), RangeBound::Max),
+        RangeCompareOp::Lt => RangeBounds::new(RangeBound::Min, RangeBound::key(key.to_vec())),
+        RangeCompareOp::Le => RangeBounds::new(RangeBound::Min, RangeBound::key(next_lex_key(key))),
+    };
+    query.is_ok_and(|q| bounds.overlaps(&q))
+}
+
+fn spec_list_axis(spec: &PartitionSpec) -> Option<(&str, &BTreeMap<String, Vec<String>>, bool)> {
+    match spec {
+        PartitionSpec::List {
+            column,
+            groups,
+            allow_default,
+            ..
+        } => Some((column.as_str(), groups, *allow_default)),
+        PartitionSpec::Composite { scheme, .. } => scheme.list_level(),
+        _ => None,
+    }
+}
+
+fn spec_range_axis(spec: &PartitionSpec) -> Option<&str> {
+    match spec {
+        PartitionSpec::Range { column, .. } => Some(column.as_str()),
+        PartitionSpec::Composite { scheme, .. } => {
+            scheme.time_range_level().map(|(column, _, _)| column)
+        }
+        _ => None,
+    }
+}
+
+fn spec_hash_axis(spec: &PartitionSpec) -> Option<&str> {
+    match spec {
+        PartitionSpec::Hash { column, .. } => Some(column.as_str()),
+        PartitionSpec::Composite { scheme, .. } => scheme.hash_level().map(|(column, _)| column),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cluster::placement_policy::{
         resolve_effective_policy, DurabilityFloor, PlacementPolicyLayer,
     };
-    use crate::cluster::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
     use reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS;
 
     const HOUR_NS: i64 = 3_600_000_000_000;
@@ -1572,5 +3007,756 @@ mod tests {
                 right_owner: "n3".to_owned(),
             })
         );
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct OracleRow {
+        row_id: u64,
+        tenant: Option<String>,
+        region: Option<String>,
+        ts: Option<i64>,
+        score: i64,
+    }
+
+    fn execute_plan_against_shards(
+        plan: &PrunedScatterPlan,
+        shards: &BTreeMap<u64, Vec<OracleRow>>,
+        oracle: &[OracleRow],
+        filter: impl Fn(&OracleRow) -> bool,
+    ) {
+        let mut seen_ids = BTreeSet::new();
+        let mut got: BTreeMap<u64, OracleRow> = BTreeMap::new();
+        for &range_id in &plan.target_range_ids {
+            if let Some(rows) = shards.get(&range_id) {
+                for row in rows {
+                    if filter(row) {
+                        assert!(
+                            seen_ids.insert(row.row_id),
+                            "duplicate row_id {} returned across ranges in {}",
+                            row.row_id,
+                            plan.collection
+                        );
+                        got.insert(row.row_id, row.clone());
+                    }
+                }
+            }
+        }
+        let expected: BTreeMap<u64, OracleRow> = oracle
+            .iter()
+            .filter(|row| filter(row))
+            .map(|row| (row.row_id, row.clone()))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "pruned scatter diverged from unpartitioned full-scan oracle for {}",
+            plan.collection
+        );
+        for leg in &plan.legs {
+            let encoded = leg.encode().expect("invariant: valid LEG_CUT_V2 encodes");
+            let decoded = LegCutV2::decode(&encoded).expect("invariant: LEG_CUT_V2 decodes");
+            assert_eq!(&decoded, leg);
+        }
+    }
+
+    struct OracleDataset {
+        oracle: Vec<OracleRow>,
+        shards: BTreeMap<u64, Vec<OracleRow>>,
+    }
+
+    impl OracleDataset {
+        fn new() -> Self {
+            Self {
+                oracle: Vec::new(),
+                shards: BTreeMap::new(),
+            }
+        }
+
+        fn insert(&mut self, range_id: u64, row: OracleRow) {
+            self.oracle.push(row.clone());
+            self.shards.entry(range_id).or_default().push(row);
+        }
+    }
+
+    fn build_oracle_catalog() -> PartitionCatalog {
+        let mut catalog = PartitionCatalog::multi_collection();
+
+        let hash_bindings = uniform_slot_bindings(4, 100, &["n1".to_owned(), "n2".to_owned()], 3)
+            .expect("invariant: hash bindings");
+        let hash_ranges: Vec<PartitionRangeMapping> = hash_bindings
+            .iter()
+            .map(|b| PartitionRangeMapping::for_hash_binding(b).expect("invariant: hash map"))
+            .collect();
+        catalog
+            .register_collection(
+                "hash_accounts",
+                PartitionSpec::Hash {
+                    column: "tenant".to_owned(),
+                    bucket_count: 4,
+                },
+                hash_ranges,
+            )
+            .expect("invariant: register hash_accounts");
+
+        let range_no_null = vec![
+            PartitionRangeMapping::for_int_range(
+                200,
+                Some(LogicalPartitionId::new("r_neg").expect("pid")),
+                "r1",
+                2,
+                None,
+                Some(100),
+            )
+            .expect("r200"),
+            PartitionRangeMapping::for_int_range(
+                201,
+                Some(LogicalPartitionId::new("r_mid").expect("pid")),
+                "r2",
+                2,
+                Some(100),
+                Some(200),
+            )
+            .expect("r201"),
+            PartitionRangeMapping::for_int_range(
+                202,
+                Some(LogicalPartitionId::new("r_hi").expect("pid")),
+                "r3",
+                2,
+                Some(200),
+                None,
+            )
+            .expect("r202"),
+        ];
+        catalog
+            .register_collection(
+                "range_events",
+                PartitionSpec::Range {
+                    column: "ts".to_owned(),
+                    window_ns: None,
+                    retention_cutoff_ns: None,
+                    has_null_partition: false,
+                },
+                range_no_null.clone(),
+            )
+            .expect("invariant: register range_events");
+
+        let mut range_with_null = range_no_null;
+        range_with_null.push(
+            PartitionRangeMapping::for_null_partition(
+                209,
+                LogicalPartitionId::new("r_null").expect("pid"),
+                "r1",
+                2,
+            )
+            .expect("r209"),
+        );
+        catalog
+            .register_collection(
+                "range_events_nullable",
+                PartitionSpec::Range {
+                    column: "ts".to_owned(),
+                    window_ns: None,
+                    retention_cutoff_ns: None,
+                    has_null_partition: true,
+                },
+                range_with_null,
+            )
+            .expect("invariant: register range_events_nullable");
+
+        let list_ranges = vec![
+            PartitionRangeMapping::for_list_group(
+                300,
+                LogicalPartitionId::new("list_eu").expect("pid"),
+                "eu-1",
+                4,
+                "eu",
+                None,
+            )
+            .expect("l300"),
+            PartitionRangeMapping::for_list_group(
+                301,
+                LogicalPartitionId::new("list_us").expect("pid"),
+                "us-1",
+                4,
+                "us",
+                None,
+            )
+            .expect("l301"),
+            PartitionRangeMapping::for_list_group(
+                302,
+                LogicalPartitionId::new("list_def").expect("pid"),
+                "ap-1",
+                4,
+                DEFAULT_LIST_GROUP,
+                None,
+            )
+            .expect("l302"),
+        ];
+        catalog
+            .register_collection(
+                "list_customers",
+                PartitionSpec::List {
+                    column: "region".to_owned(),
+                    groups: region_groups(),
+                    allow_default: true,
+                    has_null_partition: false,
+                },
+                list_ranges,
+            )
+            .expect("invariant: register list_customers");
+
+        let comp_scheme = CompositePartitionScheme::new(vec![
+            PartitionLevel::List {
+                column: "region".to_owned(),
+                groups: region_groups(),
+                allow_default: false,
+            },
+            PartitionLevel::TimeRange {
+                column: "ts".to_owned(),
+                window_ns: 100,
+                retention_cutoff_ns: None,
+            },
+            PartitionLevel::Hash {
+                column: "tenant".to_owned(),
+                bucket_count: 2,
+            },
+        ])
+        .expect("invariant: valid composite scheme");
+        let mut comp_ranges = Vec::new();
+        let mut next_comp_id = 400u64;
+        for (group, owner) in [("eu", "eu-1"), ("us", "us-1")] {
+            for win_idx in 0..3i64 {
+                let prefix = CompositeKeyPrefix {
+                    list_group: Some(group.to_owned()),
+                    window_start_ns: Some(win_idx * 100),
+                    window_end_ns: Some((win_idx + 1) * 100),
+                    hash_slot: None,
+                };
+                let bindings = uniform_slot_bindings(2, next_comp_id, &[owner.to_owned()], 6)
+                    .expect("invariant: composite bindings");
+                next_comp_id += 2;
+                let pid = LogicalPartitionId::new(format!("{group}:w{win_idx}")).expect("pid");
+                for b in &bindings {
+                    comp_ranges.push(
+                        PartitionRangeMapping::from_composite_binding(pid.clone(), &prefix, b)
+                            .expect("invariant: composite mapping"),
+                    );
+                }
+            }
+        }
+        catalog
+            .register_collection(
+                "composite_metrics",
+                PartitionSpec::from_composite(comp_scheme),
+                comp_ranges,
+            )
+            .expect("invariant: register composite_metrics");
+        catalog
+    }
+
+    fn populate_oracle_datasets(
+        catalog: &PartitionCatalog,
+    ) -> (
+        OracleDataset,
+        OracleDataset,
+        OracleDataset,
+        OracleDataset,
+        OracleDataset,
+    ) {
+        let mut hash_ds = OracleDataset::new();
+        let mut range_ds = OracleDataset::new();
+        let mut range_null_ds = OracleDataset::new();
+        let mut list_ds = OracleDataset::new();
+        let mut comp_ds = OracleDataset::new();
+
+        let tenants = ["acme", "beta", "gamma", "delta", "omega"];
+        let regions_all = [
+            "eu-west-1",
+            "eu-central-1",
+            "us-east-1",
+            "us-west-2",
+            "ap-south-1",
+        ];
+        let timestamps = [0i64, 50, 99, 100, 150, 199, 200, 250, 299];
+        let mut row_id = 1u64;
+        for (ti, &tenant) in tenants.iter().enumerate() {
+            for (ri, &region) in regions_all.iter().enumerate() {
+                for (tsi, &ts) in timestamps.iter().enumerate() {
+                    let score = i64::try_from((ti * 17 + ri * 31 + tsi * 7) % 100)
+                        .expect("invariant: small score");
+                    let row = OracleRow {
+                        row_id,
+                        tenant: Some(tenant.to_owned()),
+                        region: Some(region.to_owned()),
+                        ts: Some(ts),
+                        score,
+                    };
+                    row_id += 1;
+
+                    let h_keys = BTreeMap::from([(
+                        "tenant".to_owned(),
+                        Some(PartitionKeyValue::Text(tenant.to_owned())),
+                    )]);
+                    let h_r = catalog
+                        .route_collection_write("hash_accounts", &h_keys, 300)
+                        .expect("hash route");
+                    hash_ds.insert(h_r.range_id, row.clone());
+
+                    let r_keys = BTreeMap::from([(
+                        "ts".to_owned(),
+                        Some(PartitionKeyValue::TimestampNs(ts)),
+                    )]);
+                    let r_r = catalog
+                        .route_collection_write("range_events", &r_keys, 300)
+                        .expect("range route");
+                    range_ds.insert(r_r.range_id, row.clone());
+
+                    let rn_r = catalog
+                        .route_collection_write("range_events_nullable", &r_keys, 300)
+                        .expect("range null route");
+                    range_null_ds.insert(rn_r.range_id, row.clone());
+
+                    let l_keys = BTreeMap::from([(
+                        "region".to_owned(),
+                        Some(PartitionKeyValue::Text(region.to_owned())),
+                    )]);
+                    let l_r = catalog
+                        .route_collection_write("list_customers", &l_keys, 300)
+                        .expect("list route");
+                    list_ds.insert(l_r.range_id, row.clone());
+
+                    if region != "ap-south-1" {
+                        let c_keys = BTreeMap::from([
+                            (
+                                "region".to_owned(),
+                                Some(PartitionKeyValue::Text(region.to_owned())),
+                            ),
+                            ("ts".to_owned(), Some(PartitionKeyValue::TimestampNs(ts))),
+                            (
+                                "tenant".to_owned(),
+                                Some(PartitionKeyValue::Text(tenant.to_owned())),
+                            ),
+                        ]);
+                        let c_r = catalog
+                            .route_collection_write("composite_metrics", &c_keys, 300)
+                            .expect("composite route");
+                        comp_ds.insert(c_r.range_id, row);
+                    }
+                }
+            }
+        }
+        let null_row = OracleRow {
+            row_id,
+            tenant: Some("null_tenant".to_owned()),
+            region: None,
+            ts: None,
+            score: 99,
+        };
+        let null_keys = BTreeMap::from([("ts".to_owned(), None)]);
+        let null_r = catalog
+            .route_collection_write("range_events_nullable", &null_keys, 300)
+            .expect("null row routes to null partition");
+        assert_eq!(null_r.range_id, 209);
+        range_null_ds.insert(209, null_row);
+        (hash_ds, range_ds, range_null_ds, list_ds, comp_ds)
+    }
+
+    fn verify_hash_oracle_queries(catalog: &PartitionCatalog, ds: &OracleDataset) {
+        let h_point = catalog
+            .plan_pruned_scatter(
+                "hash_accounts",
+                &ScatterPredicate::Eq {
+                    column: "tenant".to_owned(),
+                    value: PartitionKeyValue::Text("acme".to_owned()),
+                },
+            )
+            .expect("hash point");
+        assert_eq!(h_point.target_range_ids.len(), 1);
+        assert!(!h_point.is_full_scatter && !h_point.trace.has_scatter());
+        assert!(h_point
+            .trace
+            .touches_exact_ranges(&h_point.target_range_ids));
+        execute_plan_against_shards(&h_point, &ds.shards, &ds.oracle, |r| {
+            r.tenant.as_deref() == Some("acme")
+        });
+
+        let h_in = catalog
+            .plan_pruned_scatter(
+                "hash_accounts",
+                &ScatterPredicate::InList {
+                    column: "tenant".to_owned(),
+                    values: vec![
+                        PartitionKeyValue::Text("acme".to_owned()),
+                        PartitionKeyValue::Text("beta".to_owned()),
+                    ],
+                },
+            )
+            .expect("hash in");
+        assert!(!h_in.is_full_scatter && h_in.target_range_ids.len() <= 2);
+        execute_plan_against_shards(&h_in, &ds.shards, &ds.oracle, |r| {
+            matches!(r.tenant.as_deref(), Some("acme" | "beta"))
+        });
+
+        let h_cmp = catalog
+            .plan_pruned_scatter(
+                "hash_accounts",
+                &ScatterPredicate::Compare {
+                    column: "tenant".to_owned(),
+                    op: RangeCompareOp::Ge,
+                    value: PartitionKeyValue::Text("delta".to_owned()),
+                },
+            )
+            .expect("hash cmp");
+        assert!(h_cmp.is_full_scatter && h_cmp.target_range_ids == vec![100, 101, 102, 103]);
+        assert!(h_cmp.trace.has_scatter());
+        execute_plan_against_shards(&h_cmp, &ds.shards, &ds.oracle, |r| {
+            r.tenant.as_deref().is_some_and(|t| t >= "delta")
+        });
+    }
+
+    fn verify_range_oracle_queries(
+        catalog: &PartitionCatalog,
+        ds: &OracleDataset,
+        null_ds: &OracleDataset,
+    ) {
+        let cases: [(RangeCompareOp, i64, Vec<u64>, fn(i64) -> bool); 4] = [
+            (RangeCompareOp::Ge, 200, vec![202], |t| t >= 200),
+            (RangeCompareOp::Gt, 199, vec![202], |t| t > 199),
+            (RangeCompareOp::Lt, 100, vec![200], |t| t < 100),
+            (RangeCompareOp::Le, 100, vec![200, 201], |t| t <= 100),
+        ];
+        for (op, bound, expected_ids, pred_fn) in cases {
+            let plan = catalog
+                .plan_pruned_scatter(
+                    "range_events",
+                    &ScatterPredicate::Compare {
+                        column: "ts".to_owned(),
+                        op,
+                        value: PartitionKeyValue::TimestampNs(bound),
+                    },
+                )
+                .expect("range compare");
+            assert!(!plan.is_full_scatter && plan.target_range_ids == expected_ids);
+            assert!(plan.trace.touches_exact_ranges(&expected_ids));
+            execute_plan_against_shards(&plan, &ds.shards, &ds.oracle, |r| {
+                r.ts.is_some_and(pred_fn)
+            });
+        }
+
+        let r_between = catalog
+            .plan_pruned_scatter(
+                "range_events",
+                &ScatterPredicate::Between {
+                    column: "ts".to_owned(),
+                    low: PartitionKeyValue::TimestampNs(100),
+                    high: PartitionKeyValue::TimestampNs(199),
+                },
+            )
+            .expect("between 100..=199");
+        assert_eq!(r_between.target_range_ids, vec![201]);
+        assert!(r_between.trace.touches_exact_ranges(&[201]));
+        execute_plan_against_shards(&r_between, &ds.shards, &ds.oracle, |r| {
+            r.ts.is_some_and(|t| (100..=199).contains(&t))
+        });
+
+        let r_null_fallback = catalog
+            .plan_pruned_scatter(
+                "range_events",
+                &ScatterPredicate::IsNull {
+                    column: "ts".to_owned(),
+                },
+            )
+            .expect("is null fallback");
+        assert!(r_null_fallback.is_full_scatter && r_null_fallback.trace.has_scatter());
+        assert_eq!(r_null_fallback.target_range_ids, vec![200, 201, 202]);
+        execute_plan_against_shards(&r_null_fallback, &ds.shards, &ds.oracle, |r| r.ts.is_none());
+
+        let r_null_pruned = catalog
+            .plan_pruned_scatter(
+                "range_events_nullable",
+                &ScatterPredicate::IsNull {
+                    column: "ts".to_owned(),
+                },
+            )
+            .expect("is null pruned");
+        assert!(!r_null_pruned.is_full_scatter && r_null_pruned.target_range_ids == vec![209]);
+        assert!(r_null_pruned.trace.touches_exact_ranges(&[209]));
+        execute_plan_against_shards(&r_null_pruned, &null_ds.shards, &null_ds.oracle, |r| {
+            r.ts.is_none()
+        });
+    }
+
+    fn verify_list_and_composite_oracle_queries(
+        catalog: &PartitionCatalog,
+        list_ds: &OracleDataset,
+        comp_ds: &OracleDataset,
+    ) {
+        let l_in = catalog
+            .plan_pruned_scatter(
+                "list_customers",
+                &ScatterPredicate::InList {
+                    column: "region".to_owned(),
+                    values: vec![
+                        PartitionKeyValue::Text("eu-west-1".to_owned()),
+                        PartitionKeyValue::Text("ap-south-1".to_owned()),
+                    ],
+                },
+            )
+            .expect("list in");
+        assert!(!l_in.is_full_scatter && l_in.target_range_ids == vec![302, 300]);
+        assert!(l_in.trace.touches_exact_ranges(&[300, 302]));
+        execute_plan_against_shards(&l_in, &list_ds.shards, &list_ds.oracle, |r| {
+            matches!(r.region.as_deref(), Some("eu-west-1" | "ap-south-1"))
+        });
+
+        let l_or_non_part = catalog
+            .plan_pruned_scatter(
+                "list_customers",
+                &ScatterPredicate::Or(vec![
+                    ScatterPredicate::Eq {
+                        column: "region".to_owned(),
+                        value: PartitionKeyValue::Text("eu-west-1".to_owned()),
+                    },
+                    ScatterPredicate::NonPrunable {
+                        reason: "score > 70".to_owned(),
+                    },
+                ]),
+            )
+            .expect("list or non-partition");
+        assert!(l_or_non_part.is_full_scatter && l_or_non_part.trace.has_scatter());
+        assert!(l_or_non_part.trace.touches_exact_ranges(&[300, 301, 302]));
+        execute_plan_against_shards(&l_or_non_part, &list_ds.shards, &list_ds.oracle, |r| {
+            r.region.as_deref() == Some("eu-west-1") || r.score > 70
+        });
+
+        let c_region_ts = catalog
+            .plan_pruned_scatter(
+                "composite_metrics",
+                &ScatterPredicate::And(vec![
+                    ScatterPredicate::Eq {
+                        column: "region".to_owned(),
+                        value: PartitionKeyValue::Text("eu-west-1".to_owned()),
+                    },
+                    ScatterPredicate::Between {
+                        column: "ts".to_owned(),
+                        low: PartitionKeyValue::TimestampNs(100),
+                        high: PartitionKeyValue::TimestampNs(199),
+                    },
+                ]),
+            )
+            .expect("composite (region, ts)");
+        assert!(!c_region_ts.is_full_scatter && c_region_ts.target_range_ids == vec![402, 403]);
+        assert!(c_region_ts.trace.touches_exact_ranges(&[402, 403]));
+        execute_plan_against_shards(&c_region_ts, &comp_ds.shards, &comp_ds.oracle, |r| {
+            r.region.as_deref() == Some("eu-west-1")
+                && r.ts.is_some_and(|t| (100..=199).contains(&t))
+        });
+
+        let c_point = catalog
+            .plan_pruned_scatter(
+                "composite_metrics",
+                &ScatterPredicate::And(vec![
+                    ScatterPredicate::Eq {
+                        column: "region".to_owned(),
+                        value: PartitionKeyValue::Text("us-east-1".to_owned()),
+                    },
+                    ScatterPredicate::Eq {
+                        column: "ts".to_owned(),
+                        value: PartitionKeyValue::TimestampNs(250),
+                    },
+                    ScatterPredicate::Eq {
+                        column: "tenant".to_owned(),
+                        value: PartitionKeyValue::Text("acme".to_owned()),
+                    },
+                ]),
+            )
+            .expect("composite point");
+        assert!(!c_point.is_full_scatter && c_point.target_range_ids.len() == 1);
+        assert!(c_point.trace.touches_only_ranges(&[410, 411]));
+        assert_eq!(c_point.trace.touches()[0].kind, RangeTouchKind::PointRead);
+        execute_plan_against_shards(&c_point, &comp_ds.shards, &comp_ds.oracle, |r| {
+            r.region.as_deref() == Some("us-east-1")
+                && r.ts == Some(250)
+                && r.tenant.as_deref() == Some("acme")
+        });
+
+        let c_or_fallback = catalog
+            .plan_pruned_scatter(
+                "composite_metrics",
+                &ScatterPredicate::Or(vec![
+                    ScatterPredicate::Eq {
+                        column: "region".to_owned(),
+                        value: PartitionKeyValue::Text("eu-west-1".to_owned()),
+                    },
+                    ScatterPredicate::Eq {
+                        column: "score".to_owned(),
+                        value: PartitionKeyValue::TimestampNs(42),
+                    },
+                ]),
+            )
+            .expect("composite or fallback");
+        assert!(c_or_fallback.is_full_scatter && c_or_fallback.target_range_ids.len() == 12);
+        assert!(c_or_fallback.trace.has_scatter());
+        execute_plan_against_shards(&c_or_fallback, &comp_ds.shards, &comp_ds.oracle, |r| {
+            r.region.as_deref() == Some("eu-west-1") || r.score == 42
+        });
+    }
+
+    #[test]
+    fn differential_oracle_pruned_scatter_across_hash_range_list_and_composite() {
+        let catalog = build_oracle_catalog();
+        assert!(catalog.collection_spec("hash_accounts").is_some());
+        assert_eq!(
+            catalog
+                .collection_ranges("composite_metrics")
+                .expect("invariant: registered")
+                .len(),
+            12
+        );
+        let (hash_ds, range_ds, range_null_ds, list_ds, comp_ds) =
+            populate_oracle_datasets(&catalog);
+        verify_hash_oracle_queries(&catalog, &hash_ds);
+        verify_range_oracle_queries(&catalog, &range_ds, &range_null_ds);
+        verify_list_and_composite_oracle_queries(&catalog, &list_ds, &comp_ds);
+    }
+
+    #[test]
+    fn text_range_pruning_handles_strict_bounds_between_and_contradictions() {
+        let mut catalog = PartitionCatalog::default();
+        let ranges = vec![
+            PartitionRangeMapping::for_text_range(
+                500,
+                Some(LogicalPartitionId::new("a_m").expect("pid")),
+                "n1",
+                1,
+                None,
+                Some("m".to_owned()),
+            )
+            .expect("r500"),
+            PartitionRangeMapping::for_text_range(
+                501,
+                Some(LogicalPartitionId::new("m_z").expect("pid")),
+                "n2",
+                1,
+                Some("m".to_owned()),
+                None,
+            )
+            .expect("r501"),
+        ];
+        catalog
+            .register_collection(
+                "text_directory",
+                PartitionSpec::Range {
+                    column: "slug".to_owned(),
+                    window_ns: None,
+                    retention_cutoff_ns: None,
+                    has_null_partition: false,
+                },
+                ranges,
+            )
+            .expect("register text_directory");
+
+        let gt_m = catalog
+            .plan_pruned_scatter(
+                "text_directory",
+                &ScatterPredicate::Compare {
+                    column: "slug".to_owned(),
+                    op: RangeCompareOp::Gt,
+                    value: PartitionKeyValue::Text("m".to_owned()),
+                },
+            )
+            .expect("gt m");
+        assert_eq!(gt_m.target_range_ids, vec![501]);
+
+        let le_m = catalog
+            .plan_pruned_scatter(
+                "text_directory",
+                &ScatterPredicate::Compare {
+                    column: "slug".to_owned(),
+                    op: RangeCompareOp::Le,
+                    value: PartitionKeyValue::Text("m".to_owned()),
+                },
+            )
+            .expect("le m");
+        assert_eq!(le_m.target_range_ids, vec![500, 501]);
+
+        let empty_between = catalog
+            .plan_pruned_scatter(
+                "text_directory",
+                &ScatterPredicate::Between {
+                    column: "slug".to_owned(),
+                    low: PartitionKeyValue::Text("z".to_owned()),
+                    high: PartitionKeyValue::Text("a".to_owned()),
+                },
+            )
+            .expect("inverted between");
+        assert!(!empty_between.is_full_scatter && empty_between.target_range_ids.is_empty());
+        assert!(empty_between.trace.is_empty());
+    }
+
+    #[test]
+    fn leg_cut_v2_rejects_malformed_envelopes_and_excessive_predicate_depth() {
+        assert!(LegCutV2::decode("wrong_prefix:{}").is_err());
+        let bad_version = LegCutV2 {
+            version: 1,
+            collection: "orders".to_owned(),
+            owner_id: "n1".to_owned(),
+            pruned: true,
+            ranges: vec![LegCutV2Range {
+                range_id: 1,
+                logical_partition_id: None,
+                bounds: RangeBounds::full(),
+                ownership_epoch: 1,
+            }],
+        };
+        assert!(bad_version.encode().is_err());
+
+        let zero_epoch = LegCutV2 {
+            version: LEG_CUT_V2_VERSION,
+            collection: "orders".to_owned(),
+            owner_id: "n1".to_owned(),
+            pruned: true,
+            ranges: vec![LegCutV2Range {
+                range_id: 1,
+                logical_partition_id: None,
+                bounds: RangeBounds::full(),
+                ownership_epoch: 0,
+            }],
+        };
+        assert!(zero_epoch.encode().is_err());
+
+        let single_catalog = build_metrics_catalog(Some(0));
+        let mut deep = ScatterPredicate::Unbounded;
+        for _ in 0..=SCATTER_PREDICATE_MAX_DEPTH {
+            deep = ScatterPredicate::And(vec![deep]);
+        }
+        assert!(single_catalog
+            .plan_pruned_scatter("metrics", &deep)
+            .is_err());
+
+        let single_pruned = single_catalog
+            .plan_pruned_scatter(
+                "metrics",
+                &ScatterPredicate::And(vec![
+                    ScatterPredicate::Eq {
+                        column: "source_region".to_owned(),
+                        value: PartitionKeyValue::Text("eu-west-1".to_owned()),
+                    },
+                    ScatterPredicate::Compare {
+                        column: "observed_at".to_owned(),
+                        op: RangeCompareOp::Ge,
+                        value: PartitionKeyValue::TimestampNs(HOUR_NS),
+                    },
+                    ScatterPredicate::Compare {
+                        column: "observed_at".to_owned(),
+                        op: RangeCompareOp::Lt,
+                        value: PartitionKeyValue::TimestampNs(2 * HOUR_NS),
+                    },
+                ]),
+            )
+            .expect("single-collection catalog prunes via LEG_CUT_V2");
+        assert!(!single_pruned.is_full_scatter);
+        assert!(single_pruned
+            .trace
+            .touches_exact_ranges(&[1_004, 1_005, 1_006, 1_007]));
     }
 }

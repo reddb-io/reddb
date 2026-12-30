@@ -1,8 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::failure_domain::{
+    validate_collection_placement, LayoutRejection, MemberLayoutView, SpreadLevel,
+};
 use super::identity::NodeIdentity;
 use super::membership::MembershipCatalog;
-use super::ownership::{CollectionId, PlacementMetadata, RangeId, ShardOwnershipCatalog};
+use super::ownership::{
+    CollectionId, PlacementMetadata, RangeBounds, RangeId, RangeOwnership, ShardKeyMode,
+    ShardOwnershipCatalog,
+};
+use super::placement_policy::{EffectivePlacementPolicy, PlacementPolicyStore, PolicyViolation};
 
 pub const NEUTRAL_OPERATOR_WEIGHT: u32 = 100;
 
@@ -790,6 +797,1034 @@ fn select_spread_replacement(
         .cloned()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedRangeSpec {
+    pub range_id: RangeId,
+    pub shard_key_mode: ShardKeyMode,
+    pub bounds: RangeBounds,
+    pub range_bounds: Option<RangeBounds>,
+    pub logical_partition_id: Option<String>,
+}
+
+impl PlannedRangeSpec {
+    pub fn new(range_id: RangeId, shard_key_mode: ShardKeyMode, bounds: RangeBounds) -> Self {
+        Self {
+            range_id,
+            shard_key_mode,
+            bounds,
+            range_bounds: None,
+            logical_partition_id: None,
+        }
+    }
+
+    pub fn with_range_bounds(mut self, bounds: RangeBounds) -> Self {
+        self.range_bounds = Some(bounds);
+        self
+    }
+
+    pub fn with_logical_partition_id(mut self, partition_id: impl Into<String>) -> Self {
+        let id = partition_id.into();
+        self.logical_partition_id = (!id.trim().is_empty()).then_some(id);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionPlacementPlan {
+    pub database: String,
+    pub collection: CollectionId,
+    pub colocated_with: Option<CollectionId>,
+    pub ranges: Vec<RangeOwnership>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionPlacementError {
+    EmptyRangeSpecs {
+        collection: CollectionId,
+    },
+    DuplicateRangeId {
+        collection: CollectionId,
+        range_id: RangeId,
+    },
+    OverlappingRangeSpecs {
+        collection: CollectionId,
+        left: RangeId,
+        right: RangeId,
+    },
+    InvalidNodeIdentity {
+        node_id: String,
+    },
+    PolicyViolation(PolicyViolation),
+    LayoutRejection(LayoutRejection),
+    ColocationParentMissing {
+        collection: CollectionId,
+        parent_collection: CollectionId,
+    },
+    ColocationRangeCountMismatch {
+        collection: CollectionId,
+        parent_collection: CollectionId,
+        expected: usize,
+        actual: usize,
+    },
+    ColocationBoundaryMismatch {
+        collection: CollectionId,
+        parent_collection: CollectionId,
+        range_index: usize,
+        reason: String,
+    },
+    ColocationPlacementUnsatisfied {
+        collection: CollectionId,
+        parent_collection: CollectionId,
+        range_id: RangeId,
+        reason: String,
+    },
+    InsufficientPlacementCapacity {
+        collection: CollectionId,
+        range_id: RangeId,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for CollectionPlacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyRangeSpecs { collection } => {
+                write!(f, "collection {collection} requires >= 1 range spec")
+            }
+            Self::DuplicateRangeId {
+                collection,
+                range_id,
+            } => write!(
+                f,
+                "duplicate range_id {range_id} in collection {collection}"
+            ),
+            Self::OverlappingRangeSpecs {
+                collection,
+                left,
+                right,
+            } => write!(
+                f,
+                "range specs {left} and {right} overlap in collection {collection}"
+            ),
+            Self::InvalidNodeIdentity { node_id } => {
+                write!(f, "invalid cluster node identity {node_id:?}")
+            }
+            Self::PolicyViolation(err) => write!(f, "policy violation: {err}"),
+            Self::LayoutRejection(err) => write!(f, "layout rejection: {err}"),
+            Self::ColocationParentMissing {
+                collection,
+                parent_collection,
+            } => write!(
+                f,
+                "cannot colocate {collection} with {parent_collection}: parent has no placed ranges"
+            ),
+            Self::ColocationRangeCountMismatch {
+                collection,
+                parent_collection,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "cannot colocate {collection} with {parent_collection}: \
+                 parent has {expected} ranges, child declared {actual}"
+            ),
+            Self::ColocationBoundaryMismatch {
+                collection,
+                parent_collection,
+                range_index,
+                reason,
+            } => write!(
+                f,
+                "cannot colocate {collection} with {parent_collection} \
+                 at range {range_index}: {reason}"
+            ),
+            Self::ColocationPlacementUnsatisfied {
+                collection,
+                parent_collection,
+                range_id,
+                reason,
+            } => write!(
+                f,
+                "colocated range {collection}/{range_id} (parent {parent_collection}) \
+                 violates placement policy: {reason}"
+            ),
+            Self::InsufficientPlacementCapacity {
+                collection,
+                range_id,
+                reason,
+            } => write!(
+                f,
+                "cannot place {collection}/{range_id} without degrading policy: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CollectionPlacementError {}
+
+pub fn plan_collection_placement_with_policy(
+    database: &str,
+    collection: &CollectionId,
+    range_specs: &[PlannedRangeSpec],
+    policy_store: &PlacementPolicyStore,
+    ownership: &ShardOwnershipCatalog,
+    members: &[MemberLayoutView],
+) -> Result<CollectionPlacementPlan, CollectionPlacementError> {
+    let sorted_specs = validate_and_sort_range_specs(collection, range_specs)?;
+    if let Some(parent_name) = policy_store
+        .resolve_colocation_root(database, collection.as_str())
+        .map_err(CollectionPlacementError::PolicyViolation)?
+    {
+        return plan_colocated_collection(
+            database,
+            collection,
+            &parent_name,
+            &sorted_specs,
+            policy_store,
+            ownership,
+            members,
+        );
+    }
+
+    let mut placed_ranges = Vec::with_capacity(sorted_specs.len());
+    for (range_index, spec) in sorted_specs.iter().enumerate() {
+        let policy = policy_store
+            .resolve_effective_policy(
+                database,
+                collection.as_str(),
+                spec.logical_partition_id.as_deref(),
+            )
+            .map_err(CollectionPlacementError::PolicyViolation)?;
+        let spread_level = policy.spread_level();
+        let spread_key = spread_level.as_ref().map(SpreadLevel::as_key);
+        validate_collection_placement(
+            members,
+            policy.replication_factor(),
+            spread_key,
+            policy.replica_regions.as_ref(),
+        )
+        .map_err(CollectionPlacementError::LayoutRejection)?;
+
+        let (owner_view, mirror_views) = select_policy_compliant_copies(
+            collection,
+            spec.range_id,
+            &policy,
+            spread_level.as_ref(),
+            members,
+            range_index,
+        )?;
+        let owner = parse_node_identity(&owner_view.node_id)?;
+        let mut replicas = Vec::with_capacity(mirror_views.len());
+        for mirror in mirror_views {
+            replicas.push(parse_node_identity(&mirror.node_id)?);
+        }
+        let entry = build_placed_range_ownership(
+            collection,
+            spec,
+            owner,
+            replicas,
+            policy.replication_factor(),
+            spread_level.as_ref(),
+        );
+        placed_ranges.push(entry);
+    }
+
+    Ok(CollectionPlacementPlan {
+        database: database.to_owned(),
+        collection: collection.clone(),
+        colocated_with: None,
+        ranges: placed_ranges,
+    })
+}
+
+fn validate_and_sort_range_specs(
+    collection: &CollectionId,
+    range_specs: &[PlannedRangeSpec],
+) -> Result<Vec<PlannedRangeSpec>, CollectionPlacementError> {
+    if range_specs.is_empty() {
+        return Err(CollectionPlacementError::EmptyRangeSpecs {
+            collection: collection.clone(),
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    for spec in range_specs {
+        if !seen_ids.insert(spec.range_id) {
+            return Err(CollectionPlacementError::DuplicateRangeId {
+                collection: collection.clone(),
+                range_id: spec.range_id,
+            });
+        }
+    }
+    let mut sorted = range_specs.to_vec();
+    sorted.sort_by(|left, right| {
+        let left_key = left.range_bounds.as_ref().unwrap_or(&left.bounds);
+        let right_key = right.range_bounds.as_ref().unwrap_or(&right.bounds);
+        left_key
+            .cmp(right_key)
+            .then_with(|| left.bounds.cmp(&right.bounds))
+            .then_with(|| left.range_id.cmp(&right.range_id))
+    });
+    for pair in sorted.windows(2) {
+        if pair[0].bounds.overlaps(&pair[1].bounds) {
+            return Err(CollectionPlacementError::OverlappingRangeSpecs {
+                collection: collection.clone(),
+                left: pair[0].range_id,
+                right: pair[1].range_id,
+            });
+        }
+        if let (Some(lb), Some(rb)) = (&pair[0].range_bounds, &pair[1].range_bounds) {
+            if lb.overlaps(rb) {
+                return Err(CollectionPlacementError::OverlappingRangeSpecs {
+                    collection: collection.clone(),
+                    left: pair[0].range_id,
+                    right: pair[1].range_id,
+                });
+            }
+        }
+    }
+    Ok(sorted)
+}
+
+fn plan_colocated_collection(
+    database: &str,
+    collection: &CollectionId,
+    parent_name: &str,
+    sorted_specs: &[PlannedRangeSpec],
+    policy_store: &PlacementPolicyStore,
+    ownership: &ShardOwnershipCatalog,
+    members: &[MemberLayoutView],
+) -> Result<CollectionPlacementPlan, CollectionPlacementError> {
+    let parent_collection = CollectionId::new(parent_name).map_err(|_| {
+        CollectionPlacementError::PolicyViolation(PolicyViolation::ImpossibleAgainstTopology {
+            reason: format!("invalid colocation parent name {parent_name:?}"),
+        })
+    })?;
+    let mut parent_ranges: Vec<&RangeOwnership> =
+        ownership.ranges_for(&parent_collection).collect();
+    if parent_ranges.is_empty() {
+        return Err(CollectionPlacementError::ColocationParentMissing {
+            collection: collection.clone(),
+            parent_collection,
+        });
+    }
+    parent_ranges.sort_by(|left, right| {
+        let left_key = left.range_bounds().unwrap_or_else(|| left.bounds());
+        let right_key = right.range_bounds().unwrap_or_else(|| right.bounds());
+        left_key
+            .cmp(right_key)
+            .then_with(|| left.bounds().cmp(right.bounds()))
+            .then_with(|| left.range_id().cmp(&right.range_id()))
+    });
+    if parent_ranges.len() != sorted_specs.len() {
+        return Err(CollectionPlacementError::ColocationRangeCountMismatch {
+            collection: collection.clone(),
+            parent_collection,
+            expected: parent_ranges.len(),
+            actual: sorted_specs.len(),
+        });
+    }
+
+    let mut placed_ranges = Vec::with_capacity(sorted_specs.len());
+    for (range_index, (parent, child_spec)) in
+        parent_ranges.iter().zip(sorted_specs.iter()).enumerate()
+    {
+        verify_colocated_boundary_match(
+            collection,
+            &parent_collection,
+            range_index,
+            parent,
+            child_spec,
+        )?;
+        let policy = policy_store
+            .resolve_effective_policy(
+                database,
+                collection.as_str(),
+                child_spec.logical_partition_id.as_deref(),
+            )
+            .map_err(CollectionPlacementError::PolicyViolation)?;
+        verify_parent_copies_satisfy_policy(
+            collection,
+            &parent_collection,
+            child_spec.range_id,
+            parent,
+            &policy,
+            members,
+        )?;
+        let spread_level = policy.spread_level();
+        let entry = build_placed_range_ownership(
+            collection,
+            child_spec,
+            parent.owner().clone(),
+            parent.replicas().to_vec(),
+            policy.replication_factor().max(1 + parent.replicas().len()),
+            spread_level.as_ref(),
+        );
+        assert_eq!(
+            entry.owner(),
+            parent.owner(),
+            "invariant: colocated child owner must match parent owner"
+        );
+        assert_eq!(
+            entry.replicas(),
+            parent.replicas(),
+            "invariant: colocated child replicas must match parent replicas"
+        );
+        placed_ranges.push(entry);
+    }
+
+    Ok(CollectionPlacementPlan {
+        database: database.to_owned(),
+        collection: collection.clone(),
+        colocated_with: Some(parent_collection),
+        ranges: placed_ranges,
+    })
+}
+
+fn verify_colocated_boundary_match(
+    collection: &CollectionId,
+    parent_collection: &CollectionId,
+    range_index: usize,
+    parent: &RangeOwnership,
+    child: &PlannedRangeSpec,
+) -> Result<(), CollectionPlacementError> {
+    let mismatch = |reason: String| CollectionPlacementError::ColocationBoundaryMismatch {
+        collection: collection.clone(),
+        parent_collection: parent_collection.clone(),
+        range_index,
+        reason,
+    };
+    if parent.shard_key_mode() != child.shard_key_mode {
+        return Err(mismatch(format!(
+            "shard_key_mode {:?} != {:?}",
+            parent.shard_key_mode(),
+            child.shard_key_mode
+        )));
+    }
+    if parent.bounds() != &child.bounds {
+        return Err(mismatch(format!(
+            "bounds {} != {}",
+            parent.bounds(),
+            child.bounds
+        )));
+    }
+    if parent.range_bounds() != child.range_bounds.as_ref() {
+        return Err(mismatch(format!(
+            "explicit range_bounds {:?} != {:?}",
+            parent.range_bounds(),
+            child.range_bounds
+        )));
+    }
+    if parent.logical_partition_id() != child.logical_partition_id.as_deref() {
+        return Err(mismatch(format!(
+            "logical_partition_id {:?} != {:?}",
+            parent.logical_partition_id(),
+            child.logical_partition_id
+        )));
+    }
+    Ok(())
+}
+
+fn verify_parent_copies_satisfy_policy(
+    collection: &CollectionId,
+    parent_collection: &CollectionId,
+    range_id: RangeId,
+    parent: &RangeOwnership,
+    policy: &EffectivePlacementPolicy,
+    members: &[MemberLayoutView],
+) -> Result<(), CollectionPlacementError> {
+    let fail = |reason: String| CollectionPlacementError::ColocationPlacementUnsatisfied {
+        collection: collection.clone(),
+        parent_collection: parent_collection.clone(),
+        range_id,
+        reason,
+    };
+    let total_copies = 1 + parent.replicas().len();
+    if total_copies < policy.replication_factor() {
+        return Err(fail(format!(
+            "parent copy count ({total_copies}) is below required RF ({})",
+            policy.replication_factor()
+        )));
+    }
+    let owner_view = find_active_member(parent.owner(), members).ok_or_else(|| {
+        fail(format!(
+            "parent owner {} is not an active non-witness, non-draining data member",
+            parent.owner()
+        ))
+    })?;
+    if let Some(fixed_home) = policy.fixed_home.as_deref() {
+        if owner_view.failure_domains.region() != Some(fixed_home) {
+            return Err(fail(format!(
+                "parent owner {} is outside fixed_home {fixed_home:?}",
+                parent.owner()
+            )));
+        }
+    }
+    if let Some(owner_region) = owner_view.failure_domains.region() {
+        if !policy.is_owner_region_permitted(owner_region) {
+            return Err(fail(format!(
+                "parent owner region {owner_region:?} is not permitted by policy"
+            )));
+        }
+    } else if policy.owner_regions.is_some() || policy.replica_regions.is_some() {
+        return Err(fail(format!(
+            "parent owner {} lacks region label required by residency policy",
+            parent.owner()
+        )));
+    }
+
+    let mut copy_views = Vec::with_capacity(total_copies);
+    copy_views.push(owner_view);
+    for replica in parent.replicas() {
+        let view = find_active_member(replica, members).ok_or_else(|| {
+            fail(format!(
+                "parent replica {replica} is not an active non-witness, non-draining data member"
+            ))
+        })?;
+        if let Some(region) = view.failure_domains.region() {
+            if !policy.is_replica_region_permitted(region) {
+                return Err(fail(format!(
+                    "parent replica region {region:?} is not permitted by policy"
+                )));
+            }
+        } else if policy.replica_regions.is_some() {
+            return Err(fail(format!(
+                "parent replica {replica} lacks region label required by residency policy"
+            )));
+        }
+        copy_views.push(view);
+    }
+
+    let covered_regions: BTreeSet<&str> = copy_views
+        .iter()
+        .filter_map(|m| m.failure_domains.region())
+        .collect();
+    if policy.min_regions > 1 && covered_regions.len() < policy.min_regions {
+        return Err(fail(format!(
+            "parent copies span {} regions, below min_regions ({})",
+            covered_regions.len(),
+            policy.min_regions
+        )));
+    }
+    if let Some(required) = policy.required_regions.as_ref() {
+        for req in required {
+            if !covered_regions.contains(req.as_str()) {
+                return Err(fail(format!(
+                    "parent copies do not cover required region {req:?}"
+                )));
+            }
+        }
+    }
+    if let Some(spread) = policy.spread_level() {
+        let key = spread.as_key();
+        let mut seen_domains = BTreeSet::new();
+        for view in &copy_views {
+            let Some(val) = view.failure_domains.domain_value(key) else {
+                return Err(fail(format!(
+                    "member {:?} missing required failure domain {key:?}",
+                    view.node_id
+                )));
+            };
+            if !seen_domains.insert(val) {
+                return Err(fail(format!(
+                    "parent copies duplicate spread domain {key}={val}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn select_policy_compliant_copies<'a>(
+    collection: &CollectionId,
+    range_id: RangeId,
+    policy: &EffectivePlacementPolicy,
+    spread_level: Option<&SpreadLevel>,
+    members: &'a [MemberLayoutView],
+    range_index: usize,
+) -> Result<(&'a MemberLayoutView, Vec<&'a MemberLayoutView>), CollectionPlacementError> {
+    let fail = |reason: String| CollectionPlacementError::InsufficientPlacementCapacity {
+        collection: collection.clone(),
+        range_id,
+        reason,
+    };
+    let rf = policy.replication_factor();
+    if rf < policy.min_regions {
+        return Err(fail(format!(
+            "replication_factor ({rf}) is below min_regions ({})",
+            policy.min_regions
+        )));
+    }
+    let replica_pool: Vec<&MemberLayoutView> = members
+        .iter()
+        .filter(|m| {
+            m.is_active_data_member()
+                && policy.replica_regions.as_ref().is_none_or(|allowed| {
+                    m.failure_domains
+                        .region()
+                        .is_some_and(|reg| allowed.contains(reg))
+                })
+        })
+        .collect();
+    let available_regions: BTreeSet<&str> = replica_pool
+        .iter()
+        .filter_map(|m| m.failure_domains.region())
+        .collect();
+    if policy.min_regions > 1 && available_regions.len() < policy.min_regions {
+        return Err(fail(format!(
+            "only {} active data regions available, require min_regions={}",
+            available_regions.len(),
+            policy.min_regions
+        )));
+    }
+    if let Some(required) = policy.required_regions.as_ref() {
+        if rf < required.len() {
+            return Err(fail(format!(
+                "replication_factor ({rf}) cannot cover {} required regions",
+                required.len()
+            )));
+        }
+        for reg in required {
+            if !available_regions.contains(reg.as_str()) {
+                return Err(fail(format!(
+                    "required region {reg:?} has no active non-witness, non-draining data member"
+                )));
+            }
+        }
+    }
+
+    let owner_pool: Vec<&MemberLayoutView> = replica_pool
+        .iter()
+        .copied()
+        .filter(|m| match policy.fixed_home.as_deref() {
+            Some(fixed) => m.failure_domains.region() == Some(fixed),
+            None => policy.owner_regions.as_ref().is_none_or(|allowed| {
+                m.failure_domains
+                    .region()
+                    .is_some_and(|reg| allowed.contains(reg))
+            }),
+        })
+        .collect();
+    if owner_pool.is_empty() {
+        return Err(fail(
+            "no eligible active data members for range owner".to_owned(),
+        ));
+    }
+
+    let ordered_owners = order_owner_pool_for_range(&owner_pool, policy, range_index);
+    let spread_key = spread_level.map(SpreadLevel::as_key);
+    let mut last_err = String::from("no owner can satisfy policy and failure-domain spread");
+
+    for owner in ordered_owners {
+        match select_mirrors_for_policy_owner(owner, &replica_pool, policy, spread_key) {
+            Ok(mirrors) => {
+                assert_eq!(
+                    1 + mirrors.len(),
+                    rf,
+                    "invariant: placed copies must equal replication_factor"
+                );
+                let covered: BTreeSet<&str> = std::iter::once(owner)
+                    .chain(mirrors.iter().copied())
+                    .filter_map(|m| m.failure_domains.region())
+                    .collect();
+                if policy.min_regions > 1 {
+                    assert!(
+                        covered.len() >= policy.min_regions,
+                        "invariant: placed copies must cover >= min_regions"
+                    );
+                }
+                if let Some(required) = policy.required_regions.as_ref() {
+                    assert!(
+                        required.iter().all(|r| covered.contains(r.as_str())),
+                        "invariant: placed copies must cover every required_region"
+                    );
+                }
+                return Ok((owner, mirrors));
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    Err(fail(last_err))
+}
+
+fn order_owner_pool_for_range<'a>(
+    owner_pool: &[&'a MemberLayoutView],
+    policy: &EffectivePlacementPolicy,
+    range_index: usize,
+) -> Vec<&'a MemberLayoutView> {
+    let mut tiers: Vec<Vec<&'a MemberLayoutView>> = Vec::new();
+    let mut assigned_ids: BTreeSet<&str> = BTreeSet::new();
+
+    if let Some(fixed) = policy.fixed_home.as_deref() {
+        let mut group: Vec<&MemberLayoutView> = owner_pool
+            .iter()
+            .copied()
+            .filter(|m| m.failure_domains.region() == Some(fixed))
+            .collect();
+        group.sort_by(|l, r| l.node_id.cmp(&r.node_id));
+        if !group.is_empty() {
+            let offset = range_index % group.len();
+            group.rotate_left(offset);
+            tiers.push(group);
+        }
+        return tiers.into_iter().flatten().collect();
+    }
+
+    let mut priority_regions: Vec<&str> = Vec::new();
+    if let Some(pref_home) = policy.preferred_home.as_deref() {
+        priority_regions.push(pref_home);
+    }
+    for pref in &policy.preferred_regions {
+        if !priority_regions.contains(&pref.as_str()) {
+            priority_regions.push(pref.as_str());
+        }
+    }
+
+    if priority_regions.is_empty() {
+        let mut all = owner_pool.to_vec();
+        all.sort_by(|l, r| {
+            l.failure_domains
+                .region()
+                .cmp(&r.failure_domains.region())
+                .then_with(|| l.node_id.cmp(&r.node_id))
+        });
+        if !all.is_empty() {
+            let offset = range_index % all.len();
+            all.rotate_left(offset);
+        }
+        return all;
+    }
+
+    for reg in priority_regions {
+        let mut group: Vec<&MemberLayoutView> = owner_pool
+            .iter()
+            .copied()
+            .filter(|m| m.failure_domains.region() == Some(reg))
+            .collect();
+        group.sort_by(|l, r| l.node_id.cmp(&r.node_id));
+        if !group.is_empty() {
+            for m in &group {
+                assigned_ids.insert(m.node_id.as_str());
+            }
+            if tiers.is_empty() {
+                let offset = range_index % group.len();
+                group.rotate_left(offset);
+            }
+            tiers.push(group);
+        }
+    }
+
+    let mut rest: Vec<&MemberLayoutView> = owner_pool
+        .iter()
+        .copied()
+        .filter(|m| !assigned_ids.contains(m.node_id.as_str()))
+        .collect();
+    rest.sort_by(|l, r| {
+        l.failure_domains
+            .region()
+            .cmp(&r.failure_domains.region())
+            .then_with(|| l.node_id.cmp(&r.node_id))
+    });
+    if !rest.is_empty() {
+        if tiers.is_empty() {
+            let offset = range_index % rest.len();
+            rest.rotate_left(offset);
+        }
+        tiers.push(rest);
+    }
+    tiers.into_iter().flatten().collect()
+}
+
+fn select_mirrors_for_policy_owner<'a>(
+    owner: &'a MemberLayoutView,
+    replica_pool: &[&'a MemberLayoutView],
+    policy: &EffectivePlacementPolicy,
+    spread_key: Option<&str>,
+) -> Result<Vec<&'a MemberLayoutView>, String> {
+    let needed = policy.replication_factor().saturating_sub(1);
+    if needed == 0 {
+        return Ok(Vec::new());
+    }
+    let mut candidates: Vec<&MemberLayoutView> = replica_pool
+        .iter()
+        .copied()
+        .filter(|m| m.node_id != owner.node_id)
+        .collect();
+    candidates.sort_by(|l, r| l.node_id.cmp(&r.node_id));
+
+    let mut chosen_ids: BTreeSet<&str> = BTreeSet::from([owner.node_id.as_str()]);
+    let mut used_regions: BTreeSet<&str> = owner.failure_domains.region().into_iter().collect();
+    let mut used_spread: BTreeSet<&str> = BTreeSet::new();
+    if let Some(key) = spread_key {
+        let Some(dom) = owner.failure_domains.domain_value(key) else {
+            return Err(format!(
+                "owner {:?} lacks failure domain label {key:?}",
+                owner.node_id
+            ));
+        };
+        used_spread.insert(dom);
+    }
+    let mut used_hosts: BTreeSet<&str> = owner.failure_domains.host().into_iter().collect();
+    let mut used_disks: BTreeSet<&str> = owner.failure_domains.disk().into_iter().collect();
+    let mut chosen: Vec<&MemberLayoutView> = Vec::with_capacity(needed);
+
+    let missing_required: Vec<&str> = policy
+        .required_regions
+        .as_ref()
+        .map(|req| {
+            req.iter()
+                .map(String::as_str)
+                .filter(|r| !used_regions.contains(*r))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for req_region in missing_required {
+        if chosen.len() >= needed {
+            return Err(format!(
+                "replication_factor ({}) cannot cover required region {req_region:?}",
+                policy.replication_factor()
+            ));
+        }
+        let selected = pick_policy_mirror(
+            &candidates,
+            &chosen_ids,
+            &used_regions,
+            &used_spread,
+            &used_hosts,
+            &used_disks,
+            spread_key,
+            &policy.preferred_regions,
+            Some(req_region),
+            false,
+        )
+        .ok_or_else(|| {
+            format!("no eligible mirror in required region {req_region:?} satisfying spread")
+        })?;
+        record_policy_mirror(
+            selected,
+            spread_key,
+            &mut chosen_ids,
+            &mut used_regions,
+            &mut used_spread,
+            &mut used_hosts,
+            &mut used_disks,
+            &mut chosen,
+        );
+    }
+
+    while chosen.len() < needed && policy.min_regions > 1 && used_regions.len() < policy.min_regions
+    {
+        let selected = pick_policy_mirror(
+            &candidates,
+            &chosen_ids,
+            &used_regions,
+            &used_spread,
+            &used_hosts,
+            &used_disks,
+            spread_key,
+            &policy.preferred_regions,
+            None,
+            true,
+        )
+        .ok_or_else(|| {
+            format!(
+                "cannot reach min_regions ({}) while satisfying strict failure-domain spread",
+                policy.min_regions
+            )
+        })?;
+        record_policy_mirror(
+            selected,
+            spread_key,
+            &mut chosen_ids,
+            &mut used_regions,
+            &mut used_spread,
+            &mut used_hosts,
+            &mut used_disks,
+            &mut chosen,
+        );
+    }
+
+    while chosen.len() < needed {
+        let selected = pick_policy_mirror(
+            &candidates,
+            &chosen_ids,
+            &used_regions,
+            &used_spread,
+            &used_hosts,
+            &used_disks,
+            spread_key,
+            &policy.preferred_regions,
+            None,
+            false,
+        )
+        .ok_or_else(|| {
+            format!(
+                "cannot select {} mirrors satisfying strict failure-domain spread",
+                needed
+            )
+        })?;
+        record_policy_mirror(
+            selected,
+            spread_key,
+            &mut chosen_ids,
+            &mut used_regions,
+            &mut used_spread,
+            &mut used_hosts,
+            &mut used_disks,
+            &mut chosen,
+        );
+    }
+
+    Ok(chosen)
+}
+
+fn pick_policy_mirror<'a>(
+    candidates: &[&'a MemberLayoutView],
+    chosen_ids: &BTreeSet<&str>,
+    used_regions: &BTreeSet<&str>,
+    used_spread: &BTreeSet<&str>,
+    used_hosts: &BTreeSet<&str>,
+    used_disks: &BTreeSet<&str>,
+    spread_key: Option<&str>,
+    preferred_regions: &[String],
+    only_region: Option<&str>,
+    require_new_region: bool,
+) -> Option<&'a MemberLayoutView> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|c| !chosen_ids.contains(c.node_id.as_str()))
+        .filter(|c| only_region.is_none_or(|reg| c.failure_domains.region() == Some(reg)))
+        .filter(|c| {
+            !require_new_region
+                || c.failure_domains
+                    .region()
+                    .is_some_and(|reg| !used_regions.contains(reg))
+        })
+        .filter(|c| {
+            spread_key.is_none_or(|k| {
+                c.failure_domains
+                    .domain_value(k)
+                    .is_some_and(|dom| !used_spread.contains(dom))
+            })
+        })
+        .min_by_key(|&c| {
+            let pref_rank = c
+                .failure_domains
+                .region()
+                .and_then(|reg| preferred_regions.iter().position(|p| p == reg))
+                .unwrap_or(usize::MAX);
+            let region_reuse = u8::from(
+                c.failure_domains
+                    .region()
+                    .is_some_and(|reg| used_regions.contains(reg)),
+            );
+            let host_reuse = u8::from(
+                c.failure_domains
+                    .host()
+                    .is_some_and(|h| used_hosts.contains(h)),
+            );
+            let disk_reuse = u8::from(
+                c.failure_domains
+                    .disk()
+                    .is_some_and(|d| used_disks.contains(d)),
+            );
+            (
+                pref_rank,
+                region_reuse,
+                host_reuse * 2 + disk_reuse,
+                c.node_id.as_str(),
+            )
+        })
+}
+
+fn record_policy_mirror<'a>(
+    selected: &'a MemberLayoutView,
+    spread_key: Option<&str>,
+    chosen_ids: &mut BTreeSet<&'a str>,
+    used_regions: &mut BTreeSet<&'a str>,
+    used_spread: &mut BTreeSet<&'a str>,
+    used_hosts: &mut BTreeSet<&'a str>,
+    used_disks: &mut BTreeSet<&'a str>,
+    chosen: &mut Vec<&'a MemberLayoutView>,
+) {
+    chosen_ids.insert(selected.node_id.as_str());
+    chosen.push(selected);
+    if let Some(reg) = selected.failure_domains.region() {
+        used_regions.insert(reg);
+    }
+    if let Some(key) = spread_key {
+        let dom = selected
+            .failure_domains
+            .domain_value(key)
+            .expect("invariant: selected mirror passed spread filter");
+        assert!(
+            used_spread.insert(dom),
+            "invariant: spread_key domain must be distinct across copies"
+        );
+    }
+    if let Some(h) = selected.failure_domains.host() {
+        used_hosts.insert(h);
+    }
+    if let Some(d) = selected.failure_domains.disk() {
+        used_disks.insert(d);
+    }
+}
+
+fn build_placed_range_ownership(
+    collection: &CollectionId,
+    spec: &PlannedRangeSpec,
+    owner: NodeIdentity,
+    replicas: Vec<NodeIdentity>,
+    replication_factor: usize,
+    spread_level: Option<&SpreadLevel>,
+) -> RangeOwnership {
+    let mut placement = PlacementMetadata::with_replication_factor(replication_factor);
+    if let Some(spread) = spread_level {
+        placement = placement.with_attribute("failure_domain", spread.as_key());
+    }
+    let mut entry = RangeOwnership::establish(
+        collection.clone(),
+        spec.range_id,
+        spec.shard_key_mode,
+        spec.bounds.clone(),
+        owner,
+        replicas,
+        placement,
+    );
+    if let Some(rb) = spec.range_bounds.clone() {
+        entry = entry.with_range_bounds(rb);
+    }
+    if let Some(pid) = spec.logical_partition_id.clone() {
+        entry = entry.with_logical_partition_id(pid);
+    }
+    entry
+}
+
+fn parse_node_identity(node_id: &str) -> Result<NodeIdentity, CollectionPlacementError> {
+    NodeIdentity::from_certificate_subject(node_id).map_err(|_| {
+        CollectionPlacementError::InvalidNodeIdentity {
+            node_id: node_id.to_owned(),
+        }
+    })
+}
+
+fn find_active_member<'a>(
+    identity: &NodeIdentity,
+    members: &'a [MemberLayoutView],
+) -> Option<&'a MemberLayoutView> {
+    members.iter().find(|m| {
+        m.is_active_data_member() && node_identity_matches_member_id(identity, &m.node_id)
+    })
+}
+
+fn node_identity_matches_member_id(identity: &NodeIdentity, member_id: &str) -> bool {
+    let id = identity.as_str();
+    id == member_id
+        || id.strip_prefix("CN=") == Some(member_id)
+        || member_id.strip_prefix("CN=") == Some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,5 +2377,442 @@ mod tests {
             plan.no_moves(),
             "nowhere to move ranges in a one-member cluster"
         );
+    }
+
+    fn layout_member(node_id: &str, port: u16, spec: &str, is_witness: bool) -> MemberLayoutView {
+        MemberLayoutView {
+            node_id: node_id.to_owned(),
+            is_witness,
+            is_voter: true,
+            is_active: true,
+            is_draining: false,
+            grpc_addr: format!("10.0.1.1:{port}"),
+            failure_domains: crate::cluster::failure_domain::FailureDomainMap::parse_member_spec(
+                spec,
+            )
+            .expect("invariant: valid test failure domain spec"),
+        }
+    }
+
+    fn region_set(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn plan_collection_placement_with_policy_honors_regions_rf_spread_and_partitions() {
+        let mut draining = layout_member(
+            "eu-drain",
+            5007,
+            "region=eu-west,zone=eu-c,host=h7,disk=d7",
+            false,
+        );
+        draining.is_draining = true;
+        let members = vec![
+            layout_member(
+                "us-1",
+                5001,
+                "region=us-east,zone=us-a,host=h1,disk=d1",
+                false,
+            ),
+            layout_member(
+                "us-2",
+                5002,
+                "region=us-east,zone=us-b,host=h2,disk=d2",
+                false,
+            ),
+            layout_member(
+                "eu-1",
+                5003,
+                "region=eu-west,zone=eu-a,host=h3,disk=d3",
+                false,
+            ),
+            layout_member(
+                "eu-2",
+                5004,
+                "region=eu-west,zone=eu-b,host=h4,disk=d4",
+                false,
+            ),
+            layout_member(
+                "ap-1",
+                5005,
+                "region=ap-south,zone=ap-a,host=h5,disk=d5",
+                false,
+            ),
+            layout_member(
+                "ap-w",
+                5006,
+                "region=ap-south,zone=ap-w,host=h6,disk=d6",
+                true,
+            ),
+            draining,
+        ];
+
+        let mut store = PlacementPolicyStore::new();
+        store
+            .set_database_policy(
+                "prod",
+                crate::cluster::placement_policy::PlacementPolicyLayer {
+                    replica_regions: Some(region_set(&["us-east", "eu-west", "ap-south"])),
+                    required_regions: Some(region_set(&["us-east", "eu-west"])),
+                    preferred_regions: Some(vec!["us-east".to_owned(), "eu-west".to_owned()]),
+                    min_replicas: Some(3),
+                    min_regions: Some(2),
+                    spread_key: Some("zone".to_owned()),
+                    ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
+                },
+            )
+            .expect("invariant: db policy valid");
+        store
+            .set_partition_policy(
+                "prod",
+                "accounts",
+                "eu:p0",
+                crate::cluster::placement_policy::PlacementPolicyLayer {
+                    owner_regions: Some(region_set(&["eu-west"])),
+                    fixed_home: Some("eu-west".to_owned()),
+                    ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
+                },
+            )
+            .expect("invariant: eu partition policy valid");
+
+        let accounts = collection("accounts");
+        let specs = vec![
+            PlannedRangeSpec::new(
+                RangeId::new(1),
+                ShardKeyMode::Hash,
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::key([0x00, 0x00]),
+                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
+                )
+                .expect("bounds"),
+            )
+            .with_range_bounds(
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::key(b"eu:00"),
+                    crate::cluster::ownership::RangeBound::key(b"eu:ff"),
+                )
+                .expect("rb"),
+            )
+            .with_logical_partition_id("eu:p0"),
+            PlannedRangeSpec::new(
+                RangeId::new(2),
+                ShardKeyMode::Hash,
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
+                    crate::cluster::ownership::RangeBound::key([0x40, 0x00]),
+                )
+                .expect("bounds"),
+            )
+            .with_range_bounds(
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::key(b"us:00"),
+                    crate::cluster::ownership::RangeBound::key(b"us:ff"),
+                )
+                .expect("rb"),
+            )
+            .with_logical_partition_id("us:p0"),
+        ];
+
+        let catalog = ShardOwnershipCatalog::new();
+        let plan = plan_collection_placement_with_policy(
+            "prod", &accounts, &specs, &store, &catalog, &members,
+        )
+        .expect("invariant: policy-compliant placement succeeds");
+        assert_eq!(plan.colocated_with, None);
+        assert_eq!(plan.ranges.len(), 2);
+
+        let by_id: BTreeMap<&str, &MemberLayoutView> =
+            members.iter().map(|m| (m.node_id.as_str(), m)).collect();
+        for range in &plan.ranges {
+            assert_eq!(1 + range.replicas().len(), 3, "exact RF=3");
+            let mut zones = BTreeSet::new();
+            let mut regions = BTreeSet::new();
+            for node in std::iter::once(range.owner()).chain(range.replicas().iter()) {
+                let view = by_id[node.as_str()];
+                assert!(view.is_active_data_member(), "never place on witness/drain");
+                zones.insert(view.failure_domains.zone().expect("zone"));
+                regions.insert(view.failure_domains.region().expect("region"));
+            }
+            assert_eq!(zones.len(), 3, "strict SpreadLevel::Zone across 3 copies");
+            assert!(regions.contains("us-east") && regions.contains("eu-west"));
+        }
+        assert_eq!(
+            by_id[plan.ranges[0].owner().as_str()]
+                .failure_domains
+                .region(),
+            Some("eu-west")
+        );
+        assert_eq!(
+            by_id[plan.ranges[1].owner().as_str()]
+                .failure_domains
+                .region(),
+            Some("us-east")
+        );
+
+        let without_eu: Vec<MemberLayoutView> = members
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                if m.failure_domains.region() == Some("eu-west") {
+                    m.is_active = false;
+                }
+                m
+            })
+            .collect();
+        assert!(matches!(
+            plan_collection_placement_with_policy(
+                "prod",
+                &accounts,
+                &specs,
+                &store,
+                &catalog,
+                &without_eu,
+            ),
+            Err(CollectionPlacementError::InsufficientPlacementCapacity { .. })
+        ));
+    }
+
+    fn two_range_account_specs(id0: u64, id1: u64) -> Vec<PlannedRangeSpec> {
+        vec![
+            PlannedRangeSpec::new(
+                RangeId::new(id0),
+                ShardKeyMode::Hash,
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::Min,
+                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
+                )
+                .expect("b0"),
+            )
+            .with_logical_partition_id("p0"),
+            PlannedRangeSpec::new(
+                RangeId::new(id1),
+                ShardKeyMode::Hash,
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
+                    crate::cluster::ownership::RangeBound::Max,
+                )
+                .expect("b1"),
+            )
+            .with_logical_partition_id("p1"),
+        ]
+    }
+
+    fn colocation_test_fixture() -> (Vec<MemberLayoutView>, PlacementPolicyStore) {
+        let members = vec![
+            layout_member(
+                "us-1",
+                5001,
+                "region=us-east,zone=us-a,host=h1,disk=d1",
+                false,
+            ),
+            layout_member(
+                "us-2",
+                5002,
+                "region=us-east,zone=us-b,host=h2,disk=d2",
+                false,
+            ),
+            layout_member(
+                "eu-1",
+                5003,
+                "region=eu-west,zone=eu-a,host=h3,disk=d3",
+                false,
+            ),
+            layout_member(
+                "eu-2",
+                5004,
+                "region=eu-west,zone=eu-b,host=h4,disk=d4",
+                false,
+            ),
+        ];
+        let mut store = PlacementPolicyStore::new();
+        store
+            .set_database_policy(
+                "prod",
+                crate::cluster::placement_policy::PlacementPolicyLayer {
+                    replica_regions: Some(region_set(&["us-east", "eu-west"])),
+                    required_regions: Some(region_set(&["us-east", "eu-west"])),
+                    min_replicas: Some(3),
+                    min_regions: Some(2),
+                    spread_key: Some("zone".to_owned()),
+                    ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
+                },
+            )
+            .expect("invariant: db policy valid");
+        store
+            .set_colocate_with("prod", "ai_credit_ledger", "accounts")
+            .expect("invariant: colocate ai_credit_ledger -> accounts");
+        store
+            .set_colocate_with("prod", "agent_vectors", "agent_memories")
+            .expect("invariant: colocate agent_vectors -> agent_memories");
+        (members, store)
+    }
+
+    #[test]
+    fn plan_collection_placement_with_policy_colocates_accounts_and_agent_memories() {
+        let (members, store) = colocation_test_fixture();
+        let accounts = collection("accounts");
+        let ledger = collection("ai_credit_ledger");
+        let memories = collection("agent_memories");
+        let vectors = collection("agent_vectors");
+        let mut ownership = ShardOwnershipCatalog::new();
+
+        let account_specs = two_range_account_specs(10, 11);
+        let parent_plan = plan_collection_placement_with_policy(
+            "prod",
+            &accounts,
+            &account_specs,
+            &store,
+            &ownership,
+            &members,
+        )
+        .expect("invariant: parent accounts places cleanly");
+        for entry in &parent_plan.ranges {
+            ownership
+                .apply_update(entry.clone())
+                .expect("invariant: admit parent range");
+        }
+
+        let ledger_specs = two_range_account_specs(110, 111);
+        let child_plan = plan_collection_placement_with_policy(
+            "prod",
+            &ledger,
+            &ledger_specs,
+            &store,
+            &ownership,
+            &members,
+        )
+        .expect("invariant: colocated child places cleanly");
+        assert_eq!(child_plan.colocated_with, Some(accounts));
+        assert_eq!(child_plan.ranges.len(), parent_plan.ranges.len());
+        for (parent_range, child_range) in parent_plan.ranges.iter().zip(child_plan.ranges.iter()) {
+            assert_eq!(child_range.owner(), parent_range.owner());
+            assert_eq!(child_range.replicas(), parent_range.replicas());
+            assert_eq!(child_range.bounds(), parent_range.bounds());
+            assert_eq!(
+                child_range.logical_partition_id(),
+                parent_range.logical_partition_id()
+            );
+        }
+
+        let mem_specs = vec![PlannedRangeSpec::new(
+            RangeId::new(20),
+            ShardKeyMode::Ordered,
+            RangeBounds::new(
+                crate::cluster::ownership::RangeBound::key(b"org:a"),
+                crate::cluster::ownership::RangeBound::key(b"org:z"),
+            )
+            .expect("mem bounds"),
+        )
+        .with_logical_partition_id("org_az")];
+        let mem_plan = plan_collection_placement_with_policy(
+            "prod", &memories, &mem_specs, &store, &ownership, &members,
+        )
+        .expect("invariant: agent_memories places cleanly");
+        ownership
+            .apply_update(mem_plan.ranges[0].clone())
+            .expect("invariant: admit agent_memories");
+        let vec_specs = vec![PlannedRangeSpec::new(
+            RangeId::new(200),
+            ShardKeyMode::Ordered,
+            mem_specs[0].bounds.clone(),
+        )
+        .with_logical_partition_id("org_az")];
+        let vec_plan = plan_collection_placement_with_policy(
+            "prod", &vectors, &vec_specs, &store, &ownership, &members,
+        )
+        .expect("invariant: agent_vectors colocates onto agent_memories");
+        assert_eq!(vec_plan.ranges[0].owner(), mem_plan.ranges[0].owner());
+        assert_eq!(vec_plan.ranges[0].replicas(), mem_plan.ranges[0].replicas());
+    }
+
+    #[test]
+    fn plan_collection_placement_with_policy_rejects_colocation_drift_and_missing_parent() {
+        let (members, store) = colocation_test_fixture();
+        let accounts = collection("accounts");
+        let ledger = collection("ai_credit_ledger");
+        let account_specs = two_range_account_specs(10, 11);
+        let ledger_specs = two_range_account_specs(110, 111);
+        let mut ownership = ShardOwnershipCatalog::new();
+
+        assert_eq!(
+            plan_collection_placement_with_policy(
+                "prod",
+                &ledger,
+                &ledger_specs,
+                &store,
+                &ownership,
+                &members,
+            ),
+            Err(CollectionPlacementError::ColocationParentMissing {
+                collection: ledger.clone(),
+                parent_collection: accounts.clone(),
+            })
+        );
+
+        let parent_plan = plan_collection_placement_with_policy(
+            "prod",
+            &accounts,
+            &account_specs,
+            &store,
+            &ownership,
+            &members,
+        )
+        .expect("invariant: parent accounts places cleanly");
+        for entry in &parent_plan.ranges {
+            ownership
+                .apply_update(entry.clone())
+                .expect("invariant: admit parent range");
+        }
+
+        assert_eq!(
+            plan_collection_placement_with_policy(
+                "prod",
+                &ledger,
+                &ledger_specs[..1],
+                &store,
+                &ownership,
+                &members,
+            ),
+            Err(CollectionPlacementError::ColocationRangeCountMismatch {
+                collection: ledger.clone(),
+                parent_collection: accounts,
+                expected: 2,
+                actual: 1,
+            })
+        );
+
+        let shifted_specs = vec![
+            PlannedRangeSpec::new(
+                RangeId::new(110),
+                ShardKeyMode::Hash,
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::Min,
+                    crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
+                )
+                .expect("shifted0"),
+            )
+            .with_logical_partition_id("p0"),
+            PlannedRangeSpec::new(
+                RangeId::new(111),
+                ShardKeyMode::Hash,
+                RangeBounds::new(
+                    crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
+                    crate::cluster::ownership::RangeBound::Max,
+                )
+                .expect("shifted1"),
+            )
+            .with_logical_partition_id("p1"),
+        ];
+        assert!(matches!(
+            plan_collection_placement_with_policy(
+                "prod",
+                &ledger,
+                &shifted_specs,
+                &store,
+                &ownership,
+                &members,
+            ),
+            Err(CollectionPlacementError::ColocationBoundaryMismatch { range_index: 0, .. })
+        ));
     }
 }

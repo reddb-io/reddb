@@ -1027,7 +1027,6 @@ mod tests {
             .persist_handoff_fence(&path, name, id, version)
             .unwrap();
         drop(source);
-
         let recovered = coordinator();
         recovered.restore_handoff_fences(&path).unwrap();
         let lock = recovered.range_write_lock(name, id);
@@ -1349,7 +1348,6 @@ mod tests {
         );
         catalog.apply_update(range).unwrap();
         let moves = BTreeMap::new();
-
         let draining_d = BTreeSet::from(["d".to_owned()]);
         assert!(next_mirror_move(
             &catalog,
@@ -1361,7 +1359,6 @@ mod tests {
             Some("zone"),
         )
         .is_none());
-
         let draining_c = BTreeSet::from(["c".to_owned()]);
         let (req, updated) = next_mirror_move(
             &catalog,
@@ -1884,7 +1881,6 @@ mod tests {
         assert!(reddb_file::control_store::load_range_handoffs(&path)
             .expect("load empty handoffs")
             .is_empty());
-
         drop(drain_guard);
         {
             let mut state = lock.lock();
@@ -1899,7 +1895,6 @@ mod tests {
         assert!(reddb_file::control_store::load_range_handoffs(&path)
             .expect("load empty handoffs after abort")
             .is_empty());
-
         let stale_guard =
             RangeWriteState::begin_transfer_drain(&lock, version).expect("re-begin drain");
         let newer = current.update_replicas(current.hot_mirror_replicas().to_vec());
@@ -1926,7 +1921,6 @@ mod tests {
         let name = old.collection().as_str();
         let id = old.range_id().value();
         let version = old.version().value();
-
         let source = coordinator();
         let lock = source.range_write_lock(name, id);
         let mut drain_guard =
@@ -1956,7 +1950,6 @@ mod tests {
         }
         drop(lock);
         drop(source);
-
         let recovered = coordinator();
         recovered
             .restore_handoff_fences(&path)
@@ -1979,7 +1972,6 @@ mod tests {
                 assert!(is_transient_epoch_transition_error(&err));
             }
         }
-
         let on_b = old.transfer_to(
             node_identity_for_id("b"),
             [node_identity_for_id("a"), node_identity_for_id("c")],
@@ -2005,7 +1997,6 @@ mod tests {
             .targets(&recovered, &back_on_a, CommitPolicy::Quorum)
             .is_ok());
         drop(recovered);
-
         let reopened = coordinator();
         reopened
             .restore_handoff_fences(&path)
@@ -2013,7 +2004,6 @@ mod tests {
         assert!(reopened.handoff_fences.lock().is_empty());
         assert!(reopened.range_write_lock(name, id).lock().handoff.is_none());
         drop(reopened);
-
         {
             let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&path))
                 .expect("persistent runtime");
@@ -2036,7 +2026,6 @@ mod tests {
             assert!(reddb_file::control_store::load_range_handoffs(&path)
                 .expect("load fence pruned by resolve_handoff")
                 .is_empty());
-
             wired
                 .persist_handoff_fence(&path, name, id, version)
                 .expect("re-persist fence");
@@ -2071,21 +2060,18 @@ mod tests {
             drained.as_mut().poll(&mut cx).is_pending(),
             "ack_drained must remain pending while 2 acks are in flight"
         );
-
         drop(ack1);
         assert_eq!(state.awaiting_acks_count(), 1);
         assert!(
             drained.as_mut().poll(&mut cx).is_pending(),
             "ack_drained must remain pending while 1 ack is still in flight"
         );
-
         drop(ack2);
         assert_eq!(state.awaiting_acks_count(), 0);
         assert!(
             drained.as_mut().poll(&mut cx).is_ready(),
             "ack_drained must fire immediately when final PendingRangeAck drops"
         );
-
         let ack3 = state.await_ack();
         assert_eq!(state.awaiting_acks_count(), 1);
         let notified = notify.notified();
@@ -2116,13 +2102,11 @@ mod tests {
             .expect("install range");
         let term = coord.supervisor.current_term();
         let target_addr = coord.peer_info("c").expect("peer c").grpc_addr;
-
         let (sent, synced_lsn) = coord
             .catch_up_target_via_recovery_wal(&current, "c", &target_addr, term, 0, 0)
             .await
             .expect("already converged");
         assert_eq!((sent, synced_lsn), (0, 0));
-
         assert!(coord
             .catch_up_target_via_recovery_wal(
                 &current,
@@ -2134,7 +2118,6 @@ mod tests {
             )
             .await
             .is_err());
-
         assert!(coord
             .catch_up_target_via_recovery_wal(
                 &current,
@@ -2146,7 +2129,6 @@ mod tests {
             )
             .await
             .is_err());
-
         let bumped = current.update_replicas(current.hot_mirror_replicas().to_vec());
         coord
             .catalog
@@ -2287,7 +2269,6 @@ mod tests {
             c.expect_and_decide(Step::new(0, Point::BeforeVisibility, 0), Decision::Continue)?;
             Ok(())
         };
-
         let mut abort_ctrl = ChannelSimController::new(SimConfig::new(
             "transfer_drain_abort",
             7001,
@@ -2309,7 +2290,6 @@ mod tests {
             .expect("abort replay"),
             (true, false, false)
         );
-
         let mut cutover_ctrl = ChannelSimController::new(SimConfig::new(
             "transfer_drain_cutover",
             7002,

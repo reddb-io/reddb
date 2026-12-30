@@ -1316,7 +1316,6 @@ mod controller_tests {
         let mut client = StaticProbeClient::new();
         client.insert_ok(make_probe("b1", "region-b", full, 2, 4, 20));
         client.insert_ok(make_probe("w1", "region-w", witness, 2, 4, 20));
-
         let plan_a_lost = controller
             .evaluate_and_plan_promotion(
                 5,
@@ -1343,7 +1342,6 @@ mod controller_tests {
             plan_a_lost.surviving_data_regions,
             region_set(&["region-b"])
         );
-
         let plan_b_lost = controller
             .evaluate_and_plan_promotion(
                 5,
@@ -1378,7 +1376,6 @@ mod controller_tests {
         let (spec, voters, mut client) = three_region_rf3_fixture();
         let all_regions = region_set(&["region-a", "region-b", "region-c"]);
         let removed = region_set(&["region-a"]);
-
         let plan_c = controller
             .evaluate_and_plan_promotion(
                 10,
@@ -1419,7 +1416,6 @@ mod controller_tests {
                 through_lsn: 42,
             })
         );
-
         let plan_c_policy = controller
             .evaluate_and_plan_promotion(
                 10,
@@ -1442,7 +1438,6 @@ mod controller_tests {
                 new_epoch: 4,
             }
         );
-
         let plan_b = controller
             .evaluate_and_plan_promotion(
                 10,
@@ -1465,7 +1460,6 @@ mod controller_tests {
                 new_epoch: 4,
             }
         );
-
         client.insert_err("b1", "partitioned");
         let blocked = controller
             .evaluate_and_plan_promotion(
@@ -1493,7 +1487,6 @@ mod controller_tests {
     #[test]
     fn controller_dead_region_returning_online_forbids_auto_failback() {
         let controller = RegionalFailoverController::enabled_for_qualification();
-
         assert!(!should_allow_auto_failback(true));
         assert!(!controller.should_allow_auto_failback(true));
         assert!(should_allow_auto_failback(false));
