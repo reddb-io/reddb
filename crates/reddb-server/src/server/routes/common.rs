@@ -43,19 +43,22 @@ pub(crate) const ADMIN_TOKEN_MIDDLEWARE: &[RouteMiddleware] = &[
 ];
 
 macro_rules! route_entry {
-    ($id:literal, $m:ident, $p:literal, [$($am:ident $a:literal : $ar:literal),+ $(,)?], $h:expr) => {
+    ($id:literal, $m:ident, $p:literal, [$($am:ident $a:literal : $ar:literal),+ $(,)?], $h:expr) => {{
+        const ALIASES: &[crate::server::route_catalog::RouteAlias] = &[$(
+            crate::server::route_catalog::RouteAlias::canonical(
+                crate::server::route_catalog::RouteMethod::$am,
+                $a,
+                $ar,
+            )
+        ),+];
         crate::server::route_catalog::RouteEntry::with_aliases(
             $id,
             crate::server::route_catalog::RouteMethod::$m,
             $p,
-            &[$(crate::server::route_catalog::RouteAlias::canonical(
-                crate::server::route_catalog::RouteMethod::$am,
-                $a,
-                $ar,
-            )),+],
+            ALIASES,
             $h,
         )
-    };
+    }};
     ($id:literal, $m:ident, $p:literal, $a:literal : $ar:literal, $h:expr) => {
         crate::server::routes::common::route_entry!($id, $m, $p, [$m $a : $ar], $h)
     };

@@ -15,8 +15,8 @@ use crate::catalog::{CollectionModel, SchemaMode, VectorIndexStrategy};
 use crate::crypto::os_random;
 use crate::edge_sync::custody::{validate_edge_identifier, CustodyAuthority};
 use crate::edge_sync::receiver::{
-    CommitBatchOutcome, EdgeReceiverError, EdgeStreamStore, StreamStoreSnapshot,
-    EDGE_OUT_OF_ORDER_WINDOW_MAX, EDGE_PENDING_GAPS_MAX,
+    compute_known_gaps, validate_commit_inputs, CommitBatchOutcome, EdgeReceiverError,
+    EdgeStreamStore, StreamStoreSnapshot, EDGE_OUT_OF_ORDER_WINDOW_MAX, EDGE_PENDING_GAPS_MAX,
 };
 use crate::physical::{CollectionContract, ContractOrigin};
 use crate::runtime::batch_insert::BatchTransaction;
@@ -574,36 +574,6 @@ fn load_persisted_authority(
     decode_persisted_authority(&bytes).map(Some)
 }
 
-fn validate_commit_inputs(
-    stream: &StreamIdentity,
-    records: &[SampleRecord],
-) -> Result<(), EdgeReceiverError> {
-    stream.validate()?;
-    if records.is_empty() {
-        return Err(EdgeReceiverError::Wire(EdgeSyncError::EmptyBatch));
-    }
-    if records.len() > EDGE_BATCH_RECORDS_MAX {
-        return Err(EdgeReceiverError::Wire(EdgeSyncError::BatchTooLarge {
-            count: records.len(),
-            max_records: EDGE_BATCH_RECORDS_MAX,
-        }));
-    }
-    let mut previous_seq = 0u64;
-    for record in records {
-        record.validate()?;
-        if record.sequence <= previous_seq {
-            return Err(EdgeReceiverError::Wire(
-                EdgeSyncError::NonMonotonicSequence {
-                    previous_seq,
-                    current_seq: record.sequence,
-                },
-            ));
-        }
-        previous_seq = record.sequence;
-    }
-    Ok(())
-}
-
 fn advance_contiguous_from_out_of_order(
     meta: &mut PersistedStreamMeta,
 ) -> Result<(), EdgeReceiverError> {
@@ -616,42 +586,6 @@ fn advance_contiguous_from_out_of_order(
         }
         meta.contiguous_seq = next_seq;
     }
-}
-
-fn compute_known_gaps(
-    contiguous_seq: u64,
-    out_of_order: &BTreeSet<u64>,
-) -> Result<Vec<GapRange>, EdgeReceiverError> {
-    if out_of_order.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut gaps = Vec::new();
-    let mut expected_seq = contiguous_seq
-        .checked_add(1)
-        .ok_or(EdgeReceiverError::SequenceOverflow)?;
-
-    for &present_seq in out_of_order {
-        assert!(
-            present_seq >= expected_seq,
-            "invariant: out_of_order set is strictly ordered above contiguous_seq"
-        );
-        if present_seq > expected_seq {
-            let end_seq_inclusive = present_seq - 1;
-            let gap = GapRange::new(expected_seq, end_seq_inclusive)?;
-            gaps.push(gap);
-            if gaps.len() > EDGE_PENDING_GAPS_MAX {
-                return Err(EdgeReceiverError::TooManyPendingGaps {
-                    count: gaps.len(),
-                    max_gaps: EDGE_PENDING_GAPS_MAX,
-                });
-            }
-        }
-        expected_seq = present_seq
-            .checked_add(1)
-            .ok_or(EdgeReceiverError::SequenceOverflow)?;
-    }
-
-    Ok(gaps)
 }
 
 fn encode_stream_meta(meta: &PersistedStreamMeta) -> Result<Vec<u8>, EdgeReceiverError> {

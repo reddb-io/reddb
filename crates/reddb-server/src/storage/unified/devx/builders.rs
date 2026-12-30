@@ -34,6 +34,40 @@ struct LinkedEdge {
     metadata: HashMap<String, MetadataValue>,
 }
 
+fn save_graph_with_mvcc(
+    runtime: &Option<crate::runtime::WeakRuntime>,
+    store: &Arc<UnifiedStore>,
+    collection: &str,
+    xmin: Option<u64>,
+    branch: Option<u64>,
+    save_inner: impl FnOnce(Option<u64>, Option<u64>) -> Result<EntityId, DevXError>,
+) -> Result<EntityId, DevXError> {
+    let runtime = runtime.as_ref().and_then(|runtime| runtime.upgrade());
+    let _publication = runtime
+        .as_ref()
+        .map(|_| store.vault_publication_lock.lock());
+    if let Some(runtime) = runtime.as_ref() {
+        if runtime
+            .vcs_is_versioned(collection)
+            .map_err(|error| DevXError::Storage(error.to_string()))?
+            || runtime.needs_constraint_publication(collection)
+        {
+            let branch = runtime
+                .vcs_writer_epoch(collection)
+                .map_err(|error| DevXError::Storage(error.to_string()))?;
+            return runtime
+                .with_versioned_graph_insert(|| {
+                    let xmin = runtime
+                        .write_xid(collection)
+                        .or_else(|| runtime.graph_insert_xid());
+                    save_inner(xmin, branch).map_err(crate::RedDBError::from)
+                })
+                .map_err(|error| DevXError::Storage(error.to_string()));
+        }
+    }
+    save_inner(xmin, branch)
+}
+
 impl NodeBuilder {
     pub(crate) fn with_runtime(mut self, runtime: Option<crate::runtime::WeakRuntime>) -> Self {
         self.runtime = runtime;
@@ -168,32 +202,14 @@ impl NodeBuilder {
         xmin: Option<u64>,
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
-        let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
-        let store = self.store.clone();
-        let _publication = runtime
-            .as_ref()
-            .map(|_| store.vault_publication_lock.lock());
-        if let Some(runtime) = runtime.as_ref() {
-            if runtime
-                .vcs_is_versioned(&self.collection)
-                .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.needs_constraint_publication(&self.collection)
-            {
-                let branch = runtime
-                    .vcs_writer_epoch(&self.collection)
-                    .map_err(|error| DevXError::Storage(error.to_string()))?;
-                return runtime
-                    .with_versioned_graph_insert(|| {
-                        let xmin = runtime
-                            .write_xid(&self.collection)
-                            .or_else(|| runtime.graph_insert_xid());
-                        self.save_inner(xmin, branch)
-                            .map_err(crate::RedDBError::from)
-                    })
-                    .map_err(|error| DevXError::Storage(error.to_string()));
-            }
-        }
-        self.save_inner(xmin, branch)
+        let (runtime, store, collection) = (
+            self.runtime.clone(),
+            self.store.clone(),
+            self.collection.clone(),
+        );
+        save_graph_with_mvcc(&runtime, &store, &collection, xmin, branch, |x, b| {
+            self.save_inner(x, b)
+        })
     }
 
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {
@@ -372,32 +388,14 @@ impl EdgeBuilder {
         xmin: Option<u64>,
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
-        let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
-        let store = self.store.clone();
-        let _publication = runtime
-            .as_ref()
-            .map(|_| store.vault_publication_lock.lock());
-        if let Some(runtime) = runtime.as_ref() {
-            if runtime
-                .vcs_is_versioned(&self.collection)
-                .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.needs_constraint_publication(&self.collection)
-            {
-                let branch = runtime
-                    .vcs_writer_epoch(&self.collection)
-                    .map_err(|error| DevXError::Storage(error.to_string()))?;
-                return runtime
-                    .with_versioned_graph_insert(|| {
-                        let xmin = runtime
-                            .write_xid(&self.collection)
-                            .or_else(|| runtime.graph_insert_xid());
-                        self.save_inner(xmin, branch)
-                            .map_err(crate::RedDBError::from)
-                    })
-                    .map_err(|error| DevXError::Storage(error.to_string()));
-            }
-        }
-        self.save_inner(xmin, branch)
+        let (runtime, store, collection) = (
+            self.runtime.clone(),
+            self.store.clone(),
+            self.collection.clone(),
+        );
+        save_graph_with_mvcc(&runtime, &store, &collection, xmin, branch, |x, b| {
+            self.save_inner(x, b)
+        })
     }
 
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {

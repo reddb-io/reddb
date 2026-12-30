@@ -434,7 +434,7 @@ fn ensure_tenant_matches(
     Ok(())
 }
 
-fn validate_commit_inputs(
+pub(super) fn validate_commit_inputs(
     stream: &StreamIdentity,
     records: &[SampleRecord],
 ) -> Result<(), EdgeReceiverError> {
@@ -556,7 +556,7 @@ fn advance_contiguous_from_out_of_order(state: &mut StreamState) -> Result<(), E
     }
 }
 
-fn compute_known_gaps(
+pub(super) fn compute_known_gaps(
     contiguous_seq: u64,
     out_of_order: &BTreeSet<u64>,
 ) -> Result<Vec<GapRange>, EdgeReceiverError> {

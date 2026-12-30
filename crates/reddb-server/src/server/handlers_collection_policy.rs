@@ -79,13 +79,13 @@ impl RedDBServer {
     }
 }
 
-enum CallerOutcome {
+pub(super) enum CallerOutcome {
     Resolved { id: UserId, role: Role },
     Anonymous,
     InvalidToken,
 }
 
-fn resolve_caller(
+pub(super) fn resolve_caller(
     server: &RedDBServer,
     auth_store: &crate::auth::store::AuthStore,
     headers: &BTreeMap<String, String>,
