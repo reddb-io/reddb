@@ -92,6 +92,7 @@ mod failure_domains;
 mod identity_binding;
 mod managed;
 mod mirror_rebalance;
+pub mod placement_advice_live;
 mod read_coalescer;
 pub use read_coalescer::ReadCoalescerTelemetry;
 #[cfg(test)]
