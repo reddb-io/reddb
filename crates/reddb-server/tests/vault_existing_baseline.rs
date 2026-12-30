@@ -1,7 +1,6 @@
 extern crate reddb_server as reddb;
 
 #[path = "support/runtime_ext.rs"]
-#[allow(dead_code)]
 mod runtime_ext;
 
 #[path = "../../../tests/grouped/runtime_persistence/vault_capacity.rs"]
