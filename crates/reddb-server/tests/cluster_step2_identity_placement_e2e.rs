@@ -465,10 +465,12 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     .await
     .expect("join pre-kill writes");
 
-    let sync_pre_deadline = Instant::now() + Duration::from_secs(6);
+    let sync_pre_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < sync_pre_deadline {
-        let (ids, _) = entity_id_prefix_counts(&nodes[1].runtime, "items");
-        if ids.len() == 18 {
+        let all_synced = nodes
+            .iter()
+            .all(|n| entity_id_prefix_counts(&n.runtime, "items").0.len() == 18);
+        if all_synced {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -589,13 +591,15 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     .await
     .expect("join post-restart writes");
 
-    let sync_post_deadline = Instant::now() + Duration::from_secs(8);
+    let sync_post_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < sync_post_deadline {
-        let (ids, _) = entity_id_prefix_counts(&nodes[1].runtime, "items");
-        if ids.len() == expected_rows.len() {
+        let all_synced = nodes
+            .iter()
+            .all(|n| entity_id_prefix_counts(&n.runtime, "items").0.len() == expected_rows.len());
+        if all_synced {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     let rt_read = nodes[0].runtime.clone();
