@@ -1,10 +1,5 @@
-//! Failover and promotion admin HTTP endpoints.
-
 use super::*;
 
-/// PLAN.md Phase 11.6 — default lease holder id when the operator
-/// doesn't pin one in the promotion request body. Mirrors the boot
-/// loop's resolution (`RED_LEASE_HOLDER_ID` → `<hostname>-<pid>`).
 fn default_holder_id() -> String {
     if let Some(explicit) = crate::utils::env_with_file_fallback("RED_LEASE_HOLDER_ID") {
         return explicit;
@@ -16,32 +11,7 @@ fn default_holder_id() -> String {
 }
 
 impl RedDBServer {
-    /// `POST /admin/failover/promote` — manual replica → primary
-    /// promotion (PLAN.md Phase 11.6).
-    ///
-    /// Hard checks before bumping the lease generation:
-    ///   * Caller is currently a replica (role guard) — primaries
-    ///     don't promote themselves.
-    ///   * Remote backend is configured (lease lives there).
-    ///   * Replica apply health is `ok` / `healthy`, or it is reconnecting
-    ///     after observing a primary frontier; its applied LSN must cover
-    ///     that latest observed primary LSN.
-    ///   * Lease can be acquired — `try_acquire` returns success.
-    ///     Failure surfaces the existing holder so the operator
-    ///     understands why.
-    ///
-    /// Body: `{"holder_id": "...", "ttl_ms": <u64>}`. `holder_id`
-    /// defaults to `RED_LEASE_HOLDER_ID` env / `<hostname>-<pid>`.
-    /// `ttl_ms` defaults to 60_000.
-    ///
-    /// On success the response includes the new lease's generation,
-    /// `acquired_at`, promoted `term`, and forked `timeline`, and the running
-    /// process immediately transitions in-process from `Replica` to `Primary`
-    /// (stopping its pull loop, adopting the new term in `FileTermStore`,
-    /// initializing `PrimaryReplication`, and opening `WriteGate`) without a
-    /// restart.
     pub(crate) fn handle_admin_failover_promote(&self, body: Vec<u8>) -> HttpResponse {
-        // Role guard.
         if !matches!(
             self.runtime.write_gate().role(),
             crate::replication::ReplicationRole::Replica { .. }
@@ -59,8 +29,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
-        // Backend guard.
         let Some(backend) = self.runtime.db().options().remote_backend_atomic.clone() else {
             let reason = "promotion requires a CAS-capable remote backend (use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true)";
             if let Err(err) = self.runtime.emit_control_event(
@@ -80,10 +48,6 @@ impl RedDBServer {
         let last_seen_primary_lsn = self
             .runtime
             .config_u64("replication.last_seen_primary_lsn", 0);
-
-        // A caught-up replica transitions from `healthy` to `connecting`
-        // when its primary disappears. That state is promotion-ready only
-        // when a non-zero observed frontier proves it previously synced.
         let health = self.runtime.replica_apply_health().unwrap_or_default();
         let reconnecting_after_sync = health == "connecting" && last_seen_primary_lsn > 0;
         if !matches!(health.as_str(), "ok" | "healthy") && !reconnecting_after_sync {
@@ -133,8 +97,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
-        // Body parsing.
         let (holder_id, ttl_ms) = if body.is_empty() {
             (default_holder_id(), 60_000u64)
         } else {
@@ -403,8 +365,6 @@ mod tests {
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(data_path)
             .with_replication(ReplicationConfig::replica("http://primary:5050"))
-            // The handler fixture owns replication state; a background pull
-            // loop can race its configured replica identity and applied LSN.
             .with_replica_loop_enabled(false)
             .with_atomic_remote_backend(backend);
         options.remote_key = Some(database_key.to_string());
@@ -451,9 +411,7 @@ mod tests {
         assert!(!runtime.is_replica());
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
-        runtime
-            .execute_query("CREATE TABLE post_promote_live (id INT)")
-            .expect("promoted runtime accepts writes immediately without restart");
+        runtime.exec("CREATE TABLE post_promote_live (id INT)");
 
         cleanup(&data_path, &database_key);
     }
@@ -498,9 +456,7 @@ mod tests {
         let lease =
             reddb_file::decode_serverless_writer_lease_json(&bytes).expect("decode the lease");
         assert_eq!((lease.holder_id.as_str(), lease.term), ("replica-a", 2));
-        runtime
-            .execute_query("CREATE TABLE kept_lease (id INT)")
-            .expect("the promoted server accepts writes");
+        runtime.exec("CREATE TABLE kept_lease (id INT)");
         cleanup(&data_path, &database_key);
     }
 
@@ -566,15 +522,13 @@ mod tests {
             .expect("seed runtime");
             let payload = "x".repeat(128 * 1024);
             for table in 0..8 {
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "CREATE TABLE checkpoint_pad_{table} (id INTEGER, payload TEXT)"
-                ))
-                .expect("create checkpoint padding table");
+                ));
                 for id in 0..16 {
-                    seed.execute_query(&format!(
+                    seed.exec(&format!(
                         "INSERT INTO checkpoint_pad_{table} (id, payload) VALUES ({id}, '{payload}')"
-                    ))
-                    .expect("insert checkpoint padding row");
+                    ));
                 }
             }
             seed.checkpoint().expect("seed checkpoint");
@@ -654,9 +608,6 @@ mod tests {
                     .expect("report promotion result");
             })
         };
-
-        // The handler reads the applied LSN under the checkpoint's publication
-        // lock. Wait for actual contention before checking for an early reply.
         waiting_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("promotion reached the replication progress read");
@@ -695,11 +646,9 @@ mod tests {
         )
         .expect("cold open after checkpoint and promotion");
         for table in 0..8 {
-            let rows = reopened
-                .execute_query(&format!(
-                    "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
-                ))
-                .expect("cold checkpoint rows");
+            let rows = reopened.exec(&format!(
+                "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
+            ));
             assert_eq!(rows.result.records.len(), 16, "checkpoint_pad_{table}");
         }
         let history = reopened

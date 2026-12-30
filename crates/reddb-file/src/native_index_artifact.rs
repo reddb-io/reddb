@@ -1,23 +1,3 @@
-//! Persisted native secondary-index artifact codecs (RDGA / RDFT / RDDP).
-//!
-//! These three server-defined payloads are written alongside native vector
-//! artifacts to describe graph adjacency, full-text postings, and document
-//! path/value projections. The engine owns tokenization, JSON path extraction,
-//! and the derived summary statistics; this module owns only the durable byte
-//! layout of each artifact.
-//!
-//! All three share a length-prefixed string encoding: a `u32` little-endian
-//! byte length followed by the UTF-8 bytes. All integers are little-endian.
-//! DO NOT change magic/order/width — these bytes live in existing artifacts.
-//!
-//! `RDDP` document `entity_id` is a fixed `u64` (the raw entity id), NOT a
-//! string — pinned by [`tests::rddp_entity_id_is_fixed_u64`].
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
-
-/// Errors decoding a native index artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeArtifactFrameError {
     TooShort {
@@ -170,17 +150,10 @@ fn read_f32(
     Ok(value)
 }
 
-// ============================================================================
-// RDGA — graph adjacency
-// ============================================================================
-
-/// Magic prefix for a graph-adjacency artifact.
 pub const NATIVE_GRAPH_ADJACENCY_MAGIC: [u8; 4] = *b"RDGA";
 
-/// One decoded graph edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeGraphEdge {
-    /// Raw entity id of the edge (`EntityId::raw()` in the engine).
     pub edge_id: u64,
     pub from_node: String,
     pub to_node: String,
@@ -188,13 +161,11 @@ pub struct NativeGraphEdge {
     pub weight: f32,
 }
 
-/// A decoded graph-adjacency (`RDGA`) artifact.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeGraphAdjacencyFrame {
     pub edges: Vec<NativeGraphEdge>,
 }
 
-/// Serialize a graph-adjacency artifact.
 pub fn encode_native_graph_adjacency_frame(frame: &NativeGraphAdjacencyFrame) -> Vec<u8> {
     let mut data = Vec::with_capacity(32 + frame.edges.len() * 48);
     data.extend_from_slice(&NATIVE_GRAPH_ADJACENCY_MAGIC);
@@ -209,7 +180,6 @@ pub fn encode_native_graph_adjacency_frame(frame: &NativeGraphAdjacencyFrame) ->
     data
 }
 
-/// Deserialize a graph-adjacency artifact.
 pub fn decode_native_graph_adjacency_frame(
     bytes: &[u8],
 ) -> Result<NativeGraphAdjacencyFrame, NativeArtifactFrameError> {
@@ -237,38 +207,27 @@ pub fn decode_native_graph_adjacency_frame(
     Ok(NativeGraphAdjacencyFrame { edges })
 }
 
-// ============================================================================
-// RDFT — full-text postings
-// ============================================================================
-
-/// Magic prefix for a full-text artifact.
 pub const NATIVE_FULLTEXT_MAGIC: [u8; 4] = *b"RDFT";
 
-/// One posting entry: an entity and its term frequency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeFulltextPosting {
-    /// Raw entity id (`EntityId::raw()` in the engine).
     pub entity_id: u64,
     pub term_count: u32,
 }
 
-/// A term and its posting list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeFulltextTerm {
     pub term: String,
     pub postings: Vec<NativeFulltextPosting>,
 }
 
-/// A decoded full-text (`RDFT`) artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeFulltextFrame {
     pub collection: String,
-    /// Number of source documents (independent of the posting lists).
     pub doc_count: u32,
     pub terms: Vec<NativeFulltextTerm>,
 }
 
-/// Serialize a full-text artifact.
 pub fn encode_native_fulltext_frame(frame: &NativeFulltextFrame) -> Vec<u8> {
     let mut data = Vec::with_capacity(64 + frame.terms.len() * 32);
     data.extend_from_slice(&NATIVE_FULLTEXT_MAGIC);
@@ -286,7 +245,6 @@ pub fn encode_native_fulltext_frame(frame: &NativeFulltextFrame) -> Vec<u8> {
     data
 }
 
-/// Deserialize a full-text artifact.
 pub fn decode_native_fulltext_frame(
     bytes: &[u8],
 ) -> Result<NativeFulltextFrame, NativeArtifactFrameError> {
@@ -320,29 +278,20 @@ pub fn decode_native_fulltext_frame(
     })
 }
 
-// ============================================================================
-// RDDP — document path/value projection
-// ============================================================================
-
-/// Magic prefix for a document path/value artifact.
 pub const NATIVE_DOC_PATHVALUE_MAGIC: [u8; 4] = *b"RDDP";
 
-/// One path/value pair extracted from a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeDocPathValueEntry {
     pub path: String,
     pub value: String,
 }
 
-/// One document and its extracted path/value entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeDocPathValue {
-    /// Raw entity id — a fixed `u64`, NOT a string.
     pub entity_id: u64,
     pub entries: Vec<NativeDocPathValueEntry>,
 }
 
-/// A decoded document path/value (`RDDP`) artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeDocPathValueFrame {
     pub collection: String,
@@ -350,14 +299,11 @@ pub struct NativeDocPathValueFrame {
 }
 
 impl NativeDocPathValueFrame {
-    /// Total path/value entries across all documents — the `total_entries`
-    /// header word.
     fn total_entries(&self) -> usize {
         self.docs.iter().map(|doc| doc.entries.len()).sum()
     }
 }
 
-/// Serialize a document path/value artifact.
 pub fn encode_native_doc_pathvalue_frame(frame: &NativeDocPathValueFrame) -> Vec<u8> {
     let total_entries = frame.total_entries();
     let mut data = Vec::with_capacity(64 + total_entries * 48);
@@ -376,8 +322,6 @@ pub fn encode_native_doc_pathvalue_frame(frame: &NativeDocPathValueFrame) -> Vec
     data
 }
 
-/// Deserialize a document path/value artifact. Validates the on-disk
-/// `total_entries` header word against the documents actually parsed.
 pub fn decode_native_doc_pathvalue_frame(
     bytes: &[u8],
 ) -> Result<NativeDocPathValueFrame, NativeArtifactFrameError> {
@@ -439,7 +383,6 @@ mod tests {
         let encoded = encode_native_graph_adjacency_frame(&frame);
         assert_eq!(&encoded[0..4], b"RDGA");
         assert_eq!(&encoded[4..8], &2u32.to_le_bytes());
-        // First edge id is a fixed u64 immediately after the count.
         assert_eq!(&encoded[8..16], &42u64.to_le_bytes());
         let decoded = decode_native_graph_adjacency_frame(&encoded).unwrap();
         assert_eq!(decoded, frame);
@@ -517,9 +460,6 @@ mod tests {
 
     #[test]
     fn rddp_entity_id_is_fixed_u64() {
-        // A single document with no entries: after "RDDP", a 4-byte length-0
-        // collection string, doc_count=1, total_entries=0, the next 8 bytes are
-        // the entity id as a little-endian u64 — NOT a length-prefixed string.
         let frame = NativeDocPathValueFrame {
             collection: String::new(),
             docs: vec![NativeDocPathValue {
@@ -528,7 +468,6 @@ mod tests {
             }],
         };
         let encoded = encode_native_doc_pathvalue_frame(&frame);
-        // 4 magic + 4 collection-len(0) + 4 doc_count + 4 total_entries = 16
         let id_off = 16;
         assert_eq!(
             &encoded[id_off..id_off + 8],
@@ -579,8 +518,6 @@ mod tests {
             }],
         };
         let mut encoded = encode_native_doc_pathvalue_frame(&frame);
-        // Corrupt the total_entries word (offset 4 magic + 4 collection-len + 1
-        // collection byte + 4 doc_count = 13).
         let total_off = 4 + 4 + frame.collection.len() + 4;
         encoded[total_off..total_off + 4].copy_from_slice(&9u32.to_le_bytes());
         assert!(matches!(

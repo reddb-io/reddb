@@ -11,7 +11,6 @@ from typing import Any
 from .errors import RedDBError
 from .sqlutil import sql_identifier
 
-
 __all__ = [
     "KvClient",
     "kv_path",
@@ -20,7 +19,6 @@ __all__ = [
     "kv_value_literal",
     "kv_tag_literal",
 ]
-
 
 class KvClient:
     """KV namespace bound to a single underlying transport."""
@@ -33,8 +31,6 @@ class KvClient:
         if not collection:
             raise RedDBError("kv(collection) requires a non-empty collection", code="INVALID_ARGUMENT")
         return KvClient(self._t, collection)
-
-    # ------------------------------------------------------------------ spec
 
     async def set(self, key: str, value: Any, **opts: Any) -> dict[str, Any]:
         return await self.put(key, value, **opts)
@@ -115,8 +111,6 @@ class KvClient:
             return int(rows[0].get("invalidated", 0))
         return int(result.get("affected", 0)) if isinstance(result, dict) else 0
 
-    # ----------------------------------------------------------------- watch
-
     def watch(self, key: str, **opts: Any):
         collection = opts.pop("collection", self.collection)
         if not hasattr(self._t, "kv_watch"):
@@ -135,15 +129,8 @@ class KvClient:
             )
         return self._t.kv_watch_prefix(prefix, collection=collection, **opts)
 
-
-# ---------------------------------------------------------------------------
-# Pure helpers (unit-testable without a running server)
-# ---------------------------------------------------------------------------
-
-
 def kv_path(collection: str, key: str) -> str:
     return f"{kv_identifier(collection)}.{kv_key_segment(key)}"
-
 
 def kv_identifier(value: Any) -> str:
     ident = str(value)
@@ -155,13 +142,11 @@ def kv_identifier(value: Any) -> str:
         )
     return ident
 
-
 def kv_key_segment(value: Any) -> str:
     key = str(value)
     if key and all(ch.isalnum() or ch == "_" for ch in key):
         return key
     return "'" + key.replace("\\", "\\\\").replace("'", "''") + "'"
-
 
 def kv_value_literal(value: Any) -> str:
     if value is None:
@@ -176,10 +161,8 @@ def kv_value_literal(value: Any) -> str:
         return "'" + _json.dumps(value, separators=(",", ":")).replace("\\", "\\\\").replace("'", "''") + "'"
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
 
-
 def kv_tag_literal(value: Any) -> str:
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
-
 
 def _rows(result: Any) -> list[dict[str, Any]]:
     if not isinstance(result, dict):

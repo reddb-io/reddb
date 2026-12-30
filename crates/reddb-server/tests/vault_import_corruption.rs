@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_types::encoding::hex;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb_server::auth::{AuthConfig, AuthStore};
@@ -52,10 +55,8 @@ fn reject(runtime: &RedDBRuntime, record: String, collection: &str) {
 fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
     let directory = tempfile::tempdir().expect("directory");
     let (source, source_auth) = runtime(directory.path(), "source.rdb");
-    source.execute_query("CREATE VAULT app").expect("vault");
-    source
-        .execute_query("VAULT PUT app.token = 'backup-value' TAGS ['backup-tag']")
-        .expect("entry");
+    source.exec("CREATE VAULT app");
+    source.exec("VAULT PUT app.token = 'backup-value' TAGS ['backup-tag']");
     let records = source.export_vault_collection_records("app").expect("dump");
     let bytes = hex::decode(&records[0]).expect("record bytes");
     let frame = reddb_file::decode_native_entity_record_frame(&bytes)
@@ -87,8 +88,6 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
             "metadata_prefix",
         );
     }
-    // Keep the payload intact and corrupt only the vocabulary. The name
-    // lengths and offsets must be checked before decoding the row.
     assert!(!frame.reference_names.is_empty());
     for names in [&[][..], &[0x80][..], &[1, 0xff][..]] {
         reject(
@@ -106,16 +105,12 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
             .expect("valid native import"),
         1,
     );
-    let revealed = destination
-        .execute_query("VAULT REVEAL app.token")
-        .expect("reveal");
+    let revealed = destination.exec("VAULT REVEAL app.token");
     assert_eq!(
         revealed.result.records[0].get("value"),
         Some(&reddb_types::Value::text("backup-value")),
     );
-    let history = destination
-        .execute_query("VAULT HISTORY app.token")
-        .expect("history");
+    let history = destination.exec("VAULT HISTORY app.token");
     assert!(format!("{:?}", history.result.records[0].get("tags")).contains("backup-tag"));
 }
 
@@ -129,7 +124,6 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
     let mut table_length = vec![0, 0];
     table_length.extend_from_slice(&huge);
     reject(&runtime, framed(&table_length, None), "table_length");
-    // id, TableRow kind, one-byte table, row id, named RowData.
     let header = [0, 0, 1, b'a', 0, 6];
     let mut field_count = header.to_vec();
     field_count.extend_from_slice(&huge);
@@ -153,10 +147,8 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
     nested_value.push(0);
     reject(&runtime, framed(&nested_value, None), "value_depth");
 
-    runtime.execute_query("CREATE VAULT app").expect("vault");
-    runtime
-        .execute_query("VAULT PUT app.token = 'value'")
-        .expect("entry");
+    runtime.exec("CREATE VAULT app");
+    runtime.exec("VAULT PUT app.token = 'value'");
     let record = runtime
         .export_vault_collection_records("app")
         .expect("dump");
@@ -165,7 +157,6 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
         .expect("frame")
         .expect("native frame");
     for tag in [4, 6, 7, 11] {
-        // One metadata field named k, then a forged string/container count.
         let mut metadata = vec![1, 0, 0, 0, 1, 0, 0, 0, b'k', tag];
         metadata.extend_from_slice(&u32::MAX.to_le_bytes());
         reject(

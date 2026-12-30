@@ -1,4 +1,3 @@
-//! Bounded, immutable ASK continuations local to this database runtime.
 use super::statement_frame::EffectiveScope;
 use crate::api::{RedDBError, RedDBResult};
 use crate::auth::{Role, UserId};
@@ -86,8 +85,6 @@ impl History {
         if self.questions.is_empty() {
             return question.to_owned();
         }
-        // Re-read evidence with the current grants. Only user-supplied questions
-        // survive a turn, never previous rows, model output or tool results.
         use crate::json::Value;
         let previous = self.questions.iter().cloned().map(Value::String).collect();
         Value::Object(

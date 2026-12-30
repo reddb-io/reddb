@@ -1,4 +1,3 @@
-//! Native resolved-value scalar dispatch and bounds, shared with browser WASM.
 use reddb_engine::query::runtime::value_functions::{
     evaluate_value_function_with_host, ValueFunctionHost,
 };

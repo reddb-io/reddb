@@ -8,9 +8,6 @@ import (
 	"testing"
 )
 
-// Drives the QueryWithParams happy path against a fake server that advertises
-// FeatureParams + responds with a Result. Covers the int / text / null /
-// vector mix called out in #363 acceptance.
 func TestQuery_WithParams_RoundTrip(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -36,7 +33,6 @@ func TestQuery_WithParams_RoundTrip(t *testing.T) {
 		if q.Kind != KindQueryWithParams {
 			t.Errorf("expected QueryWithParams (0x28), got 0x%02x", q.Kind)
 		}
-		// Sanity-check payload header: sql + 4 params.
 		payload := q.Payload
 		if len(payload) < 8 {
 			t.Errorf("payload too short: %d", len(payload))
@@ -70,8 +66,6 @@ func TestQuery_WithParams_RoundTrip(t *testing.T) {
 	}
 }
 
-// When the server omits FEATURE_PARAMS, parameterized calls must error
-// rather than silently downgrade or send raw `$N` literals.
 func TestQuery_WithParams_UnsupportedServer(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -81,13 +75,11 @@ func TestQuery_WithParams_UnsupportedServer(t *testing.T) {
 		defer srv.wg.Done()
 		srv.consumeMagic()
 		hello := srv.readFrame()
-		ack, _ := json.Marshal(map[string]any{"auth": "anonymous"}) // no features
+		ack, _ := json.Marshal(map[string]any{"auth": "anonymous"})
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, ack))
 		_ = srv.readFrame()
 		ok, _ := json.Marshal(map[string]any{"session_id": "s"})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
-		// Server should never see a Query frame — driver must short-circuit
-		// before writing. Reading the next frame would block, which is fine.
 	}()
 
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
@@ -106,8 +98,6 @@ func TestQuery_WithParams_UnsupportedServer(t *testing.T) {
 	}
 }
 
-// The full-envelope frame returns records even with an empty parameter list.
-// TestQuery_RoundTrip separately covers servers without FeatureParams.
 func TestQuery_NoParams_RequestsFullEnvelope(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()

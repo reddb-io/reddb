@@ -1,24 +1,3 @@
-//! One renderer per target encoding for a `RuntimeQueryResult`.
-//!
-//! The transports do not share a single reply shape — each shape is a
-//! documented driver contract — so presentation owns one renderer per
-//! *target encoding* and every transport delegates to exactly one of
-//! them:
-//!
-//! | target encoding    | renderer                              | consumer                               |
-//! |--------------------|---------------------------------------|----------------------------------------|
-//! | canonical envelope | [`json`], [`envelope_frame`]          | HTTP, RedWire `QueryWithParams` (0x28) |
-//! | gRPC reply         | [`proto_reply`]                       | `grpc::scan_json::query_reply`         |
-//! | tagged JSON-RPC    | [`tagged_summary`], [`tagged_record`] | stdio drivers                          |
-//! | RedWire summary    | [`summary_frame`]                     | RedWire `Query` (0x01)                 |
-//!
-//! The tagged JSON-RPC encoding is lossless: values JSON cannot carry
-//! exactly are wrapped in a single-key envelope (`{"$ts":…}`,
-//! `{"$bytes":…}`, `{"$uuid":…}`, `{"$float":"NaN"}`, `{"$int":…}`,
-//! `{"$uint":…}`, `{"$decimal":…}`) that every driver decodes. The gRPC
-//! reply flattens to plain JSON scalars instead. Neither may drift into
-//! the other.
-
 use reddb_types::encoding::hex;
 use std::fmt::Write;
 
@@ -34,10 +13,6 @@ use reddb_wire::redwire::{
     build_dispatch_reply_frame, build_error_frame_lossy, Frame, MessageKind,
 };
 
-// ---------------------------------------------------------------------------
-// Target: canonical JSON envelope
-// ---------------------------------------------------------------------------
-
 pub(crate) fn json(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -46,7 +21,6 @@ pub(crate) fn json(
     super::query_result_json::runtime_query_json(result, entity_types, capabilities)
 }
 
-/// RedWire `QueryWithParams` (0x28) carries the full canonical envelope.
 pub(crate) fn envelope_frame(
     correlation_id: u64,
     outcome: Result<&RuntimeQueryResult, String>,
@@ -62,15 +36,6 @@ pub(crate) fn envelope_frame(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Target: RedWire summary payload
-// ---------------------------------------------------------------------------
-
-/// RedWire `Query` (0x01) answers with the pinned summary payload —
-/// statement type plus affected rows — not the full result envelope.
-/// `QueryWithParams` (0x28) is the frame that carries records back;
-/// clients pick the frame by the reply shape they want. `affected` is
-/// always present, including when it is 0.
 pub(crate) fn summary_frame(
     correlation_id: u64,
     outcome: Result<&RuntimeQueryResult, String>,
@@ -85,12 +50,6 @@ pub(crate) fn summary_frame(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Target: gRPC `QueryReply`
-// ---------------------------------------------------------------------------
-
-/// Takes the result by value so the pre-serialized JSON fast path can
-/// move the string instead of cloning it on every scan reply.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn proto_reply(
     result: RuntimeQueryResult,
@@ -120,8 +79,6 @@ fn proto_reply_view(
     let statement = value.statement;
     let engine = value.engine;
     let affected_rows = value.affected_rows;
-
-    // `ASK ... PLAN` has no answer and renders as an ordinary record.
     let ask = if statement == "ask" {
         ask_json(&value.result.records)
             .or_else(|| value.result.records.is_empty().then(empty_ask_json))
@@ -145,9 +102,6 @@ fn proto_reply_view(
             affected_rows,
         };
     }
-
-    // Unleased owned results preserve the string-move fast path. Admitted or
-    // shared results stay borrowed; their encoded output needs its own owner.
     if value.result.pre_serialized_json.is_some() {
         let count = value.result.stats.rows_scanned;
         let (columns, pre_serialized_json) = match value {
@@ -184,9 +138,6 @@ fn proto_reply_view(
     }
 }
 
-/// Writes the gRPC `result_json` straight into a string buffer: no
-/// intermediate `JsonValue` tree, and `record.iter_fields()` order is
-/// preserved (the canonical `Map` is a `BTreeMap` and would re-sort).
 #[allow(deprecated)]
 fn flat_result_json_string(
     result: &UnifiedResult,
@@ -199,8 +150,6 @@ fn flat_result_json_string(
     } else {
         "filtered"
     };
-
-    // Estimate capacity: ~200 bytes per record for typical user data.
     let mut buf = String::with_capacity(128 + records.len() * 200);
 
     buf.push_str("{\"columns\":[");
@@ -238,18 +187,6 @@ fn flat_result_json_string(
     buf
 }
 
-/// Write a JSON-escaped string (with quotes) to a buffer.
-///
-/// **Deprecation note (ADR 0010 / issue #177):** the canonical JSON
-/// string encoder is `crate::serde_json::Value::escape_string`
-/// (used internally by `to_string_compact`). This local fast-path
-/// is correct after F-01 hotfix #181 but is not the canonical owner
-/// of the serialization boundary; new gRPC reply assembly should
-/// route caller-influenced strings through the canonical encoder
-/// (or, on the audit boundary, through `AuditFieldEscaper`). Kept
-/// here pending a follow-up retirement slice — the gRPC scan path
-/// has hot-loop performance characteristics that need a benchmark
-/// before retirement.
 #[deprecated(
     note = "Use crate::serde_json::Value::to_string_compact for boundary emission; see ADR 0010 / issue #177"
 )]
@@ -272,12 +209,6 @@ fn write_json_string(buf: &mut String, s: &str) {
     buf.push('"');
 }
 
-/// Write a storage `Value` as flat JSON to a buffer (no intermediate
-/// `JsonValue` on the hot variants). This is the gRPC encoding, not the
-/// tagged one.
-///
-/// Exhaustive over [`Value`] so adding a new storage variant fails compilation
-/// instead of silently emitting `null` over gRPC.
 #[allow(deprecated)]
 #[inline]
 fn write_value_json(buf: &mut String, value: &Value) {
@@ -337,8 +268,6 @@ fn write_value_json(buf: &mut String, value: &Value) {
             buf.push('"');
         }
         Value::Json(bytes) => {
-            // A document body may be the native binary container (PRD-1398);
-            // decode it to JSON for the gRPC wire.
             match crate::document_body::decode_container_to_json(bytes)
                 .or_else(|| crate::json::from_slice::<JsonValue>(bytes).ok())
             {
@@ -373,40 +302,12 @@ fn write_value_json(buf: &mut String, value: &Value) {
             buf.push(']');
         }
         Value::Secret(_) | Value::Password(_) => buf.push_str("\"***\""),
-        Value::IpAddr(_)
-        | Value::MacAddr(_)
-        | Value::VectorRef(_, _)
-        | Value::RowRef(_, _)
-        | Value::Color(_)
-        | Value::Semver(_)
-        | Value::Cidr(_, _)
-        | Value::Ipv4(_)
-        | Value::Ipv6(_)
-        | Value::Subnet(_, _)
-        | Value::GeoPoint(_, _)
-        | Value::Country2(_)
-        | Value::Country3(_)
-        | Value::Lang2(_)
-        | Value::Lang5(_)
-        | Value::Currency(_)
-        | Value::Temperature(_)
-        | Value::Money(_)
-        | Value::ColorAlpha(_)
-        | Value::KeyRef(_)
-        | Value::DocRef(_, _)
-        | Value::Cron(_) => {
+        _ => {
             buf.push_str(&super::entity_json::storage_value_to_json(value).to_string_compact());
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Target: tagged JSON-RPC (stdio)
-// ---------------------------------------------------------------------------
-
-/// The stdio JSON-RPC result envelope: `statement`, `affected`, sorted
-/// `columns`, and `rows` of tagged records. ASK results replace it with
-/// the shared ASK envelope.
 pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
     if result.statement == "ask" {
         if let Some(ask) = ask_json(&result.result.records) {
@@ -437,7 +338,6 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
     JsonValue::Object(envelope)
 }
 
-/// Positional rows follow the SQL projection, including for an empty result.
 pub(crate) fn tagged_table(result: &RuntimeQueryResult) -> JsonValue {
     let columns = &result.result.columns;
     let rows = result
@@ -480,8 +380,6 @@ pub(crate) fn tagged_table(result: &RuntimeQueryResult) -> JsonValue {
 }
 
 pub(crate) fn tagged_record(record: &UnifiedRecord) -> JsonValue {
-    // iter_fields merges the columnar fast-path + HashMap so scan
-    // rows (columnar only) contribute their values.
     let mut entries: Vec<(&str, &Value)> =
         record.iter_fields().map(|(k, v)| (k.as_ref(), v)).collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -553,7 +451,6 @@ fn exact_decimal_to_json(value: String) -> JsonValue {
     single_key_object("$decimal", JsonValue::String(value))
 }
 
-/// Drivers decode `$uuid` as the dashed 8-4-4-4-12 form.
 fn format_uuid(bytes: &[u8; 16]) -> String {
     let hex = hex::encode(bytes);
     format!(
@@ -565,10 +462,6 @@ fn format_uuid(bytes: &[u8; 16]) -> String {
         &hex[20..32]
     )
 }
-
-// ---------------------------------------------------------------------------
-// ASK extraction, shared by every target
-// ---------------------------------------------------------------------------
 
 pub(crate) fn ask_result_from_unified_result(
     result: &UnifiedResult,
@@ -619,8 +512,6 @@ pub(crate) fn ask_answer_tokens_from_unified_result(result: &UnifiedResult) -> O
     (!tokens.is_empty()).then_some(tokens)
 }
 
-/// Fields that only some ASK outcomes carry, such as a how-to suggestion or a
-/// refused change. They join the shared envelope when the record has them.
 const ASK_OUTCOME_FIELDS: [&str; 9] = [
     "advisory",
     "budget_usd",
@@ -814,9 +705,6 @@ mod tests {
     fn result_with(columns: &[&str], values: Vec<Value>) -> UnifiedResult {
         let mut result =
             UnifiedResult::with_columns(columns.iter().map(|name| (*name).to_string()).collect());
-        // A schema-backed record so `iter_fields()` yields schema order;
-        // `UnifiedRecord::new()` would spill every field into the overflow
-        // `HashMap` and make the gRPC byte golden order-dependent.
         let schema: Arc<Vec<Arc<str>>> = Arc::new(columns.iter().map(|n| Arc::from(*n)).collect());
         result.push(UnifiedRecord::with_schema(schema, values));
         result
@@ -840,9 +728,6 @@ mod tests {
         }
     }
 
-    /// A row exercising the `Value` variants the tagged encoding must not
-    /// lose: `Timestamp`, `Blob`, `Uuid`, non-finite `Float`, and an
-    /// integer past the JSON-safe range.
     fn exotic_fixture(statement: &'static str, affected_rows: u64) -> RuntimeQueryResult {
         runtime_result(
             statement,
@@ -862,9 +747,6 @@ mod tests {
         )
     }
 
-    /// Same shape without the non-finite float, for the canonical
-    /// envelope: `NaN` is not parseable JSON, so envelope round-trips
-    /// use this fixture.
     fn finite_fixture(statement: &'static str, affected_rows: u64) -> RuntimeQueryResult {
         runtime_result(
             statement,
@@ -952,9 +834,6 @@ mod tests {
         }
     }
 
-    /// Byte golden for the tagged JSON-RPC target. These are the exact
-    /// bytes the python-asyncio, Java and .NET `ValueCodec` decoders read:
-    /// `$ts`, `$bytes` (base64), `$uuid` (dashed), `$float`, `$int`.
     #[test]
     fn tagged_jsonrpc_target_golden_bytes() {
         let rendered = tagged_summary(&exotic_fixture("select", 0)).to_string_compact();
@@ -972,7 +851,6 @@ mod tests {
         );
     }
 
-    /// A DML statement that affected nothing still reports `affected`.
     #[test]
     fn tagged_jsonrpc_zero_affected_golden_bytes() {
         let mut result = exotic_fixture("delete", 0);
@@ -1000,9 +878,6 @@ mod tests {
         );
     }
 
-    /// HTTP and RedWire QueryWithParams share this canonical envelope.
-    /// Non-finite floats use the drivers' lossless tagged representation,
-    /// keeping the emitted bytes valid JSON and parseable by our own parser.
     #[test]
     fn canonical_envelope_non_finite_float_golden_round_trips() {
         let result = non_finite_fixture();
@@ -1035,8 +910,6 @@ mod tests {
         assert_eq!(parsed_frame, parsed);
     }
 
-    /// gRPC has a distinct plain-JSON contract, which represents all
-    /// non-finite floats as null rather than adopting canonical tags.
     #[test]
     fn grpc_non_finite_float_golden_uses_null() {
         let reply = proto_reply(non_finite_fixture(), &None, &None);
@@ -1052,10 +925,6 @@ mod tests {
             .expect("gRPC result_json must remain parseable JSON");
     }
 
-    /// Byte golden for the gRPC target: top-level key order stays
-    /// `columns`, `record_count`, `selection`, `records`; per-record key
-    /// order stays `iter_fields()` order rather than sorted; `selection`
-    /// stays `{"scope":…}`; values are flat, not tagged.
     #[test]
     fn grpc_result_json_target_golden_bytes() {
         let reply = proto_reply(exotic_fixture("select", 0), &None, &None);
@@ -1311,9 +1180,6 @@ mod tests {
         assert!(!postgres.contains(assembly));
     }
 
-    /// B-655: a row that is read by its ID has the same JSON as in a scan. The
-    /// body of a document was in it in its stored, binary form, and values of
-    /// types such as `BIGINT` were `null`.
     #[test]
     fn grpc_answers_a_read_by_row_id_like_a_scan() {
         let runtime =
@@ -1346,8 +1212,6 @@ mod tests {
         }
     }
 
-    /// The pre-serialized scan fast path hands its string straight to the
-    /// reply — no re-render, no clone of the record tree.
     #[test]
     fn grpc_pre_serialized_scan_fast_path_is_passed_through() {
         let mut result = exotic_fixture("select", 0);
@@ -1358,8 +1222,6 @@ mod tests {
         assert_eq!(reply.record_count, 41);
     }
 
-    /// Byte golden for the RedWire `Query` (0x01) summary payload: the
-    /// `{"statement","affected"}` top-level shape driver helpers read.
     #[test]
     fn redwire_summary_target_golden_bytes() {
         let result = exotic_fixture("insert", 3);
@@ -1412,8 +1274,6 @@ mod tests {
         }
     }
 
-    /// A new `QueryMode` variant fails compilation in `query_mode_name`;
-    /// this pins the rendered string per encoding.
     #[test]
     fn every_query_mode_has_one_golden_name_for_every_encoding() {
         let modes = [
@@ -1439,8 +1299,6 @@ mod tests {
         }
     }
 
-    /// Every statement type renders through every target, each pinning
-    /// the statement name and affected count in its own shape.
     #[test]
     fn every_statement_type_has_a_golden_in_every_encoding() {
         let statements = [

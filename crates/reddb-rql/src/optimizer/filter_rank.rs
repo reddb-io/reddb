@@ -1,66 +1,66 @@
-//! Filter Ranking
-//!
-//! Optimizes filter execution order based on selectivity and cost.
-//!
-//! The key insight is that we want to execute filters that:
-//! 1. Eliminate the most rows (low selectivity)
-//! 2. Are cheap to evaluate (low cost)
-//!
-//! We rank by `selectivity / cost` - lower is better.
-
 use super::stats::TableStats;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 
-/// Filter expression (simplified for ranking)
 #[derive(Debug, Clone)]
 pub enum FilterExpr {
-    /// Equality: column = value
-    Eq { column: String, value: FilterValue },
-    /// Not equal: column != value
-    Ne { column: String, value: FilterValue },
-    /// Less than: column < value
-    Lt { column: String, value: FilterValue },
-    /// Less than or equal: column <= value
-    Le { column: String, value: FilterValue },
-    /// Greater than: column > value
-    Gt { column: String, value: FilterValue },
-    /// Greater than or equal: column >= value
-    Ge { column: String, value: FilterValue },
-    /// Range: lower <= column <= upper
+    Eq {
+        column: String,
+        value: FilterValue,
+    },
+    Ne {
+        column: String,
+        value: FilterValue,
+    },
+    Lt {
+        column: String,
+        value: FilterValue,
+    },
+    Le {
+        column: String,
+        value: FilterValue,
+    },
+    Gt {
+        column: String,
+        value: FilterValue,
+    },
+    Ge {
+        column: String,
+        value: FilterValue,
+    },
     Between {
         column: String,
         lower: FilterValue,
         upper: FilterValue,
     },
-    /// IN list: column IN (v1, v2, ...)
     In {
         column: String,
         values: Vec<FilterValue>,
     },
-    /// LIKE pattern: column LIKE 'pattern%'
-    Like { column: String, pattern: String },
-    /// IS NULL: column IS NULL
-    IsNull { column: String },
-    /// IS NOT NULL: column IS NOT NULL
-    IsNotNull { column: String },
-    /// AND: expr1 AND expr2
+    Like {
+        column: String,
+        pattern: String,
+    },
+    IsNull {
+        column: String,
+    },
+    IsNotNull {
+        column: String,
+    },
     And(Box<FilterExpr>, Box<FilterExpr>),
-    /// OR: expr1 OR expr2
     Or(Box<FilterExpr>, Box<FilterExpr>),
-    /// NOT: NOT expr
     Not(Box<FilterExpr>),
-    /// Function call (expensive)
-    Function { name: String, args: Vec<FilterExpr> },
-    /// Subquery (very expensive)
-    Subquery { id: u64 },
-    /// True literal (passes all)
+    Function {
+        name: String,
+        args: Vec<FilterExpr>,
+    },
+    Subquery {
+        id: u64,
+    },
     True,
-    /// False literal (passes none)
     False,
 }
 
-/// Filter value for comparison
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterValue {
     Null,
@@ -72,7 +72,6 @@ pub enum FilterValue {
 }
 
 impl FilterValue {
-    /// Get numeric value for range estimation
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             FilterValue::Int(i) => Some(*i as f64),
@@ -82,22 +81,14 @@ impl FilterValue {
     }
 }
 
-/// Cost estimates for different operations
 #[derive(Debug, Clone)]
 pub struct CostModel {
-    /// Base cost of any comparison
     pub base_compare: f64,
-    /// Cost per byte for string comparison
     pub string_per_byte: f64,
-    /// Cost of function call
     pub function_call: f64,
-    /// Cost of subquery execution
     pub subquery: f64,
-    /// Cost of regex/LIKE pattern matching
     pub pattern_match: f64,
-    /// Cost of NULL check
     pub null_check: f64,
-    /// Cost of IN list (per element)
     pub in_per_element: f64,
 }
 
@@ -115,45 +106,33 @@ impl Default for CostModel {
     }
 }
 
-/// Selectivity estimates
 #[derive(Debug, Clone)]
 pub struct SelectivityModel {
-    /// Default selectivity for equality
     pub default_equality: f64,
-    /// Default selectivity for inequality
     pub default_inequality: f64,
-    /// Default selectivity for range
     pub default_range: f64,
-    /// Default selectivity for LIKE
     pub default_like: f64,
-    /// Default selectivity for IS NULL
     pub default_is_null: f64,
 }
 
 impl Default for SelectivityModel {
     fn default() -> Self {
         Self {
-            default_equality: 0.01,   // 1% of rows match
-            default_inequality: 0.99, // 99% of rows match
-            default_range: 0.25,      // 25% of rows match
-            default_like: 0.10,       // 10% of rows match
-            default_is_null: 0.05,    // 5% of rows are NULL
+            default_equality: 0.01,
+            default_inequality: 0.99,
+            default_range: 0.25,
+            default_like: 0.10,
+            default_is_null: 0.05,
         }
     }
 }
 
-/// Ranking configuration
 #[derive(Debug, Clone)]
 pub struct RankingConfig {
-    /// Cost model
     pub cost_model: CostModel,
-    /// Selectivity model
     pub selectivity_model: SelectivityModel,
-    /// Use column statistics if available
     pub use_statistics: bool,
-    /// Minimum selectivity (prevent division issues)
     pub min_selectivity: f64,
-    /// Maximum cost (cap outliers)
     pub max_cost: f64,
 }
 
@@ -169,23 +148,16 @@ impl Default for RankingConfig {
     }
 }
 
-/// A filter with its ranking score
 #[derive(Debug, Clone)]
 pub struct RankedFilter {
-    /// The filter expression
     pub filter: FilterExpr,
-    /// Estimated selectivity (0.0 - 1.0)
     pub selectivity: f64,
-    /// Estimated evaluation cost
     pub cost: f64,
-    /// Ranking score (lower is better)
     pub score: f64,
-    /// Original position in input
     pub original_index: usize,
 }
 
 impl RankedFilter {
-    /// Create new ranked filter
     pub fn new(filter: FilterExpr, selectivity: f64, cost: f64, original_index: usize) -> Self {
         let score = if cost > 0.0 {
             selectivity / cost
@@ -225,16 +197,12 @@ impl Ord for RankedFilter {
     }
 }
 
-/// Filter ranker
 pub struct FilterRanker {
-    /// Configuration
     config: RankingConfig,
-    /// Table statistics (optional)
     table_stats: Option<TableStats>,
 }
 
 impl FilterRanker {
-    /// Create new filter ranker
     pub fn new(config: RankingConfig) -> Self {
         Self {
             config,
@@ -242,18 +210,15 @@ impl FilterRanker {
         }
     }
 
-    /// Create with default configuration
     pub fn with_defaults() -> Self {
         Self::new(RankingConfig::default())
     }
 
-    /// Set table statistics
     pub fn with_stats(mut self, stats: TableStats) -> Self {
         self.table_stats = Some(stats);
         self
     }
 
-    /// Estimate selectivity of a filter
     pub fn estimate_selectivity(&self, filter: &FilterExpr) -> f64 {
         let sel = match filter {
             FilterExpr::Eq { column, value } => self.estimate_equality_selectivity(column, value),
@@ -276,11 +241,9 @@ impl FilterRanker {
             FilterExpr::IsNull { column } => self.estimate_null_selectivity(column, true),
             FilterExpr::IsNotNull { column } => self.estimate_null_selectivity(column, false),
             FilterExpr::And(left, right) => {
-                // Assume independence
                 self.estimate_selectivity(left) * self.estimate_selectivity(right)
             }
             FilterExpr::Or(left, right) => {
-                // P(A or B) = P(A) + P(B) - P(A and B)
                 let sel_a = self.estimate_selectivity(left);
                 let sel_b = self.estimate_selectivity(right);
                 sel_a + sel_b - (sel_a * sel_b)
@@ -295,7 +258,6 @@ impl FilterRanker {
         sel.max(self.config.min_selectivity)
     }
 
-    /// Estimate cost of evaluating a filter
     pub fn estimate_cost(&self, filter: &FilterExpr) -> f64 {
         let cost = match filter {
             FilterExpr::Eq { value, .. } | FilterExpr::Ne { value, .. } => {
@@ -333,7 +295,6 @@ impl FilterRanker {
         cost.min(self.config.max_cost)
     }
 
-    /// Rank a list of filters
     pub fn rank(&self, filters: Vec<FilterExpr>) -> Vec<RankedFilter> {
         let mut ranked: Vec<RankedFilter> = filters
             .into_iter()
@@ -344,24 +305,19 @@ impl FilterRanker {
                 RankedFilter::new(f, selectivity, cost, i)
             })
             .collect();
-
-        // Sort by score (lower is better)
         ranked.sort();
 
         ranked
     }
 
-    /// Reorder filters for optimal execution
     pub fn reorder(&self, filters: Vec<FilterExpr>) -> Vec<FilterExpr> {
         self.rank(filters).into_iter().map(|r| r.filter).collect()
     }
 
-    /// Estimate equality selectivity
     fn estimate_equality_selectivity(&self, column: &str, _value: &FilterValue) -> f64 {
         if self.config.use_statistics {
             if let Some(ref stats) = self.table_stats {
                 if let Some(col_stats) = stats.get_column(column) {
-                    // Use NDV (number of distinct values) for selectivity
                     if col_stats.ndv > 0 {
                         return 1.0 / col_stats.ndv as f64;
                     }
@@ -372,7 +328,6 @@ impl FilterRanker {
         self.config.selectivity_model.default_equality
     }
 
-    /// Estimate range selectivity
     fn estimate_range_selectivity(
         &self,
         column: &str,
@@ -382,7 +337,6 @@ impl FilterRanker {
         if self.config.use_statistics {
             if let Some(ref stats) = self.table_stats {
                 if let Some(col_stats) = stats.get_column(column) {
-                    // Use min/max for range estimation
                     if let (Some(min), Some(max)) = (col_stats.min_value, col_stats.max_value) {
                         if max > min {
                             let range = max - min;
@@ -400,28 +354,21 @@ impl FilterRanker {
         self.config.selectivity_model.default_range
     }
 
-    /// Estimate IN selectivity
     fn estimate_in_selectivity(&self, column: &str, values: &[FilterValue]) -> f64 {
         let single_sel = self.estimate_equality_selectivity(column, &values[0]);
-        // Assume values are distinct, so selectivity is additive
         (single_sel * values.len() as f64).min(1.0)
     }
 
-    /// Estimate LIKE selectivity
     fn estimate_like_selectivity(&self, _column: &str, pattern: &str) -> f64 {
-        // Prefix matching is more selective
         if !pattern.starts_with('%') && pattern.ends_with('%') {
-            // Prefix match: fairly selective
             self.config.selectivity_model.default_like * 0.5
         } else if pattern.starts_with('%') && pattern.ends_with('%') {
-            // Contains: less selective
             self.config.selectivity_model.default_like * 2.0
         } else {
             self.config.selectivity_model.default_like
         }
     }
 
-    /// Estimate NULL selectivity
     fn estimate_null_selectivity(&self, column: &str, is_null: bool) -> f64 {
         if self.config.use_statistics {
             if let Some(ref stats) = self.table_stats {
@@ -443,7 +390,6 @@ impl FilterRanker {
         }
     }
 
-    /// Calculate value comparison cost
     fn value_compare_cost(&self, value: &FilterValue) -> f64 {
         match value {
             FilterValue::String(s) => {
@@ -458,7 +404,6 @@ impl FilterRanker {
         }
     }
 
-    /// Get configuration
     pub fn config(&self) -> &RankingConfig {
         &self.config
     }
@@ -494,11 +439,6 @@ mod tests {
         ];
 
         let ranked = ranker.rank(filters);
-
-        // Ranking is by score = selectivity/cost (lower is better)
-        // Eq: 0.01/1.0 = 0.01 (first - lowest selectivity per cost)
-        // Like: ~0.2/5.06 ≈ 0.04 (second)
-        // IsNull: 0.05/0.5 = 0.1 (third - highest score)
         assert!(ranked[0].score < ranked[1].score);
         assert!(ranked[1].score < ranked[2].score);
         assert!(matches!(ranked[0].filter, FilterExpr::Eq { .. }));
@@ -517,11 +457,7 @@ mod tests {
             column: "x".to_string(),
             value: FilterValue::Int(1),
         });
-
-        // ne should be 1 - eq
         assert!((eq_sel + ne_sel - 1.0).abs() < 0.0001);
-
-        // AND should multiply
         let and_sel = ranker.estimate_selectivity(&FilterExpr::And(
             Box::new(FilterExpr::Eq {
                 column: "x".to_string(),
@@ -539,19 +475,13 @@ mod tests {
     #[test]
     fn test_cost_estimation() {
         let ranker = FilterRanker::with_defaults();
-
-        // NULL check should be cheap
         let null_cost = ranker.estimate_cost(&FilterExpr::IsNull {
             column: "x".to_string(),
         });
-
-        // String comparison should be more expensive
         let string_cost = ranker.estimate_cost(&FilterExpr::Eq {
             column: "x".to_string(),
             value: FilterValue::String("a long string value".to_string()),
         });
-
-        // Subquery should be very expensive
         let subquery_cost = ranker.estimate_cost(&FilterExpr::Subquery { id: 1 });
 
         assert!(null_cost < string_cost);
@@ -563,7 +493,7 @@ mod tests {
         let mut stats = TableStats::new("test".to_string(), 10000);
         stats.add_column(ColumnStats {
             name: "status".to_string(),
-            ndv: 5, // 5 distinct values
+            ndv: 5,
             null_fraction: 0.0,
             min_value: None,
             max_value: None,
@@ -575,8 +505,6 @@ mod tests {
             column: "status".to_string(),
             value: FilterValue::String("active".to_string()),
         });
-
-        // With NDV=5, selectivity should be ~0.2
         assert!((sel - 0.2).abs() < 0.01);
     }
 
@@ -585,22 +513,17 @@ mod tests {
         let ranker = FilterRanker::with_defaults();
 
         let filters = vec![
-            FilterExpr::Subquery { id: 1 }, // Very expensive but very selective
+            FilterExpr::Subquery { id: 1 },
             FilterExpr::IsNull {
                 column: "x".to_string(),
-            }, // Cheap but less selective
+            },
             FilterExpr::Function {
                 name: "expensive_fn".to_string(),
                 args: vec![],
-            }, // Expensive
+            },
         ];
 
         let reordered = ranker.reorder(filters);
-
-        // Ranking by score = selectivity/cost (lower is better):
-        // Subquery: 0.01/1000 = 0.00001 (first - best score due to high cost denominator)
-        // Function: 0.01/10 = 0.001 (second)
-        // IsNull: 0.05/0.5 = 0.1 (last - worst score)
         assert!(matches!(reordered[0], FilterExpr::Subquery { .. }));
         assert!(matches!(reordered[1], FilterExpr::Function { .. }));
         assert!(matches!(reordered[2], FilterExpr::IsNull { .. }));
@@ -625,8 +548,6 @@ mod tests {
                 FilterValue::Int(5),
             ],
         });
-
-        // IN with more values should have higher selectivity
         assert!(in_5 > in_1);
     }
 
@@ -643,8 +564,6 @@ mod tests {
             column: "x".to_string(),
             pattern: "%test%".to_string(),
         });
-
-        // Prefix match should be more selective (lower)
         assert!(prefix < contains);
     }
 
@@ -663,8 +582,6 @@ mod tests {
         let ranker = FilterRanker::with_defaults();
         let col = || "x".to_string();
         let int = || FilterValue::Int(1);
-
-        // Range comparisons (Lt/Le/Gt/Ge) and Between hit the range estimator.
         for filter in [
             FilterExpr::Lt {
                 column: col(),
@@ -691,13 +608,9 @@ mod tests {
             let sel = ranker.estimate_selectivity(&filter);
             assert!((0.0..=1.0).contains(&sel));
         }
-
-        // IS NOT NULL is the complement of IS NULL.
         let is_null = ranker.estimate_selectivity(&FilterExpr::IsNull { column: col() });
         let is_not_null = ranker.estimate_selectivity(&FilterExpr::IsNotNull { column: col() });
         assert!((is_null + is_not_null - 1.0).abs() < 0.0001);
-
-        // OR combines via inclusion-exclusion.
         let or_sel = ranker.estimate_selectivity(&FilterExpr::Or(
             Box::new(FilterExpr::Eq {
                 column: col(),
@@ -709,20 +622,14 @@ mod tests {
             }),
         ));
         assert!(or_sel > 0.0);
-
-        // NOT inverts.
         let not_sel = ranker.estimate_selectivity(&FilterExpr::Not(Box::new(FilterExpr::True)));
         assert!(not_sel <= ranker.config().min_selectivity + 0.0001);
-
-        // Function / Subquery fall back to default equality.
         let fn_sel = ranker.estimate_selectivity(&FilterExpr::Function {
             name: "f".to_string(),
             args: vec![],
         });
         let sub_sel = ranker.estimate_selectivity(&FilterExpr::Subquery { id: 9 });
         assert_eq!(fn_sel, sub_sel);
-
-        // True passes all, False passes none (clamped to min_selectivity).
         assert_eq!(ranker.estimate_selectivity(&FilterExpr::True), 1.0);
         assert_eq!(
             ranker.estimate_selectivity(&FilterExpr::False),
@@ -735,8 +642,6 @@ mod tests {
         let ranker = FilterRanker::with_defaults();
         let col = || "x".to_string();
         let int = || FilterValue::Int(1);
-
-        // Range comparison costs.
         for filter in [
             FilterExpr::Lt {
                 column: col(),
@@ -757,37 +662,27 @@ mod tests {
         ] {
             assert!(ranker.estimate_cost(&filter) > 0.0);
         }
-
-        // Between sums both bound comparisons.
         let between_cost = ranker.estimate_cost(&FilterExpr::Between {
             column: col(),
             lower: FilterValue::Bytes(vec![0u8; 4]),
             upper: FilterValue::Int(10),
         });
         assert!(between_cost > 0.0);
-
-        // IN cost scales with element count.
         let in_cost = ranker.estimate_cost(&FilterExpr::In {
             column: col(),
             values: vec![int(), int(), int()],
         });
         assert!(in_cost >= 3.0 * ranker.config().cost_model.in_per_element - 0.0001);
-
-        // Like cost includes the pattern-match base.
         assert!(
             ranker.estimate_cost(&FilterExpr::Like {
                 column: col(),
                 pattern: "abc%".to_string(),
             }) >= ranker.config().cost_model.pattern_match
         );
-
-        // IS NOT NULL is a null check.
         assert_eq!(
             ranker.estimate_cost(&FilterExpr::IsNotNull { column: col() }),
             ranker.config().cost_model.null_check
         );
-
-        // And/Or/Not recurse; Function sums arg costs.
         let and_cost = ranker.estimate_cost(&FilterExpr::And(
             Box::new(FilterExpr::IsNull { column: col() }),
             Box::new(FilterExpr::IsNull { column: col() }),
@@ -807,8 +702,6 @@ mod tests {
             args: vec![FilterExpr::IsNull { column: col() }],
         });
         assert!(fn_cost > ranker.config().cost_model.function_call);
-
-        // True/False are free.
         assert_eq!(ranker.estimate_cost(&FilterExpr::True), 0.0);
         assert_eq!(ranker.estimate_cost(&FilterExpr::False), 0.0);
     }
@@ -824,16 +717,12 @@ mod tests {
             max_value: Some(100.0),
         });
         let ranker = FilterRanker::with_defaults().with_stats(stats);
-
-        // Range over a known min/max uses the fraction estimate, not the default.
         let sel = ranker.estimate_selectivity(&FilterExpr::Between {
             column: "age".to_string(),
             lower: FilterValue::Int(0),
             upper: FilterValue::Int(50),
         });
         assert!((sel - 0.5).abs() < 0.05);
-
-        // IS NULL / IS NOT NULL read the column's null fraction.
         let null_sel = ranker.estimate_selectivity(&FilterExpr::IsNull {
             column: "age".to_string(),
         });
@@ -848,7 +737,6 @@ mod tests {
     fn test_ranked_filter_equality_and_ordering() {
         let a = RankedFilter::new(FilterExpr::True, 0.5, 0.0, 0);
         let b = RankedFilter::new(FilterExpr::False, 0.5, 0.0, 1);
-        // Equal scores compare equal (cost == 0.0 → score == selectivity).
         assert_eq!(a, b);
         assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
         assert_eq!(a.score, 0.5);

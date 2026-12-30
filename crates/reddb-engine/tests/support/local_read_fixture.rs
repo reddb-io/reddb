@@ -1,4 +1,3 @@
-//! Native artifact consumed through the public browser API, never shipped in the SDK.
 use reddb_engine::{
     catalog::codec::serialize_collection_contracts,
     storage::{

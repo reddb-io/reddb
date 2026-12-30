@@ -11,15 +11,8 @@ import 'codec.dart';
 import 'frame.dart';
 import 'value_codec.dart';
 
-/// Subset of `dart:io` Socket APIs that both Socket and SecureSocket
-/// implement. Lets us write a single client over either transport.
 typedef _Stream = Socket;
 
-/// RedWire client. One instance owns one TCP / TLS socket.
-///
-/// Operations are serialised internally — callers may invoke methods
-/// concurrently but each request waits in line for the previous one
-/// to finish receiving its response. Correlation ids are monotonic.
 class RedwireConn implements Conn, TopologySource {
   RedwireConn._(this._socket, this._zstd) {
     _subscription = _socket.listen(
@@ -44,10 +37,6 @@ class RedwireConn implements Conn, TopologySource {
   int _nextCorr = 1;
   int _serverFeatures = 0;
 
-  /// Open a RedWire connection: TCP (or TLS), magic preamble, Hello /
-  /// HelloAck / AuthResponse / AuthOk.
-  ///
-  /// `host` and `port` are required. `tls` selects TLS vs plaintext.
   static Future<RedwireConn> connect({
     required String host,
     required int port,
@@ -107,11 +96,9 @@ class RedwireConn implements Conn, TopologySource {
     required String clientName,
     required Duration timeout,
   }) async {
-    // Magic preamble.
     _socket.add([MAGIC, SUPPORTED_VERSION]);
     await _socket.flush();
 
-    // Hello.
     final methods = token != null ? ['bearer'] : ['anonymous', 'bearer'];
     final hello = utf8.encode(jsonEncode({
       'versions': [SUPPORTED_VERSION],
@@ -167,10 +154,6 @@ class RedwireConn implements Conn, TopologySource {
     }
     _serverFeatures = helloFeatures | _featuresOf(_jsonOf(fin.payload));
   }
-
-  // ---------------------------------------------------------------------
-  // Public Conn surface
-  // ---------------------------------------------------------------------
 
   bool get supportsParams =>
       (_serverFeatures & FEATURE_PARAMS) == FEATURE_PARAMS;
@@ -255,12 +238,10 @@ class RedwireConn implements Conn, TopologySource {
     try {
       await _writeFrame(MessageKind.bye, _next(), Uint8List(0));
     } catch (_) {
-      // best-effort
     }
     try {
       await _socket.close();
     } catch (_) {
-      // ignore
     }
     await _subscription.cancel();
     final err = _error ?? RedDBError('CONNECTION_CLOSED', 'connection closed');
@@ -268,10 +249,6 @@ class RedwireConn implements Conn, TopologySource {
       _waiters.removeAt(0).completeError(err);
     }
   }
-
-  // ---------------------------------------------------------------------
-  // Internal helpers
-  // ---------------------------------------------------------------------
 
   int _next() {
     final c = _nextCorr;
@@ -342,15 +319,11 @@ class RedwireConn implements Conn, TopologySource {
         r = decodeFrame(all, zstd: _zstd);
       } catch (e) {
         _waiters.removeAt(0).completeError(e);
-        // Keep remaining bytes — bad frame is unrecoverable but
-        // return the rest to the caller's later reads.
         _buffer.clear();
         _buffer.add(all);
         return;
       }
       if (r == null) {
-        // Need more bytes — re-buffer the flattened buf so we don't
-        // keep flattening repeatedly.
         _buffer.clear();
         _buffer.add(all);
         return;
@@ -425,8 +398,6 @@ class RedwireConn implements Conn, TopologySource {
   }
 }
 
-/// Tiny mutex — Dart doesn't ship one in the SDK and we only need
-/// FIFO serialised access for the single socket.
 class Lock {
   Future<void> _last = Future.value();
 

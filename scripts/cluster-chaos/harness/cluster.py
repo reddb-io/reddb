@@ -12,10 +12,8 @@ from harness.client import HOST, ServerError, http_request, keys, port, require,
 from harness.journal import Journal
 from harness.relay import Relay
 
-
 NODES = ("node-1", "node-2", "node-3")
 TABLE = "owner_probe"
-
 
 @dataclass(frozen=True)
 class NodeSpec:
@@ -27,10 +25,8 @@ class NodeSpec:
     is_witness: bool = False
     extra_env: dict[str, str] = field(default_factory=dict)
 
-
 def _default_failure_domain(index):
     return chr(ord("a") + index) if index < 26 else f"fd-{index}"
-
 
 class Cluster:
     def __init__(
@@ -251,8 +247,6 @@ class Cluster:
         self.journal.event("start", node=n, mode=role, pid=self.children[n].pid)
 
     def stop(self, n, *, require_alive=False):
-        # Keep the Popen handle in self.children until wait() completes so Windows
-        # handle retention and ExitStack cleanup never lose track of a live child.
         child = self.children.get(n)
         if require_alive:
             require(child is not None and child.poll() is None, "process exited before fault", n)

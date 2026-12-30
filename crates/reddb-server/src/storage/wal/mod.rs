@@ -1,11 +1,3 @@
-//! Write-Ahead Log (WAL) for RedDB durability.
-//!
-//! Handles crash recovery by logging all changes before they are applied to the database file.
-//!
-//! The persisted WAL header, record envelope, segment sizing, compression tags,
-//! and checksums are `reddb-file` contracts. This module owns runtime
-//! orchestration: append buffering, fsync policy, checkpointing, and recovery.
-
 pub mod append_coordinator;
 pub mod archiver;
 pub mod checkpoint;
@@ -57,8 +49,6 @@ mod tests {
         if path.exists() {
             fs::remove_file(&path).unwrap();
         }
-
-        // Write
         {
             let mut writer = WalWriter::open(&path).unwrap();
 
@@ -75,8 +65,6 @@ mod tests {
             let rec3 = WalRecord::Commit { tx_id: 100 };
             writer.append(&rec3).unwrap();
         }
-
-        // Read
         {
             let reader = WalReader::open(&path).unwrap();
             let records: Vec<_> = reader.iter().map(|r| r.unwrap().1).collect();
@@ -106,8 +94,6 @@ mod tests {
                 _ => panic!("Wrong type"),
             }
         }
-
-        // Cleanup
         if path.exists() {
             fs::remove_file(path).unwrap();
         }

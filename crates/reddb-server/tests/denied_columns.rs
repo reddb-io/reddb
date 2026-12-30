@@ -1,5 +1,3 @@
-//! A user who may not read a column must not be able to test, sort, join or
-//! copy it either, at any depth of a statement.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -9,11 +7,8 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::{document_body_codec::decode_container_to_json, Value};
 use std::sync::Arc;
 
-/// `clerk` reads and writes every table, but may not read `frozen.reason`,
-/// `pay.salary` and three fields of `docs`. `writer` may not read anything,
-/// and `guest` may not read `words`.
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
         "INSERT INTO stock (id, amount) VALUES (1, 10), (2, 10)",
@@ -28,7 +23,6 @@ fn runtime() -> RedDBRuntime {
         "CREATE VIEW audited AS SELECT s_id FROM frozen WHERE reason = 'audit'",
         "CREATE VIEW one_row AS SELECT s_id FROM frozen WHERE s_id = 1",
         "CREATE DOCUMENT docs",
-        // The denied fields are in the second document only.
         r#"INSERT INTO docs DOCUMENT VALUES ({"n":1,"word":"a"})"#,
         r#"INSERT INTO docs DOCUMENT VALUES ({"n":2,"word":"b","salary":"9000",
            "payload":{"secret":"s3","ok":1},"open":{"a":"5","b":"6"}})"#,
@@ -67,7 +61,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The number of rows that the clerk gets or changes, or the error.
 fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<usize, String> {
     run(runtime, "clerk", sql)
 }
@@ -87,8 +80,6 @@ fn run(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<usize, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Whether `error` is the refusal of a denied column. It names the column if
-/// the statement does, and otherwise says only that there is one.
 fn is_refusal(sql: &str, error: &str) -> bool {
     let Some((_, denied)) = error.split_once("permission denied: a policy denies you ") else {
         return false;
@@ -96,7 +87,6 @@ fn is_refusal(sql: &str, error: &str) -> bool {
     let named = match denied.strip_prefix("column `") {
         Some(rest) => {
             let column = rest.split('`').next().unwrap_or_default();
-            // `audited` is a view, and the name is in its definition.
             sql.to_lowercase().contains(&column.to_lowercase()) || sql.contains("audited")
         }
         None => denied.starts_with("a column of") && (sql.contains('*') || sql.contains("body")),
@@ -220,7 +210,6 @@ fn a_subquery_in_any_clause_needs_the_right_to_what_it_reads() {
     for user in ["guest", "clerk"] {
         let sql = "SELECT s.id FROM stock s JOIN third t ON s.id = t.id WHERE s.id IN (SELECT id FROM third)";
         assert_eq!(run(&runtime, user, sql), Ok(2), "{user}: {sql}");
-        // Not for a missing right: a join has no window functions yet (B-885).
         let sql =
             "SELECT ROW_NUMBER() OVER (ORDER BY s.id) AS r FROM stock s JOIN third t ON s.id = t.id";
         let error = run(&runtime, user, sql).expect_err(sql);
@@ -254,14 +243,12 @@ fn a_join_cannot_use_a_denied_column() {
         format!("SELECT s.id {three} WHERE f.reason = 'audit'"),
         format!("SELECT s.id {three} ORDER BY f.reason LIMIT 1"),
         format!("SELECT id FROM stock WHERE id IN (SELECT s.id {two} WHERE f.reason = 'audit')"),
-        // The left side of a LATERAL join.
         "SELECT f.s_id FROM frozen f CROSS JOIN LATERAL \
          (SELECT s.id FROM stock s WHERE s.id = f.s_id) x WHERE f.reason = 'audit'"
             .to_string(),
         "SELECT f.s_id FROM frozen f CROSS JOIN LATERAL \
          (SELECT s.id FROM stock s WHERE s.id = f.s_id) x ORDER BY f.reason"
             .to_string(),
-        // A CTE or a view keeps its own projection and filter in a join.
         "WITH d AS (SELECT s_id, UPPER(reason) AS r FROM frozen) \
          SELECT s.id, r FROM stock s JOIN d ON frozen.s_id = s.id"
             .to_string(),
@@ -310,8 +297,6 @@ fn joins_on_allowed_columns_keep_working() {
     }
 }
 
-/// A name must stand for one table of the join, whatever the columns are. The
-/// name of a table counts as well when another table has it as its alias.
 #[test]
 fn a_join_needs_a_name_of_its_own_for_each_table() {
     let runtime = runtime();
@@ -322,14 +307,12 @@ fn a_join_needs_a_name_of_its_own_for_each_table() {
          WHERE stock.reason = 'audit'",
         "SELECT s.id FROM stock s JOIN frozen s ON s.id = s.s_id",
     ] {
-        // An error is all that the caller gets, and it holds no stored value.
         let error = clerk(&runtime, sql).expect_err(sql);
         assert!(error.contains("give each its own alias"), "{sql}: {error}");
         for value in ["audit", "other"] {
             assert!(!error.contains(value), "{sql}: {error}");
         }
     }
-    // With a name of its own for each table, the column decides.
     assert_refused(
         &runtime,
         &[
@@ -353,13 +336,10 @@ fn a_join_needs_a_name_of_its_own_for_each_table() {
         rows("SELECT x.id AS a, y.s_id AS b FROM stock x JOIN frozen y ON x.id = y.s_id"),
         rows("SELECT id AS a, id AS b FROM stock"),
     );
-    // None of these tables has a column that is denied to the caller.
     let sql = "SELECT x.id FROM stock x JOIN third stock ON x.id = stock.id";
     assert_eq!(clerk(&runtime, sql), Ok(2));
 }
 
-/// An inner join moves the conditions of `ON` to the filter of that join, also
-/// when it is the inner one of three tables.
 #[test]
 fn a_condition_in_on_is_checked_like_one_in_where() {
     let runtime = runtime();
@@ -397,12 +377,10 @@ fn a_condition_in_on_is_checked_like_one_in_where() {
     for tail in tail {
         for (from, rows) in [
             ("frozen x ON s.id = x.s_id AND x.s_id > 1", 1),
-            // The real value of a masked column finds nothing.
             ("card x ON s.id = x.id AND x.id > 0", 2),
             ("card x ON s.id = x.id AND x.pin = '4711'", 0),
             ("card x ON s.id = x.id AND x.pin LIKE '47%'", 0),
             ("card x ON x.pin = '4711'", 0),
-            // Neither does a value in a row that a policy hides.
             ("letters x ON s.id = x.id AND x.id > 0", 1),
             ("letters x ON s.id = x.id AND x.phrase = 'raise'", 0),
             ("letters x ON s.id = x.id AND x.phrase = 'hello'", 1),
@@ -418,7 +396,6 @@ fn a_condition_in_on_is_checked_like_one_in_where() {
     }
 }
 
-/// Grouping inside `FROM` and `WITH` runs like the same statement on its own.
 #[test]
 fn groups_inside_from_and_with_are_checked_like_a_statement() {
     let runtime = runtime();
@@ -449,7 +426,6 @@ fn groups_inside_from_and_with_are_checked_like_a_statement() {
         assert_refused(&runtime, &[forms[0].as_str(), forms[1].as_str()]);
     }
     for (inner, tail, rows) in [
-        // Both values look the same behind the mask, so they are one group.
         ("SELECT pin, COUNT(*) AS c FROM card GROUP BY pin", "", 1),
         (
             "SELECT pin, COUNT(*) AS c FROM card GROUP BY pin",
@@ -549,7 +525,6 @@ fn a_write_cannot_copy_or_test_a_denied_column_of_its_own_table() {
         &[
             ("SELECT id FROM pay WHERE note IN ('a', 'b')", 2),
             ("SELECT id FROM stock WHERE amount = 10", 2),
-            // Writing the column needs no right to read it.
             ("UPDATE pay SET salary = '9500' WHERE id = 1", 1),
             ("UPDATE pay SET note = 'c' WHERE note = 'a'", 1),
             (
@@ -641,8 +616,6 @@ fn a_path_in_a_document_counts_as_its_field() {
     );
 }
 
-/// A field inside an object can have the name of a denied column, and a row
-/// without that object must not show the column instead.
 #[test]
 fn a_field_of_an_object_does_not_show_a_denied_column_of_the_same_name() {
     let runtime = runtime();
@@ -678,7 +651,6 @@ fn a_whole_row_with_a_denied_column_is_refused() {
         &[
             "SELECT * FROM pay",
             "SELECT * FROM docs",
-            // This document has none of the denied fields.
             "SELECT * FROM docs WHERE n = 1",
             "SELECT body FROM docs",
             "SELECT d.body FROM docs d",
@@ -708,7 +680,6 @@ fn a_whole_row_with_a_denied_column_is_refused() {
             ("SELECT COUNT(*) AS c FROM docs", 1),
             ("SELECT n FROM docs WHERE word IN ('a', 'b')", 2),
             ("SELECT * FROM (SELECT n, word FROM docs) q", 2),
-            // Writing the fields needs no right to read them.
             (
                 r#"INSERT INTO docs DOCUMENT VALUES ({"n":3,"salary":"1"})"#,
                 1,
@@ -730,8 +701,6 @@ fn a_whole_row_with_a_denied_column_is_refused() {
     assert!(deleted.contains('c'), "{deleted}");
 }
 
-/// A MATCH reads every graph at once, so it leaves a denied property out. It
-/// is refused only if it names the property.
 #[test]
 fn a_match_does_not_show_or_test_a_denied_property() {
     let runtime = runtime();
@@ -779,7 +748,6 @@ fn a_match_does_not_show_or_test_a_denied_property() {
             let error = read(user, sql).expect_err(sql);
             assert!(error.contains("column `salary`"), "{user}: {sql}: {error}");
         }
-        // This statement names no property, so the refusal doesn't either.
         let sql = "GRAPH PROPERTIES 'ana'";
         let error = read(user, sql).expect_err(sql);
         assert!(error.contains("a column of `net`"), "{user}: {error}");
@@ -801,8 +769,6 @@ fn a_match_does_not_show_or_test_a_denied_property() {
     }
 }
 
-/// An object shows the denied fields inside it, whether a policy names them for
-/// this collection or by a pattern.
 #[test]
 fn an_object_with_a_denied_field_inside_is_refused() {
     let runtime = runtime();
@@ -883,7 +849,6 @@ fn an_object_with_a_denied_field_inside_is_refused() {
         "SELECT items FROM staff",
         "SELECT items.1 FROM staff",
         "SELECT items.1.salary FROM staff",
-        // The document without the field counts too, as with the whole row.
         "SELECT payload FROM staff WHERE n = 1",
         "SELECT JSON_EXTRACT(payload, '$.salary') AS x FROM staff",
         "SELECT JSON_EXTRACT(payload, CONCAT('$.', 'salary')) AS x FROM staff",
@@ -912,7 +877,6 @@ fn an_object_with_a_denied_field_inside_is_refused() {
         "SELECT j.payload FROM tab",
         "SELECT j.items FROM tab",
         "SELECT * FROM tab",
-        // How a client with a fixed list of columns reads whole rows.
         "SELECT id, j, note FROM tab",
         "INSERT INTO copied (id, j) SELECT id, j FROM tab",
         "UPDATE tab SET note = 'q' WHERE id = 2 RETURNING j",
@@ -955,7 +919,6 @@ fn an_object_with_a_denied_field_inside_is_refused() {
         ("SELECT metric, value FROM cpu", 1),
         ("SELECT tags.zone FROM cpu", 1),
         ("UPDATE staff SET word = 'w' WHERE n = 1", 1),
-        // Writing the object needs no right to read it.
         (
             r#"UPDATE staff SET payload = {"salary":"1"} WHERE n = 1"#,
             1,
@@ -981,8 +944,6 @@ fn an_object_with_a_denied_field_inside_is_refused() {
     assert!(wrong.is_empty(), "wrong result:\n{}", wrong.join("\n"));
 }
 
-/// The values of a result as text. JSON prints as a list of numbers with
-/// `{:?}`, and nothing is found in that.
 fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
     let records = result.result.records.iter();
     records
@@ -998,8 +959,6 @@ fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
         .join(" ")
 }
 
-/// `ALTER TABLE` leaves the old values in the rows, so the type of a column
-/// that came later does not tell what they hold.
 #[test]
 fn a_dropped_object_stays_refused_under_a_new_type() {
     let dir = tempfile::tempdir().expect("folder");
@@ -1068,7 +1027,6 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
                 if seen.is_ok_and(|seen| values_of(&seen).contains("9000")) {
                     wrong.push(format!("{when}: {sql}"));
                 }
-                // Without a login the value is there, so this test can find it.
                 let all = runtime.execute_query(&sql);
                 still_there += usize::from(all.is_ok_and(|all| values_of(&all).contains("9000")));
             }
@@ -1078,7 +1036,6 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
             }
         }
         assert!(still_there > 0, "{when}: no statement shows the old value");
-        // A new column without old values keeps working.
         for sql in ["SELECT late FROM plain", "SELECT * FROM plain"] {
             if run(runtime, "any", sql) != Ok(1) {
                 wrong.push(format!("{when}: {sql} does not work"));
@@ -1099,8 +1056,6 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
     check(&runtime, "after a restart");
 }
 
-/// A search asks for the tags once per row, so each thread keeps the last
-/// answer. It must never be an old one. All of this runs on one thread.
 #[test]
 fn kept_tag_names_are_never_old() {
     fn open(path: &std::path::Path) -> RedDBRuntime {
@@ -1148,16 +1103,12 @@ fn kept_tag_names_are_never_old() {
         must(&runtime, &format!("CREATE TIMESERIES {table}"));
         add(&runtime, table, "zone");
     }
-
-    // A new series counts at once, and only for its own collection.
     shows(&runtime, "net", 1);
     add(&runtime, "net", "city");
     for _ in 0..2 {
         refuses(&runtime, "net");
         shows(&runtime, "cpu", 1);
     }
-
-    // A checkpoint moves the series to disk, and none is left in memory.
     let in_memory = || {
         let store = runtime.db().store();
         let series = store.get_collection("red.timeseries.series");
@@ -1170,15 +1121,11 @@ fn kept_tag_names_are_never_old() {
     runtime.checkpoint().expect("checkpoint");
     assert_eq!(in_memory(), before, "the checkpoint left series in memory");
     refuses(&runtime, "disk");
-
-    // The same name and the same number of series, with another tag.
     shows(&runtime, "again", 1);
     must(&runtime, "DROP TIMESERIES again");
     must(&runtime, "CREATE TIMESERIES again");
     add(&runtime, "again", "city");
     refuses(&runtime, "again");
-
-    // A series that was rolled back comes again.
     shows(&runtime, "undone", 1);
     must(&runtime, "BEGIN");
     add(&runtime, "undone", "city");
@@ -1186,8 +1133,6 @@ fn kept_tag_names_are_never_old() {
     let _ = run(&runtime, "any", "SELECT tags FROM undone");
     add(&runtime, "undone", "city");
     refuses(&runtime, "undone");
-
-    // Another database with the same names.
     let other = open(&dir.path().join("other.rdb"));
     must(&other, "CREATE TIMESERIES cpu");
     add(&other, "cpu", "city");
@@ -1196,8 +1141,6 @@ fn kept_tag_names_are_never_old() {
         refuses(&other, "cpu");
     }
     drop(other);
-
-    // The same database after a restart.
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
     let runtime = open(&path);
@@ -1209,7 +1152,6 @@ fn kept_tag_names_are_never_old() {
     refuses(&runtime, "cpu");
 }
 
-/// A caller who may write a table but not read any of it keeps working.
 #[test]
 fn a_write_without_the_right_to_read_keeps_working() {
     let runtime = runtime();
@@ -1224,9 +1166,6 @@ fn a_write_without_the_right_to_read_keeps_working() {
     }
 }
 
-/// The user isn't asked for the columns of a row policy, only for their own.
-/// A join with `frozen` as an input is still refused, as in v1.62.23: it reads
-/// the whole rows of a table with row policies.
 #[test]
 fn a_row_policy_may_use_a_column_that_the_user_cannot_read() {
     let runtime = runtime();
@@ -1258,7 +1197,6 @@ fn a_row_policy_may_use_a_column_that_the_user_cannot_read() {
     );
 }
 
-/// `RETURNING` needs the right to read, for tables and documents.
 #[test]
 fn returning_everything_needs_the_right_to_read() {
     let runtime = runtime();

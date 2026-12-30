@@ -1,5 +1,3 @@
-//! Test-only native host for B-tree/OPFS interoperability.
-
 #[path = "../tests/support/codec_corpus.rs"]
 mod codec_corpus;
 use reddb_file::{OpenMode, StdVfs, Vfs};
@@ -23,7 +21,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..OpenMode::create_keep()
         },
     )?;
-    // Debug builds of the page fixture exceed the default Windows main stack.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || fixture::run(file, phase).map_err(|error| error.to_string()))?

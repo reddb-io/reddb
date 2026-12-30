@@ -1,4 +1,3 @@
-// Run inside a clean npm consumer on the architecture being released.
 import assert from 'node:assert/strict'
 import { ChildProcess } from 'node:child_process'
 import { createRequire } from 'node:module'

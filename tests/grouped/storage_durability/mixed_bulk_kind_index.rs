@@ -30,7 +30,6 @@ fn assert_kind_results(manager: &SegmentManager, expected_live: &[EntityId]) {
 }
 
 fn mixed_bulk_lifecycle(hashmap_first: bool, gap: bool) {
-    // Rotate the first kind to catch both false positives and false negatives.
     for rotation in 0..4 {
         let manager = SegmentManager::with_config(
             "mixed",
@@ -67,8 +66,6 @@ fn mixed_bulk_lifecycle(hashmap_first: bool, gap: bool) {
                 ),
             ];
             items.rotate_left(rotation);
-            // Repeated runs plus a return to the first kind exercise both index
-            // reservation and reuse without changing storage order.
             items.push(items[0].clone());
             let mut items: Vec<_> = items
                 .into_iter()

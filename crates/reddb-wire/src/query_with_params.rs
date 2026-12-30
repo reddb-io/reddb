@@ -1,14 +1,6 @@
-//! RedWire `QueryWithParams` payload codec.
-//!
-//! Payload layout v1:
-//! `u32 sql_len` + UTF-8 SQL + `u32 param_count` + encoded values.
-
 use std::fmt;
 
 pub const FEATURE_PARAMS: u32 = 0x0000_0001;
-/// Advertised in `HelloAck.features` when the server honors
-/// [`QueryWithParamsOptions::binary_result`] (`RQP2`) and replies with
-/// zero-JSON binary result frames.
 pub const FEATURE_BINARY_RESULTS: u32 = 0x0000_0008;
 pub const MAX_PARAM_COUNT: usize = 65_536;
 
@@ -77,9 +69,6 @@ impl std::error::Error for ParamCodecError {}
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryWithParamsOptions {
     pub commit_policy: Option<String>,
-    /// Request a zero-JSON binary result payload (`MessageKind::Result`)
-    /// instead of a JSON envelope when supported by the server
-    /// ([`FEATURE_BINARY_RESULTS`]).
     pub binary_result: bool,
 }
 
@@ -448,8 +437,6 @@ mod tests {
             decoded_policy.options.commit_policy.as_deref(),
             Some("quorum")
         );
-
-        // Legacy RQP1 wire layout stays byte-identical when binary_result is false.
         let rqp1 = encode_query_with_params_request(
             sql,
             &params,

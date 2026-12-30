@@ -1,11 +1,9 @@
-//! Stored functions are invoker-scoped database primitives, with atomic data bodies.
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(runtime: &RedDBRuntime, source: &str) -> reddb::RuntimeQueryResult {
-    runtime
-        .execute_query(source)
-        .unwrap_or_else(|cause| panic!("{source}: {cause}"))
+    runtime.exec(source)
 }
 
 fn scalar(runtime: &RedDBRuntime, source: &str) -> Value {
@@ -45,12 +43,10 @@ fn pure_typed_parameters_expressions_and_injection_as_data() {
         "SELECT $1 * $2",
     );
     assert_eq!(scalar(&runtime, "CALL total(2 + 1, 4)"), Value::Integer(12));
-    let result = runtime
-        .execute_query_with_params(
-            "CALL total($1, $2)",
-            &[Value::Integer(7), Value::Integer(6)],
-        )
-        .expect("bound CALL");
+    let result = runtime.exec_params(
+        "CALL total($1, $2)",
+        &[Value::Integer(7), Value::Integer(6)],
+    );
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(42))
@@ -63,9 +59,7 @@ fn pure_typed_parameters_expressions_and_injection_as_data() {
         "SELECT $1",
     );
     let payload = "'; DROP FUNCTION total; SELECT '";
-    let result = runtime
-        .execute_query_with_params("CALL echo($1)", &[Value::text(payload)])
-        .expect("data");
+    let result = runtime.exec_params("CALL echo($1)", &[Value::text(payload)]);
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::text(payload))
@@ -254,10 +248,7 @@ fn invoker_execute_does_not_elevate_body_permissions() {
         .expect("attach");
     runtime.set_auth_store(Arc::clone(&store));
     set_current_auth_identity("alice".to_string(), Role::Read);
-    let denied = runtime
-        .execute_query("CALL lookup()")
-        .expect_err("EXECUTE cannot grant SELECT")
-        .to_string();
+    let denied = runtime.exec_err("CALL lookup()").to_string();
     clear_current_auth_identity();
     assert!(denied.contains("accounts"), "{denied}");
     let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:lookup"]},{"effect":"allow","actions":["select"],"resources":["table:accounts","table:accounts:*"]}]}"#).expect("policy");
@@ -298,7 +289,6 @@ fn assert_catalog_rejected(value: Option<Value>) {
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
-        // Low-level embedded store access is trusted; inject malformed disk metadata.
         runtime
             .db()
             .store()
@@ -311,8 +301,6 @@ fn assert_catalog_rejected(value: Option<Value>) {
                         row_id: 0,
                     },
                     EntityData::Row(RowData {
-                        columns: Vec::new(),
-                        schema: None,
                         named: Some(Box::new(
                             std::iter::once((
                                 "key".to_string(),
@@ -321,6 +309,7 @@ fn assert_catalog_rejected(value: Option<Value>) {
                             .chain(value.map(|v| ("value".to_string(), v)))
                             .collect(),
                         )),
+                        ..Default::default()
                     }),
                 ),
             )
@@ -495,7 +484,6 @@ fn failed_catalog_flush_blocks_function_operations_until_reopen() {
         )
         .expect("open");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
-        // Force a real publication/rename error on this test's own artifact.
         std::fs::rename(&path, &retained).expect("retain test artifact");
         std::fs::create_dir(&path).expect("block artifact publication with directory");
         let failed = runtime
@@ -545,9 +533,7 @@ fn budget_rows(runtime: &RedDBRuntime) {
 }
 
 fn exhausted(runtime: &RedDBRuntime, source: &str) {
-    let error = runtime
-        .execute_query(source)
-        .expect_err("CALL must fail instead of returning partial data");
+    let error = runtime.exec_err(source);
     assert!(
         error.to_string().contains("execution work_max exceeded"),
         "{source}: {error}"
@@ -594,7 +580,6 @@ fn function_budget_counts_rejected_scan_rows_and_aggregate_inputs() {
     for name in ["filtered", "counted", "grouped"] {
         exhausted(&runtime, &format!("CALL {name}()"));
     }
-    // Ordinary SQL has no CALL budget, including after a failed scan.
     assert_eq!(
         scalar(&runtime, "SELECT COUNT(*) FROM budget_rows"),
         Value::Integer(64)
@@ -625,7 +610,6 @@ fn function_budget_interrupts_join_expansion_before_return_row_limit() {
         "matched() RETURNS TABLE (id INTEGER) EFFECT READ",
         "SELECT a.id AS id FROM budget_rows a JOIN budget_rows b ON a.bucket = b.bucket",
     );
-    // Inputs fit; the 4,096-row expansion does not.
     work_budget(&runtime, 300);
     exhausted(&runtime, "CALL product()");
     exhausted(&runtime, "CALL matched()");
@@ -673,7 +657,6 @@ fn function_budget_charges_mutations_and_table_return_rows() {
         "write_only() RETURNS TABLE (id INTEGER) EFFECT WRITE",
         "UPDATE accounts SET amount = amount + 1 WHERE id = 1; SELECT 1 AS id",
     );
-    // Two statements + one affected row fit, return normalization does not.
     work_budget(&runtime, 3);
     exhausted(&runtime, "CALL write_only()");
     assert_eq!(amount(&runtime), Value::Integer(10));
@@ -695,9 +678,7 @@ fn zero_function_budget_is_rejected_without_opening_a_transaction() {
         "SELECT amount FROM accounts WHERE id = 1",
     );
     work_budget(&runtime, 0);
-    let error = runtime
-        .execute_query("CALL read_amount()")
-        .expect_err("zero is not unlimited");
+    let error = runtime.exec_err("CALL read_amount()");
     assert!(error.to_string().contains("must be positive"));
     execute(&runtime, "BEGIN");
     execute(&runtime, "ROLLBACK");
@@ -759,7 +740,7 @@ fn vector_budget_failure_rolls_back_prior_body_write_and_keeps_caller_transactio
     vector_budget_rows(&runtime, false);
     define(&runtime, "write_then_search() RETURNS TABLE (content TEXT) EFFECT WRITE",
         "UPDATE accounts SET amount = 99 WHERE id = 1; VECTOR SEARCH budget_vectors SIMILAR TO [1.0, 0.0] LIMIT 1");
-    work_budget(&runtime, 80); // ID discovery fits; scoring exhausts the remainder.
+    work_budget(&runtime, 80);
     execute(&runtime, "BEGIN");
     execute(&runtime, "UPDATE accounts SET amount = 20 WHERE id = 1");
     exhausted(&runtime, "CALL write_then_search()");
@@ -813,7 +794,6 @@ fn graph_expansion_budget_rolls_back_after_materialization_succeeds() {
         "materialize_only() RETURNS TABLE (name TEXT) EFFECT READ",
         "MATCH (a) WHERE a.name = 'absent' RETURN a.name AS name",
     );
-    // Internal collections also contribute to the two materialization passes.
     work_budget(&runtime, 2_000);
     assert!(execute(&runtime, "CALL materialize_only()")
         .result
@@ -900,7 +880,6 @@ fn hybrid_children_and_fusion_share_the_call_budget() {
         1
     );
     exhausted(&runtime, "CALL combined()");
-    // Both child scans fit in 200 units; map construction/fusion must also be charged.
     work_budget(&runtime, 200);
     exhausted(&runtime, "CALL combined()");
     work_budget(&runtime, 1_000);

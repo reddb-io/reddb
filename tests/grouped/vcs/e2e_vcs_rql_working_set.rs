@@ -1,54 +1,13 @@
-//! Issue #1571: VCS working-set verbs through RQL.
-//!
-//! CHECKPOINT / CHECKOUT / RESET / MERGE / CHERRY PICK / REVERT /
-//! RESOLVE CONFLICT all route through `ReddbVcsPort` with the
-//! connection id resolved implicitly from the executing connection
-//! (`current_connection_id()`), and are verifiable through the slice-1
-//! read surface (`red.commits` / `red.status`).
-//!
-//! Genuine data-body merge-conflict materialisation (the `red.vcs.conflicts`
-//! rows a non-trivial merge would produce) is Phase 6 of the VCS engine
-//! and is exercised at the port layer in `e2e_vcs_phase5`; here the
-//! RESOLVE CONFLICT verb is verified by confirming it reaches the port
-//! (which reports `not found` when no conflict exists for the key).
-
-use reddb::application::{
-    Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, VcsUseCases,
-};
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{commit, rt};
+use reddb::application::{CheckoutInput, CheckoutTarget, CreateBranchInput, VcsUseCases};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
-}
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
     VcsUseCases::new(rt)
-}
-
-/// Seed a commit on `conn` through the port (mirrors the read-surface
-/// helper) so the RQL verbs have a working set / history to act on.
-fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
-    vcs(rt)
-        .commit(CreateCommitInput {
-            connection_id: conn,
-            message: msg.to_string(),
-            author: author(),
-            committer: None,
-            amend: false,
-            allow_empty: true,
-        })
-        .expect("commit")
-        .hash
 }
 
 fn checkout_branch(rt: &RedDBRuntime, conn: u64, branch: &str) {
@@ -69,17 +28,13 @@ fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
 }
 
 fn head_field(rt: &RedDBRuntime, field: &str) -> String {
-    let status = rt
-        .execute_query(&format!("SELECT {field} FROM red.status"))
-        .expect("red.status");
+    let status = rt.exec(&format!("SELECT {field} FROM red.status"));
     assert_eq!(status.result.records.len(), 1, "expected one status row");
     text(&status.result.records[0], field).to_string()
 }
 
 fn head_commit_message(rt: &RedDBRuntime) -> String {
-    let commits = rt
-        .execute_query("SELECT message FROM red.commits ORDER BY height DESC LIMIT 1")
-        .expect("red.commits");
+    let commits = rt.exec("SELECT message FROM red.commits ORDER BY height DESC LIMIT 1");
     assert_eq!(commits.result.records.len(), 1);
     text(&commits.result.records[0], "message").to_string()
 }
@@ -90,8 +45,7 @@ fn rql_checkpoint_creates_commit_at_head() {
     set_current_connection_id(1);
     commit(&rt, 1, "root");
 
-    rt.execute_query("CHECKPOINT 'rql checkpoint' AUTHOR 'Ada <ada@reddb.io>'")
-        .expect("checkpoint via rql");
+    rt.exec("CHECKPOINT 'rql checkpoint' AUTHOR 'Ada <ada@reddb.io>'");
 
     assert_eq!(head_commit_message(&rt), "rql checkpoint");
     clear_current_connection_id();
@@ -110,8 +64,7 @@ fn rql_checkout_switches_head_ref() {
         })
         .expect("branch");
 
-    rt.execute_query("CHECKOUT feature")
-        .expect("checkout via rql");
+    rt.exec("CHECKOUT feature");
 
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/feature");
     clear_current_connection_id();
@@ -124,12 +77,10 @@ fn rql_reset_soft_and_hard_move_head() {
     let c1 = commit(&rt, 3, "c1");
     commit(&rt, 3, "c2");
 
-    rt.execute_query(&format!("RESET SOFT TO {c1}"))
-        .expect("reset soft via rql");
+    rt.exec(&format!("RESET SOFT TO {c1}"));
     assert_eq!(head_field(&rt, "head_commit"), c1);
 
-    rt.execute_query(&format!("RESET HARD TO {c1}"))
-        .expect("reset hard via rql");
+    rt.exec(&format!("RESET HARD TO {c1}"));
     assert_eq!(head_field(&rt, "head_commit"), c1);
     clear_current_connection_id();
 }
@@ -149,15 +100,12 @@ fn rql_merge_fast_forward_then_checkpoint_round_trip() {
     checkout_branch(&rt, 4, "feature");
     let feat = commit(&rt, 4, "feat-1");
 
-    rt.execute_query("CHECKOUT main").expect("checkout main");
-    rt.execute_query("MERGE 'feature'").expect("merge via rql");
-
-    // Fast-forward advances main to the feature tip.
+    rt.exec("CHECKOUT main");
+    rt.exec("MERGE 'feature'");
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/main");
     assert_eq!(head_field(&rt, "head_commit"), feat);
 
-    rt.execute_query("CHECKPOINT 'post-merge'")
-        .expect("checkpoint via rql");
+    rt.exec("CHECKPOINT 'post-merge'");
     assert_eq!(head_commit_message(&rt), "post-merge");
     clear_current_connection_id();
 }
@@ -178,8 +126,7 @@ fn rql_cherry_pick_creates_commit_on_head() {
     let feat = commit(&rt, 5, "feat payload");
     checkout_branch(&rt, 5, "main");
 
-    rt.execute_query(&format!("CHERRY PICK {feat}"))
-        .expect("cherry pick via rql");
+    rt.exec(&format!("CHERRY PICK {feat}"));
     assert!(
         head_commit_message(&rt).starts_with("cherry-pick: "),
         "expected cherry-pick commit at head"
@@ -195,8 +142,7 @@ fn rql_revert_creates_commit_on_head() {
     let target = commit(&rt, 6, "feature: thing");
     commit(&rt, 6, "unrelated");
 
-    rt.execute_query(&format!("REVERT {target}"))
-        .expect("revert via rql");
+    rt.exec(&format!("REVERT {target}"));
     assert!(
         head_commit_message(&rt).starts_with("Revert \""),
         "expected revert commit at head"
@@ -209,20 +155,12 @@ fn rql_resolve_conflict_reaches_port() {
     let rt = rt();
     set_current_connection_id(7);
     commit(&rt, 7, "root");
-
-    // No conflict exists for the key, so the port reports it as missing —
-    // proving the RQL verb parses, dispatches, and calls the VCS port for
-    // both resolution strategies.
-    let theirs = rt
-        .execute_query("RESOLVE CONFLICT 'missing/1' USING THEIRS")
-        .expect_err("no such conflict");
+    let theirs = rt.exec_err("RESOLVE CONFLICT 'missing/1' USING THEIRS");
     assert!(
         format!("{theirs}").to_lowercase().contains("not found"),
         "expected not-found error, got `{theirs}`"
     );
-    let ours = rt
-        .execute_query("RESOLVE CONFLICT 'missing/2' USING OURS")
-        .expect_err("no such conflict");
+    let ours = rt.exec_err("RESOLVE CONFLICT 'missing/2' USING OURS");
     assert!(
         format!("{ours}").to_lowercase().contains("not found"),
         "expected not-found error, got `{ours}`"

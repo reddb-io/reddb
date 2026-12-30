@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec_ok as exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -11,11 +12,6 @@ use std::collections::HashMap;
 use support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"));
-}
 
 fn ingest(rt: &RedDBRuntime, collection: &str, samples: Vec<(f64, i64)>) {
     let request = WriteRequest {
@@ -55,8 +51,7 @@ fn insert_raw_metric(rt: &RedDBRuntime, collection: &str, timestamp_ms: i64, val
             timestamp_ns: (timestamp_ms as u64).saturating_mul(1_000_000),
             value,
             tags,
-            series_id: None,
-            fields: HashMap::new(),
+            ..Default::default()
         })),
     );
     rt.db()

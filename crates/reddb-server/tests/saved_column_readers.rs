@@ -1,5 +1,3 @@
-//! `SUM` and `COUNT` from the saved columns of a table, while rows are removed
-//! and while older readers are open.
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -7,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const ROWS: i64 = 6_145; // three full groups of 2,048 rows and one row
+const ROWS: i64 = 6_145;
 
 fn open(path: &std::path::Path) -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
@@ -57,7 +55,6 @@ fn number(value: Option<&Value>) -> i64 {
     }
 }
 
-/// COUNT and SUM of the rows that `condition` selects.
 fn totals(rt: &RedDBRuntime, condition: &str) -> (i64, i64) {
     let sql = format!("SELECT COUNT(*) AS n, SUM(amount) AS s FROM sales{condition}");
     let result = rt
@@ -83,16 +80,12 @@ fn plan(rt: &RedDBRuntime, condition: &str) -> String {
     }
 }
 
-/// `VACUUM` sees only the rows in memory. The background cleanup removes those
-/// that a checkpoint saved before.
 fn vacuum_and_save(rt: &RedDBRuntime) {
     run(rt, "VACUUM sales");
     rt.checkpoint().unwrap();
     rt.checkpoint().unwrap();
 }
 
-/// The saved columns answer again once the cleanup has removed every deleted
-/// and replaced row and a checkpoint has saved the table without them.
 fn wait_for_saved_columns(rt: &RedDBRuntime, after: &str) {
     let started = Instant::now();
     loop {
@@ -137,8 +130,6 @@ fn saved_columns_come_back_after_the_cleanup() {
         clear_current_connection_id();
     }
 }
-/// A checkpoint must keep every row that an open transaction can still read,
-/// whether the DELETE began before that transaction or after it.
 #[test]
 fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
     for delete_began_first in [false, true] {
@@ -165,7 +156,6 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
         let after = expected(&rows, 0, i64::MAX);
 
         for round in 0..3 {
-            // Later writers move the numbers of finished transactions on.
             set_current_connection_id(OTHER);
             run(&rt, "UPDATE sales SET note = 'changed' WHERE id = 5000");
             vacuum_and_save(&rt);
@@ -194,8 +184,6 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
     }
 }
 
-/// A removed row moves every later row one place forward. Groups of saved
-/// columns after it must not be used again.
 #[test]
 fn removed_rows_never_leave_an_old_group_in_use() {
     let dir = tempfile::tempdir().unwrap();
@@ -210,12 +198,11 @@ fn removed_rows_never_leave_an_old_group_in_use() {
     };
     let mut next = ROWS;
     for round in 0..25 {
-        // The first rounds are the exact cases; the rest is random.
         let (removed, added, changed): (Vec<i64>, i64, Vec<i64>) = match round {
-            0 => (vec![5], 0, vec![]),            // one group fewer
-            1 => (vec![6], 1, vec![]),            // the same number of rows
-            2 => (vec![2_500, 2_501], 2, vec![]), // in the second group
-            3 => (vec![next - 1], 1, vec![]),     // the last row
+            0 => (vec![5], 0, vec![]),
+            1 => (vec![6], 1, vec![]),
+            2 => (vec![2_500, 2_501], 2, vec![]),
+            3 => (vec![next - 1], 1, vec![]),
             4 => (vec![], 0, vec![10, 4_000]),
             _ => (
                 (0..pick(4)).map(|_| pick(next)).collect(),
@@ -240,7 +227,6 @@ fn removed_rows_never_leave_an_old_group_in_use() {
         insert(&rt, &new);
         rows.extend(new);
         next += added;
-        // Also a checkpoint between the change and the removal of old rows.
         if pick(2) == 0 {
             rt.checkpoint().unwrap();
         }
@@ -268,7 +254,6 @@ fn removed_rows_never_leave_an_old_group_in_use() {
     }
 }
 
-/// Lets the readers end when the writer fails, too.
 struct StopOnDrop<'a>(&'a AtomicBool);
 
 impl Drop for StopOnDrop<'_> {
@@ -277,8 +262,6 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// Every transaction leaves the number of rows and the total as they were:
-/// whatever a reader sees must add up.
 #[test]
 fn totals_stay_constant_beside_writers_and_checkpoints() {
     let dir = tempfile::tempdir().unwrap();
@@ -286,7 +269,6 @@ fn totals_stay_constant_beside_writers_and_checkpoints() {
     let constant = expected(&rows, 0, i64::MAX);
     let stop = AtomicBool::new(false);
     let (reads, columnar, commits) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-    // Reads of each reader. Rows go away once no older statement runs.
     let done: Vec<AtomicU64> = (0..3).map(|_| AtomicU64::new(0)).collect();
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
@@ -308,7 +290,6 @@ fn totals_stay_constant_beside_writers_and_checkpoints() {
         let mut id = 0;
         let mut new = ROWS;
         while started.elapsed() < Duration::from_secs(10) && id + 4 < ROWS {
-            // Pauses let a checkpoint finish without a newer change.
             for _ in 0..4 {
                 let amount = rows[&id];
                 run(&rt, "BEGIN");

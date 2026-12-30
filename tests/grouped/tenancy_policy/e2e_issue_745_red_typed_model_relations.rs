@@ -1,30 +1,8 @@
-//! Issue #745 — typed `red.*` relations for tables / documents / KV.
-//!
-//! Pins the contract that the Red UI toolbars depend on:
-//!
-//! 1. `red.tables` exposes table-shaped columns
-//!    (`name, schema_mode, row_count, column_count, index_count,
-//!    has_primary_key, in_memory_bytes, on_disk_bytes, tenant_id,
-//!    internal`) — no document/KV/queue noise.
-//! 2. `red.documents` exposes document-shaped columns
-//!    (`name, schema_mode, document_count, inferred_field_count,
-//!    supports_json_path, in_memory_bytes, on_disk_bytes, internal`).
-//!    `supports_json_path` is a stable capability indicator (true).
-//! 3. `red.kv` exposes KV-shaped columns
-//!    (`name, entries, key_type, value_type, supports_prefix_scan,
-//!    in_memory_bytes, on_disk_bytes, internal`).
-//!    `supports_prefix_scan` is a stable capability indicator (true).
-//! 4. Each relation only returns rows for its model — `red.tables`
-//!    skips documents and KV stores, etc.
-//! 5. Tenant scope is respected like other `red.*` surfaces: rows
-//!    created under a tenant are hidden from a different tenant's
-//!    session but visible to cluster admin.
-
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::RedDBOptions;
 use reddb_types::Value;
 
 const TABLE_COLUMNS: [&str; 10] = [
@@ -61,15 +39,6 @@ const KV_COLUMNS: [&str; 8] = [
     "on_disk_bytes",
     "internal",
 ];
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn select(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     rt.execute_query(sql)
@@ -244,7 +213,6 @@ fn red_kv_exposes_kv_shaped_columns() {
         boolean(settings, "supports_prefix_scan"),
         "KV always supports prefix scan"
     );
-    // key/value shape is reported as stable text fields.
     let _ = text(settings, "key_type");
     let _ = text(settings, "value_type");
     assert!(!boolean(settings, "internal"));
@@ -286,8 +254,6 @@ fn red_typed_relations_respect_tenant_scope() {
         &rt,
         "CREATE TABLE globex_orders (id INT, tenant_id TEXT) TENANT BY (tenant_id)",
     );
-
-    // Globex session — only globex-owned rows visible.
     let tables = names(&select(&rt, "SELECT name FROM red.tables").result.records);
     assert!(
         tables.contains("globex_orders"),
@@ -309,8 +275,6 @@ fn red_typed_relations_respect_tenant_scope() {
         !kv.contains("acme_kv"),
         "globex must not see acme's KV: {kv:?}"
     );
-
-    // Cluster admin (no tenant) sees everything.
     exec(&rt, "SET TENANT NULL");
     let admin_tables = names(&select(&rt, "SELECT name FROM red.tables").result.records);
     assert!(admin_tables.contains("acme_orders"));

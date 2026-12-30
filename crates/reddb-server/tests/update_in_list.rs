@@ -1,5 +1,3 @@
-//! `column IN (...)` in an `UPDATE` or a `DELETE` changes the same rows through
-//! an index on disk as by reading the whole table (B-756).
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
@@ -83,7 +81,6 @@ impl Random {
         }
     }
 
-    /// A statement for the table `$t`. `next` is a key that no row has had.
     fn statement(&mut self, next: &mut u64) -> String {
         *next += 1;
         match self.below(12) {
@@ -110,7 +107,6 @@ impl Random {
     }
 }
 
-/// `fast` has an index on every column of a list, `walk` has none.
 fn compare(runtime: &RedDBRuntime, random: &mut Random, next: &mut u64, statements: usize) {
     let same_rows = |after: &str| {
         let read = |table| {
@@ -168,7 +164,6 @@ fn two_tables(path: &Path) {
     ] {
         run(&runtime, sql).expect(sql);
     }
-    // Row 7 has texts that a number in a list can be equal to.
     let text = |kind: &str, is_seven: bool, number: i32| match is_seven {
         true => "'7'".to_string(),
         false => format!("'{kind}-{number}'"),
@@ -209,7 +204,6 @@ fn in_lists_change_the_same_rows_as_a_walk() {
 
 #[test]
 fn in_lists_as_parameters_and_very_long_lists() {
-    // Both deletes must find their 300 matches in a fresh pair of tables.
     for items in [4_000, 10_000] {
         check_long_delete(items);
     }
@@ -264,8 +258,6 @@ fn check_long_delete(items: i32) {
     let before = read("fast");
     assert_eq!(before.len(), 600);
     assert_eq!(read("walk"), before);
-
-    // Each integer before the last costs two extra tokens including its comma.
     let delete = |len| both(&format!("DELETE FROM $t WHERE num IN ({})", list(len)), &[]);
     let error = delete(16_386).expect_err("16,385 pairs exceed the shared IN budget");
     assert!(error.contains("max_extra_in_tokens = 32768"), "{error}");
@@ -318,8 +310,6 @@ fn clients_that_change_the_same_keys_lose_no_update() {
     );
 }
 
-/// The user of a tenant, or with a row policy, changes only the rows that it may
-/// change, also when the list names others.
 #[test]
 fn in_lists_keep_to_the_rows_of_the_user() {
     let dir = tempfile::tempdir().expect("folder");

@@ -1,9 +1,3 @@
-//! Why an `INSERT` locks its whole table and not only its key.
-//!
-//! A row with one key needs the lock of that key alone. All other rows still
-//! take the lock of the table, and then every `INSERT` waits for the one before
-//! it. The counters say which form or which rule of a table costs that.
-
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -14,22 +8,17 @@ use crate::RedDBRuntime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TableLockReason {
-    /// Inside `BEGIN`.
     Transaction,
     OnConflict,
     SeveralRows,
-    /// More than one `UNIQUE` or `PRIMARY KEY`.
     SecondUnique,
-    /// One rule over several columns.
     SeveralKeyColumns,
     ForeignKey,
-    /// Row policies or tenancy.
     Policy,
     Check,
     Events,
     Versioned,
     Identity,
-    /// Everything rare, and a key that only the disk can rule out.
     Other,
 }
 
@@ -58,7 +47,6 @@ thread_local! {
     static ON_THIS_THREAD: Cell<Option<TableLockReason>> = const { Cell::new(None) };
 }
 
-/// Until dropped, a lock of a table on this thread is counted for `reason`.
 pub(crate) struct InsertTableLock(Option<TableLockReason>);
 
 impl InsertTableLock {
@@ -67,13 +55,11 @@ impl InsertTableLock {
     }
 }
 
-/// Whether nobody above this call has said why a lock of a table is taken.
 pub(crate) fn is_unexplained() -> bool {
     REASON.get().is_none()
 }
 
 impl RedDBRuntime {
-    /// What the uniqueness rules of `table` say about a plain `INSERT`.
     pub(crate) fn insert_table_lock_reason(
         &self,
         table: &str,
@@ -100,7 +86,6 @@ impl Drop for InsertTableLock {
     }
 }
 
-/// This thread takes the lock of a table.
 #[inline]
 pub(crate) fn note() {
     if let Some(reason) = REASON.get() {

@@ -1,12 +1,3 @@
-/**
- * Executes the runnable code examples published in README.md against a real
- * `memory://` engine, so the docs can't drift from the API (acceptance for
- * issue #559: "Examples in driver README have automated tests").
- *
- * Each block below mirrors a fenced example in README.md. Self-skips with exit
- * 0 when the binary is absent (same contract as smoke.test.mjs).
- */
-
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
@@ -44,7 +35,6 @@ function assert(cond, msg) {
   if (!cond) throw new Error(`assertion failed: ${msg}`)
 }
 
-// README "Quickstart"
 await example('readme: quickstart', async (db) => {
   await db.insert('users', { name: 'Alice', age: 30 })
   await db.bulkInsert('users', [{ name: 'Bob' }, { name: 'Carol' }])
@@ -62,7 +52,6 @@ await example('readme: quickstart', async (db) => {
   assert((await kv.get('characters:hansel')) === 'crumbs', 'kv round trip')
 })
 
-// README "db.documents"
 await example('readme: documents helpers', async (db) => {
   const inserted = await db.documents.insert('events', {
     event_type: 'login',
@@ -78,7 +67,6 @@ await example('readme: documents helpers', async (db) => {
   assert(del.deleted === true, 'delete returns { affected, deleted }')
 })
 
-// README "db.kv"
 await example('readme: kv helpers', async (db) => {
   await db.query('CREATE KV settings')
   const kv = db.kv('settings')
@@ -91,7 +79,6 @@ await example('readme: kv helpers', async (db) => {
   assert(del.deleted === true, 'kv delete returns { affected, deleted }')
 })
 
-// README "db.queues"
 await example('readme: queue helpers', async (db) => {
   await db.queues.create('jobs')
   await db.queues.push('jobs', { task: 'ship' })
@@ -102,7 +89,6 @@ await example('readme: queue helpers', async (db) => {
   assert((await db.queues.len('jobs')) === 0, 'queue purge resets len')
 })
 
-// README "Transactions" — imperative and callback forms
 await example('readme: transactions', async (db) => {
   await db.query('CREATE TABLE audit (action TEXT)')
 
@@ -121,7 +107,6 @@ await example('readme: transactions', async (db) => {
   assert((r.rows ?? []).length === 1, 'imperative commit persists')
 })
 
-// README "Errors"
 await example('readme: errors', async (db) => {
   let raised = null
   try {
@@ -133,10 +118,7 @@ await example('readme: errors', async (db) => {
   assert(typeof raised.code === 'string', 'error exposes a code')
 })
 
-// README "Graph, vector and time-series" — graph traversal
 await example('readme: graph traversal', async (db) => {
-  // The first user-inserted item in a fresh database gets rid 1024
-  // (1..1023 are reserved), so these three nodes are 1024, 1025, 1026.
   await db.query("INSERT INTO network NODE (label, node_type) VALUES ('gateway', 'Host')")
   await db.query("INSERT INTO network NODE (label, node_type) VALUES ('app', 'Host')")
   await db.query("INSERT INTO network NODE (label, node_type) VALUES ('db', 'Host')")
@@ -146,23 +128,18 @@ await example('readme: graph traversal', async (db) => {
 
   const path = await db.query("GRAPH SHORTEST_PATH '1024' TO '1026' ALGORITHM dijkstra")
   assert(Array.isArray(path.rows), 'graph shortest_path returns rows')
-  // Dijkstra prefers the two 1.0-weight hops over the single 5.0 edge.
   assert(path.rows[0].total_weight === 2, 'cheapest path totals weight 2')
 })
 
-// README "Graph, vector and time-series" — vector search
 await example('readme: vector search', async (db) => {
   await db.query("INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway runbook')")
   await db.query("INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'database manual')")
 
-  // A vector bind value is a single $N param, so it goes in the params
-  // array as one element: [[1.0, 0.0]], not the variadic form.
   const hits = await db.query('SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 1', [[1.0, 0.0]])
   assert(hits.rows.length === 1, 'vector search returns the nearest row')
   assert(hits.rows[0].score === 1, 'the identical vector scores exactly 1')
 })
 
-// README "Graph, vector and time-series" — time-series rollup
 await example('readme: timeseries rollup', async (db) => {
   await db.query('CREATE TIMESERIES metrics RETENTION 7 d CHUNK_SIZE 64 DOWNSAMPLE 1h:5m:avg')
   const from = 1_796_601_600_000_000_001n
@@ -190,7 +167,6 @@ await example('readme: timeseries rollup', async (db) => {
   assert(rollup.rows.length === 2, 'two five-minute buckets')
 })
 
-// README "Isolation levels" — BEGIN ISOLATION LEVEL ... via raw query
 await example('readme: isolation level', async (db) => {
   await db.query('CREATE TABLE audit (action TEXT)')
   await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
@@ -200,10 +176,7 @@ await example('readme: isolation level', async (db) => {
   assert((r.rows ?? []).length === 1, 'serializable transaction commits')
 })
 
-// README "Serialization conflicts & retries" — classifier + retry loop
 await example('readme: serialization retry', async (db) => {
-  // A serialization conflict surfaces as a RedDBError with code
-  // QUERY_ERROR whose message begins "serialization conflict".
   const isSerializationConflict = (err) =>
     err instanceof RedDBError &&
     err.code === 'QUERY_ERROR' &&
@@ -230,7 +203,6 @@ await example('readme: serialization retry', async (db) => {
   })
   assert(result === 'ok', 'retry loop runs the transaction to commit')
 
-  // The classifier only fires for real serialization conflicts.
   assert(
     isSerializationConflict(
       new RedDBError('QUERY_ERROR', 'serialization conflict: table row accounts/1 was modified by concurrent transaction 42'),

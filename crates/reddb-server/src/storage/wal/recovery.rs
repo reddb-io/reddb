@@ -1,5 +1,3 @@
-//! Point-in-Time Recovery (PITR) built on top of logical WAL segments.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,7 +10,6 @@ use crate::storage::backend::{BackendError, RemoteBackend};
 use crate::storage::RedDB;
 use reddb_types::Value;
 
-/// A point to which the database can be restored.
 #[derive(Debug, Clone)]
 pub struct RestorePoint {
     pub snapshot_id: u64,
@@ -21,7 +18,6 @@ pub struct RestorePoint {
     pub latest_recoverable_time: u64,
 }
 
-/// Result of a PITR operation.
 #[derive(Debug, Clone)]
 pub struct RecoveryResult {
     pub snapshot_used: u64,
@@ -29,16 +25,13 @@ pub struct RecoveryResult {
     pub records_applied: u64,
     pub recovered_to_lsn: u64,
     pub recovered_to_time: u64,
-    /// Why nobody can say that the restored database is complete. `None`: it is.
     pub warning: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 enum Completeness {
     Complete,
-    /// The backup doesn't say how far it goes.
     Unknown(String),
-    /// A part of the backup is gone.
     Missing(String),
 }
 
@@ -51,26 +44,14 @@ pub struct RestorePlan {
     pub base_lsn: u64,
     pub target_time: u64,
     pub wal_segments: Vec<String>,
-    /// Hex-encoded SHA-256 of the snapshot bytes carried forward
-    /// from the manifest. `None` when the manifest predates the
-    /// checksum field (legacy backups). Restore-side verification
-    /// fails closed when the value is `Some` and the recomputed hash
-    /// doesn't match.
     pub snapshot_sha256: Option<String>,
-    /// The archived segment that ends where the snapshot begins, if it is
-    /// still there. It isn't replayed, but the first of `wal_segments` links to it.
     previous_wal_segment: Option<String>,
-    /// Where the last of `wal_segments` ends.
     log_end: u64,
-    /// What the newest backup promised, or why that isn't known.
     newest_backup: Result<reddb_file::BackupHead, String>,
 }
 
 impl RestorePlan {
-    /// Whether the chosen moment is reached, if the log was read up to `reached`
-    /// and no change after that moment was found.
     fn completeness(&self, reached: u64) -> Completeness {
-        // A snapshot is complete for its own moment, without any log.
         if self.target_time != 0 && self.target_time <= self.snapshot_time {
             return Completeness::Complete;
         }
@@ -84,13 +65,11 @@ impl RestorePlan {
                 newest.timeline_id, self.timeline_id
             ));
         }
-        // Without a log, the position can begin again with every start of the server.
         let has_log = newest.last_archived_lsn > 0;
         if self.snapshot_time >= newest.snapshot_time || (has_log && reached >= newest.current_lsn)
         {
             return Completeness::Complete;
         }
-        // The number can be higher than the position after a restore of the server.
         let archived = newest.last_archived_lsn.min(newest.current_lsn);
         if reached < archived {
             return Completeness::Missing(format!(
@@ -103,7 +82,6 @@ impl RestorePlan {
                 newest.snapshot_key
             ));
         }
-        // A single server stores no log at all.
         Completeness::Unknown(format!(
             "the stored log ends at position {reached}, so the result can be older than the \
              chosen time"
@@ -111,14 +89,10 @@ impl RestorePlan {
     }
 }
 
-/// How far a copy of a single-file database goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CopyPosition {
-    /// Set once per database file. Another value means another history.
     created_at_unix_ms: u128,
-    /// Rises with every checkpoint, also after a restart.
     generation: u64,
-    /// Length of the log since that checkpoint.
     log_bytes: u64,
 }
 
@@ -132,8 +106,6 @@ impl CopyPosition {
         })
     }
 
-    /// Whether `self` has everything that `other` has, and more. `None`: they
-    /// belong to different databases, so their numbers say nothing.
     fn is_after(&self, other: &Self) -> Option<bool> {
         (self.created_at_unix_ms == other.created_at_unix_ms)
             .then_some((self.generation, self.log_bytes) > (other.generation, other.log_bytes))
@@ -157,7 +129,6 @@ struct WalSegmentDescriptor {
     lsn_end: u64,
 }
 
-/// Point-in-Time Recovery engine.
 pub struct PointInTimeRecovery {
     backend: Arc<dyn RemoteBackend>,
     snapshot_prefix: String,
@@ -185,27 +156,21 @@ impl PointInTimeRecovery {
         }
     }
 
-    /// The file that a server uploads with every checkpoint. If it goes further
-    /// than the newest backup and its log, a restore without a time takes it.
     pub(crate) fn with_last_copy(mut self, key: Option<String>) -> Self {
         self.last_copy_key = key;
         self
     }
 
-    /// Where the description of the newest backup is, if not next to the snapshots.
     pub fn with_head_key(mut self, head_key: impl Into<String>) -> Self {
         self.head_key = head_key.into();
         self
     }
 
-    /// Restore what is there, even if a part of the backup is missing.
     pub fn allow_incomplete(mut self, allow: bool) -> Self {
         self.allow_incomplete = allow;
         self
     }
 
-    /// The warning for a restore that ended at `reached`, or an error if a part
-    /// of the backup is missing.
     fn check_complete(
         &self,
         plan: &RestorePlan,
@@ -229,8 +194,6 @@ impl PointInTimeRecovery {
         }
     }
 
-    /// Older versions stored the log away from the backups. Another database can
-    /// have written there too, so say where it is, but don't read it unasked.
     fn other_log_folder(&self, plan: &RestorePlan) -> String {
         let folder = self.wal_prefix.trim_end_matches('/');
         match &plan.newest_backup {
@@ -241,7 +204,6 @@ impl PointInTimeRecovery {
         }
     }
 
-    /// Whether the log goes past the chosen time. Then nothing before it is missing.
     fn has_change_after_target(&self, plan: &RestorePlan) -> Result<bool, BackendError> {
         if plan.target_time == 0 {
             return Ok(false);
@@ -261,8 +223,6 @@ impl PointInTimeRecovery {
         Ok(false)
     }
 
-    /// Replaces the downloaded snapshot with the last copy of the server, if that
-    /// one goes further. Returns the position in the log that it reaches at least.
     fn take_newer_last_copy(
         &self,
         plan: &RestorePlan,
@@ -301,8 +261,6 @@ impl PointInTimeRecovery {
         }
         let mut reached = plan.base_lsn;
         if !plan.wal_segments.is_empty() {
-            // The log continues after this backup. The last copy knows how far the
-            // log was stored when it was written.
             let db = RedDB::open(copy.path())
                 .map_err(|err| undecided(&format!("the last copy can't be opened: {err}")))?;
             let stored = db
@@ -335,7 +293,6 @@ impl PointInTimeRecovery {
     }
 
     pub fn plan_restore(&self, target_time: u64) -> Result<RestorePlan, BackendError> {
-        // Before the files are listed: a backup can end in between.
         let newest_backup = match load_backup_head(self.backend.as_ref(), &self.head_key) {
             Ok(Some(newest)) => Ok(newest),
             Ok(None) => Err(format!("`{}` is not there", self.head_key)),
@@ -396,7 +353,6 @@ impl PointInTimeRecovery {
         plan: &RestorePlan,
         dest_path: &Path,
     ) -> Result<RecoveryResult, BackendError> {
-        // Before the download, which can replace the database of the server.
         if let Err(missing) = self.check_complete(plan, plan.log_end) {
             if !self.has_change_after_target(plan)? {
                 return Err(missing);
@@ -417,18 +373,6 @@ impl PointInTimeRecovery {
                 plan.snapshot_key
             )));
         }
-
-        // Snapshot integrity check (PLAN.md Phase 4 — restore validation).
-        //
-        // When the manifest carries a `snapshot_sha256`, recompute it
-        // against the downloaded file and refuse to open the database
-        // if they disagree. The downloaded file is left in place for
-        // operator forensics — they can re-run with `--ignore-checksum`
-        // (not yet implemented) once the corruption source is known.
-        //
-        // When the manifest predates the checksum field (`None`),
-        // proceed with a warning. Old backups stay restorable; new
-        // backups get fail-closed protection.
         match &plan.snapshot_sha256 {
             Some(expected) => {
                 let computed = reddb_file::SnapshotManifest::compute_snapshot_sha256(dest_path)
@@ -478,27 +422,11 @@ impl PointInTimeRecovery {
         let mut recovered_to_lsn = plan.base_lsn;
         let mut read_to_lsn = plan.base_lsn;
         let mut recovered_to_time = plan.snapshot_time;
-
-        // PLAN.md Phase 11.5 — stateful applier so restore enforces the
-        // same LSN monotonicity guarantees a replica fetcher does.
-        // Starting LSN is the snapshot's base_lsn; first applied record
-        // must be `base_lsn + 1` (or any positive LSN if base_lsn == 0).
         let applier = LogicalChangeApplier::new(plan.base_lsn);
-
-        // PLAN.md Phase 11.3 — track the previous segment's sha256 so
-        // every iteration can verify `segment[i].prev_hash == segment[i-1].sha256`.
-        // The first segment is allowed `prev_hash = None`; subsequent
-        // segments must link explicitly. A break aborts restore.
         let mut prev_segment_sha: Option<String> = None;
         let mut reached_target = false;
 
         for (segment_idx, segment_key) in plan.wal_segments.iter().enumerate() {
-            // PLAN.md Phase 2.4 — verify segment integrity via the
-            // sidecar manifest's sha256 before applying its records.
-            // Fail-closed parity with snapshot verification: a present-
-            // but-wrong digest aborts restore so we don't ingest a
-            // tampered tail; an absent manifest (legacy archive) logs
-            // a warning and proceeds.
             let manifest = super::load_wal_segment_manifest(self.backend.as_ref(), segment_key)?;
             let (records, computed_sha) =
                 super::archiver::load_archived_change_records_with_sha256(
@@ -529,21 +457,7 @@ impl PointInTimeRecovery {
                     );
                 }
             }
-
-            // PLAN.md Phase 11.3 — hash chain validation. The first
-            // segment in the restore plan may have `prev_hash = None`
-            // (fresh timeline). Every subsequent segment must point to
-            // the prior segment's sha256. A break detects:
-            //   * a segment removed from the middle (next segment's
-            //     prev_hash refers to the missing one)
-            //   * a tampered/replaced segment (prev_hash mismatches)
-            //   * reordering (prev_hash refers to a non-adjacent peer)
-            // Legacy segments (no manifest at all) skip the chain check
-            // with a warning, same as the sha256 case.
             if let Some(m) = manifest.as_ref() {
-                // Every backup archives the log up to its own snapshot, so the
-                // first segment after a snapshot links to one that the snapshot
-                // already covers.
                 if segment_idx == 0 && m.prev_hash.is_some() {
                     if let Some(key) = &plan.previous_wal_segment {
                         prev_segment_sha = load_wal_segment_manifest(self.backend.as_ref(), key)?
@@ -574,22 +488,12 @@ impl PointInTimeRecovery {
                              (sha256 {actual}) was already replayed; reorder or merge of two timelines",
                         )));
                     }
-                    (None, None) => {
-                        // First segment of a fresh timeline — accepted.
-                    }
+                    (None, None) => {}
                 }
-                // Advance the chain head only when this segment carries
-                // a sha256. Without one we can't link the chain forward;
-                // keep the previous head so a later segment can still
-                // bridge over the gap (legacy archives mid-chain).
                 if let Some(sha) = m.sha256.clone() {
                     prev_segment_sha = Some(sha);
                 }
             } else {
-                // No manifest at all — already warned above. Reset
-                // chain tracking conservatively: the next segment
-                // can't reasonably claim a prev_hash if we don't know
-                // this one's sha256.
                 prev_segment_sha = None;
             }
 
@@ -598,8 +502,6 @@ impl PointInTimeRecovery {
                 if record.lsn <= plan.base_lsn {
                     continue;
                 }
-                // Stop here instead of skipping it: a later change can have an
-                // earlier time, and can't be applied without this one.
                 if plan.target_time != 0 && record.timestamp > plan.target_time {
                     reached_target = true;
                     break;
@@ -637,7 +539,6 @@ impl PointInTimeRecovery {
         db.flush().map_err(|err| {
             BackendError::Internal(format!("flush restored database failed: {err}"))
         })?;
-        // A later change proves that every change before it was there.
         let warning = if reached_target {
             None
         } else {
@@ -813,9 +714,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    /// Helper: build a snapshot+wal layout, archive `n` segments
-    /// linked by sha256 prev_hash, then run the restore loop and
-    /// return its result. Lets the chain tests share boilerplate.
     fn run_chain_restore(
         tag: &str,
         base_lsn: u64,
@@ -864,7 +762,6 @@ mod tests {
 
         let wal_prefix = reddb_file::backup_wal_dir_prefix(&temp_dir);
         let mk = |lsn: u64| {
-            // The second change has a later time than the third.
             let timestamp = [101, 103, 102][lsn as usize - 1];
             let mut entity = UnifiedEntity::new(
                 EntityId::new(lsn),
@@ -939,7 +836,6 @@ mod tests {
 
     #[test]
     fn a_restore_knows_whether_it_is_complete() {
-        // The second of three backups at 100, 200 and 300 is restored.
         let check = |target_time, reached, archived, current_lsn| {
             RestorePlan {
                 timeline_id: "main".into(),
@@ -969,18 +865,13 @@ mod tests {
             assert_eq!(check(target_time, 30, 30, 30), Complete);
             assert!(matches!(check(target_time, 20, 30, 30), Missing(_)));
         }
-        // The log ends before the newest backup.
         assert!(matches!(check(0, 25, 25, 30), Missing(_)));
         assert!(matches!(check(250, 25, 25, 30), Unknown(_)));
-        // The moment of the backup itself needs no log.
         assert_eq!(check(200, 20, 30, 30), Complete);
-        // A single server stores no log.
         assert!(matches!(check(0, 20, 0, 30), Missing(_)));
         assert!(matches!(check(400, 20, 0, 30), Missing(_)));
         assert!(matches!(check(250, 20, 0, 30), Unknown(_)));
-        // It was started again before the third backup.
         assert!(matches!(check(0, 20, 0, 5), Missing(_)));
-        // The positions began again after a restore of the server.
         assert_eq!(check(0, 30, 90, 30), Complete);
     }
 
@@ -991,7 +882,6 @@ mod tests {
         assert_eq!(r.wal_segments_replayed, 3);
     }
 
-    /// Every backup archives the log up to its own snapshot.
     #[test]
     fn restore_continues_from_a_snapshot_in_the_middle_of_the_chain() {
         let r = run_chain_restore("middle", 2, 0, |_, _| {}).expect("restore");
@@ -1017,8 +907,6 @@ mod tests {
         }
     }
 
-    /// The second of three segments is gone. It is in the middle of the chain,
-    /// or the first one that the snapshot needs.
     #[test]
     fn restore_refuses_a_missing_segment() {
         for base_lsn in [0, 1] {
@@ -1040,8 +928,6 @@ mod tests {
 
     #[test]
     fn restore_fails_closed_on_chain_break() {
-        // Corrupt segment 2's sidecar manifest by overwriting the
-        // declared prev_hash with a value that doesn't match segment 1.
         let result = run_chain_restore("chainbreak", 0, 0, |backend, metas| {
             let mut bad = crate::storage::wal::load_wal_segment_manifest(backend, &metas[1].key)
                 .unwrap()
@@ -1059,8 +945,6 @@ mod tests {
 
     #[test]
     fn restore_fails_closed_on_sha256_corruption() {
-        // Tamper segment 2's sidecar sha256 so the integrity check
-        // (Phase 2.4) fires before the chain check (Phase 11.3).
         let result = run_chain_restore("shacorrupt", 0, 0, |backend, metas| {
             let mut bad = crate::storage::wal::load_wal_segment_manifest(backend, &metas[1].key)
                 .unwrap()

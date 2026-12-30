@@ -94,7 +94,6 @@ func TestEncodeValue_Float(t *testing.T) {
 		t.Errorf("roundtrip: got %v", math.Float64frombits(bits))
 	}
 
-	// float32 also lands on Float tag.
 	got32, err := EncodeValue(float32(1.5))
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +172,7 @@ func TestEncodeValue_VectorF64Downcasts(t *testing.T) {
 }
 
 func TestEncodeValue_Timestamp(t *testing.T) {
-	tm := time.Unix(1_700_000_000, 999) // sub-second part dropped
+	tm := time.Unix(1_700_000_000, 999)
 	got, err := EncodeValue(tm)
 	if err != nil {
 		t.Fatal(err)
@@ -208,9 +207,9 @@ func TestUUIDFromString_BadInputs(t *testing.T) {
 	cases := []string{
 		"",
 		"not-a-uuid",
-		"550e8400-e29b-41d4-a716-44665544", // too short
-		"550e8400-e29b-41d4-a716-446655440000-extra", // too long
-		"550e8400-e29b-41d4-a716-44665544000Z",       // non-hex char
+		"550e8400-e29b-41d4-a716-44665544",
+		"550e8400-e29b-41d4-a716-446655440000-extra",
+		"550e8400-e29b-41d4-a716-44665544000Z",
 	}
 	for _, c := range cases {
 		if _, err := UUIDFromString(c); err == nil {
@@ -229,7 +228,6 @@ func TestEncodeValue_Json_Canonical(t *testing.T) {
 	}
 	bodyLen := binary.LittleEndian.Uint32(got[1:5])
 	body := got[5 : 5+bodyLen]
-	// keys sorted alphabetically: a then b
 	if string(body) != `{"a":"x","b":1}` {
 		t.Errorf("canonical body: %q", body)
 	}
@@ -307,7 +305,6 @@ func TestEncodeQueryWithParams_Empty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Layout: [sql_len=8][SELECT 1][param_count=0]
 	want := []byte{
 		0x08, 0x00, 0x00, 0x00,
 		'S', 'E', 'L', 'E', 'C', 'T', ' ', '1',
@@ -440,22 +437,18 @@ func TestEncodeQueryWithParams_Mixed(t *testing.T) {
 		t.Errorf("param_count")
 	}
 	pos += 4
-	// param 0: Int(1)
 	if got[pos] != byte(TagInt) {
 		t.Errorf("param0 tag")
 	}
 	pos += 9
-	// param 1: Text("x")
 	if got[pos] != byte(TagText) {
 		t.Errorf("param1 tag: %#x at pos %d", got[pos], pos)
 	}
 	pos += 5 + 1
-	// param 2: Null
 	if got[pos] != byte(TagNull) {
 		t.Errorf("param2 tag")
 	}
 	pos++
-	// param 3: Bool(true)
 	if got[pos] != byte(TagBool) {
 		t.Errorf("param3 tag")
 	}

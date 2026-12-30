@@ -1,8 +1,3 @@
-//! Persisted graph-store envelope.
-//!
-//! The graph engine owns pages, registry semantics, and index rebuilds. This
-//! module owns the durable envelope around graph pages.
-
 pub const GRAPH_STORE_MAGIC: [u8; 4] = *b"RBGR";
 pub const GRAPH_STORE_VERSION_V1: u32 = 1;
 pub const GRAPH_STORE_VERSION_V2: u32 = 2;

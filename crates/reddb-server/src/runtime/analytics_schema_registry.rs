@@ -1,39 +1,3 @@
-//! Issue #577 — Analytics slice 2: `AnalyticsSchemaRegistry`.
-//! Issue #581 — Analytics slice 3: additive schema evolution +
-//! breaking-change rejection.
-//!
-//! Owns `(event_name, version) → schema_json` mappings persisted in
-//! `red.config`, validates payloads at insert time, and exposes the
-//! registered set for the `red.schema_registry` virtual table.
-//!
-//! Re-registering an existing `event_name` is allowed iff the change
-//! is *additive*: new optional fields only (with or without default),
-//! widening string `maxLength`. Anything else — rename, retype, drop,
-//! optional→required, brand-new required field — is rejected with a
-//! typed `SchemaError::BreakingChange { offenders }` whose `offenders`
-//! list names every offending field together with the kind of break,
-//! so the caller can pick a new `event_name` rather than smuggle the
-//! incompatible change through the same one.
-//!
-//! Persistence shape: a single JSON document stored under
-//! `analytics.schema_registry.entries_json` as a Text value. It
-//! contains an array of entries `{event_name, version, schema_json,
-//! registered_at_ms}`. `red.config` is append-only, and the newest row
-//! holds the current list. See `definition_list`.
-//!
-//! The schema language is a minimal JSON Schema subset:
-//! ```json
-//! { "type": "object",
-//!   "properties": { "url": { "type": "string" } },
-//!   "required": ["url"] }
-//! ```
-//! Validation rules (v1):
-//! * payload must parse to a JSON object,
-//! * every key in `required` must be present,
-//! * every key in the payload must appear in `properties` (unknown
-//!   field rejected — strict mode),
-//! * for keys present in both, the type tag must match.
-
 use super::definition_list;
 use crate::api::RedDBResult;
 use crate::storage::unified::UnifiedStore;
@@ -43,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const REGISTRY_KEY: &str = "analytics.schema_registry.entries_json";
 
-/// One registered schema row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaEntry {
     pub event_name: String,
@@ -54,50 +17,36 @@ pub struct SchemaEntry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaError {
-    /// Schema text did not parse as JSON.
     InvalidSchemaJson(String),
-    /// Schema parsed but did not match the expected
-    /// `{type:"object", properties:{}, required:[]}` shape.
     InvalidSchemaShape(String),
-    /// A re-registration would break wire compatibility with the
-    /// previously registered version. `offenders` carries every
-    /// breaking change found in the diff so the caller can fix the
-    /// schema or pick a different `event_name` in one shot.
     BreakingChange {
         event_name: String,
         previous_version: u32,
         offenders: Vec<BreakingChange>,
     },
-    /// The stored schemas can't be read or saved. Nothing was changed.
     Unavailable(String),
 }
 
-/// One reason why a candidate schema is not an additive successor of
-/// the previous version. Used inside [`SchemaError::BreakingChange`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum BreakingChange {
-    /// A field present in the previous version disappeared, and a new
-    /// field of the same declared type appeared in the candidate.
-    /// Treated as a rename rather than two separate changes because
-    /// the caller almost certainly meant to rename — the error
-    /// message tells them which pair we paired up.
-    Rename { from: String, to: String },
-    /// A field changed declared `type`.
+    Rename {
+        from: String,
+        to: String,
+    },
     Retype {
         field: String,
         from: String,
         to: String,
     },
-    /// A previously declared field is gone in the candidate.
-    Drop { field: String },
-    /// A field that was previously optional became required, or a new
-    /// field appeared in the candidate's `required` list (existing
-    /// rows wouldn't carry it).
-    RequiredAdd { field: String },
+    Drop {
+        field: String,
+    },
+    RequiredAdd {
+        field: String,
+    },
 }
 
 impl BreakingChange {
-    /// Short, machine-parseable description used in error bodies.
     pub fn describe(&self) -> String {
         match self {
             BreakingChange::Rename { from, to } => format!("renamed field '{from}' to '{to}'"),
@@ -114,28 +63,19 @@ impl BreakingChange {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidationError {
-    /// No schema is registered for this `event_name`. Callers may
-    /// silently treat this as "no validation" (insert path) — the
-    /// variant is here so library consumers can branch on it.
     UnknownEventName(String),
     InvalidPayloadJson(String),
-    /// Payload parsed but is not a JSON object.
     PayloadNotObject,
-    /// Payload omitted a field listed in `required`.
     MissingRequiredField {
         event_name: String,
         version: u32,
         field: String,
     },
-    /// Payload included a field that the registered schema does not
-    /// declare in `properties`. Strict mode — slice 2 has no
-    /// `additionalProperties: true` escape hatch.
     UnknownField {
         event_name: String,
         version: u32,
         field: String,
     },
-    /// Field's JSON type does not match the property's declared type.
     TypeMismatch {
         event_name: String,
         version: u32,
@@ -145,12 +85,7 @@ pub enum ValidationError {
     },
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+use crate::auth::now_ms;
 
 fn load(store: &UnifiedStore) -> RedDBResult<Vec<SchemaEntry>> {
     let arr = definition_list::read(store, REGISTRY_KEY)?;
@@ -211,9 +146,6 @@ fn save(store: &UnifiedStore, entries: &[SchemaEntry]) -> RedDBResult<()> {
     )
 }
 
-/// Parse + minimal shape check on the schema string. Returns the
-/// canonical re-serialised form, so the registry stores a normalised
-/// representation regardless of caller whitespace / key ordering.
 fn validate_schema_shape(schema_json: &str) -> Result<JsonValue, SchemaError> {
     let parsed =
         parse_json(schema_json).map_err(|err| SchemaError::InvalidSchemaJson(err.to_string()))?;
@@ -260,13 +192,6 @@ fn validate_schema_shape(schema_json: &str) -> Result<JsonValue, SchemaError> {
     Ok(parsed)
 }
 
-/// Register a schema for `event_name`.
-///
-/// * First registration → returns version `1`.
-/// * Additive successor → returns `previous_version + 1`.
-/// * Anything else → `SchemaError::BreakingChange { offenders }` with
-///   every break the diff turned up so the caller can fix them all in
-///   one round-trip.
 pub fn register(
     store: &UnifiedStore,
     event_name: &str,
@@ -313,9 +238,6 @@ pub fn register(
     Ok(next_version)
 }
 
-/// Extract `(field, type, is_required)` triples from a parsed schema
-/// object. `type` is the declared JSON-Schema `type` string for the
-/// property, or `""` when none was declared.
 fn schema_fields(schema: &JsonValue) -> Vec<(String, String, bool)> {
     let Some(obj) = schema.as_object() else {
         return Vec::new();
@@ -346,20 +268,12 @@ fn schema_fields(schema: &JsonValue) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-/// Diff a previously registered schema against a candidate and return
-/// every breaking change. Empty result == additive (or identical).
-///
-/// The diff intentionally pairs unmatched drops + adds of the same
-/// declared type as a [`BreakingChange::Rename`] — the caller is told
-/// which pair we associated so they can disambiguate if our guess is
-/// wrong.
 fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<BreakingChange> {
     let prev_fields = schema_fields(prev);
     let next_fields = schema_fields(next);
 
     let mut breaks = Vec::new();
     let mut dropped: Vec<(String, String)> = Vec::new();
-    // (name, type, required) for fields present in next but not prev.
     let mut added: Vec<(String, String, bool)> = Vec::new();
 
     for (name, prev_type, prev_required) in &prev_fields {
@@ -388,11 +302,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
         }
         added.push((name.clone(), next_type.clone(), *next_required));
     }
-
-    // Pair drops with same-typed additions first → rename. A paired
-    // addition is *not* also reported as RequiredAdd even if the new
-    // version flagged it required: the user's intent was a rename,
-    // and surfacing both would just be noise for the same root cause.
     for (drop_name, drop_type) in dropped {
         let paired = added
             .iter()
@@ -408,9 +317,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
             None => breaks.push(BreakingChange::Drop { field: drop_name }),
         }
     }
-
-    // Unpaired added fields: required-add is breaking, optional-add
-    // is additive (the happy path).
     for (name, _, required) in added {
         if required {
             breaks.push(BreakingChange::RequiredAdd { field: name });
@@ -420,11 +326,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
     breaks
 }
 
-/// Return `(version, schema_json)` for the latest registered schema
-/// of `event_name`, or `None` if nothing is registered. Since slice
-/// 2 only allows version 1 per event, "latest" == "the one row that
-/// exists". Once evolution lands, the resolver will keep the
-/// max-version row per event_name.
 pub fn latest(store: &UnifiedStore, event_name: &str) -> Option<(u32, String)> {
     let entries = load(store).unwrap_or_default();
     entries
@@ -434,8 +335,6 @@ pub fn latest(store: &UnifiedStore, event_name: &str) -> Option<(u32, String)> {
         .map(|e| (e.version, e.schema_json))
 }
 
-/// Snapshot every registered schema. Used by the
-/// `red.schema_registry` virtual table.
 pub fn list(store: &UnifiedStore) -> Vec<SchemaEntry> {
     load(store).unwrap_or_default()
 }
@@ -470,14 +369,6 @@ fn type_matches(expected: &str, got: &JsonValue) -> bool {
     }
 }
 
-/// Validate `payload` (a JSON string) against the latest schema
-/// registered for `event_name`. Returns `Ok(())` if the payload
-/// matches; `Err(ValidationError)` with a typed reason otherwise.
-///
-/// `UnknownEventName` is returned when no schema is registered —
-/// the insert path treats that as "no validation, accept" for
-/// back-compat with `timeseries` rows that don't carry an
-/// `event_name` registered yet.
 pub fn validate(
     store: &UnifiedStore,
     event_name: &str,
@@ -505,9 +396,6 @@ pub fn validate(
         .and_then(|(_, v)| v.as_array())
         .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
         .unwrap_or_default();
-
-    // Required-field check first so callers see the missing-field
-    // error before the unknown-field error when both could fire.
     for req in &required {
         if !payload_obj.iter().any(|(k, _)| k == *req) {
             return Err(ValidationError::MissingRequiredField {
@@ -517,7 +405,6 @@ pub fn validate(
             });
         }
     }
-    // Strict mode: every payload key must appear in properties.
     for (key, value) in payload_obj {
         let Some((_, prop)) = properties.iter().find(|(k, _)| k == key) else {
             return Err(ValidationError::UnknownField {
@@ -547,11 +434,6 @@ pub fn validate(
     Ok(())
 }
 
-/// Map a [`ValidationError`] onto a [`RedDBError`] with a marker
-/// prefix the transport layer can pattern-match for status codes.
-/// The exact HTTP mapping is wired up alongside the broader analytics
-/// transport work; here we keep the body shape stable so callers can
-/// already parse it.
 pub fn validation_error_to_reddb(err: ValidationError) -> crate::api::RedDBError {
     let body = match &err {
         ValidationError::UnknownEventName(name) => {
@@ -612,17 +494,11 @@ mod tests {
 
     #[test]
     fn re_registering_identical_schema_bumps_to_next_version() {
-        // Slice 3 (#581): re-registering an identical schema is the
-        // degenerate additive case — no fields changed, so it must
-        // be accepted as v2.
         let s = store();
         register(&s, "page_view", PAGE_VIEW_SCHEMA).unwrap();
         let v = register(&s, "page_view", PAGE_VIEW_SCHEMA).expect("identical is additive");
         assert_eq!(v, 2);
     }
-
-    // --- slice 3 (#581): additive evolution + breaking-change rejection ---
-
     const PURCHASE_V1: &str =
         r#"{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]}"#;
 
@@ -794,8 +670,6 @@ mod tests {
                 "required":["a"]}"#,
         )
         .unwrap();
-        // Retype `a` (number → string), drop `c`, and add brand-new
-        // required field `d`. Three independent breaks in one diff.
         let err = register(
             &s,
             "ev",
@@ -822,10 +696,6 @@ mod tests {
 
     #[test]
     fn validate_resolves_to_latest_version_after_evolution() {
-        // After an additive evolution, validate() must use v2's
-        // strict-properties set — a payload using only v1 fields
-        // still passes; a payload using v2's new optional field
-        // also passes; an unknown field still rejects.
         let s = store();
         register(&s, "purchase", PURCHASE_V1).unwrap();
         register(
@@ -846,8 +716,6 @@ mod tests {
 
     #[test]
     fn list_returns_every_version_not_just_latest() {
-        // red.schema_registry virtual table is fed by list(); slice 3
-        // contract is "every version, not just the latest".
         let s = store();
         register(&s, "purchase", PURCHASE_V1).unwrap();
         register(
@@ -971,18 +839,10 @@ mod tests {
 
     #[test]
     fn persistence_smoke_latest_survives_restart() {
-        // Slice-2 "engine restart" is simulated by handing the same
-        // store handle to a second `latest()` call after the
-        // original `register` returns. The real engine restart wires
-        // through the same `UnifiedStore` API — we exercise the
-        // serialise/deserialise path here, which is what survives
-        // process restart on a durable backend.
         let s = store();
         register(&s, "page_view", PAGE_VIEW_SCHEMA).unwrap();
         let stored = definition_list::read(&s, REGISTRY_KEY).expect("stored on register");
         assert_eq!(stored.len(), 1);
-        // Round-trip through a fresh load that reuses only the
-        // public read path:
         let (v, schema) = latest(&s, "page_view").expect("latest after persist");
         assert_eq!(v, 1);
         assert!(schema.contains("\"url\""));

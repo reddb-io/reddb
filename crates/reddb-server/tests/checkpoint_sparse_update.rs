@@ -1,5 +1,8 @@
-//! A small committed update must not reread an entire unchanged payload history.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+#[allow(unused_imports)]
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn unrelated_wal_cache_pressure_does_not_disable_later_sparse_updates() {
@@ -26,7 +29,7 @@ fn qualify_wal_cache_pressure_order(pressure_before_payload: bool) {
         "CREATE UNIQUE INDEX pressure_payload_id ON pressure_payload (id)",
         "CREATE TABLE pressure_noise (id INT, n INT)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
     let payload = "p".repeat(4096);
     for batch in 0..10 {
@@ -34,19 +37,15 @@ fn qualify_wal_cache_pressure_order(pressure_before_payload: bool) {
             .map(|id| format!("({id},0,'{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO pressure_payload (id,n,payload) VALUES {rows}"
-            ))
-            .expect("payload history");
+        runtime.exec(&format!(
+            "INSERT INTO pressure_payload (id,n,payload) VALUES {rows}"
+        ));
     }
     let noise = (0..1100)
         .map(|id| format!("({id},0)"))
         .collect::<Vec<_>>()
         .join(",");
-    runtime
-        .execute_query(&format!("INSERT INTO pressure_noise (id,n) VALUES {noise}"))
-        .expect("unrelated rows");
+    runtime.exec(&format!("INSERT INTO pressure_noise (id,n) VALUES {noise}"));
     runtime.checkpoint().expect("baseline");
     let payload_root = || {
         let page = runtime
@@ -79,7 +78,7 @@ fn qualify_wal_cache_pressure_order(pressure_before_payload: bool) {
         [payload_update, noise_update]
     };
     for query in ordered_updates {
-        runtime.execute_query(query).expect("ordered WAL pressure");
+        runtime.exec(query);
     }
     let pager = runtime.db().store().pager().expect("pager").clone();
     let before = pager.cache_stats();
@@ -98,7 +97,7 @@ fn qualify_wal_cache_pressure_order(pressure_before_payload: bool) {
         ("SELECT n FROM pressure_payload WHERE id=2", "1256"),
         ("SELECT n FROM pressure_noise WHERE id=1099", "1"),
     ] {
-        let result = recovered.execute_query(query).expect("durable update");
+        let result = recovered.exec(query);
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("n").expect("n").to_string(),
@@ -124,7 +123,7 @@ fn sparse_checkpoint_with_pending_writer_survives_process_exit() {
             "CREATE TABLE crash_payload (id INT, n INT, payload TEXT)",
             "CREATE UNIQUE INDEX crash_payload_id ON crash_payload (id)",
         ] {
-            runtime.execute_query(query).expect("schema");
+            runtime.exec(query);
         }
         let payload = "c".repeat(4096);
         for batch in 0..10 {
@@ -132,28 +131,21 @@ fn sparse_checkpoint_with_pending_writer_survives_process_exit() {
                 .map(|id| format!("({id},0,'{payload}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO crash_payload (id,n,payload) VALUES {rows}"
-                ))
-                .expect("history");
+            runtime.exec(&format!(
+                "INSERT INTO crash_payload (id,n,payload) VALUES {rows}"
+            ));
         }
         runtime.checkpoint().expect("baseline");
         set_current_connection_id(401);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE crash_payload SET n=9999 WHERE id=1")
-            .expect("pending");
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE crash_payload SET n=9999 WHERE id=1");
         set_current_connection_id(402);
-        runtime
-            .execute_query("UPDATE crash_payload SET n=1255 WHERE id=2")
-            .expect("acknowledged");
+        runtime.exec("UPDATE crash_payload SET n=1255 WHERE id=2");
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
         runtime.checkpoint().expect("durable projection");
         let after = pager.cache_stats();
         assert!(after.hits + after.misses - before.hits - before.misses < 128);
-        // Bypass every runtime/session destructor while the first writer is open.
         std::process::exit(73);
     }
     let directory = tempfile::tempdir().expect("crash fixture");
@@ -175,18 +167,14 @@ fn sparse_checkpoint_with_pending_writer_survives_process_exit() {
     );
     let runtime = RedDBRuntime::with_options(options(&path)).expect("recover");
     for (id, expected) in [(1, 0), (2, 1255)] {
-        let read = runtime
-            .execute_query(&format!("SELECT n FROM crash_payload WHERE id={id}"))
-            .expect("recovered row");
+        let read = runtime.exec(&format!("SELECT n FROM crash_payload WHERE id={id}"));
         assert_eq!(read.result.records.len(), 1);
         assert_eq!(
             read.result.records[0].get("n").expect("n").to_string(),
             expected.to_string()
         );
     }
-    let plan = runtime
-        .execute_query("EXPLAIN SELECT * FROM crash_payload WHERE id=2")
-        .expect("index");
+    let plan = runtime.exec("EXPLAIN SELECT * FROM crash_payload WHERE id=2");
     assert!(plan.result.records.iter().any(|record| record
         .get("op")
         .is_some_and(|value| value == &reddb_types::Value::text("index_seek"))));
@@ -216,7 +204,7 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
         "CREATE TABLE pending_payload (id INT, n INT, payload TEXT)",
         "CREATE UNIQUE INDEX pending_payload_id ON pending_payload (id)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
     let payload = "p".repeat(4096);
     for batch in 0..10 {
@@ -224,33 +212,14 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
             .map(|id| format!("({id}, 0, '{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO pending_payload (id,n,payload) VALUES {rows}"
-            ))
-            .expect("history");
+        runtime.exec(&format!(
+            "INSERT INTO pending_payload (id,n,payload) VALUES {rows}"
+        ));
     }
     runtime.checkpoint().expect("baseline");
     drop(runtime);
     let runtime = RedDBRuntime::with_options(options()).expect("cold reopen");
-    runtime
-        .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-        .expect("isolate checkpoint");
-    // What the bound catches is a checkpoint that reads the history again:
-    // 1,000 rows of 4 KiB are at least 333 pages. A warm checkpoint here reads
-    // 43 to 63 pages. The first one after the reopen also pays for opening
-    // the file, 125 pages on a developer machine, and that count moves by a
-    // few pages with what touched the table before it: 130 on some CI runs,
-    // 132 here after one SELECT over the table, with the same twelve cache
-    // misses. Neither fsync or read latency, CPU count, memory, the
-    // filesystem, parallel tests nor pauses anywhere in this test change it
-    // locally, so the first checkpoint gets a bound of its own instead of one
-    // three pages above its usual count. Since a checkpoint publishes data and
-    // metadata together, the trees a publication retires are reclaimed by the
-    // next one: the first checkpoint after the reopen reclaims those of the
-    // last two publications before it (six small system trees, 46 pages), and
-    // a debug build also walks each retired tree to check its proof. It reads
-    // about 275 pages; history read again would add at least 333.
+    runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
     let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
@@ -268,31 +237,23 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     };
 
     set_current_connection_id(101);
-    runtime.execute_query("BEGIN").expect("pending transaction");
-    runtime
-        .execute_query("UPDATE pending_payload SET n=9 WHERE id=1")
-        .expect("pending row");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE pending_payload SET n=9 WHERE id=1");
     set_current_connection_id(202);
-    runtime
-        .execute_query("UPDATE pending_payload SET n=2 WHERE id=2")
-        .expect("acknowledged row");
+    runtime.exec("UPDATE pending_payload SET n=2 WHERE id=2");
     bounded_checkpoint("committed row beside pending row", 320);
     set_current_connection_id(101);
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     set_current_connection_id(202);
     bounded_checkpoint("rollback visibility", 128);
 
     set_current_connection_id(303);
-    runtime.execute_query("BEGIN").expect("later commit");
-    runtime
-        .execute_query("UPDATE pending_payload SET n=3 WHERE id=3")
-        .expect("later row");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE pending_payload SET n=3 WHERE id=3");
     set_current_connection_id(202);
     bounded_checkpoint("second pending row", 128);
     set_current_connection_id(303);
-    runtime
-        .execute_query("COMMIT")
-        .expect("commit after checkpoint");
+    runtime.exec("COMMIT");
     set_current_connection_id(202);
     bounded_checkpoint("committed visibility without a new row mutation", 128);
     drop(runtime);
@@ -300,18 +261,14 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
 
     let recovered = RedDBRuntime::with_options(options()).expect("reopen");
     for (id, expected) in [(1, 0), (2, 2), (3, 3)] {
-        let read = recovered
-            .execute_query(&format!("SELECT n FROM pending_payload WHERE id={id}"))
-            .expect("durable row");
+        let read = recovered.exec(&format!("SELECT n FROM pending_payload WHERE id={id}"));
         assert_eq!(read.result.records.len(), 1);
         assert_eq!(
             read.result.records[0].get("n").expect("n").to_string(),
             expected.to_string()
         );
     }
-    let plan = recovered
-        .execute_query("EXPLAIN SELECT * FROM pending_payload WHERE id=2")
-        .expect("recovered index");
+    let plan = recovered.exec("EXPLAIN SELECT * FROM pending_payload WHERE id=2");
     assert!(plan.result.records.iter().any(|record| record
         .get("op")
         .is_some_and(|value| value == &reddb_types::Value::text("index_seek"))));
@@ -325,28 +282,20 @@ fn one_committed_update_checkpoints_a_bounded_set_of_pages() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged profile");
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-        .expect("isolate checkpoint work");
-    runtime
-        .execute_query("CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)")
-        .expect("table");
+    runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+    runtime.exec("CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)");
     let payload = "x".repeat(4096);
     for batch in 0..10 {
         let rows = (batch * 100..(batch + 1) * 100)
             .map(|id| format!("({id}, 0, '{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO checkpoint_payload (id, n, payload) VALUES {rows}"
-            ))
-            .expect("seed payloads");
+        runtime.exec(&format!(
+            "INSERT INTO checkpoint_payload (id, n, payload) VALUES {rows}"
+        ));
     }
     runtime.checkpoint().expect("initial checkpoint");
-    runtime
-        .execute_query("UPDATE checkpoint_payload SET n = 1 WHERE id = 1")
-        .expect("single committed update");
+    runtime.exec("UPDATE checkpoint_payload SET n = 1 WHERE id = 1");
     let pager = runtime.db().store().pager().expect("pager").clone();
     let before = pager.cache_stats();
     runtime.checkpoint().expect("updated checkpoint");
@@ -363,9 +312,7 @@ fn one_committed_update_checkpoints_a_bounded_set_of_pages() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged profile");
     let recovered = RedDBRuntime::with_options(options).expect("reopen sparse checkpoint");
-    let read = recovered
-        .execute_query("SELECT n, payload FROM checkpoint_payload WHERE id = 1")
-        .expect("recovered row");
+    let read = recovered.exec("SELECT n, payload FROM checkpoint_payload WHERE id = 1");
     assert_eq!(read.result.records.len(), 1);
     assert_eq!(read.result.records[0].get("n").expect("n").to_string(), "1");
     assert_eq!(
@@ -389,31 +336,23 @@ fn open_and_rolled_back_changes_stay_out_of_the_durable_projection() {
         "CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)",
         "INSERT INTO checkpoint_payload (id, n, payload) VALUES (1, 0, 'original')",
     ] {
-        runtime.execute_query(query).expect("seed");
+        runtime.exec(query);
     }
     runtime.checkpoint().expect("initial checkpoint");
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("UPDATE checkpoint_payload SET n = 1 WHERE id = 1")
-        .expect("open update");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE checkpoint_payload SET n = 1 WHERE id = 1");
     runtime.checkpoint().expect("checkpoint with open update");
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     runtime.checkpoint().expect("checkpoint after rollback");
-    let read = runtime
-        .execute_query("SELECT n FROM checkpoint_payload WHERE id = 1")
-        .expect("read rollback");
+    let read = runtime.exec("SELECT n FROM checkpoint_payload WHERE id = 1");
     assert_eq!(read.result.records[0].get("n").expect("n").to_string(), "0");
-    runtime.execute_query("BEGIN").expect("second begin");
-    runtime
-        .execute_query("UPDATE checkpoint_payload SET n = 2 WHERE id = 1")
-        .expect("committed update");
-    runtime.execute_query("COMMIT").expect("commit");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE checkpoint_payload SET n = 2 WHERE id = 1");
+    runtime.exec("COMMIT");
     runtime.checkpoint().expect("committed checkpoint");
     drop(runtime);
     let recovered = RedDBRuntime::with_options(options()).expect("reopen");
-    let read = recovered
-        .execute_query("SELECT n FROM checkpoint_payload WHERE id = 1")
-        .expect("read recovered commit");
+    let read = recovered.exec("SELECT n FROM checkpoint_payload WHERE id = 1");
     assert_eq!(read.result.records.len(), 1);
     assert_eq!(read.result.records[0].get("n").expect("n").to_string(), "2");
 }
@@ -454,19 +393,13 @@ fn sparse_root_crash_worker() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged profile");
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-        .expect("pause GC");
-    runtime
-        .execute_query("CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)")
-        .expect("table");
+    runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+    runtime.exec("CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)");
     let mut count = 0;
     for id in 1..500 {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO checkpoint_payload (id, n, payload) VALUES ({id}, 0, 'retained-row')"
-            ))
-            .expect("baseline row");
+        runtime.exec(&format!(
+            "INSERT INTO checkpoint_payload (id, n, payload) VALUES ({id}, 0, 'retained-row')"
+        ));
         runtime.checkpoint().expect("baseline checkpoint");
         let store = runtime.db().store();
         let page = store
@@ -487,15 +420,11 @@ fn sparse_root_crash_worker() {
     assert!(count > 1, "no near-full leaf found");
     std::fs::write(path.with_extension("rows"), count.to_string()).expect("row count");
     for revision in 1..50 {
-        runtime
-            .execute_query(&format!(
-                "UPDATE checkpoint_payload SET n = {revision} WHERE id = 1"
-            ))
-            .expect("acknowledged update");
+        runtime.exec(&format!(
+            "UPDATE checkpoint_payload SET n = {revision} WHERE id = 1"
+        ));
         std::fs::write(path.with_extension("expected"), revision.to_string())
             .expect("acknowledged value");
-        // Earlier checkpoints can split other trees or publish this tree's first root.
-        // Interrupt only this table's checkpoint after recording the acknowledged update.
         const CRASH: &str = "REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE";
         std::env::set_var(CRASH, "checkpoint_payload");
         runtime.checkpoint().expect("checkpoint before root split");
@@ -527,16 +456,12 @@ fn interrupted_sparse_root_publication_preserves_all_acknowledged_rows() {
         .expect("paged profile");
     let recovered =
         RedDBRuntime::with_options(options).expect("recover interrupted root publication");
-    let value = recovered
-        .execute_query("SELECT n FROM checkpoint_payload WHERE id = 1")
-        .expect("recovered value");
+    let value = recovered.exec("SELECT n FROM checkpoint_payload WHERE id = 1");
     assert_eq!(
         value.result.records[0].get("n").expect("n").to_string(),
         expected
     );
-    let rows = recovered
-        .execute_query("SELECT COUNT(*) AS total FROM checkpoint_payload")
-        .expect("all acknowledged rows");
+    let rows = recovered.exec("SELECT COUNT(*) AS total FROM checkpoint_payload");
     assert_eq!(
         rows.result.records[0]
             .get("total")
@@ -554,38 +479,28 @@ fn exhausted_tracking_falls_back_then_resumes_after_publication() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged profile");
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-        .expect("isolate checkpoint work");
-    runtime
-        .execute_query("CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)")
-        .expect("table");
+    runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+    runtime.exec("CREATE TABLE checkpoint_payload (id INT, n INT, payload TEXT)");
     let payload = "x".repeat(4096);
     for batch in 0..10 {
         let rows = (batch * 100..(batch + 1) * 100)
             .map(|id| format!("({id}, 0, '{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO checkpoint_payload (id, n, payload) VALUES {rows}"
-            ))
-            .expect("seed payloads");
+        runtime.exec(&format!(
+            "INSERT INTO checkpoint_payload (id, n, payload) VALUES {rows}"
+        ));
     }
     runtime.checkpoint().expect("initial checkpoint");
     for revision in 1..=260 {
-        runtime
-            .execute_query(&format!(
-                "UPDATE checkpoint_payload SET n = {revision} WHERE id = 1"
-            ))
-            .expect("acknowledged update");
+        runtime.exec(&format!(
+            "UPDATE checkpoint_payload SET n = {revision} WHERE id = 1"
+        ));
     }
     runtime
         .checkpoint()
         .expect("conservative checkpoint after tracking exhaustion");
-    runtime
-        .execute_query("UPDATE checkpoint_payload SET n = 261 WHERE id = 1")
-        .expect("update after fallback");
+    runtime.exec("UPDATE checkpoint_payload SET n = 261 WHERE id = 1");
     let pager = runtime.db().store().pager().expect("pager").clone();
     let before = pager.cache_stats();
     runtime.checkpoint().expect("sparse tracking resumed");
@@ -595,9 +510,7 @@ fn exhausted_tracking_falls_back_then_resumes_after_publication() {
         reads < 128,
         "tracking did not resume after fallback: {reads} page reads"
     );
-    let read = runtime
-        .execute_query("SELECT n FROM checkpoint_payload WHERE id = 1")
-        .expect("last acknowledged value");
+    let read = runtime.exec("SELECT n FROM checkpoint_payload WHERE id = 1");
     assert_eq!(
         read.result.records[0].get("n").expect("n").to_string(),
         "261"
@@ -620,9 +533,8 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         "CREATE TABLE retained_payload (id INT, n INT, payload TEXT)",
         "CREATE UNIQUE INDEX retained_payload_id ON retained_payload (id)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
-    // Repeated text compresses heavily and hides the physical amplification.
     let mut seed = 0x7b3d_5961_a902_4c85_u64;
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-";
     for batch in 0..40 {
@@ -640,11 +552,9 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
             })
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO retained_payload (id,n,payload) VALUES {values}"
-            ))
-            .expect("payload rows");
+        runtime.exec(&format!(
+            "INSERT INTO retained_payload (id,n,payload) VALUES {values}"
+        ));
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let root = || {
@@ -669,8 +579,6 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         }
         panic!("payload tree missing");
     };
-    // An incremental upsert may split the root. Check the reachable leaves
-    // themselves so a root split passes but a full rewrite cannot.
     let leaves = || {
         use reddb_server::storage::engine::{BTree, PageType};
         let db = runtime.db();
@@ -688,16 +596,10 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
     };
     let before = leaves();
     set_current_connection_id(941);
-    runtime
-        .execute_query("BEGIN")
-        .expect("begin pending writer");
-    runtime
-        .execute_query("UPDATE retained_payload SET n=9999 WHERE id=3999")
-        .expect("pending update");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE retained_payload SET n=9999 WHERE id=3999");
     set_current_connection_id(942);
-    let changed = runtime
-        .execute_query("UPDATE retained_payload SET n=1258 WHERE id<1100")
-        .expect("same collection pressure");
+    let changed = runtime.exec("UPDATE retained_payload SET n=1258 WHERE id<1100");
     assert_eq!(changed.affected_rows, 1100);
     runtime
         .checkpoint()
@@ -707,17 +609,13 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         .iter()
         .filter(|(id, bytes)| after.get(*id) == Some(*bytes))
         .count();
-    // Only 1,100 of 4,000 contiguous keys changed. Even allowing for splits,
-    // a majority of the original leaves must remain byte-for-byte intact.
     assert!(
         retained > before.len() / 2,
         "checkpoint retained {retained} of {} original payload leaves",
         before.len()
     );
     set_current_connection_id(941);
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("rollback pending writer");
+    runtime.exec("ROLLBACK");
     set_current_connection_id(0);
     drop(runtime);
     let recovered = RedDBRuntime::with_options(options()).expect("cold reopen");
@@ -725,7 +623,7 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         ("SELECT n FROM retained_payload WHERE id=1099", "1258"),
         ("SELECT n FROM retained_payload WHERE id=3999", "0"),
     ] {
-        let result = recovered.execute_query(query).expect("preserved value");
+        let result = recovered.exec(query);
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("n").expect("n").to_string(),
@@ -734,9 +632,6 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
     }
 }
 
-/// A transaction left open (or just committed) when the process dies, after
-/// checkpoints that deferred its rows instead of copying the table: recovery
-/// shows exactly the committed rows, by a walk, by key and by index.
 #[test]
 fn deferred_rows_of_an_open_transaction_survive_process_exit() {
     use reddb_server::runtime::mvcc::set_current_connection_id;
@@ -756,44 +651,33 @@ fn deferred_rows_of_an_open_transaction_survive_process_exit() {
             "CREATE TABLE deferred (id INTEGER PRIMARY KEY, grp INTEGER)",
             "CREATE INDEX deferred_grp ON deferred (grp)",
         ] {
-            runtime.execute_query(query).expect("schema");
+            runtime.exec(query);
         }
         for start in (0..3_000).step_by(500) {
             let values = (start..start + 500)
                 .map(|id| format!("({id}, {})", id % 5))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO deferred (id, grp) VALUES {values}"))
-                .expect("rows");
+            runtime.exec(&format!("INSERT INTO deferred (id, grp) VALUES {values}"));
         }
         runtime.checkpoint().expect("baseline");
         set_current_connection_id(61);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE deferred SET grp = 7 WHERE id < 40")
-            .expect("pending update");
-        runtime
-            .execute_query("DELETE FROM deferred WHERE id >= 100 AND id < 110")
-            .expect("pending delete");
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE deferred SET grp = 7 WHERE id < 40");
+        runtime.exec("DELETE FROM deferred WHERE id >= 100 AND id < 110");
         set_current_connection_id(62);
-        runtime
-            .execute_query("UPDATE deferred SET grp = 3 WHERE id >= 200 AND id < 220")
-            .expect("acknowledged update");
+        runtime.exec("UPDATE deferred SET grp = 3 WHERE id >= 200 AND id < 220");
         runtime
             .checkpoint()
             .expect("checkpoint beside the transaction");
-        runtime
-            .execute_query("UPDATE deferred SET grp = 4 WHERE id = 300")
-            .expect("acknowledged row");
+        runtime.exec("UPDATE deferred SET grp = 4 WHERE id = 300");
         runtime
             .checkpoint()
             .expect("second checkpoint beside the transaction");
         if commits {
             set_current_connection_id(61);
-            runtime.execute_query("COMMIT").expect("commit");
+            runtime.exec("COMMIT");
         }
-        // Bypass every runtime/session destructor.
         std::process::exit(73);
     }
     for commits in [false, true] {
@@ -838,8 +722,7 @@ fn deferred_rows_of_an_open_transaction_survive_process_exit() {
         };
         let check = |runtime: &RedDBRuntime, phase: &str| {
             let walked = runtime
-                .execute_query("SELECT id, grp FROM deferred")
-                .expect("walk")
+                .exec("SELECT id, grp FROM deferred")
                 .result
                 .records
                 .iter()
@@ -848,8 +731,7 @@ fn deferred_rows_of_an_open_transaction_survive_process_exit() {
             assert_eq!(walked, model, "commit={commits} {phase}: the rows");
             for grp in [0, 1, 2, 3, 4, 7] {
                 let mut indexed = runtime
-                    .execute_query(&format!("SELECT id FROM deferred WHERE grp = {grp}"))
-                    .expect("by index")
+                    .exec(&format!("SELECT id FROM deferred WHERE grp = {grp}"))
                     .result
                     .records
                     .iter()
@@ -868,8 +750,7 @@ fn deferred_rows_of_an_open_transaction_survive_process_exit() {
             }
             for id in [5, 105, 205, 300] {
                 let found = runtime
-                    .execute_query(&format!("SELECT grp FROM deferred WHERE id = {id}"))
-                    .expect("by key")
+                    .exec(&format!("SELECT grp FROM deferred WHERE id = {id}"))
                     .result
                     .records
                     .first()

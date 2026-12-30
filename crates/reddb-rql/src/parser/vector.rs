@@ -1,5 +1,3 @@
-//! Vector query parsing (VECTOR SEARCH ... SIMILAR TO ...)
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{QueryExpr, VectorQuery, VectorSearchMode, VectorSource};
@@ -9,42 +7,21 @@ use reddb_types::types::Value;
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 
 impl<'a> Parser<'a> {
-    /// Parse VECTOR SEARCH ... SIMILAR TO ... query
-    ///
-    /// Syntax:
-    /// ```text
-    /// VECTOR SEARCH collection
-    /// SIMILAR TO [0.1, 0.2, ...] | $1 | 'text query' | (subquery)
-    /// [WHERE metadata conditions]
-    /// [MODE EXACT|APPROXIMATE]
-    /// [METRIC L2|COSINE|INNER_PRODUCT]
-    /// [THRESHOLD 0.5]
-    /// [INCLUDE VECTORS] [INCLUDE METADATA]
-    /// [LIMIT k]
-    /// ```
     pub fn parse_vector_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Vector)?;
         self.expect(Token::Search)?;
-
-        // Collection name
         let collection = self.parse_collection_name()?;
-
-        // SIMILAR TO clause
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
 
         let query_vector = self.parse_vector_operand()?;
-
-        // Parse optional clauses
         let mut mode = None;
         let mut filter: Option<MetadataFilter> = None;
         let mut metric: Option<DistanceMetric> = None;
         let mut threshold: Option<f32> = None;
         let mut include_vectors = false;
         let mut include_metadata = false;
-        let mut k: usize = 10; // Default
-
-        // Parse optional clauses in any order
+        let mut k: usize = 10;
         loop {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_vector_where()?);
@@ -80,7 +57,6 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Limit)? {
                 k = self.parse_vector_limit()?;
             } else if self.consume(&Token::K)? {
-                // Alternative: K = 10
                 self.expect(Token::Eq)?;
                 k = self.parse_vector_limit()?;
             } else {
@@ -119,7 +95,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The number of results. A parameter leaves 0 until it is bound.
     fn parse_vector_limit(&mut self) -> Result<usize, ParseError> {
         self.vector_params.limit = self.optional_param_slot("VECTOR SEARCH LIMIT")?;
         match self.vector_params.limit {
@@ -128,14 +103,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse the filter of a vector search, with its parameters.
     pub(super) fn parse_vector_where(&mut self) -> Result<MetadataFilter, ParseError> {
         self.vector_filter_values = 0;
         self.vector_params.filter.clear();
         self.parse_metadata_filter()
     }
 
-    /// Count one value of the filter. `true` when a parameter stands for it.
     fn filter_parameter(&mut self) -> Result<bool, ParseError> {
         let position = self.vector_filter_values;
         self.vector_filter_values += 1;
@@ -168,10 +141,8 @@ impl<'a> Parser<'a> {
         self.parse_vector_source()
     }
 
-    /// Parse a vector source without supplying parameter values.
     pub fn parse_vector_source(&mut self) -> Result<VectorSource, ParseError> {
         match self.peek() {
-            // Literal vector: [0.1, 0.2, 0.3]
             Token::LBracket => {
                 self.advance()?;
                 let mut values = Vec::new();
@@ -185,12 +156,10 @@ impl<'a> Parser<'a> {
                 self.expect(Token::RBracket)?;
                 Ok(VectorSource::Literal(values))
             }
-            // Text query: 'find similar vulnerabilities'
             Token::String(_) => {
                 let text = self.parse_string()?;
                 Ok(VectorSource::Text(text))
             }
-            // Parenthesized source: subquery or (collection, vector_id) reference
             Token::LParen => {
                 self.advance()?;
                 if self.vector_source_starts_subquery() {
@@ -198,7 +167,6 @@ impl<'a> Parser<'a> {
                     self.expect(Token::RParen)?;
                     Ok(VectorSource::Subquery(Box::new(expr)))
                 } else {
-                    // Reference: (collection, vector_id)
                     let collection = self.parse_collection_name()?;
                     self.expect(Token::Comma)?;
                     let vector_id = self.parse_integer()? as u64;
@@ -209,10 +177,8 @@ impl<'a> Parser<'a> {
                     })
                 }
             }
-            // Reference by name: embedding_name
             Token::Ident(_) | Token::QuotedIdent(_) => {
                 let name = self.parse_collection_name()?;
-                // Check for (collection, id) format
                 if self.consume(&Token::LParen)? {
                     let vector_id = self.parse_integer()? as u64;
                     self.expect(Token::RParen)?;
@@ -221,7 +187,6 @@ impl<'a> Parser<'a> {
                         vector_id,
                     })
                 } else {
-                    // Just a name reference, treat as text
                     Ok(VectorSource::Text(name))
                 }
             }
@@ -245,12 +210,10 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// Parse metadata filter for vector queries
     pub fn parse_metadata_filter(&mut self) -> Result<MetadataFilter, ParseError> {
         self.parse_metadata_or_expr()
     }
 
-    /// Parse OR expression in metadata filter
     fn parse_metadata_or_expr(&mut self) -> Result<MetadataFilter, ParseError> {
         let mut left = self.parse_metadata_and_expr()?;
 
@@ -262,7 +225,6 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse AND expression in metadata filter
     fn parse_metadata_and_expr(&mut self) -> Result<MetadataFilter, ParseError> {
         let mut left = self.parse_metadata_primary()?;
 
@@ -274,9 +236,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse primary metadata filter
     fn parse_metadata_primary(&mut self) -> Result<MetadataFilter, ParseError> {
-        // Parenthesized expression
         if self.consume(&Token::LParen)? {
             let expr = self.parse_metadata_filter()?;
             self.expect(Token::RParen)?;
@@ -286,11 +246,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Token::Ident(name) if is_vector_geo_distance_function(name)) {
             return self.parse_metadata_geo_radius();
         }
-
-        // field op value
         let field = self.expect_ident()?;
-
-        // Handle different operators
         if self.consume(&Token::Eq)? {
             let value = self.parse_metadata_value()?;
             Ok(MetadataFilter::Eq(field, value))
@@ -386,13 +342,11 @@ impl<'a> Parser<'a> {
         self.parse_float()
     }
 
-    /// Parse metadata value. A parameter leaves `Null` until it is bound.
     fn parse_metadata_value(&mut self) -> Result<MetadataValue, ParseError> {
         if self.filter_parameter()? {
             return Ok(MetadataValue::Null);
         }
         match self.peek() {
-            // A sign belongs to the number after it.
             Token::Minus | Token::Dash | Token::Plus => match self.parse_literal_value()? {
                 Value::Integer(n) => Ok(MetadataValue::Integer(n)),
                 Value::Float(n) => Ok(MetadataValue::Float(n)),
@@ -426,7 +380,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse list of metadata values
     fn parse_metadata_value_list(&mut self) -> Result<Vec<MetadataValue>, ParseError> {
         let mut values = Vec::new();
         loop {
@@ -438,7 +391,6 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
-    /// Parse distance metric
     pub fn parse_distance_metric(&mut self) -> Result<DistanceMetric, ParseError> {
         match self.peek() {
             Token::L2 => {

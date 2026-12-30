@@ -1,6 +1,3 @@
-//! Test-only WASM artifact: execute the same assertions as the native tests.
-//! This is built separately and never included in the application WASM bundle.
-
 #[cfg(target_arch = "wasm32")]
 #[path = "../tests/support/aggregation.rs"]
 mod aggregation;
@@ -182,7 +179,6 @@ pub fn run_conformance() -> String {
     cases.map(|(name, _)| *name).collect::<Vec<_>>().join(",")
 }
 
-/// Test-only decoder for the native snapshot retained across OPFS restarts.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = verifyNativeSnapshot)]
 pub fn verify_native_snapshot(bytes: &[u8]) -> u32 {
@@ -201,7 +197,6 @@ pub fn verify_catalog_snapshot(bytes: &[u8]) -> u32 {
     catalog::verify_snapshot(bytes)
 }
 
-/// Test-only encoded native store actions for the offline OPFS recovery fixture.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = storeWalFixtureCount)]
 pub fn store_wal_fixture_count() -> u32 {
@@ -241,7 +236,6 @@ impl StoreWalRecoveryFixture {
     }
 }
 
-/// Test-only host-clock probe: JS checks seconds against Date.now before/after.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = entityTimestamps)]
 pub fn entity_timestamps() -> Vec<u64> {
@@ -264,7 +258,6 @@ pub fn entity_timestamps() -> Vec<u64> {
     ]
 }
 
-/// Test-only probe: the scalar dispatcher must read Date.now in a real Worker.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = runtimeClockValues)]
 pub fn runtime_clock_values() -> Vec<i64> {

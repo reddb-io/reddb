@@ -1,21 +1,3 @@
-/**
- * Tests for the connection-quality harness (scripts/connection-quality.mjs,
- * PRD #930 / issue #938, ADR 0036).
- *
- * The harness measures three transports — HTTP-over-TCP, RedWire-over-TCP and
- * RedWire-over-WSS — against a *live* server, so the live numbers are not
- * unit-testable here. What we lock down is the measurement logic that produces
- * those numbers, and in particular the RedWire-over-WSS path: we drive the
- * harness's measurement loops through the *real* WSS code path
- * (`connectRedwireWs`) over a mock binary WebSocket that speaks RedWire frames
- * with the native codec — the same mock strategy as
- * `drivers/js-client/test/redwire-ws.test.mjs`. A passing run proves the
- * harness drives a genuine RedWire-over-WSS client end to end without needing
- * a TLS edge.
- *
- * Run with: node --test scripts/connection-quality.test.mjs
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -39,12 +21,6 @@ function asArrayBuffer(u8) {
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
 }
 
-/**
- * Mock binary WebSocket with a scripted RedWire server behind it. Client bytes
- * are parsed with the native `decodeFrame`; responses are built with the native
- * `encodeFrame` and delivered back as `message` events, so the harness exercises
- * real framing over the WS transport in both directions.
- */
 class MockRedWireWebSocket {
   constructor() {
     this.readyState = 1 // OPEN
@@ -119,8 +95,6 @@ async function connectMockWss() {
   })
 }
 
-// ---- pure helpers -----------------------------------------------------------
-
 test('normalizeWssUrl: bare host:port → wss://…/redwire, full URL passes through', () => {
   assert.equal(normalizeWssUrl('127.0.0.1:55555'), 'wss://127.0.0.1:55555/redwire')
   assert.equal(normalizeWssUrl('db.example.com:443'), 'wss://db.example.com:443/redwire')
@@ -146,8 +120,6 @@ test('summarize: percentiles, throughput and ordering are stable', () => {
   assert.equal(row.throughput, 5) // 5 samples / 1000ms * 1000 = 5/s
   assert.equal(row.note, 'n')
 })
-
-// ---- RedWire-over-WSS measurement (real code path, mock transport) ----------
 
 test('measureRedwireSeq: drives a real WSS client and records one sample per request', async () => {
   const client = await connectMockWss()

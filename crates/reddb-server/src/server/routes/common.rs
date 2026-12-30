@@ -42,9 +42,6 @@ pub(crate) const ADMIN_TOKEN_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::QuotaGate,
 ];
 
-/// Authorize a route that reaches one named collection without going through
-/// the query engine. Applies the caller's role and collection policy, and the
-/// `red.config` rules, exactly as the equivalent statement would.
 pub(crate) fn collection_access_deny(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -67,9 +64,6 @@ pub(crate) fn collection_access_deny(
         .map(|error| json_error(403, error.to_string()))
 }
 
-/// Same as [`collection_access_deny`], for handlers that touch raw rows and so
-/// cannot apply row filters, tenant scoping or masking. They are refused on a
-/// collection that relies on any of those.
 pub(crate) fn raw_collection_access_deny(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -79,7 +73,6 @@ pub(crate) fn raw_collection_access_deny(
     if let Some(deny) = collection_access_deny(server, req, action, collection) {
         return Some(deny);
     }
-    // Sealed models are served only by their own keyed surface.
     let sealed = server
         .runtime
         .db()
@@ -104,7 +97,6 @@ pub(crate) fn raw_collection_access_deny(
     })
 }
 
-/// Whether `collection` limits what a caller sees below collection level.
 pub(crate) fn collection_restricts_rows(server: &RedDBServer, collection: &str) -> bool {
     let auth_enabled = server
         .runtime

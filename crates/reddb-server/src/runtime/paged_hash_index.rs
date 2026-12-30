@@ -1,10 +1,3 @@
-//! HASH equality over generation-bound secondary pages and the live WAL overlay.
-//!
-//! One lookup holds bounded decode scratch and an admitted candidate allocation.
-//! It reads only matching digest postings plus resident changes; full raw keys
-//! are rechecked, so a digest collision cannot create a match. A stored key can
-//! start with the value itself, so that the tree has the order of the values. No posting map is
-//! hydrated on reopen. Missing generations use a fallible bounded physical scan.
 use super::index_store::{
     bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from_entity,
     RegisteredIndex,
@@ -30,7 +23,6 @@ mod join;
 mod key_order;
 pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 
-/// Number of cache-line-padded shards for the paged HASH overlay (`M-14`).
 const OVERLAY_SHARDS: usize = 64;
 
 #[repr(align(128))]
@@ -42,8 +34,6 @@ impl<T: Default> Default for CacheAligned<T> {
     }
 }
 
-/// Compact sorted postings list for a single key in the paged HASH overlay.
-/// Single-ID PK buckets stay inline with zero heap allocation (`M-14`).
 enum OverlayPostings {
     One(EntityId),
     Many(Vec<EntityId>),
@@ -75,8 +65,6 @@ impl OverlayPostings {
             },
         }
     }
-
-    /// Remove `id`, returning `(was_present, is_now_empty)`.
     #[inline]
     fn remove(&mut self, id: EntityId) -> (bool, bool) {
         match self {
@@ -100,7 +88,6 @@ impl OverlayPostings {
             },
         }
     }
-
     #[inline]
     fn as_slice(&self) -> &[EntityId] {
         match self {
@@ -119,10 +106,7 @@ struct OverlayPostingsShard {
 
 #[derive(Default)]
 struct OverlayTouchedInner {
-    /// Every row changed since publication and its current key, if any. A
-    /// published posting of a touched row is superseded by the overlay.
     touched: std::collections::HashMap<EntityId, Option<Vec<u8>>>,
-    /// Rows whose key could not be captured; they force the scanning lookup.
     scan_required: std::collections::HashSet<EntityId>,
 }
 
@@ -155,7 +139,6 @@ fn overlay_id_shard(id: EntityId) -> usize {
     (id.raw().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
-/// Empties a map and gives back the memory a large load left in it.
 fn release_map<K, V>(map: &mut std::collections::HashMap<K, V>) {
     const KEPT_CAPACITY: usize = 4_096;
     if map.capacity() > KEPT_CAPACITY {
@@ -174,15 +157,6 @@ fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
     );
 }
 
-/// Conservative lock-free 8-byte `i64` key bounds for the published disk base
-/// and live overlay (`B-35a`).
-///
-/// `published_exact` is `true` iff every raw key ever present in the published
-/// disk base has length 8 and its `i64::from_le_bytes` value lies inside
-/// `[published_min, published_max]` (or the base is empty when
-/// `published_min > published_max`). Any non-8-byte key, scan-required row,
-/// or reopen over an existing non-empty disk base permanently clears
-/// `published_exact` so callers conservatively fall back to the published tree.
 #[repr(align(128))]
 struct OverlayI64Bounds {
     published_exact: std::sync::atomic::AtomicBool,
@@ -206,29 +180,11 @@ impl Default for OverlayI64Bounds {
     }
 }
 
-/// Resident changes since the published index was built, keyed like the
-/// lookup: the full raw key, not its digest. Sharded across 64 cache-line-padded
-/// buckets (`M-14`) so concurrent point reads, single writes, updates, and
-/// parallel multi-row batch inserts never serialize on a single overlay lock.
-///
-/// Nothing here limits the number of rows, and no lookup depends on it staying
-/// small. Every row an insert or update adds is resident too, in memory several
-/// times larger, and that memory makes a checkpoint due, which empties this.
-/// `memory_bytes` counts towards the process budget. A fixed limit of a million
-/// rows turned each lookup into a walk over the collection during large loads.
-///
-/// Lock hierarchy (deadlock-free): `touched[0..64]` -> `postings[0..64]`.
-/// Never acquire `touched` while holding `postings`.
 struct OverlayHash {
     postings: Box<[OverlayPostingsShard; OVERLAY_SHARDS]>,
     touched: Box<[OverlayTouchedShard; OVERLAY_SHARDS]>,
-    /// The overlay was seeded with every row of a collection that had no
-    /// disk base yet, so it answers lookups alone until the first
-    /// publication. Cleared with the overlay.
     holds_every_row: CacheAligned<std::sync::atomic::AtomicBool>,
-    /// Total rows across all shards in `scan_required`.
     scan_required_count: CacheAligned<std::sync::atomic::AtomicUsize>,
-    /// Conservative published/overlay 8-byte key envelope (`B-35a`).
     i64_bounds: OverlayI64Bounds,
 }
 
@@ -258,39 +214,32 @@ impl Default for OverlayHash {
     }
 }
 
-/// Accounting weights of the overlay's entries.
 const OVERLAY_POSTING_BYTES: usize = 96;
 const OVERLAY_ROW_BYTES: usize = 48;
 const OVERLAY_ID_BYTES: usize = std::mem::size_of::<EntityId>();
 
 impl OverlayHash {
-    /// True while postings plus this overlay answer a lookup on their own.
     #[inline]
     fn is_authoritative(&self) -> bool {
         use std::sync::atomic::Ordering;
         self.scan_required_count.0.load(Ordering::Acquire) == 0
     }
-
     #[inline]
     fn holds_every_row(&self) -> bool {
         self.holds_every_row
             .0
             .load(std::sync::atomic::Ordering::Acquire)
     }
-
     #[inline]
     fn set_holds_every_row(&self, value: bool) {
         use std::sync::atomic::Ordering;
         self.holds_every_row.0.store(value, Ordering::Release);
         if value && self.i64_bounds.overlay_exact.load(Ordering::Acquire) {
-            // Disk base is empty right now; every subsequent publication folds
-            // `overlay_min..=overlay_max` into `published_min..=published_max`.
             self.i64_bounds
                 .published_exact
                 .store(true, Ordering::Release);
         }
     }
-
     #[inline]
     fn note_overlay_key(&self, key: &[u8]) {
         use std::sync::atomic::Ordering;
@@ -313,7 +262,6 @@ impl OverlayHash {
                 .store(false, Ordering::Release);
         }
     }
-
     #[inline]
     fn note_overlay_packed_batch(&self, buf: &[u8], ranges: &[(usize, usize)]) {
         use std::sync::atomic::Ordering;
@@ -347,7 +295,6 @@ impl OverlayHash {
                 .fetch_max(bmax, Ordering::Release);
         }
     }
-
     #[inline]
     fn invalidate_i64_bounds(&self) {
         use std::sync::atomic::Ordering;
@@ -358,9 +305,6 @@ impl OverlayHash {
             .published_exact
             .store(false, Ordering::Release);
     }
-
-    /// Fold conservative overlay 8-byte key bounds into published bounds while
-    /// the seqlock `generation` is odd (called from `clear_all` / `retain_deferred`).
     #[inline]
     fn fold_overlay_bounds_into_published(&self) {
         use std::sync::atomic::Ordering;
@@ -383,9 +327,6 @@ impl OverlayHash {
             }
         }
     }
-
-    /// Return `true` iff every packed key in `ranges` is mathematically proven
-    /// absent from the published disk base by the exact 8-byte key envelope.
     #[inline]
     fn published_disjoint_from_packed_i64(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
         use std::sync::atomic::Ordering;
@@ -448,8 +389,6 @@ impl OverlayHash {
 
     fn insert(&self, key: Vec<u8>, entity_id: EntityId) {
         use std::sync::atomic::Ordering;
-        // Record bounds BEFORE publishing into `postings`/`touched` so any
-        // concurrent checkpoint that captures this row observes its key range.
         self.note_overlay_key(&key);
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
@@ -505,9 +444,6 @@ impl OverlayHash {
             .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
     }
 
-    /// Insert a batch of packed raw keys paired with freshly allocated `ids`,
-    /// grouping by shard so each touched shard and postings shard is locked at
-    /// most once (`M-14`).
     fn insert_packed_batch(
         &self,
         buf: &[u8],
@@ -531,8 +467,6 @@ impl OverlayHash {
             }
             return;
         }
-
-        // Phase 1: batch-insert into `touched` shards (grouped by id_shard).
         let mut by_id: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
         for (idx, &id) in ids.iter().enumerate() {
             by_id.push((overlay_id_shard(id), idx));
@@ -564,8 +498,6 @@ impl OverlayHash {
                 t_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
             }
         }
-
-        // Phase 2: batch-insert into `postings` shards (grouped by key_shard).
         let mut by_key: Vec<(usize, usize)> = Vec::with_capacity(by_id.len());
         for &(_, idx) in &by_id {
             if !fallback_indices.is_empty() && fallback_indices.contains(&idx) {
@@ -608,7 +540,6 @@ impl OverlayHash {
             self.insert(buf[start..end].to_vec(), ids[idx]);
         }
     }
-
     #[inline]
     fn is_touched(&self, entity_id: EntityId) -> bool {
         self.touched[overlay_id_shard(entity_id)]
@@ -617,7 +548,6 @@ impl OverlayHash {
             .touched
             .contains_key(&entity_id)
     }
-
     #[inline]
     fn contains_key(&self, key: &[u8]) -> bool {
         self.postings[overlay_key_shard(key)]
@@ -625,7 +555,6 @@ impl OverlayHash {
             .read()
             .contains_key(key)
     }
-
     #[inline]
     fn with_postings<R>(&self, key: &[u8], visit: impl FnOnce(&[EntityId]) -> R) -> R {
         let p_map = self.postings[overlay_key_shard(key)].map.read();
@@ -728,7 +657,6 @@ impl OverlayHash {
         postings_bytes.saturating_add(touched_bytes)
     }
 
-    /// The same total, recounted from the entries.
     #[cfg(test)]
     fn recounted_bytes(&self) -> usize {
         let postings: usize = self
@@ -783,18 +711,13 @@ impl OverlayHash {
 
 #[cfg(test)]
 thread_local! {
-    /// Lookups on this thread that had to walk the collection instead of
-    /// using postings.
     static SCANNING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Indexes that this thread registers store hashes alone, as those of
-    /// older programs do.
     static HASHED_KEYS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct HashProjection {
     uuid_columns: Arc<[String]>,
     columns: Vec<String>,
-    /// Empty: the stored key is a hash alone.
     key_order: Vec<key_order::KeyOrder>,
     key_bytes_max: usize,
     schema: Option<Arc<Vec<String>>>,
@@ -814,8 +737,6 @@ impl HashProjection {
         {
             return None;
         }
-        // Fail closed when the table declares a `body` column because
-        // `index_field_value_from` consults `body` for JSON document paths.
         if manager
             .column_schema()
             .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")))
@@ -857,8 +778,6 @@ impl HashProjection {
         }
         self.key_of_any_version(entity, bytes_max)
     }
-    /// The key of `entity`, also when an update or a deletion has stamped it.
-    /// Whether the stamp counts is up to the reader.
     fn key_of_any_version(
         &self,
         entity: &UnifiedEntity,
@@ -911,8 +830,6 @@ impl HashProjection {
         }
     }
 
-    /// The key a row's field snapshot projects to. `Ok(None)` when the
-    /// snapshot does not carry the whole key (partial update hooks).
     fn raw_key_from_fields(
         &self,
         entity_id: EntityId,
@@ -957,11 +874,6 @@ impl SecondaryIndexProjector for HashProjection {
     }
 }
 
-/// The schemas a collection can have had before columns were appended to
-/// reach `schema`: none, and every shorter prefix. A row's key is the same
-/// under each of them. Rows that carry their own names do not consult the
-/// shared schema, and a positional row keeps its columns at the same offsets,
-/// with nothing where an appended column would be.
 pub(super) fn earlier_schemas(schema: Option<&[String]>) -> Vec<Option<&[String]>> {
     let Some(schema) = schema else {
         return Vec::new();
@@ -985,12 +897,9 @@ fn projection_identity(
     digest.update(match codec_version {
         2 => b"runtime-current-hash-sha256-v2".as_slice(),
         _ if !uuid_keys => b"runtime-current-hash-sha256-v3".as_slice(),
-        // The equality projection stores UUIDs as 16 raw bytes. Older roots
-        // contain debug strings and cannot answer a miss under this identity.
         _ => b"runtime-current-hash-sha256-v4".as_slice(),
     });
     if is_document && columns.iter().any(|name| name == "id") {
-        // Older persisted Document(id) trees omitted documents without a JSON `"id"` key.
         digest.update(b"doc-logical-id-v1");
     }
     for (position, name) in columns.iter().enumerate() {
@@ -1017,10 +926,6 @@ fn projection_identity(
     }
 }
 
-/// Number of 128-byte-padded reader lock slots protecting each
-/// `RuntimeHashIndex`'s weak secondary-tree cache (`16` on 64-bit servers so
-/// 8+ concurrent `c1` point readers never contend on a shared lock word; `1`
-/// on 32-bit embedded builds, `B-105`).
 #[cfg(target_pointer_width = "64")]
 const SECONDARY_CACHE_LOCK_SLOTS: usize = 16;
 #[cfg(not(target_pointer_width = "64"))]
@@ -1045,16 +950,11 @@ fn current_secondary_cache_slot() -> usize {
 #[repr(align(128))]
 struct SecondaryCacheReadSlot(parking_lot::RwLock<()>);
 
-/// Reader-sharded `RwLock` for [`CachedSecondaryTree`] (`B-105`). Readers lock
-/// only their thread-assigned 128-byte slot; writers lock all slots in strict
-/// ascending order `0..SECONDARY_CACHE_LOCK_SLOTS`.
 struct SecondaryCacheRwLock<T> {
     slots: Box<[SecondaryCacheReadSlot]>,
     data: UnsafeCell<T>,
 }
 
-// SAFETY: Shared `&T` access holds one slot's read guard (excluding writers);
-// exclusive `&mut T` access holds every slot's write guard simultaneously.
 unsafe impl<T: Send> Send for SecondaryCacheRwLock<T> {}
 unsafe impl<T: Send + Sync> Sync for SecondaryCacheRwLock<T> {}
 
@@ -1068,31 +968,23 @@ impl<T> SecondaryCacheRwLock<T> {
             data: UnsafeCell::new(value),
         }
     }
-
     #[inline]
     fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         let _guard = self.slots[current_secondary_cache_slot()].0.read();
-        // SAFETY: Holding any slot read guard excludes all writers.
         f(unsafe { &*self.data.get() })
     }
-
     #[inline]
     fn with_write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         let mut guards = Vec::with_capacity(self.slots.len());
         for slot in self.slots.iter() {
             guards.push(slot.0.write());
         }
-        // SAFETY: Holding all slot write guards in ascending order guarantees
-        // exclusive access against all readers and all other writers.
         let out = f(unsafe { &mut *self.data.get() });
         drop(guards);
         out
     }
 }
 
-/// Generation-pinned weak handle to a collection's published secondary B-tree
-/// (`B-105`). Stores only `Weak<BTree>` so retired trees drop straight to
-/// `Arc::strong_count == 1` for immediate page reclamation.
 struct CachedSecondaryTree {
     store_ptr: usize,
     backing_revision: u64,
@@ -1109,46 +1001,27 @@ struct RuntimeHashIndex {
     identity: SecondaryIndexIdentity,
     projection: Arc<HashProjection>,
     join_index: Option<(String, SecondaryIndexIdentity)>,
-    /// Rows removed since the published index was built. Their postings
-    /// dangle by construction and say nothing about the rest of the index.
     retired: parking_lot::RwLock<std::collections::HashSet<EntityId>>,
     retired_count: CacheAligned<std::sync::atomic::AtomicUsize>,
     overlay: OverlayHash,
-    /// Seqlock generation: even when stable, odd while `clear_retired` is
-    /// resetting `retired` and `overlay` after a checkpoint publication.
-    /// Unfenced lookups verify `g1 == g2 && (g1 & 1) == 0` around reading the
-    /// tree/overlay so they never mix pre- and post-checkpoint state (`M-14`).
     generation: CacheAligned<std::sync::atomic::AtomicU64>,
-    /// Reader-sharded weak cache of the published secondary B-tree handle
-    /// (`B-105`), avoiding global `btree_indices.read()` + `key_indices.read()`
-    /// + data `Arc::clone` contention on every published point read.
     cached_secondary: SecondaryCacheRwLock<Option<CachedSecondaryTree>>,
 }
 
-/// Attempts of a lookup without the publication lock before it takes it.
 const UNFENCED_ATTEMPTS: usize = 3;
 
-/// What a lookup without the publication lock found.
 enum Unfenced {
     Found(Vec<EntityId>),
-    /// A checkpoint reset the overlay during the reads: try again.
     Retry,
-    /// Only the fenced lookup can answer.
     Fenced,
 }
 
 enum UnfencedEntities {
     Done,
-    /// A checkpoint reset the overlay during the reads: try again.
     Retry,
-    /// Caller should fall back to `lookup` + `try_get` (fenced path or large bucket).
     Fallback,
 }
 
-/// True while no row of the collection is on disk: it has no base, or the
-/// empty one the catalog records for a table when it is created. A table that
-/// crashes before its first checkpoint reopens with that empty base and every
-/// row replayed into memory, exactly like a table with no base at all.
 pub(super) fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
     manager.backing_root_page().unwrap_or(0) == 0
 }
@@ -1186,8 +1059,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         if matches!(deferred, DeferredRows::Unknown) {
             return;
         }
-        // Seqlock write begin: transition generation to odd so lock-free readers
-        // retry instead of mixing pre- and post-checkpoint overlay state.
         self.generation.0.fetch_add(1, Ordering::AcqRel);
         self.cached_secondary.with_write(|slot| {
             *slot = None;
@@ -1209,14 +1080,12 @@ impl PagedHashIndex for RuntimeHashIndex {
                 self.overlay.retain_deferred(rows);
             }
         }
-        // Seqlock write end: transition generation back to even.
         self.generation.0.fetch_add(1, Ordering::Release);
     }
 
     fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(key)) => self.overlay.insert(key, entity_id),
-            // A partial snapshot says nothing about the whole key.
             Ok(None) => {}
             Err(_) => self.overlay.require_scan(entity_id),
         }
@@ -1225,8 +1094,6 @@ impl PagedHashIndex for RuntimeHashIndex {
     fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(_)) => self.overlay.remove(entity_id),
-            // Update hooks also publish one changed column at a time; a partial
-            // key must not erase the full-row projection `overlay_update` set.
             Ok(None) => {}
             Err(_) => self.overlay.require_scan(entity_id),
         }
@@ -1320,9 +1187,6 @@ impl PagedHashIndex for RuntimeHashIndex {
                 PublishedPackedPrecheck::MaybePresent
             };
         }
-        // Overlapping keys or cold reopen: compute & sort digests and probe the
-        // published secondary B-tree OFF-LOCK via `SortedProbe::has_prefix`,
-        // dropping the `Arc<BTree>` immediately before acquiring any write lock.
         let Some(inner) = self.runtime.upgrade() else {
             return PublishedPackedPrecheck::MaybePresent;
         };
@@ -1386,8 +1250,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         {
             return (self.generation.0.load(Ordering::Acquire) == g1).then_some(false);
         }
-        // Post-checkpoint fallback when keys overlap the published range or on
-        // cold reopen: pin once and probe sorted digests via `SortedProbe`.
         let inner = self.runtime.upgrade()?;
         let runtime = RedDBRuntime {
             inner,
@@ -1427,7 +1289,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         let mut slots = Vec::with_capacity(self.projection.columns.len());
         for col in &self.projection.columns {
             let Some(pos) = schema.iter().position(|s| s == col) else {
-                // Column absent from this batch's schema: matches `raw_key_from_fields -> Ok(None)`.
                 return true;
             };
             slots.push(pos);
@@ -1537,7 +1398,7 @@ impl PagedHashIndex for RuntimeHashIndex {
     fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + std::mem::size_of::<HashProjection>()
-            + 32 // Arc control blocks for the provider and projection.
+            + 32
             + self.collection.len()
             + self.name.len()
             + self.join_index.as_ref().map_or(0, |(name, _)| name.len())
@@ -1585,9 +1446,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             inner,
             background_tasks: None,
         };
-        // Small lookups start with a bounded allowance. A row can be larger
-        // than its indexed key, so retry the exact reported decode requirement
-        // up to the per-row share of the process budget.
         let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 4)
             .unwrap_or(usize::MAX)
             .max(1);
@@ -1656,7 +1514,6 @@ impl PagedHashIndex for RuntimeHashIndex {
                 Err(error) => return Err(error),
             }
         }
-        // Keep the same physical ID order as the merged collection scan.
         ids.sort_unstable();
         ids.dedup();
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
@@ -1664,14 +1521,6 @@ impl PagedHashIndex for RuntimeHashIndex {
 }
 
 impl RuntimeHashIndex {
-    /// Resolve this index's published secondary B-tree for an unfenced
-    /// candidate probe (`B-105`), hitting the per-index reader-sharded weak
-    /// cache on steady-state reads so concurrent point readers never touch
-    /// `UnifiedStore::btree_indices` or `key_indices`.
-    ///
-    /// Invalidates immediately whenever `manager.backing_revision()`,
-    /// `secondary_index_mutation_epoch()`, `self.generation`, `store_ptr`, or
-    /// the data tree's liveness (`data.strong_count() > 0`) changes.
     fn resolve_published_secondary_for_candidates(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -1696,13 +1545,6 @@ impl RuntimeHashIndex {
                 None
             }
         }) {
-            // A checkpoint raises the revision and then counts the readers of
-            // the tree it changes. Either it counts this one, or this one sees
-            // the revision and waits below for the map of the trees. An index
-            // that is dropped or published again raises the epoch, and gives
-            // its pages back later.
-            // Pairs with the fence before the last count of the readers, in
-            // `sparse_cold_row_tree`.
             std::sync::atomic::fence(Ordering::SeqCst);
             if manager.backing_revision() == backing_revision
                 && secondary_index_mutation_epoch() == secondary_epoch
@@ -1761,15 +1603,6 @@ impl RuntimeHashIndex {
             == Some(key))
     }
 
-    /// The postings path of the fenced lookup, without the publication lock.
-    ///
-    /// A checkpoint publishes the new index and only then resets the overlay
-    /// and the retired rows, bumping `generation` first. The published tree is
-    /// read first and released before any row is read, so a reader never keeps
-    /// a checkpoint's delta waiting for its tree; the overlay and the retired
-    /// rows are read next, and an unchanged generation proves they belong with
-    /// that tree (the overlay still holds every change the tree may lack). A
-    /// row this read cannot vouch for sends the lookup to the fenced path.
     fn unfenced_lookup(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -1783,9 +1616,6 @@ impl RuntimeHashIndex {
         if (generation & 1) != 0 {
             return Ok(Unfenced::Retry);
         }
-        // Before the first checkpoint, the sharded overlay holds 100% of every
-        // row in the collection: answer directly without taking
-        // `vault_publication_lock`, opening the pager, or hashing with SHA-256.
         let mut candidates = Vec::new();
         let (untouched_published, retired) =
             if self.overlay.holds_every_row() && no_rows_on_disk(manager) {
@@ -1817,12 +1647,6 @@ impl RuntimeHashIndex {
                 if !self.overlay.is_authoritative() {
                     return Ok(Unfenced::Fenced);
                 }
-                // Snapshot `retired` BEFORE probing `overlay.with_postings(key)`:
-                // an update inserts `new_id` into the overlay BEFORE calling
-                // `note_retired(old_id)`. Therefore any `old_id` already retired
-                // here has its replacement already visible in `with_postings`; if
-                // a candidate disappears from `manager` because it was retired
-                // AFTER this point, we must retry rather than return an empty hit.
                 let retired_before: Vec<EntityId> =
                     if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
                         Vec::new()
@@ -1931,13 +1755,6 @@ impl RuntimeHashIndex {
         Ok(Unfenced::Found(ids))
     }
 
-    /// Lock-free-fingerprint probe scratch reservation (`M-14`).
-    ///
-    /// Avoids acquiring the global `memory_reservations` mutex and walking all
-    /// collections/indexes on steady-state reads when no non-query memory pool
-    /// or pending mutation reservation changed since the last exact sample,
-    /// falling back to full `reserve_index_probe_with_limit` whenever anything
-    /// changed or headroom is tight.
     fn reserve_index_probe_fast(
         &self,
         runtime: &RedDBRuntime,
@@ -1958,9 +1775,6 @@ impl RuntimeHashIndex {
             .map_err(read_error)
     }
 
-    /// Reserve candidate output bytes right after `reserve_index_probe_fast`
-    /// already validated accounting in this call, falling back to a full
-    /// refresh only when sampled headroom is tight.
     fn reserve_output_buffer_fast(
         runtime: &RedDBRuntime,
         bytes: usize,
@@ -1970,8 +1784,6 @@ impl RuntimeHashIndex {
             .or_else(|| runtime.try_reserve_query_buffer(bytes))
     }
 
-    /// Single-pass unfenced point lookup delivering verified matching entities
-    /// straight to `visit` in ascending `EntityId` order (`M-14`).
     fn try_lookup_entities_with_limit(
         &self,
         runtime: &RedDBRuntime,
@@ -2079,9 +1891,6 @@ impl RuntimeHashIndex {
         if candidates.is_empty() {
             return Ok(UnfencedEntities::Done);
         }
-        // The writer of a stamped row commits after its new row is in the
-        // overlay. While it has not committed, the stamped row is the answer:
-        // `visit` accepts a row by the same transaction state.
         let replaced = |entity: &UnifiedEntity| {
             entity.xmax != 0 && !runtime.snapshot_manager().is_active(entity.xmax)
         };
@@ -2092,10 +1901,6 @@ impl RuntimeHashIndex {
                 UnfencedEntities::Fallback
             }
         };
-
-        // Common single-candidate path (PK / unique point lookups): verify and
-        // deliver `&UnifiedEntity` directly with zero extra `Vec` allocation,
-        // zero cloning, and zero second primary B-tree lookup.
         if candidates.len() == 1 {
             let id = candidates[0];
             let is_published = untouched_published == 1;
@@ -2136,16 +1941,9 @@ impl RuntimeHashIndex {
                 },
             };
         }
-
-        // Large non-unique buckets fall back cleanly to the standard bounded
-        // `HashCandidates` path so retained entity memory stays strictly capped.
         if candidates.len() > MULTI_CANDIDATE_INLINE_MAX {
             return Ok(UnfencedEntities::Fallback);
         }
-
-        // Small multi-candidate buckets (2..=8): verify every candidate in
-        // ascending `EntityId` order BEFORE invoking `visit`, so any mid-loop
-        // `Retry`/`Fallback` never delivers partial or duplicate rows.
         let mut tagged: Vec<(EntityId, bool)> = candidates
             .into_iter()
             .enumerate()
@@ -2228,13 +2026,8 @@ impl RuntimeHashIndex {
         let manager = store
             .get_collection(&self.collection)
             .ok_or_else(|| read_error("indexed collection missing"))?;
-        // Admission samples managers; finish it before taking publication or
-        // source locks. The output owner outlives both scanning and this runtime.
         let (_scratch, read_bytes_max) = self.reserve_index_probe_fast(runtime, limit)?;
         let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
-        // A lookup by key does not wait for a checkpoint: it reads the
-        // published postings and the overlay without the publication lock and
-        // takes it only when that read cannot answer on its own.
         for _ in 0..UNFENCED_ATTEMPTS {
             match self.unfenced_lookup(&store, &manager, key, &matches, read_bytes_max)? {
                 Unfenced::Found(mut ids) => {
@@ -2251,8 +2044,6 @@ impl RuntimeHashIndex {
                 Unfenced::Fenced => break,
             }
         }
-        // Freeze publication across base capture, source recheck and overlay.
-        // Native handles additionally pin both trees against page reclamation.
         let _publication = store.vault_publication_lock.lock();
         let index = store.secondary_index(&self.collection, &self.name, &self.identity);
         let scan = |accept: &mut dyn FnMut(&UnifiedEntity) -> Result<(), HashIndexError>| {
@@ -2267,8 +2058,6 @@ impl RuntimeHashIndex {
                     {
                         accept(&entity)?;
                     } else if !self.retired.read().contains(&id) {
-                        // Not a row this index saw removed: the published
-                        // postings cannot be trusted to be complete.
                         dangling_posting = true;
                     }
                 }
@@ -2312,12 +2101,6 @@ impl RuntimeHashIndex {
             }
             Ok(())
         };
-
-        // Postings first: the published candidates this index has not seen
-        // change, plus the overlay's resident rows for exactly this key. No
-        // walk over the collection, however many rows are resident. Before
-        // the first publication there is no published index and no row on
-        // disk: every row is resident and in the overlay.
         let overlay_alone =
             index.is_none() && no_rows_on_disk(&manager) && self.overlay.holds_every_row();
         if index.is_some() || overlay_alone {
@@ -2327,7 +2110,6 @@ impl RuntimeHashIndex {
                     .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
                     .map_err(storage_error)?;
             }
-            // Published postings the overlay has not seen change come first.
             let mut untouched_published = 0;
             let mut authoritative = if self.overlay.is_authoritative() {
                 candidates.retain(|id| !self.overlay.is_touched(*id));
@@ -2368,9 +2150,6 @@ impl RuntimeHashIndex {
                         |position, entity_opt| {
                             let id = slice[position];
                             match entity_opt {
-                                // WAL recovery may retire a published row before its
-                                // replacement reaches the overlay; that posting cannot
-                                // speak for the key (same rule as the paged BTREE).
                                 Some(entity)
                                     if is_published
                                         && super::closed_rows::stamp_leaves_index_behind(
@@ -2395,7 +2174,6 @@ impl RuntimeHashIndex {
                                         Ok(false)
                                     }
                                 },
-                                // A row this index saw retired is expected to be gone.
                                 None if self.retired.read().contains(&id) => Ok(true),
                                 None => {
                                     authoritative = false;
@@ -2422,10 +2200,6 @@ impl RuntimeHashIndex {
         }
         #[cfg(test)]
         SCANNING_LOOKUPS.with(|count| count.set(count.get() + 1));
-
-        // One pass. The allocation grows with the matches, each step admitted
-        // first: reserving the whole decode ceiling made a one-row primary-key
-        // lookup fail when the bounded store had enough headroom for its result.
         let mut output = runtime
             .try_reserve_query_buffer(0)
             .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
@@ -2443,8 +2217,6 @@ impl RuntimeHashIndex {
             }
             Ok(())
         })?;
-        // A replacement may be reached through both base and overlay. Sorting
-        // in place avoids another set allocation and retains all physical MVCC IDs.
         ids.sort_unstable();
         ids.dedup();
         Ok(HashCandidates::owned(ids, Box::new(output)))
@@ -2470,9 +2242,6 @@ impl RedDBRuntime {
         let schema = store
             .get_collection(&index.collection)
             .and_then(|m| m.column_schema());
-        // Encoding and schema bind the root to the complete immutable projection.
-        // Only projections that may contain physical UUIDs need a new identity.
-        // Schemaless collections can store a UUID under any field name.
         let contract = self.db().collection_contract_arc(&index.collection);
         let is_document = contract
             .as_ref()
@@ -2520,10 +2289,6 @@ impl RedDBRuntime {
             &bigint_columns,
             is_document,
         );
-        // Declaring a column changes the schema and with it the identity; the
-        // tree published before still holds every row's key. Before an indexed
-        // column was declared, `ty` was `None`, so its predecessor identity used
-        // `uuid_keys = true` and omitted any not-yet-declared typed columns.
         let predecessors: Vec<_> = earlier_schemas(schema.as_deref().map(Vec::as_slice))
             .into_iter()
             .map(|earlier| {
@@ -2558,8 +2323,6 @@ impl RedDBRuntime {
                 )
             })
             .collect();
-        // An index on disk keeps the keys it has: a new order would need every
-        // row again. Only an index that is not there yet gets the new one.
         let mut key_order = key_order::of_columns(contract.as_deref(), &index.columns);
         if store
             .published_secondary_identity(&index.collection, storage_name)
@@ -2612,8 +2375,6 @@ impl RedDBRuntime {
         {
             let name = join_storage_name(storage_name);
             let join_identity = join::projection_identity(&identity);
-            // The ordinary HASH is already registered. A full secondary
-            // registry can decline the optional join projection.
             if store
                 .register_optional_secondary_index_after(
                     &index.collection,
@@ -2627,21 +2388,13 @@ impl RedDBRuntime {
                 join_index = Some((name, join_identity));
             }
         }
-        // The overlay speaks for every row that is not in the published
-        // postings, so it starts from the rows resident now: the ones recovery
-        // replayed from the WAL, and, for a collection without a disk base,
-        // all of them. Later changes reach it through the index hooks.
         let overlay = OverlayHash::default();
-        // The rows removed before this open are retired too: the published
-        // postings still name them, and nothing else remembers they left.
         let mut retired = std::collections::HashSet::new();
         if let Some(manager) = store.get_collection(&index.collection) {
             retired.extend(manager.backing_removed_rows());
             manager.for_each_entity(|entity| {
                 match projection.raw_key(entity, projection.key_bytes_max) {
                     Ok(Some(key)) => overlay.insert(key, entity.id),
-                    // No key, but still a row the published postings may be
-                    // stale about.
                     Ok(None) => overlay.remove(entity.id),
                     Err(_) => overlay.require_scan(entity.id),
                 }
@@ -2730,16 +2483,14 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)")
-            .expect("table");
+        seed.exec("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)");
         let rows = (-128..128)
             .map(|id| format!("({},0)", id * 2))
             .collect::<Vec<_>>()
             .join(",");
-        seed.execute_query(&format!(
+        seed.exec(&format!(
             "INSERT INTO range_rows (id, payload) VALUES {rows}"
-        ))
-        .expect("sparse rows");
+        ));
         seed.flush().expect("checkpoint");
         drop(seed);
 
@@ -2783,9 +2534,7 @@ mod tests {
             0,
             "BETWEEN uses postings after a key change"
         );
-        let rows = runtime
-            .execute_query("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id")
-            .expect("read updated rows");
+        let rows = runtime.exec("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id");
         let ids: Vec<_> = rows
             .result
             .records
@@ -2798,9 +2547,7 @@ mod tests {
             100
         );
         assert!(visits.load(Ordering::Relaxed) > 0, "broad range scans");
-        runtime
-            .execute_query("ALTER TABLE range_rows ADD COLUMN note TEXT")
-            .expect("schema-on-read ALTER");
+        runtime.exec("ALTER TABLE range_rows ADD COLUMN note TEXT");
         visits.store(0, Ordering::Relaxed);
         assert_eq!(
             affected("UPDATE range_rows SET payload = 4 WHERE id BETWEEN -2 AND 1"),
@@ -2812,8 +2559,6 @@ mod tests {
         );
     }
 
-    /// `IN` in an UPDATE or DELETE finds its rows through a HASH index on disk,
-    /// and changes the same rows as a walk of the table.
     #[test]
     fn cold_update_and_delete_use_the_hash_index_for_in_lists() {
         use crate::runtime::index_store::MutationTestPhase;
@@ -2834,8 +2579,7 @@ mod tests {
             .map(|id| format!("({id},'mail-{id}',0)"))
             .collect::<Vec<_>>()
             .join(",");
-        seed.execute_query(&format!("INSERT INTO in_rows (id, email, n) VALUES {rows}"))
-            .expect("rows");
+        seed.exec(&format!("INSERT INTO in_rows (id, email, n) VALUES {rows}"));
         seed.flush().expect("checkpoint");
         drop(seed);
 
@@ -2857,8 +2601,7 @@ mod tests {
         let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
         let changed = || {
             runtime
-                .execute_query("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
-                .expect("changed rows")
+                .exec("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
                 .result
                 .records
                 .iter()
@@ -2868,7 +2611,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // A key twice, and one that no row has.
         assert_eq!(
             affected("UPDATE in_rows SET n = n + 1 WHERE id IN (3, 7, 7, 200, 9000)"),
             3
@@ -2877,7 +2619,6 @@ mod tests {
             affected("UPDATE in_rows SET n = n + 1 WHERE email IN ('mail-7', 'mail-8', 'none')"),
             2
         );
-        // One of several conditions, on either side of the AND.
         assert_eq!(
             affected("UPDATE in_rows SET n = n + 10 WHERE id IN (3, 7, 8) AND n = 1"),
             2
@@ -2887,14 +2628,12 @@ mod tests {
             1
         );
         assert_eq!(changed(), [(3, 11), (7, 12), (8, 11), (200, 1)]);
-        // A row that has moved to another key counts once, under its new key.
         assert_eq!(affected("UPDATE in_rows SET id = 500 WHERE id IN (200)"), 1);
         assert_eq!(
             affected("UPDATE in_rows SET n = n + 1 WHERE id IN (200, 500)"),
             1
         );
         assert_eq!(affected("UPDATE in_rows SET n = 99 WHERE id IN (200)"), 0);
-        // Rows written after the checkpoint, and rows deleted before.
         assert_eq!(
             affected("INSERT INTO in_rows (id, email, n) VALUES (600, 'mail-600', 0)"),
             1
@@ -2906,8 +2645,6 @@ mod tests {
         );
         assert_eq!(changed(), [(3, 11), (7, 12), (500, 2), (600, 1)]);
         assert_eq!(visits.load(Ordering::Relaxed), 0, "no walk of the table");
-
-        // More keys than a walk is worth.
         let many = (0..200).map(|id| id.to_string()).collect::<Vec<_>>();
         assert_eq!(
             affected(&format!(
@@ -2965,8 +2702,6 @@ mod tests {
         assert!(lookup(&runtime, "missing").is_empty());
     }
 
-    /// Route the collection's cold reads through a probe that records any
-    /// cursor (i.e. scan) over the backing.
     fn track_backing_scans(
         runtime: &RedDBRuntime,
     ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -3057,7 +2792,6 @@ mod tests {
             .expect("hash rows")
             .delete(physical_id)
             .expect("remove indexed physical row");
-        // The delete path tells the index which row it removed.
         hash.note_paged_retired("hash_rows", physical_id);
 
         assert!(lookup(&runtime, "alpha").is_empty());
@@ -3066,8 +2800,6 @@ mod tests {
             !scanned.load(Ordering::SeqCst),
             "a posting the index saw retired must not scan the backing"
         );
-
-        // After a republication nothing retired earlier may excuse a dangle.
         hash.clear_paged_retired(&Default::default());
         assert!(lookup(&runtime, "alpha").is_empty());
         assert!(scanned.load(Ordering::SeqCst));
@@ -3101,7 +2833,7 @@ mod tests {
                             "INSERT INTO hash_rows (id, email) VALUES ({}, 'concurrent-{round}')",
                             round + 10
                         );
-                        runtime.execute_query(&sql).expect("concurrent insert");
+                        runtime.exec(&sql);
                         runtime.flush().expect("concurrent checkpoint");
                     } else {
                         assert_eq!(lookup(&runtime, "alpha").len(), 1);
@@ -3126,19 +2858,11 @@ mod tests {
         }
     }
 
-    /// A checkpoint holds the publication lock while it writes; a lookup by
-    /// key, on disk or resident, answers meanwhile instead of waiting for it.
     #[test]
     fn key_lookups_do_not_wait_for_the_publication_lock() {
         let (_directory, runtime) = fixture();
-        runtime
-            .execute_query("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')")
-            .expect("resident row");
-        // A store that has served statements has its result-cache format
-        // fenced, as every running store does; the first statement fences it.
-        runtime
-            .execute_query("SELECT id FROM hash_rows WHERE email = 'beta'")
-            .expect("first statement");
+        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
+        runtime.exec("SELECT id FROM hash_rows WHERE email = 'beta'");
         assert!(runtime.db().store().result_cache_format_fenced());
         let (held, wait_held) = std::sync::mpsc::channel();
         let (release, wait_release) = std::sync::mpsc::channel::<()>();
@@ -3159,8 +2883,7 @@ mod tests {
                 let found = ["alpha", "gamma", "absent"].map(|key| lookup(&runtime, key).len());
                 let selected = ["alpha", "gamma"].map(|key| {
                     runtime
-                        .execute_query(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
-                        .expect("select by key")
+                        .exec(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
                         .result
                         .records
                         .len()
@@ -3177,9 +2900,6 @@ mod tests {
         assert_eq!(found, ([1, 1, 0], [1, 1]));
     }
 
-    /// Lookups without the publication lock see the published index and the
-    /// overlay as one: every committed key is found while checkpoints publish
-    /// new indexes and reset the overlay under them.
     #[test]
     fn unfenced_lookups_find_every_committed_key_across_checkpoints() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3210,12 +2930,10 @@ mod tests {
             })
             .collect();
         for n in 0..40 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO hash_rows (id, email) VALUES ({}, 'key-{n}')",
-                    100 + n
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO hash_rows (id, email) VALUES ({}, 'key-{n}')",
+                100 + n
+            ));
             inserted.store(n + 1, Ordering::SeqCst);
             if n % 4 == 3 {
                 runtime.flush().expect("checkpoint");
@@ -3282,12 +3000,10 @@ mod tests {
     fn paged_hash_large_key_retries_with_admitted_scratch() {
         let (_directory, runtime) = fixture();
         let key = "x".repeat(256 * 1024);
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO hash_rows (id, email) VALUES (3, $1)",
-                &[Value::text(key.clone())],
-            )
-            .expect("large key");
+        runtime.exec_params(
+            "INSERT INTO hash_rows (id, email) VALUES (3, $1)",
+            &[Value::text(key.clone())],
+        );
         for checkpoint in [false, true] {
             if checkpoint {
                 runtime.flush().expect("publish large key");
@@ -3299,12 +3015,10 @@ mod tests {
     #[test]
     fn paged_hash_large_unindexed_payload_uses_exact_row_scratch() {
         let (_directory, mut runtime) = fixture();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO hash_rows (id, email, payload) VALUES (3, 'large-row', $1)",
-                &[Value::text("x".repeat(64 * 1024))],
-            )
-            .expect("large unindexed payload");
+        runtime.exec_params(
+            "INSERT INTO hash_rows (id, email, payload) VALUES (3, 'large-row', $1)",
+            &[Value::text("x".repeat(64 * 1024))],
+        );
         let manager = runtime
             .db()
             .store()
@@ -3354,25 +3068,19 @@ mod tests {
             if checkpoint {
                 runtime.flush().expect("rebase");
             }
-            // Physical candidates may include obsolete MVCC versions. SQL must
-            // recheck visibility; direct lookup must find the new overlay keys.
             for key in ["gamma", "renamed"] {
                 assert!(!lookup(&runtime, key).is_empty(), "{key}");
-                let result = runtime
-                    .execute_query_with_params(
-                        "SELECT id FROM hash_rows WHERE email = $1",
-                        &[Value::text(key)],
-                    )
-                    .expect("visible new key");
+                let result = runtime.exec_params(
+                    "SELECT id FROM hash_rows WHERE email = $1",
+                    &[Value::text(key)],
+                );
                 assert_eq!(result.result.records.len(), 1, "{key}");
             }
             for key in ["alpha", "beta"] {
-                let result = runtime
-                    .execute_query_with_params(
-                        "SELECT id FROM hash_rows WHERE email = $1",
-                        &[Value::text(key)],
-                    )
-                    .expect("obsolete key");
+                let result = runtime.exec_params(
+                    "SELECT id FROM hash_rows WHERE email = $1",
+                    &[Value::text(key)],
+                );
                 assert!(result.result.records.is_empty(), "{key}");
             }
             assert!(runtime
@@ -3385,27 +3093,16 @@ mod tests {
     #[test]
     fn autocommit_insert_does_not_turn_indexed_statements_into_scans() {
         let (_directory, runtime) = fixture();
-        // The insert reserves a batch of autocommit xids and uses one. The
-        // rest sit in every later snapshot's in-progress set having written
-        // nothing: they must not push SELECT/UPDATE/DELETE off the index.
-        runtime
-            .execute_query("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')")
-            .expect("autocommit insert");
+        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
         let scanned = track_backing_scans(&runtime);
-        let selected = runtime
-            .execute_query("SELECT id FROM hash_rows WHERE email = 'alpha'")
-            .expect("indexed select");
+        let selected = runtime.exec("SELECT id FROM hash_rows WHERE email = 'alpha'");
         assert_eq!(selected.result.records.len(), 1);
         assert!(
             !scanned.load(std::sync::atomic::Ordering::SeqCst),
             "a SELECT by indexed key scanned the collection after an autocommit INSERT"
         );
-        runtime
-            .execute_query("INSERT INTO hash_rows (id, email) VALUES (4, 'delta')")
-            .expect("second autocommit insert");
-        let updated = runtime
-            .execute_query("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'")
-            .expect("indexed update");
+        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (4, 'delta')");
+        let updated = runtime.exec("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'");
         assert_eq!(updated.affected_rows, 1);
         assert!(
             !scanned.load(std::sync::atomic::Ordering::SeqCst),
@@ -3428,17 +3125,14 @@ mod tests {
         }
         let visible = |key: &str| {
             runtime
-                .execute_query_with_params(
+                .exec_params(
                     "SELECT id FROM hash_rows WHERE email = $1",
                     &[Value::text(key)],
                 )
-                .expect("lookup by key")
                 .result
                 .records
                 .len()
         };
-        // Every key is answered from postings: published ones the index has
-        // not seen change, plus the overlay's resident rows.
         let before = scans();
         for (key, rows) in [("gamma", 1), ("renamed", 1), ("beta", 1), ("alpha", 0)] {
             assert_eq!(visible(key), rows, "{key}");
@@ -3446,8 +3140,6 @@ mod tests {
         }
         assert_eq!(lookup(&runtime, "never-indexed").len(), 0);
         assert_eq!(scans(), before, "resident changes must not force a scan");
-
-        // Publication folds the overlay into the index; answers do not move.
         runtime.flush().expect("rebase");
         let before = scans();
         for (key, rows) in [("gamma", 1), ("renamed", 1), ("beta", 1), ("alpha", 0)] {
@@ -3456,8 +3148,6 @@ mod tests {
         assert_eq!(scans(), before);
     }
 
-    /// An `UPDATE` stamps the old row before it waits for the disk. A read of
-    /// this row must not wait for the publication lock and walk the collection.
     #[test]
     fn a_key_whose_row_is_being_changed_is_read_without_walking_the_collection() {
         use crate::runtime::mvcc::set_current_connection_id;
@@ -3477,9 +3167,6 @@ mod tests {
         let runtime = replay_runtime(&path);
         let by_id = "SELECT n FROM changed WHERE id = $1";
         let by_code = "SELECT n FROM changed WHERE code = $1";
-        // What another connection reads, the walks this takes, and whether a
-        // read by the primary key took the short way. The long way reads the
-        // table while a writer is active.
         let read = |sql: &str, key: i64| {
             runtime.invalidate_result_cache();
             std::thread::scope(|scope| {
@@ -3505,8 +3192,6 @@ mod tests {
         let found = |n: i64| (vec![Some(Value::Integer(n))], 0, true);
         let found_by_code = |n: i64| (vec![Some(Value::Integer(n))], 0, false);
         assert_eq!(read(by_id, 1), found(0));
-
-        // The one-row way: logged, not committed.
         let (logged, is_logged) = std::sync::mpsc::channel();
         let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
@@ -3536,8 +3221,6 @@ mod tests {
         });
         assert_eq!(read(by_id, 1), found(1));
         assert_eq!(read(by_code, 10), found_by_code(1));
-
-        // An open transaction.
         set_current_connection_id(5);
         for sql in [
             "BEGIN",
@@ -3546,17 +3229,13 @@ mod tests {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        // The index already names the new version of this row only, so this read
-        // may take the long way. Its answer is the same.
         assert_eq!(read(by_id, 2).0, found(0).0, "beside an open transaction");
         assert_eq!(read(by_id, 3), found(0), "beside an open transaction");
-        runtime.execute_query("COMMIT").expect("commit");
+        runtime.exec("COMMIT");
         assert_eq!(read(by_id, 2), found(7));
         assert_eq!(read(by_id, 3).0, Vec::new());
     }
 
-    /// The index now offers a row whose writer has not finished. Which version
-    /// a read by key returns still depends on its own snapshot alone.
     #[test]
     fn a_read_by_key_beside_a_waiting_write_follows_its_snapshot() {
         use crate::runtime::mvcc::set_current_connection_id;
@@ -3583,7 +3262,6 @@ mod tests {
             set_current_connection_id(connection);
             runtime.execute_query(sql).expect(sql);
         };
-        // The numbers of the row, found by its primary key and by its code.
         let read = |connection: u64, id: i64, code: i64| {
             set_current_connection_id(connection);
             runtime.invalidate_result_cache();
@@ -3600,8 +3278,6 @@ mod tests {
         };
         let found = |n: i64| vec![Some(Value::Integer(n))];
         let nothing: Vec<Option<Value>> = Vec::new();
-
-        // A transaction that begins while the update waits for the disk.
         let (logged, is_logged) = channel();
         let (go_on, may_go_on) = channel::<()>();
         std::thread::scope(|scope| {
@@ -3627,8 +3303,6 @@ mod tests {
         });
         assert_eq!(read(OLD, 1, 10), found(0), "the snapshot is older");
         assert_eq!(read(NEW, 1, 10), found(1));
-
-        // Writes of a transaction, before and after it commits.
         for sql in [
             "BEGIN",
             "UPDATE seen SET n = 7 WHERE id = 2",
@@ -3683,8 +3357,6 @@ mod tests {
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         assert!(overlay.memory_bytes() > 0);
     }
-
-    /// More rows than a fast server loads before its first checkpoint ends.
     const LARGE_LOAD_ROWS: u64 = 1_200_000;
 
     #[test]
@@ -3703,7 +3375,6 @@ mod tests {
             overlay.with_postings(&id.to_be_bytes(), |ids| assert_eq!(ids, expected));
         }
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
-        // A checkpoint gives the memory back, except for the rows it left out.
         overlay.retain_deferred(&std::collections::HashSet::from([EntityId::new(2)]));
         assert!(overlay.is_authoritative());
         overlay.with_postings(&1_u64.to_be_bytes(), |ids| {
@@ -3715,9 +3386,6 @@ mod tests {
         assert_eq!(overlay.memory_bytes(), 0);
     }
 
-    /// A load can add more than a million rows while its first checkpoint is
-    /// still being prepared. The rows of that load are only added to the primary
-    /// key's index here: what a key lookup reads does not depend on them.
     #[test]
     fn a_large_load_before_the_first_checkpoint_never_walks_the_collection() {
         let directory = tempfile::tempdir().expect("large load fixture");
@@ -3755,9 +3423,7 @@ mod tests {
         let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
         assert_eq!(rows("SELECT code FROM loading WHERE id = 2"), 1);
         assert_eq!(rows("SELECT id FROM loading WHERE code = 'absent'"), 0);
-        runtime
-            .execute_query("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')")
-            .expect("new keys");
+        runtime.exec("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')");
         for (duplicate, sql) in [
             (
                 "primary key",
@@ -3796,7 +3462,6 @@ mod tests {
         })
         .expect("disk-resident runtime");
         for sql in [
-            // An index that exists before its rows, and one built over rows.
             "CREATE TABLE early (id INTEGER, email TEXT)",
             "CREATE INDEX early_email ON early (email) USING HASH",
             "INSERT INTO early (id, email) VALUES (1, 'a'), (2, 'b')",
@@ -3812,8 +3477,6 @@ mod tests {
             assert!(runtime.index_store_ref().hash.is_paged(table, index));
         }
         let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        // Nothing was checkpointed: there is no published index to read, and
-        // the overlay holds every row, so no lookup walks the collection.
         let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
         for (sql, expected) in [
             ("SELECT id FROM early WHERE email = 'a'", 1),
@@ -3855,7 +3518,6 @@ mod tests {
     #[test]
     fn rows_replayed_after_a_crash_are_found_by_key() {
         if let Some(path) = std::env::var_os(REPLAY_CHILD) {
-            // The writer dies without a checkpoint: only the WAL has these.
             let runtime = replay_runtime(std::path::Path::new(&path));
             for sql in [
                 "INSERT INTO replayed (id, email, v) VALUES ('fresh', 'fresh@x', 'new')",
@@ -3890,7 +3552,6 @@ mod tests {
         let runtime = replay_runtime(&path);
         let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
         let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        // Every statement below reaches its row through a HASH index.
         assert_eq!(rows("SELECT v FROM replayed WHERE id = 'fresh'"), 1);
         assert_eq!(rows("SELECT v FROM replayed WHERE id = 'c'"), 0);
         assert_eq!(
@@ -3923,8 +3584,6 @@ mod tests {
     #[test]
     fn a_table_that_crashed_before_its_first_checkpoint_is_read_by_key_without_a_scan() {
         if let Some(path) = std::env::var_os(UNPUBLISHED_REPLAY_CHILD) {
-            // The table is created, filled and lost with the process: no
-            // checkpoint ever saw it, only the WAL has it.
             let runtime = replay_runtime(std::path::Path::new(&path));
             for sql in [
                 "CREATE TABLE loaded (id TEXT PRIMARY KEY, email TEXT, v TEXT)",
@@ -3952,9 +3611,7 @@ mod tests {
         assert_eq!(rows("SELECT v FROM loaded WHERE id = 'b'"), 1);
         assert_eq!(rows("SELECT v FROM loaded WHERE id = 'absent'"), 0);
         assert_eq!(rows("SELECT v FROM loaded WHERE email = 'c@x'"), 1);
-        runtime
-            .execute_query("INSERT INTO loaded (id, email, v) VALUES ('d', 'd@x', '4')")
-            .expect("a new key is admitted");
+        runtime.exec("INSERT INTO loaded (id, email, v) VALUES ('d', 'd@x', '4')");
         assert!(
             runtime
                 .execute_query("INSERT INTO loaded (id, email, v) VALUES ('a', 'e@x', '5')")
@@ -3967,9 +3624,6 @@ mod tests {
                 .is_err(),
             "the unique index must still see the replayed row"
         );
-        // A load that dies before its first checkpoint leaves every row in
-        // the WAL. Reading each key by walking them all made a 1,000-row
-        // INSERT into 358,000 replayed rows take five minutes.
         assert_eq!(
             SCANNING_LOOKUPS.with(std::cell::Cell::get),
             before,
@@ -3986,22 +3640,17 @@ mod tests {
     fn a_replay_that_saves_in_the_middle_leaves_usable_indexes() {
         const ROWS: usize = 2_000;
         if let Some(path) = std::env::var_os(LONG_REPLAY_CHILD) {
-            // More rows than the next start keeps in memory, only in the WAL.
             let runtime = replay_runtime_with(std::path::Path::new(&path), 1024);
-            runtime
-                .execute_query("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)")
-                .expect("table");
+            runtime.exec("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)");
             let note = "x".repeat(8 * 1024);
             for first in (0..ROWS).step_by(100) {
                 let rows: Vec<_> = (first..first + 100)
                     .map(|id| format!("({id}, '{note}')"))
                     .collect();
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO long_replay (id, note) VALUES {}",
-                        rows.join(",")
-                    ))
-                    .expect("rows");
+                runtime.exec(&format!(
+                    "INSERT INTO long_replay (id, note) VALUES {}",
+                    rows.join(",")
+                ));
             }
             std::process::exit(0);
         }
@@ -4036,11 +3685,9 @@ mod tests {
                 "the primary key must still see row {id}"
             );
         }
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
-            ))
-            .expect("a new key is admitted");
+        runtime.exec(&format!(
+            "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
+        ));
         assert_eq!(
             SCANNING_LOOKUPS.with(std::cell::Cell::get),
             before,
@@ -4056,7 +3703,6 @@ mod tests {
     #[test]
     fn rows_replayed_after_a_crash_are_found_by_range() {
         if let Some(path) = std::env::var_os(RANGE_REPLAY_CHILD) {
-            // The writer dies without a checkpoint: only the WAL has these.
             let runtime = replay_runtime(std::path::Path::new(&path));
             for sql in [
                 "INSERT INTO ranged (id, score) VALUES ('fresh', 15)",
@@ -4065,7 +3711,6 @@ mod tests {
             ] {
                 runtime.execute_query(sql).expect(sql);
             }
-            // Maintenance removes the versions those statements retired.
             let store = runtime.db().store();
             let mut retired = Vec::new();
             store
@@ -4118,23 +3763,16 @@ mod tests {
             ids
         };
         assert_eq!(ids("SELECT id FROM ranged"), ["a", "b", "fresh"]);
-        // The row inserted before the crash.
         assert_eq!(
             ids("SELECT id FROM ranged WHERE score BETWEEN 11 AND 19"),
             ["fresh"]
         );
-        // The row that moved is at its new key and not at its old one.
         assert_eq!(
             ids("SELECT id FROM ranged WHERE score BETWEEN 21 AND 29"),
             ["b"]
         );
         assert!(ids("SELECT id FROM ranged WHERE score BETWEEN 19 AND 21").is_empty());
-        // The deleted row is gone.
         assert!(ids("SELECT id FROM ranged WHERE score BETWEEN 29 AND 31").is_empty());
-
-        // The published postings of the removed versions do not send a
-        // statement back to walking the collection: the ordered index still
-        // answers the range, and the equality index the key.
         let below = reddb_rql::ast::Filter::Compare {
             field: reddb_rql::ast::FieldRef::column("ranged", "score"),
             op: reddb_rql::ast::CompareOp::Lt,
@@ -4166,7 +3804,6 @@ mod tests {
                 "CREATE INDEX declared_score ON declared (score) USING BTREE",
                 "INSERT INTO declared (id, email, score) VALUES \
                  ('a', 'a@x', 10), ('b', 'b@x', 20), ('c', 'c@x', 30)",
-                // A collection that never had a declared schema.
                 "INSERT INTO legacy (id, v) VALUES ('k1', '1'), ('k2', '2'), ('k3', '3')",
                 "CREATE INDEX idx_id ON legacy (id) USING HASH",
             ] {
@@ -4174,7 +3811,6 @@ mod tests {
             }
             seed.flush().expect("publish the base");
         }
-        // The trees are published under the identity a reopened store computes.
         replay_runtime(&path).flush().expect("settle");
         {
             let runtime = replay_runtime(&path);
@@ -4217,8 +3853,6 @@ mod tests {
             Some(2),
             "the ordered index stopped answering after a column was declared"
         );
-
-        // The next checkpoint publishes the trees under the current identity.
         runtime.flush().expect("republish");
         drop(runtime);
         let runtime = replay_runtime(&path);
@@ -4231,9 +3865,6 @@ mod tests {
 
     #[test]
     fn select_of_an_absent_key_does_not_walk_the_collection() {
-        // More rows than the reopened page cache can hold, so walking the
-        // collection shows up as page loads. The payload is noise: a repeated
-        // byte compresses until the whole collection fits in the cache.
         const ROWS: usize = 8_000;
         let directory = tempfile::tempdir().expect("absent key fixture");
         let options = RedDBOptions::persistent(directory.path().join("absent.rdb"))
@@ -4243,8 +3874,7 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE ledger (id TEXT PRIMARY KEY, code TEXT, payload TEXT)")
-            .expect("create");
+        seed.exec("CREATE TABLE ledger (id TEXT PRIMARY KEY, code TEXT, payload TEXT)");
         let mut state = 0x4d595df4d0f33173_u64;
         let mut payload = || {
             (0..2000)
@@ -4264,10 +3894,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            seed.execute_query(&format!(
+            seed.exec(&format!(
                 "INSERT INTO ledger (id, code, payload) VALUES {rows}"
-            ))
-            .expect("seed rows");
+            ));
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -4281,11 +3910,8 @@ mod tests {
             let rows = runtime.execute_query(sql).expect(sql).result.records.len();
             (rows, pager.cache_stats().misses - before)
         };
-
-        // The automatic index on `id` knows no row has the key.
         let (rows, absent) = loads("SELECT id FROM ledger WHERE id = 'never-inserted'");
         assert_eq!(rows, 0);
-        // The same question without an index has to read the collection.
         let (rows, walked) = loads("SELECT id FROM ledger WHERE code = 'never-inserted'");
         assert_eq!(rows, 0);
         assert!(
@@ -4296,9 +3922,6 @@ mod tests {
             absent < 32,
             "an absent indexed key loaded {absent} pages; a walk loads {walked}"
         );
-
-        // A present key still answers, and a literal of another type than the
-        // declared column keeps the scan and its comparison rules.
         assert_eq!(loads("SELECT id FROM ledger WHERE id = '4321'").0, 1);
         assert_eq!(
             loads("SELECT id FROM ledger WHERE id = 4321").0,
@@ -4309,8 +3932,6 @@ mod tests {
 
     #[test]
     fn cold_scan_does_not_wait_for_a_checkpoint_appending_to_its_base() {
-        // More rows than the reopened page cache can hold, so the scan has to
-        // load pages whatever the boot already read.
         const ROWS: usize = 10_000;
         let directory = tempfile::tempdir().expect("wide fixture");
         let options = RedDBOptions::persistent(directory.path().join("wide.rdb"))
@@ -4320,16 +3941,14 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE wide (seq INTEGER, payload TEXT)")
-            .expect("create");
+        seed.exec("CREATE TABLE wide (seq INTEGER, payload TEXT)");
         let payload = "x".repeat(2000);
         for batch in 0..ROWS / 100 {
             let rows = (0..100)
                 .map(|row| format!("({}, '{payload}')", batch * 100 + row))
                 .collect::<Vec<_>>()
                 .join(",");
-            seed.execute_query(&format!("INSERT INTO wide (seq, payload) VALUES {rows}"))
-                .expect("seed rows");
+            seed.exec(&format!("INSERT INTO wide (seq, payload) VALUES {rows}"));
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -4337,19 +3956,10 @@ mod tests {
             RedDBRuntime::with_options(options.with_memory_budget(16 * 1024 * 1024))
         })
         .expect("cold runtime");
-        // One resident row gives the next checkpoint an append to the base.
-        runtime
-            .execute_query("INSERT INTO wide (seq, payload) VALUES (10000, 'new')")
-            .expect("pending row");
+        runtime.exec("INSERT INTO wide (seq, payload) VALUES (10000, 'new')");
         let store = runtime.db().store();
         let pager = Arc::clone(store.pager().expect("pager"));
         let manager = store.get_collection("wide").expect("wide");
-
-        // The scan holds the collection's base while it reads. A checkpoint
-        // holds the ownership epoch throughout and needs that base to itself
-        // to append to it, so a scan that waited for the epoch on every page
-        // it had to load kept the base from the checkpoint until it was over.
-        // The scan takes those pages from the file instead.
         let epoch = pager.lock_ownership_mutations();
         let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (scan_ended, scan_done) = std::sync::mpsc::channel();
@@ -4400,12 +4010,9 @@ mod tests {
         let (store, pager, manager) = (&store, &pager, &manager);
         std::thread::scope(|scope| {
             let publication = scope.spawn(move || {
-                // A publication holds the fence and the pager's ownership
-                // epoch for its whole duration, and seals each tree inside.
                 let _fence = store.vault_publication_lock.lock();
                 let _epoch = pager.lock_ownership_mutations();
                 reader_started.recv().expect("reader is about to read");
-                // Let the reader reach a page that is not cached.
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let result = store
                     .flush_paged_registry()
@@ -4557,8 +4164,6 @@ mod tests {
             );
         }
         pager.write_page(root, original).expect("restore");
-        // Proof-verified trees fail closed after page corruption until reopen;
-        // once the page image is restored, reopening cleanly serves the key again.
         drop(native);
         drop(store);
         drop(runtime);
@@ -4576,17 +4181,9 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        runtime
-            .execute_query(
-                "CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)",
-            )
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)")
-            .expect("create secondary index");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+        runtime.exec("CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)");
+        runtime.exec("CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)");
 
         let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
         let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -4598,47 +4195,38 @@ mod tests {
                 (prng >> 56) as u8
             })
             .collect();
-
-        // 200 inline rows, 16 incompressible 9,000 B overflow rows, and 1,200
-        // duplicate-group rows (spanning multiple secondary-index leaves).
-        runtime.execute_query("BEGIN").expect("begin bulk load");
+        runtime.exec("BEGIN");
         for id in 1i64..=200 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(id % 10),
-                        Value::Blob(inline_payload.clone()),
-                    ],
-                )
-                .expect("insert inline");
+            runtime.exec_params(
+                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id % 10),
+                    Value::Blob(inline_payload.clone()),
+                ],
+            );
         }
         for id in 1_001i64..=1_016 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(99),
-                        Value::Blob(overflow_payload.clone()),
-                    ],
-                )
-                .expect("insert overflow");
+            runtime.exec_params(
+                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(99),
+                    Value::Blob(overflow_payload.clone()),
+                ],
+            );
         }
         for id in 2_001i64..=3_200 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(777),
-                        Value::Blob(inline_payload.clone()),
-                    ],
-                )
-                .expect("insert multi-leaf dup group");
+            runtime.exec_params(
+                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(777),
+                    Value::Blob(inline_payload.clone()),
+                ],
+            );
         }
-        runtime.execute_query("COMMIT").expect("commit bulk load");
+        runtime.exec("COMMIT");
         runtime.checkpoint().expect("publish paged B-trees");
 
         let store = runtime.db().store();
@@ -4646,26 +4234,24 @@ mod tests {
         let inline_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
         let overflow_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 1007";
         let miss_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 999999";
-
-        // Warm secondary index, primary B-tree, overflow chain, and proof digests once.
-        let r_inline = runtime.execute_query(inline_sql).expect("warm inline");
+        let r_inline = runtime.exec(inline_sql);
         assert_eq!(r_inline.result.records.len(), 1);
         assert_eq!(
             r_inline.result.records[0].get("payload"),
             Some(&Value::Blob(inline_payload.clone()))
         );
-        let r_ovf = runtime.execute_query(overflow_sql).expect("warm overflow");
+        let r_ovf = runtime.exec(overflow_sql);
         assert_eq!(r_ovf.result.records.len(), 1);
         assert_eq!(
             r_ovf.result.records[0].get("payload"),
             Some(&Value::Blob(overflow_payload.clone()))
         );
-        let r_miss = runtime.execute_query(miss_sql).expect("warm miss");
+        let r_miss = runtime.exec(miss_sql);
         assert!(r_miss.result.records.is_empty());
 
         let before = pager.cache_stats();
         for _ in 0..32 {
-            let res = runtime.execute_query(inline_sql).expect("hot inline");
+            let res = runtime.exec(inline_sql);
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(42)));
             assert_eq!(
@@ -4673,7 +4259,7 @@ mod tests {
                 Some(&Value::Blob(inline_payload.clone()))
             );
 
-            let res = runtime.execute_query(overflow_sql).expect("hot overflow");
+            let res = runtime.exec(overflow_sql);
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(1007)));
             assert_eq!(
@@ -4681,7 +4267,7 @@ mod tests {
                 Some(&Value::Blob(overflow_payload.clone()))
             );
 
-            let res = runtime.execute_query(miss_sql).expect("hot miss");
+            let res = runtime.exec(miss_sql);
             assert!(res.result.records.is_empty());
         }
         let after = pager.cache_stats();
@@ -4702,37 +4288,21 @@ mod tests {
             "warm lookups must actually traverse borrowed cached B-tree pages: delta={}",
             after.hits.saturating_sub(before.hits)
         );
-
-        // Multi-leaf duplicate-group secondary index lookup (1,200 postings) & MVCC update/delete.
-        let dup_grp = runtime
-            .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777")
-            .expect("multi-leaf group count");
+        let dup_grp = runtime.exec("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777");
         assert_eq!(
             dup_grp.result.records[0].get("cnt"),
             Some(&Value::Integer(1_200))
         );
 
-        let ovf_grp = runtime
-            .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 99")
-            .expect("overflow group count");
+        let ovf_grp = runtime.exec("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 99");
         assert_eq!(
             ovf_grp.result.records[0].get("cnt"),
             Some(&Value::Integer(16))
         );
-
-        runtime
-            .execute_query("UPDATE m14_zc SET grp = 888 WHERE id = 1007")
-            .expect("update published row");
-        runtime
-            .execute_query("DELETE FROM m14_zc WHERE id = 42")
-            .expect("delete published row");
-        assert!(runtime
-            .execute_query(inline_sql)
-            .expect("deleted row")
-            .result
-            .records
-            .is_empty());
-        let updated = runtime.execute_query(overflow_sql).expect("updated row");
+        runtime.exec("UPDATE m14_zc SET grp = 888 WHERE id = 1007");
+        runtime.exec("DELETE FROM m14_zc WHERE id = 42");
+        assert!(runtime.exec(inline_sql).result.records.is_empty());
+        let updated = runtime.exec(overflow_sql);
         assert_eq!(updated.result.records.len(), 1);
         assert_eq!(
             updated.result.records[0].get("grp"),
@@ -4803,56 +4373,32 @@ mod tests {
                     let path = dir.path().join("b90c.rdb");
                     let (options, runtime) = b90c_open_runtime(path, paged);
 
-                    runtime
-                        .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
-                        .expect("create docs");
+                    runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
 
                     let create_idx_sql =
                         format!("CREATE INDEX idx_docs_id ON docs (id) USING {method}");
                     if !insert_before_index {
-                        runtime.execute_query(&create_idx_sql).expect("create idx");
+                        runtime.exec(&create_idx_sql);
                     }
-
-                    // 1. Solo id-less doc.
-                    runtime
-                        .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#)
-                        .expect("insert solo");
+                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#);
                     let r_solo = b90c_rid_for_name(&runtime, "docs", "solo");
-
-                    // 2. Coexistence pair: id-less `absent` (rid=R) + explicit `{"id": R, "name":"also"}`.
-                    runtime
-                        .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
-                        .expect("insert absent");
+                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#);
                     let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
+                    runtime.exec(&format!(
+                        r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
+                    ));
                     runtime
-                        .execute_query(&format!(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
-                        ))
-                        .expect("insert also");
-
-                    // 3. Explicit `"id": null` must never fall back to LogicalId.
-                    runtime
-                        .execute_query(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
-                        )
-                        .expect("insert null_id");
+                        .exec(r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#);
                     let r_null = b90c_rid_for_name(&runtime, "docs", "null_id");
-
-                    // 4. Explicit `"id": 50` (rid=R_other) + another doc with explicit `"id": R_other`.
-                    runtime
-                        .execute_query(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#,
-                        )
-                        .expect("insert other");
+                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#);
                     let r_other = b90c_rid_for_name(&runtime, "docs", "other");
                     runtime
-                        .execute_query(&format!(
+                        .exec(&format!(
                             r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_other},"name":"collision"}})"#
-                        ))
-                        .expect("insert collision");
+                        ));
 
                     if insert_before_index {
-                        runtime.execute_query(&create_idx_sql).expect("create idx");
+                        runtime.exec(&create_idx_sql);
                     }
 
                     let verify = |rt: &RedDBRuntime, phase: &str| {
@@ -4907,16 +4453,10 @@ mod tests {
                             "explicit id:50 lookup failed ({ctx})"
                         );
                     };
-
-                    // Phase 1: live RAM / overlay.
                     verify(&runtime, "live");
-
-                    // Phase 2: post-checkpoint.
                     runtime.flush().expect("flush checkpoint");
                     verify(&runtime, "post_checkpoint");
                     drop(runtime);
-
-                    // Phase 3: cold reopen.
                     let reopened = if paged {
                         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
                             RedDBRuntime::with_options(options.clone())
@@ -4948,14 +4488,10 @@ mod tests {
                 let path = dir.path().join("b90c_dml.rdb");
                 let (options, runtime) = b90c_open_runtime(path, paged);
 
-                runtime
-                    .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
-                    .expect("create docs");
-                runtime
-                    .execute_query(&format!(
-                        "CREATE INDEX idx_docs_id ON docs (id) USING {method}"
-                    ))
-                    .expect("create idx");
+                runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
+                runtime.exec(&format!(
+                    "CREATE INDEX idx_docs_id ON docs (id) USING {method}"
+                ));
 
                 for doc in [
                     r#"{"name":"upd_add"}"#,
@@ -4964,9 +4500,7 @@ mod tests {
                     r#"{"name":"del_me"}"#,
                     r#"{"id":77,"name":"keep"}"#,
                 ] {
-                    runtime
-                        .execute_query(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"))
-                        .expect("insert doc");
+                    runtime.exec(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
                 }
 
                 let r_add = b90c_rid_for_name(&runtime, "docs", "upd_add");
@@ -5002,25 +4536,12 @@ mod tests {
                     ),
                     vec!["del_me".to_string()]
                 );
-
-                // Promote id-less doc to explicit id = 9999.
-                runtime
-                    .execute_query(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"))
-                    .expect("update add explicit id");
-                // Set id-less doc to explicit id = NULL.
-                runtime
-                    .execute_query(&format!("UPDATE docs SET id = NULL WHERE id = {r_null}"))
-                    .expect("update set id null");
-                // Update non-id field on id-less doc (MVCC new physical version, same logical_id).
-                runtime
-                    .execute_query(&format!(
-                        "UPDATE docs SET name = 'renamed' WHERE id = {r_rename}"
-                    ))
-                    .expect("update non-id field on id-less doc");
-                // Delete id-less doc by its fallback LogicalId.
-                runtime
-                    .execute_query(&format!("DELETE FROM docs WHERE id = {r_del}"))
-                    .expect("delete id-less doc");
+                runtime.exec(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"));
+                runtime.exec(&format!("UPDATE docs SET id = NULL WHERE id = {r_null}"));
+                runtime.exec(&format!(
+                    "UPDATE docs SET name = 'renamed' WHERE id = {r_rename}"
+                ));
+                runtime.exec(&format!("DELETE FROM docs WHERE id = {r_del}"));
 
                 let verify = |rt: &RedDBRuntime, phase: &str| {
                     let ctx = format!("method={method} paged={paged} phase={phase}");
@@ -5061,12 +4582,10 @@ mod tests {
                         "unrelated doc must remain indexed ({ctx})"
                     );
                 };
-
                 verify(&runtime, "live");
                 runtime.flush().expect("flush");
                 verify(&runtime, "post_checkpoint");
                 drop(runtime);
-
                 let reopened = if paged {
                     crate::storage::RedDB::with_disk_residency_for_qualification(|| {
                         RedDBRuntime::with_options(options.clone())
@@ -5076,10 +4595,7 @@ mod tests {
                     RedDBRuntime::with_options(options.clone()).expect("reopen resident")
                 };
                 verify(&reopened, "cold_reopen");
-                // Also verify deleting the MVCC-updated id-less doc after reopen cleans up cleanly.
-                reopened
-                    .execute_query(&format!("DELETE FROM docs WHERE id = {r_rename}"))
-                    .expect("delete renamed id-less doc");
+                reopened.exec(&format!("DELETE FROM docs WHERE id = {r_rename}"));
                 assert!(
                     b90c_sorted_names(
                         &reopened,
@@ -5094,7 +4610,6 @@ mod tests {
 
     #[test]
     fn b90c_document_body_dot_id_and_table_no_spurious_logical_id_fallback() {
-        // 1. Identity salting only affects `is_document && columns.contains("id")`.
         let non_doc_id = projection_identity(&["id".into()], None, false, &[], &[], false);
         let doc_id = projection_identity(&["id".into()], None, false, &[], &[], true);
         assert_ne!(
@@ -5110,17 +4625,9 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("b90c negative tempdir");
         let (_, runtime) = b90c_open_runtime(dir.path().join("b90c_neg.rdb"), false);
-
-        // 2. Regular TABLE with nullable `id` and JSON `body` must NEVER fall back to LogicalId.
-        runtime
-            .execute_query("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)")
-            .expect("create tbl");
-        runtime
-            .execute_query("CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE")
-            .expect("create idx_tbl_id");
-        runtime
-            .execute_query(r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#)
-            .expect("insert tbl");
+        runtime.exec("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)");
+        runtime.exec("CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE");
+        runtime.exec(r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#);
         let tbl_rid = b90c_rid_for_name(&runtime, "tbl", "row1");
         assert!(
             b90c_sorted_names(
@@ -5130,23 +4637,13 @@ mod tests {
             .is_empty(),
             "regular TABLE rows with id=NULL must never match LogicalId"
         );
-
-        // 3. Explicit `body.id` index on DOCUMENT must NOT fabricate LogicalId for id-less docs.
-        runtime
-            .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
-            .expect("create docs");
-        runtime
-            .execute_query("CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH")
-            .expect("create body.id idx");
-        runtime
-            .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
-            .expect("insert absent");
+        runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
+        runtime.exec("CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH");
+        runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#);
         let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
-        runtime
-            .execute_query(&format!(
-                r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"explicit"}})"#
-            ))
-            .expect("insert explicit");
+        runtime.exec(&format!(
+            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"explicit"}})"#
+        ));
         assert_eq!(
             b90c_sorted_names(
                 &runtime,
@@ -5164,26 +4661,18 @@ mod tests {
         let (_, rt) = b90c_open_runtime(path, true);
         let runtime = Arc::new(rt);
 
-        runtime
-            .execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_items_code ON items (code) USING HASH")
-            .expect("create hash index");
+        runtime.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)");
+        runtime.exec("CREATE INDEX idx_items_code ON items (code) USING HASH");
 
         for i in 1..=200i64 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v1_{i}')",
-                    i * 10
-                ))
-                .expect("insert v1");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v1_{i}')",
+                i * 10
+            ));
         }
         runtime
             .flush()
             .expect("checkpoint 1 publishes secondary tree");
-
-        // 1. 8 concurrent threads run published point reads through the reader-sharded weak cache.
         let bar = Arc::new(std::sync::Barrier::new(8));
         let mut readers = Vec::with_capacity(8);
         for tid in 0..8usize {
@@ -5198,10 +4687,7 @@ mod tests {
                             let id = ((tid as i64 * 17 + step) % 200) + 1;
                             let code = id * 10;
                             let res = rt
-                                .execute_query(&format!(
-                                    "SELECT id, label FROM items WHERE code = {code}"
-                                ))
-                                .expect("published point read");
+                                .exec(&format!("SELECT id, label FROM items WHERE code = {code}"));
                             assert_eq!(res.result.records.len(), 1);
                             assert_eq!(
                                 res.result.records[0].get("id"),
@@ -5219,68 +4705,44 @@ mod tests {
         for r in readers {
             r.join().expect("b105 reader thread");
         }
-
-        // 2. Checkpoint #2 updates rows and inserts new rows: cached weak tree must invalidate cleanly.
         for i in 201..=250i64 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v2_{i}')",
-                    i * 10
-                ))
-                .expect("insert v2");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v2_{i}')",
+                i * 10
+            ));
         }
-        runtime
-            .execute_query("UPDATE items SET label = 'updated_42' WHERE id = 42")
-            .expect("update 42");
+        runtime.exec("UPDATE items SET label = 'updated_42' WHERE id = 42");
         runtime.flush().expect("checkpoint 2 swaps generation");
 
-        let hit_new = runtime
-            .execute_query("SELECT id, label FROM items WHERE code = 2500")
-            .expect("read new row after ckpt 2");
+        let hit_new = runtime.exec("SELECT id, label FROM items WHERE code = 2500");
         assert_eq!(hit_new.result.records.len(), 1);
         assert_eq!(
             hit_new.result.records[0].get("label"),
             Some(&reddb_types::Value::text("v2_250"))
         );
-        let hit_upd = runtime
-            .execute_query("SELECT id, label FROM items WHERE code = 420")
-            .expect("read updated row after ckpt 2");
+        let hit_upd = runtime.exec("SELECT id, label FROM items WHERE code = 420");
         assert_eq!(hit_upd.result.records.len(), 1);
         assert_eq!(
             hit_upd.result.records[0].get("label"),
             Some(&reddb_types::Value::text("updated_42"))
         );
-
-        // 3. Direct store unregistration (`DROP INDEX` path) must bump epoch and immediately
-        //    invalidate any cached secondary tree handle (zero stale tree reads).
         let epoch_before = secondary_index_mutation_epoch();
-        runtime
-            .execute_query("DROP INDEX idx_items_code ON items")
-            .expect("drop index");
+        runtime.exec("DROP INDEX idx_items_code ON items");
         assert!(
             secondary_index_mutation_epoch() > epoch_before,
             "DROP INDEX must advance secondary_index_mutation_epoch"
         );
-        let after_drop = runtime
-            .execute_query("SELECT id, label FROM items WHERE code = 2500")
-            .expect("read after drop falls back cleanly");
+        let after_drop = runtime.exec("SELECT id, label FROM items WHERE code = 2500");
         assert_eq!(after_drop.result.records.len(), 1);
         assert_eq!(
             after_drop.result.records[0].get("label"),
             Some(&reddb_types::Value::text("v2_250"))
         );
-
-        // 4. Recreating the same index name on a DIFFERENT column (`label`) + checkpoint
-        //    must serve exact results from the newly built tree without ever touching old handles.
-        runtime
-            .execute_query("CREATE INDEX idx_items_code ON items (label) USING HASH")
-            .expect("recreate index on label");
+        runtime.exec("CREATE INDEX idx_items_code ON items (label) USING HASH");
         runtime
             .flush()
             .expect("checkpoint 3 builds recreated index");
-        let recreated = runtime
-            .execute_query("SELECT id FROM items WHERE label = 'v2_250'")
-            .expect("read via recreated index");
+        let recreated = runtime.exec("SELECT id FROM items WHERE label = 'v2_250'");
         assert_eq!(recreated.result.records.len(), 1);
         assert_eq!(
             recreated.result.records[0].get("id"),

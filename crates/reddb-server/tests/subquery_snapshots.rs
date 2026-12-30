@@ -1,20 +1,3 @@
-//! Pinned subquery parse-error snapshots and happy-path regressions
-//! (issue #106).
-//!
-//! Mirrors `vector_search_snapshots.rs` (#100) and the rest of the
-//! parser-hardening snapshot suites. Each error snapshot installs the
-//! shared secret-redactor (#98) before calling
-//! `insta::assert_snapshot!`, so any future generator-fed input can
-//! never accidentally pin a credential into a `*.snap` file.
-//!
-//! Valid subqueries must survive in the AST. Malformed subqueries
-//! have pinned diagnostics so that changes to syntax errors are reviewed.
-//!
-//! Workflow:
-//!   - First run: `cargo insta accept` records the new outputs.
-//!   - Reviewing changes: `cargo insta review`.
-//!   - CI: snapshots must match exactly.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -23,21 +6,8 @@ use reddb_rql::ast::{Expr, Filter, QueryExpr};
 use reddb_rql::parser;
 use support::parser_hardening::secret_redactor;
 
-/// Parse `input` and format the resulting error for snapshotting.
-/// Successful parses render as `UNEXPECTED OK` so a missing error
-/// path is visible in the diff — and so the moment the parser stops
-/// rejecting one of the FIXME-pinned shapes the snapshot updates
-/// instead of silently passing.
-fn fmt_parse_error(input: &str) -> String {
-    match parser::parse(input) {
-        Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
-        Err(e) => format!("input: {:?}\nkind:  {:?}\nerror: {}\n", input, e.kind, e),
-    }
-}
+use support::parser_hardening::fmt_parse_error;
 
-/// Wrapper that pins both the install_redactions guard and the
-/// snapshot name. Every snapshot test below uses this macro so the
-/// redaction guard can never be accidentally omitted.
 macro_rules! snap_redacted {
     ($name:ident, $input:expr) => {
         #[test]
@@ -47,16 +17,6 @@ macro_rules! snap_redacted {
         }
     };
 }
-
-// ============================================================
-// WHERE x IN (SELECT …) error scenarios
-// ============================================================
-//
-// FIXME: bug — fix when AST `Subquery` variant lands. `parse_in`
-// (`expr.rs` L694–L714) only accepts a comma-list of expressions,
-// so the bare `SELECT` token errors. When the subquery branch lands,
-// the snapshot text below changes and the diff forces a happy-path
-// upgrade.
 
 snap_redacted!(subq_in_eof_after_lparen, "SELECT * FROM t WHERE id IN (");
 snap_redacted!(
@@ -68,10 +28,6 @@ snap_redacted!(
     "SELECT * FROM t WHERE id NOT IN (SELECT id FROM u)"
 );
 
-// ============================================================
-// WHERE EXISTS (SELECT …) error scenarios
-// ============================================================
-//
 #[test]
 fn subq_exists_basic() {
     assert_table_where_contains_subquery("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)");
@@ -95,28 +51,10 @@ fn subq_not_exists_basic() {
     );
 }
 
-// ============================================================
-// scalar subquery `= (SELECT …)` error scenarios
-// ============================================================
-//
-// FIXME: bug — fix when AST `Subquery` variant lands. The
-// parenthesised RHS reaches `parse_atom`, which descends into an
-// expression — the bare `SELECT` keyword is not a valid atom and
-// surfaces a Syntax error.
-
 snap_redacted!(
     subq_scalar_eq_unterminated,
     "SELECT * FROM t WHERE x = (SELECT"
 );
-
-// ============================================================
-// FROM (SELECT …) AS sub — error scenarios
-// ============================================================
-//
-// These shapes round-trip on the happy path (see
-// `happy_from_aliased_subquery_basic` below); the snapshots here pin
-// the malformed surface so a future tightening of the FROM-subquery
-// recogniser surfaces in the diff.
 
 snap_redacted!(subq_from_eof_after_lparen, "SELECT * FROM (");
 snap_redacted!(
@@ -127,13 +65,6 @@ snap_redacted!(
     subq_from_unterminated,
     "SELECT * FROM (SELECT id FROM t AS sub"
 );
-
-// ============================================================
-// correlated outer/inner reference error scenarios
-// ============================================================
-//
-// FIXME: bug — same gating as the scalar-subquery snapshots. The
-// outer `=` branch hits `parse_atom` on the inner `SELECT` keyword.
 
 snap_redacted!(
     subq_correlated_eq_outer_dot_col,
@@ -150,17 +81,6 @@ snap_redacted!(
     "SELECT * FROM users u WHERE u.id IN \
      (SELECT user_id FROM orders o WHERE o. = u.id)"
 );
-
-// ============================================================
-// Happy-path regression tests
-// ============================================================
-//
-// These are not snapshots — they assert the AST shape of correct
-// inputs so a parser change that silently breaks the only
-// already-supported subquery shape (`FROM (SELECT …) AS sub`) trips
-// a precise assertion message instead of a snapshot diff. Mirrors
-// the post-#92 happy-path coverage in `migration_parser.rs` and the
-// happy-path block in `vector_search_snapshots.rs`.
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
@@ -239,12 +159,6 @@ fn assert_table_where_contains_subquery(input: &str) {
 
 #[test]
 fn happy_from_aliased_subquery_basic() {
-    // The FROM-prefixed form (no `SELECT *` outer) is the entry
-    // point that `parse_from_query` (`join.rs` L12) handles. The
-    // `SELECT * FROM (...)` form is rejected today because
-    // `parse_select_query_inner` (`table.rs` L130) requires an
-    // identifier after FROM. The SELECT-prefixed shape is pinned in
-    // the snapshot block above for the same FIXME-gating reason.
     let q = parse_query("FROM (SELECT id FROM users) AS sub");
     match q {
         QueryExpr::Table(t) => {
@@ -269,8 +183,6 @@ fn happy_from_aliased_subquery_with_inner_where() {
 
 #[test]
 fn happy_from_aliased_subquery_bare_alias_no_as() {
-    // `parse_from_query` accepts a bare-identifier alias when the
-    // following token is not a join/clause keyword (`join.rs` L36).
     let q = parse_query("FROM (SELECT id FROM t) sub");
     match q {
         QueryExpr::Table(t) => {
@@ -283,8 +195,6 @@ fn happy_from_aliased_subquery_bare_alias_no_as() {
 
 #[test]
 fn happy_from_aliased_subquery_no_alias() {
-    // FROM-subquery alias is optional in `parse_from_query`; the
-    // resulting TableQuery has `alias: None` but `source` populated.
     let q = parse_query("FROM (SELECT id FROM t)");
     match q {
         QueryExpr::Table(t) => {

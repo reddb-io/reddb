@@ -1,4 +1,3 @@
-//! Canonical multi-collection resident reads, independent of durable host writes.
 use reddb_engine::storage::{
     entity::{EntityId, RefType, UnifiedEntity},
     error::StoreError,

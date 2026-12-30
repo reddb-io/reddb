@@ -1,9 +1,4 @@
 #![cfg(feature = "backend-s3")]
-//! Opt-in provider qualification for the S3 compare-and-swap contract.
-//!
-//! Runs RedDB's own `S3Backend` and `LeaseStore` against a real
-//! S3-compatible endpoint (R2, OCI S3 compatibility, ...). Every object is
-//! written under a unique run prefix and deleted at the end.
 
 use reddb_server::replication::lease::{LeaseError, LeaseStore};
 use reddb_server::storage::backend::{
@@ -27,9 +22,7 @@ struct LiveFixture {
     bucket: String,
     region: String,
     prefix: String,
-    /// Rotating temporary credentials (`S3Backend::with_credentials_file` schema).
     credentials_file: Option<PathBuf>,
-    /// Static keys: `{"access_key_id": "...", "secret_access_key": "..."}`.
     static_credentials_file: Option<PathBuf>,
 }
 

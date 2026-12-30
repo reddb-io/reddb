@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ports::RuntimeEntityPort;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, DeleteEntityInput,
@@ -42,22 +43,19 @@ fn contract() -> GraphContract {
 
 fn setup(runtime: &RedDBRuntime, versioned: bool) {
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
+    runtime.exec("CREATE GRAPH people");
     if versioned {
         runtime.vcs_set_versioned("people", true).unwrap();
     }
     runtime
         .set_graph_contract("people", Some(contract()))
         .unwrap();
-    runtime.execute_query("INSERT INTO people NODE (label,node_type,age) VALUES ('alice','Person',30),('acme','Company',NULL)").unwrap();
+    runtime.exec("INSERT INTO people NODE (label,node_type,age) VALUES ('alice','Person',30),('acme','Company',NULL)");
 }
 
 fn edge(runtime: &RedDBRuntime) {
     runtime
-        .execute_query(
-            "INSERT INTO people EDGE (label,\"from\",\"to\") VALUES ('WORKS_AT','alice','acme')",
-        )
-        .unwrap();
+        .exec("INSERT INTO people EDGE (label,\"from\",\"to\") VALUES ('WORKS_AT','alice','acme')");
 }
 
 fn author() -> Author {
@@ -72,9 +70,8 @@ fn commit(runtime: &RedDBRuntime) -> String {
             connection_id: CONNECTION,
             message: "checkpoint".into(),
             author: author(),
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap()
         .hash
@@ -93,15 +90,13 @@ fn checkout(runtime: &RedDBRuntime, branch: &str) {
 fn optional_contract_validates_existing_data_and_rejects_invalid_batches() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
-    runtime
-        .execute_query("INSERT INTO people NODE (label,node_type) VALUES ('legacy','Unknown')")
-        .unwrap();
+    runtime.exec("CREATE GRAPH people");
+    runtime.exec("INSERT INTO people NODE (label,node_type) VALUES ('legacy','Unknown')");
     assert!(runtime
         .set_graph_contract("people", Some(contract()))
         .is_err());
     assert!(runtime.graph_contract("people").unwrap().is_none());
-    runtime.execute_query("DELETE FROM people").unwrap();
+    runtime.exec("DELETE FROM people");
     runtime
         .set_graph_contract("people", Some(contract()))
         .unwrap();
@@ -116,9 +111,7 @@ fn optional_contract_validates_existing_data_and_rejects_invalid_batches() {
         assert!(runtime.scan_collection("people", None, 20).unwrap().items.is_empty(), "atomic rejection: {sql}");
     }
     runtime.set_graph_contract("people", None).unwrap();
-    runtime
-        .execute_query("INSERT INTO people NODE (label,node_type) VALUES ('legacy','Unknown')")
-        .unwrap();
+    runtime.exec("INSERT INTO people NODE (label,node_type) VALUES ('legacy','Unknown')");
     clear_current_connection_id();
 }
 
@@ -126,7 +119,7 @@ fn optional_contract_validates_existing_data_and_rejects_invalid_batches() {
 fn graph_contract_does_not_resolve_endpoints_from_another_tenant() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
+    runtime.exec("CREATE GRAPH people");
     runtime.register_tenant_table("people", "tenant_id");
     runtime
         .set_graph_contract("people", Some(contract()))
@@ -176,13 +169,11 @@ fn graph_contract_does_not_resolve_endpoints_from_another_tenant() {
 fn graph_contract_rejects_invalid_history_as_new_head() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
+    runtime.exec("CREATE GRAPH people");
     runtime.vcs_set_versioned("people", true).unwrap();
-    runtime
-        .execute_query("INSERT INTO people NODE (label,node_type) VALUES ('bad','Unknown')")
-        .unwrap();
+    runtime.exec("INSERT INTO people NODE (label,node_type) VALUES ('bad','Unknown')");
     let invalid = commit(&runtime);
-    runtime.execute_query("DELETE FROM people").unwrap();
+    runtime.exec("DELETE FROM people");
     let valid = commit(&runtime);
     runtime
         .set_graph_contract("people", Some(contract()))
@@ -205,8 +196,7 @@ fn graph_contract_rejects_invalid_history_as_new_head() {
     );
     assert_eq!(
         runtime
-            .execute_query(&format!("SELECT * FROM people AS OF COMMIT '{invalid}'"))
-            .unwrap()
+            .exec(&format!("SELECT * FROM people AS OF COMMIT '{invalid}'"))
             .result
             .records
             .len(),
@@ -305,14 +295,14 @@ fn endpoints_and_native_mutations_enforce_one_concrete_type() {
                 .len(),
             3
         );
-        runtime.execute_query("BEGIN").unwrap();
-        runtime.execute_query("DELETE FROM people").unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("DELETE FROM people");
         assert!(runtime
             .scan_collection("people", None, 20)
             .unwrap()
             .items
             .is_empty());
-        runtime.execute_query("ROLLBACK").unwrap();
+        runtime.exec("ROLLBACK");
         assert_eq!(
             runtime
                 .scan_collection("people", None, 20)
@@ -330,20 +320,18 @@ fn graph_contract_rejects_commit_write_skew() {
     for edge_first in [false, true] {
         let runtime = RedDBRuntime::in_memory().unwrap();
         setup(&runtime, false);
-        runtime.execute_query("BEGIN").unwrap();
+        runtime.exec("BEGIN");
         set_current_connection_id(CONNECTION + 1);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("DELETE FROM people WHERE label='acme'")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("DELETE FROM people WHERE label='acme'");
         set_current_connection_id(CONNECTION);
         edge(&runtime);
         if edge_first {
-            runtime.execute_query("COMMIT").unwrap();
+            runtime.exec("COMMIT");
             set_current_connection_id(CONNECTION + 1);
         } else {
             set_current_connection_id(CONNECTION + 1);
-            runtime.execute_query("COMMIT").unwrap();
+            runtime.exec("COMMIT");
             set_current_connection_id(CONNECTION);
         }
         assert!(
@@ -364,19 +352,15 @@ fn graph_contract_rejects_commit_write_skew() {
 
 const PEOPLE: &str = "INSERT INTO people NODE (label,node_type,age) VALUES ('alice','Person',30),('acme','Company',NULL)";
 
-/// One transaction deletes the company, another one adds an edge to it. Each
-/// is right alone, so only a COMMIT that checks the rules can refuse the second.
 fn the_second_commit_is_refused(runtime: &RedDBRuntime) {
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("BEGIN").unwrap();
+    runtime.exec("BEGIN");
     set_current_connection_id(CONNECTION + 1);
-    runtime.execute_query("BEGIN").unwrap();
-    runtime
-        .execute_query("DELETE FROM people WHERE label='acme'")
-        .unwrap();
+    runtime.exec("BEGIN");
+    runtime.exec("DELETE FROM people WHERE label='acme'");
     set_current_connection_id(CONNECTION);
     edge(runtime);
-    runtime.execute_query("COMMIT").unwrap();
+    runtime.exec("COMMIT");
     set_current_connection_id(CONNECTION + 1);
     let error = match runtime.execute_query("COMMIT") {
         Ok(_) => panic!("this COMMIT leaves an edge without its company"),
@@ -390,17 +374,15 @@ fn the_second_commit_is_refused(runtime: &RedDBRuntime) {
 fn the_first_rules_of_a_graph_count_for_the_next_commit() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
-    // This COMMIT learns that no graph has rules.
+    runtime.exec("CREATE GRAPH people");
     for sql in ["BEGIN", PEOPLE, "COMMIT", "BEGIN"] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
-    // Rules wait for open transactions, so none can miss the first ones.
     set_current_connection_id(CONNECTION + 1);
     let refused = runtime.set_graph_contract("people", Some(contract()));
     assert!(refused.unwrap_err().to_string().contains("transactions"));
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("COMMIT").unwrap();
+    runtime.exec("COMMIT");
     set_current_connection_id(CONNECTION + 1);
     runtime
         .set_graph_contract("people", Some(contract()))
@@ -459,9 +441,7 @@ fn graph_contract_is_durable_for_embedded_and_paged_storage() {
         assert!(runtime
             .execute_query("DELETE FROM people WHERE label='acme'")
             .is_err());
-        runtime
-            .execute_query("UPDATE people NODES SET age=32 WHERE label='alice'")
-            .unwrap();
+        runtime.exec("UPDATE people NODES SET age=32 WHERE label='alice'");
         clear_current_connection_id();
     }
 }
@@ -482,9 +462,7 @@ fn merge_revalidates_combined_graph_without_advancing_head() {
     edge(&runtime);
     commit(&runtime);
     checkout(&runtime, "main");
-    runtime
-        .execute_query("DELETE FROM people WHERE label='acme'")
-        .unwrap();
+    runtime.exec("DELETE FROM people WHERE label='acme'");
     let head = commit(&runtime);
     assert!(runtime
         .vcs_merge(MergeInput {
@@ -518,7 +496,7 @@ fn merge_revalidates_combined_graph_without_advancing_head() {
 fn enabling_contract_validates_all_live_branches() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
+    runtime.exec("CREATE GRAPH people");
     runtime.vcs_set_versioned("people", true).unwrap();
     commit(&runtime);
     runtime
@@ -529,9 +507,7 @@ fn enabling_contract_validates_all_live_branches() {
         })
         .unwrap();
     checkout(&runtime, "agent");
-    runtime
-        .execute_query("INSERT INTO people NODE (label,node_type) VALUES ('bad','Unknown')")
-        .unwrap();
+    runtime.exec("INSERT INTO people NODE (label,node_type) VALUES ('bad','Unknown')");
     checkout(&runtime, "main");
     assert!(runtime
         .set_graph_contract("people", Some(contract()))
@@ -566,7 +542,7 @@ fn http(runtime: &RedDBRuntime, method: &str, path: &str, body: &str) -> (u16, s
 fn http_contract_round_trip_enforces_writes_and_single_type_payloads() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH people").unwrap();
+    runtime.exec("CREATE GRAPH people");
     let route = "/v1/collections/people/graph/contract";
     assert_eq!(http(&runtime, "GET", route, "").1, serde_json::Value::Null);
     assert_eq!(
@@ -605,14 +581,8 @@ fn http_contract_round_trip_enforces_writes_and_single_type_payloads() {
         .0,
         200
     );
-    runtime
-        .execute_query("INSERT INTO people NODE (label,node_type) VALUES ('database','Company')")
-        .unwrap();
-    runtime
-        .execute_query(
-            "INSERT INTO people EDGE (label,from,to) VALUES ('WORKS_AT','alice','database')",
-        )
-        .unwrap();
+    runtime.exec("INSERT INTO people NODE (label,node_type) VALUES ('database','Company')");
+    runtime.exec("INSERT INTO people EDGE (label,from,to) VALUES ('WORKS_AT','alice','database')");
     let (status, result) = http(
         &runtime,
         "POST",

@@ -1,6 +1,3 @@
-// Runs every documented function call and type example on a server without a login:
-//   node scripts/check-documented-sql.mjs http://127.0.0.1:5000
-// docs.test.mjs runs the same calls in the browser. The last line is the summary.
 import { readFile, readdir } from 'node:fs/promises'
 import { functionChecks, functionSetup } from '../packages/docs-site/functions.mjs'
 
@@ -15,7 +12,6 @@ async function query(text) {
   if (!reply.ok || body.ok === false) throw new Error(`${reply.status} ${JSON.stringify(body.error)}`)
   return (body.result?.records ?? []).map(record => record.values ?? record)
 }
-// Numbers that JSON can't hold exactly arrive as {"$decimal":"1.5"}.
 const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
   : value.$uint ?? value.$int ?? value.$decimal ?? JSON.stringify(value)
 
@@ -38,7 +34,6 @@ for (const { query: text, call, expected, includes, part } of checks) {
     actual = call && !part ? rows.map(row => show('v' in row ? row.v : Object.values(row)[0])).join(', ') : values.join(', ')
     right = part ? values.some(value => value.includes(part))
       : includes !== undefined ? values.includes(includes)
-      // A server sends arrays as JSON, without the spaces of a printed SQL array.
       : expected === undefined || actual === (expected.startsWith('[') ? expected.replaceAll(', ', ',') : expected)
   } catch (error) { actual = error.message; right = false }
   if (right) continue

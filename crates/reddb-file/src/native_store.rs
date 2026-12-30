@@ -1,9 +1,3 @@
-//! Native unified-store file contracts.
-//!
-//! The server owns the storage-engine semantics, but these magic bytes, format
-//! versions, and persisted summary shapes are file contracts. They live here so
-//! `.rdb` compatibility is governed by `reddb-file`.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -31,30 +25,16 @@ pub const STORE_VERSION_V3: u32 = 3;
 pub const STORE_VERSION_V4: u32 = 4;
 pub const STORE_VERSION_V5: u32 = 5;
 pub const STORE_VERSION_V6: u32 = 6;
-/// Entity records include metadata (`serialize_entity_record` format).
 pub const STORE_VERSION_V7: u32 = 7;
-/// Table rows may carry explicit logical identity.
 pub const STORE_VERSION_V8: u32 = 8;
-/// Entity records persist MVCC xmin/xmax.
 pub const STORE_VERSION_V9: u32 = 9;
-/// A trailing opaque auxiliary-metadata blob follows the cross-references
-/// (before the CRC footer). It carries store-level metadata that must
-/// survive a restart inside the single-file artifact — most importantly the
-/// collection contracts (their `declared_model`), which otherwise live only
-/// in RedDB's in-memory cache and are lost on reopen.
 pub const STORE_VERSION_V10: u32 = 10;
-/// Native time-series points persist an interned series id instead of inline
-/// metric tag maps.
 pub const STORE_VERSION_V11: u32 = 11;
 pub const STORE_VERSION_V12: u32 = 12;
-/// Persisted SQL results require an epoch recorded with the data WAL.
 pub const STORE_VERSION_V13: u32 = 13;
-/// Optional entity branch provenance and independent branch deletion stamps.
 pub const STORE_VERSION_V14: u32 = 14;
 pub const STORE_VERSION_CURRENT: u32 = STORE_VERSION_V14;
-/// A resident checkpoint with compact values. Its logical entity schema is V14.
 pub const COMPACT_SNAPSHOT_VERSION: u32 = 15;
-/// Same record framing as the compact snapshot, with mandatory referential integrity.
 pub const FOREIGN_KEY_SNAPSHOT_VERSION: u32 = 16;
 
 pub const METADATA_MAGIC: &[u8; 4] = b"RDM2";
@@ -105,17 +85,12 @@ pub struct NativePagedCollectionRoot {
     pub root_page: u32,
 }
 
-/// Optional, checksummed-with-the-manifest retirement ledger. Older readers
-/// stop after cross references and can still read all live collection roots.
 const PAGED_RETIRED_TREES_MAGIC: &[u8; 4] = b"RDR1";
 
 const PAGED_DEFERRED_PAGES_MAGIC: &[u8; 4] = b"RDF1";
 
 const PAGED_OWNERSHIP_EPOCH_MAGIC: &[u8; 4] = b"RDOE";
 
-/// Append the ownership epoch committed by this catalog image.
-/// Callers must fence the mandatory file version in both superblocks before
-/// publishing a catalog that relies on this extension.
 pub fn encode_native_paged_ownership_epoch(out: &mut Vec<u8>, epoch: u64) -> RdbFileResult<()> {
     if epoch == 0 {
         return Err(RdbFileError::InvalidOperation(
@@ -127,8 +102,6 @@ pub fn encode_native_paged_ownership_epoch(out: &mut Vec<u8>, epoch: u64) -> Rdb
     Ok(())
 }
 
-/// Decode the committed epoch. Legacy catalogs may omit the extension;
-/// callers using the new mandatory format must reject a missing value.
 pub fn decode_native_paged_ownership_epoch(
     data: &[u8],
     pos: &mut usize,
@@ -146,8 +119,6 @@ pub fn decode_native_paged_ownership_epoch(
     Ok(Some(epoch))
 }
 
-/// Optional trailing ledger of detached pages awaiting durable reclamation.
-/// Older readers stop after retired tree roots and ignore this extension.
 pub fn encode_native_paged_deferred_pages(out: &mut Vec<u8>, pages: &[u32]) -> RdbFileResult<()> {
     if pages.contains(&0) || pages.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(RdbFileError::InvalidOperation(
@@ -359,10 +330,6 @@ pub fn decode_native_entity_record_frame(
     decode_record_body(data, pos, reference_names).map(Some)
 }
 
-/// Decode a shared-vocabulary leaf cell directly from its borrowed
-/// `[varu32(names_len)][names...]` vocabulary slice and post-header body slice,
-/// matching `decode_native_entity_record_frame` on the expanded `RER2` bytes
-/// without allocating or copying a `Vec<u8>`.
 pub fn decode_native_entity_record_body_with_vocab<'a>(
     names_with_len: &'a [u8],
     body: &'a [u8],
@@ -493,8 +460,6 @@ pub fn decode_native_paged_metadata_header(
     }))
 }
 
-/// Read the publication epoch without following any collection's tree. Undo
-/// recovery must determine this boundary before loading possibly changed pages.
 pub fn decode_native_paged_catalog_ownership_epoch(data: &[u8]) -> RdbFileResult<Option<u64>> {
     decode_catalog_ownership_at(data, &mut 0)
 }
@@ -753,7 +718,6 @@ pub fn verify_native_store_crc32_footer(bytes: &mut Vec<u8>, version: u32) -> Rd
     Ok(())
 }
 
-/// Verify the native dump checksum and borrow its payload without copying it.
 pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> {
     if version < STORE_VERSION_V3 {
         return Ok(bytes);
@@ -779,18 +743,10 @@ pub fn native_store_payload(bytes: &[u8], version: u32) -> RdbFileResult<&[u8]> 
     Ok(&bytes[..footer_at])
 }
 
-/// Sentinel marking a ZSTD-compressed body inside a `COMPACT_SNAPSHOT_VERSION`
-/// (15) or `FOREIGN_KEY_SNAPSHOT_VERSION` (16) snapshot. Its leading `u32::MAX`
-/// cannot collide with a valid uncompressed `collection_count` (which would
-/// require >8 GiB of collection headers), preserving exact header versions and
-/// CRC32 footer framing for `EmbeddedRdbArtifact`, `salvage`, and legacy tests.
 const SNAPSHOT_ZSTD_SENTINEL: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, b'R', b'D', b'Z', b'1'];
 const SNAPSHOT_ZSTD_MIN_BODY_BYTES: usize = 64 * 1024;
 const SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES: usize = 512 * 1024 * 1024;
 
-/// Compress a compact snapshot's body (bytes after the 8-byte `RDST` + version
-/// header, before the CRC32 footer) with ZSTD level 3 when the snapshot is
-/// >= 64 KiB and compression meaningfully reduces size.
 pub fn compress_native_store_snapshot_if_smaller(raw: Vec<u8>, version: u32) -> Vec<u8> {
     compress_snapshot_with_limit(raw, version, SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES)
 }
@@ -800,8 +756,6 @@ fn compress_snapshot_with_limit(raw: Vec<u8>, version: u32, max_body: usize) -> 
         return raw;
     }
     let body = &raw[8..];
-    // A compressed body beyond the reader's allocation limit cannot be reopened.
-    // Keep the existing uncompressed representation, which the reader borrows.
     if body.len() > max_body {
         return raw;
     }
@@ -823,8 +777,6 @@ fn compress_snapshot_with_limit(raw: Vec<u8>, version: u32, max_body: usize) -> 
     out
 }
 
-/// Verify the snapshot CRC32 footer and transparently decompress a ZSTD-framed
-/// compact snapshot body if present; borrows uncompressed snapshots zero-copy.
 pub fn native_store_payload_decoded(
     bytes: &[u8],
     version: u32,
@@ -1144,7 +1096,6 @@ pub fn native_store_page_checksum(data: &[u8]) -> u64 {
     hasher.finalize() as u64
 }
 
-/// The first roots that fit in one page, with their number.
 pub fn encode_native_collection_roots_page(roots: &BTreeMap<String, u64>) -> Vec<u8> {
     let entries = native_collection_roots_page_entries(roots);
     let mut data = Vec::with_capacity(1024);
@@ -1203,8 +1154,6 @@ pub fn decode_native_collection_roots_page(content: &[u8]) -> RdbFileResult<BTre
     Ok(roots)
 }
 
-// Summary pages can salvage a complete prefix from a truncated tail. Keep that
-// behavior while never reserving more entries than the remaining bytes can hold.
 fn page_cap(count: usize, content: &[u8], pos: usize, min_entry_bytes: usize) -> usize {
     count.min(content.len().saturating_sub(pos) / min_entry_bytes)
 }
@@ -1917,7 +1866,6 @@ pub fn decode_native_blob_page(content: &[u8]) -> RdbFileResult<(u32, Vec<u8>)> 
     ))
 }
 
-/// The caller lists only what fits in `NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY`.
 pub fn encode_native_vector_artifact_store_page(
     summaries: &[NativeVectorArtifactPageSummary],
 ) -> Vec<u8> {

@@ -1,46 +1,18 @@
-//! Distance Functions for Vector Operations
-//!
-//! Implements L2 (Euclidean), Cosine, and Inner Product distance metrics
-//! from scratch - no external dependencies.
-//!
-//! # Distance Metrics
-//!
-//! - **L2 (Euclidean)**: sqrt(sum((a[i] - b[i])^2))
-//! - **Cosine**: 1 - (a · b) / (||a|| * ||b||)
-//! - **Inner Product**: -(a · b) (negated for min-heap compatibility)
-//!
-//! # SIMD Acceleration
-//!
-//! When compiled for x86_64, uses SIMD intrinsics (SSE/AVX/FMA) for
-//! 4-8x faster distance computations. See [`super::simd_distance`] for details.
-
 use std::cmp::Ordering;
 
-// Re-export SIMD functions for direct access
 pub use super::simd_distance::{
     batch_distances, cosine_distance_simd, distance_simd, dot_product_simd,
     inner_product_distance_simd, l2_norm_simd, l2_squared_simd, simd_level, SimdLevel,
 };
 
-/// Distance metric types supported by vector operations.
-///
-/// Re-homed to the neutral keystone crate (ADR 0053, RQL Phase 2 S4b) so the
-/// canonical SQL AST resolves it without a `reddb-server` edge. This shim keeps
-/// `storage::engine::distance::DistanceMetric` valid for existing call-sites.
 pub use reddb_types::distance::DistanceMetric;
 
-/// Compute L2 (Euclidean) squared distance between two vectors
-///
-/// Returns the squared distance to avoid expensive sqrt operation.
-/// For ranking purposes, squared distance preserves order.
 #[inline]
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Vector dimensions must match");
 
     let mut sum = 0.0f32;
     let len = a.len();
-
-    // Process in chunks of 4 for better cache utilization
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -50,8 +22,6 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
         let d3 = a[idx + 3] - b[idx + 3];
         sum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
     }
-
-    // Handle remaining elements
     for i in (chunks * 4)..len {
         let d = a[i] - b[i];
         sum += d * d;
@@ -60,21 +30,17 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Compute L2 (Euclidean) distance between two vectors
 #[inline]
 pub fn l2(a: &[f32], b: &[f32]) -> f32 {
     l2_squared(a, b).sqrt()
 }
 
-/// Compute dot product (inner product) between two vectors
 #[inline]
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Vector dimensions must match");
 
     let mut sum = 0.0f32;
     let len = a.len();
-
-    // Process in chunks of 4
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -83,8 +49,6 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
         sum += a[idx + 2] * b[idx + 2];
         sum += a[idx + 3] * b[idx + 3];
     }
-
-    // Handle remaining elements
     for i in (chunks * 4)..len {
         sum += a[i] * b[i];
     }
@@ -92,7 +56,6 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Compute the L2 norm (magnitude) of a vector
 #[inline]
 pub fn l2_norm(v: &[f32]) -> f32 {
     let mut sum = 0.0f32;
@@ -102,10 +65,6 @@ pub fn l2_norm(v: &[f32]) -> f32 {
     sum.sqrt()
 }
 
-/// Compute cosine distance between two vectors
-///
-/// Cosine distance = 1 - cosine_similarity
-/// where cosine_similarity = (a · b) / (||a|| * ||b||)
 #[inline]
 pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     let dot = dot_product(a, b);
@@ -113,35 +72,28 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     let norm_b = l2_norm(b);
 
     if norm_a == 0.0 || norm_b == 0.0 {
-        return 1.0; // Maximum distance for zero vectors
+        return 1.0;
     }
 
     let similarity = dot / (norm_a * norm_b);
-    // Clamp to [-1, 1] to handle floating point errors
     let similarity = similarity.clamp(-1.0, 1.0);
     1.0 - similarity
 }
 
-/// Compute inner product distance (negated for min-heap compatibility)
-///
-/// For maximum inner product search, we negate the dot product
-/// so that smaller values indicate higher similarity.
 #[inline]
 pub fn inner_product_distance(a: &[f32], b: &[f32]) -> f32 {
     -dot_product(a, b)
 }
 
-/// Compute distance between two vectors using the specified metric
 #[inline]
 pub fn distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
     match metric {
-        DistanceMetric::L2 => l2_squared(a, b), // Use squared for efficiency
+        DistanceMetric::L2 => l2_squared(a, b),
         DistanceMetric::Cosine => cosine_distance(a, b),
         DistanceMetric::InnerProduct => inner_product_distance(a, b),
     }
 }
 
-/// Normalize a vector to unit length (in-place)
 pub fn normalize(v: &mut [f32]) {
     let norm = l2_norm(v);
     if norm > 0.0 {
@@ -152,7 +104,6 @@ pub fn normalize(v: &mut [f32]) {
     }
 }
 
-/// Create a normalized copy of a vector
 pub fn normalized(v: &[f32]) -> Vec<f32> {
     let mut result = v.to_vec();
     normalize(&mut result);
@@ -174,7 +125,6 @@ pub fn cmp_f32(a: f32, b: f32) -> Ordering {
     }
 }
 
-/// A distance value that can be compared and used in heaps
 #[derive(Debug, Clone, Copy)]
 pub struct Distance(pub f32);
 
@@ -194,12 +144,10 @@ impl PartialOrd for Distance {
 
 impl Ord for Distance {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Handle NaN by treating it as greater than any other value
         self.0.partial_cmp(&other.0).unwrap_or(Ordering::Greater)
     }
 }
 
-/// Result of a distance computation with an ID
 #[derive(Debug, Clone)]
 pub struct DistanceResult {
     pub id: u64,
@@ -228,14 +176,12 @@ impl PartialOrd for DistanceResult {
 
 impl Ord for DistanceResult {
     fn cmp(&self, other: &Self) -> Ordering {
-        // For min-heap: smaller distance = higher priority
         self.distance
             .partial_cmp(&other.distance)
             .unwrap_or(Ordering::Equal)
     }
 }
 
-/// Reverse ordering for max-heap operations
 #[derive(Debug, Clone)]
 pub struct ReverseDistanceResult(pub DistanceResult);
 
@@ -255,7 +201,6 @@ impl PartialOrd for ReverseDistanceResult {
 
 impl Ord for ReverseDistanceResult {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed: larger distance = higher priority (for max-heap)
         other
             .0
             .distance
@@ -286,27 +231,27 @@ mod tests {
     fn test_l2_squared_3d() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 2.0, 2.0];
-        assert_eq!(l2_squared(&a, &b), 9.0); // 1 + 4 + 4 = 9
+        assert_eq!(l2_squared(&a, &b), 9.0);
     }
 
     #[test]
     fn test_l2_distance() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 2.0, 2.0];
-        assert_eq!(l2(&a, &b), 3.0); // sqrt(9) = 3
+        assert_eq!(l2(&a, &b), 3.0);
     }
 
     #[test]
     fn test_dot_product() {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![4.0, 5.0, 6.0];
-        assert_eq!(dot_product(&a, &b), 32.0); // 1*4 + 2*5 + 3*6 = 32
+        assert_eq!(dot_product(&a, &b), 32.0);
     }
 
     #[test]
     fn test_l2_norm() {
         let v = vec![3.0, 4.0];
-        assert_eq!(l2_norm(&v), 5.0); // sqrt(9 + 16) = 5
+        assert_eq!(l2_norm(&v), 5.0);
     }
 
     #[test]
@@ -350,16 +295,15 @@ mod tests {
     fn test_distance_result_ordering() {
         let r1 = DistanceResult::new(1, 0.5);
         let r2 = DistanceResult::new(2, 1.0);
-        assert!(r1 < r2); // Smaller distance is "less than"
+        assert!(r1 < r2);
     }
 
     #[test]
     fn test_long_vector() {
-        // Test with vector length > 4 to exercise chunked processing
         let a: Vec<f32> = (0..100).map(|i| i as f32).collect();
         let b: Vec<f32> = (0..100).map(|i| (i + 1) as f32).collect();
 
         let dist = l2_squared(&a, &b);
-        assert_eq!(dist, 100.0); // Each element differs by 1, so sum of 100 1^2 = 100
+        assert_eq!(dist, 100.0);
     }
 }

@@ -13,14 +13,12 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
 
-    /// Read the minimal physical header mirrored into page 0 for paged databases.
     pub fn physical_file_header(&self) -> Option<PhysicalFileHeader> {
         self.pager
             .as_ref()
             .and_then(|pager| pager.physical_header().ok())
     }
 
-    /// Persist native collection roots into a dedicated page in the paged file.
     pub fn write_native_collection_roots(
         &self,
         roots: &BTreeMap<String, u64>,
@@ -54,7 +52,6 @@ impl UnifiedStore {
         Ok((page_id, checksum))
     }
 
-    /// Read native collection roots from a dedicated page in the paged file.
     pub fn read_native_collection_roots(
         &self,
         page_id: u32,
@@ -75,7 +72,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
 
-    /// Persist a compact native manifest summary into a dedicated page in the paged file.
     pub fn write_native_manifest_summary(
         &self,
         sequence: u64,
@@ -110,7 +106,6 @@ impl UnifiedStore {
         Ok((page_id, checksum))
     }
 
-    /// Read a compact native manifest summary from a dedicated page in the paged file.
     pub fn read_native_manifest_summary(
         &self,
         page_id: u32,
@@ -135,7 +130,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
 
-    /// Persist a compact native operational registry summary into a dedicated page.
     pub fn write_native_registry_summary(
         &self,
         summary: &NativeRegistrySummary,

@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec_ok as exec;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -13,11 +14,6 @@ fn persistent_operational_options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
         .expect("primary-replica production storage profile is valid")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}: {err:?}"));
 }
 
 fn corrupt_page(path: &Path, page_id: u64) {

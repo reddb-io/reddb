@@ -1,23 +1,10 @@
 #![cfg(feature = "embedded")]
 
-//! Pins the contract that `EmbeddedClient::bulk_insert` routes
-//! through the columnar `create_rows_batch_columnar` port (#110).
-//!
-//! `bulk_insert(N rows)` must produce a single batched
-//! `BulkUpsertEntityRecords` write — not N per-row writes the old
-//! `execute_query` loop emitted. We pin that through the SQL stats
-//! surface: before a checkpoint, per-row inserts create many more
-//! pending embedded WAL records than the batched path.
-
 use std::path::{Path, PathBuf};
 
 use reddb_client::embedded::EmbeddedClient;
 use reddb_client::{JsonValue, ValueOut};
 
-/// Auto-cleaning DB path: holds the [`tempfile::TempDir`] guard so the temp
-/// directory and the `.rdb` artifact are removed on drop, including on panic.
-/// Derefs to `&Path` for the helpers below; callers keep the binding alive for
-/// the whole test.
 struct TempDbPath {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -72,8 +59,6 @@ fn rows(n: usize) -> Vec<JsonValue> {
 #[test]
 fn bulk_insert_emits_one_wal_record_per_batch() {
     const N: usize = 50;
-
-    // Run 1: single bulk_insert(N).
     let bulk_path = unique_db_path("bulk");
     let bulk_lag = {
         let db = EmbeddedClient::open(bulk_path.to_path_buf()).expect("open bulk db");
@@ -91,10 +76,6 @@ fn bulk_insert_emits_one_wal_record_per_batch() {
         drop(db);
         after
     };
-
-    // Run 2: N separate `query("INSERT ...")` calls — what the old
-    // `bulk_insert` loop used to do internally. Same payload set,
-    // same engine config.
     let perrow_path = unique_db_path("perrow");
     let perrow_lag = {
         let db = EmbeddedClient::open(perrow_path.to_path_buf()).expect("open perrow db");
@@ -114,10 +95,6 @@ fn bulk_insert_emits_one_wal_record_per_batch() {
         "pending WAL records for {N} rows: bulk_insert={bulk_lag}, per-row={perrow_lag} (delta {})",
         perrow_lag.saturating_sub(bulk_lag)
     );
-
-    // A conservative N/2 threshold catches a regression where
-    // `bulk_insert` reverts to a per-row loop: pending WAL records
-    // would jump by ~N and collapse this margin.
     assert!(
         perrow_lag >= bulk_lag + N as u64 / 2,
         "expected per-row pending WAL records ({perrow_lag}) to dwarf batch pending WAL records ({bulk_lag}) by ~N; bulk_insert likely regressed back to a per-row loop"
@@ -161,9 +138,6 @@ fn bulk_insert_round_trip() {
 
 #[test]
 fn bulk_insert_heterogeneous_payloads_still_work() {
-    // Mixed key-sets force the `uniform_schema` check to fail and
-    // the implementation to fall back to the per-row path. Pin
-    // that this still inserts every row.
     let path = unique_db_path("hetero");
     let db = EmbeddedClient::open(path.to_path_buf()).expect("open db");
 
@@ -175,7 +149,6 @@ fn bulk_insert_heterogeneous_payloads_still_work() {
                     ("kind", JsonValue::string("login")),
                     ("user", JsonValue::string("alice")),
                 ]),
-                // Different key — triggers the heterogeneous fallback.
                 JsonValue::object([("kind", JsonValue::string("logout"))]),
             ],
         )
@@ -199,15 +172,8 @@ fn bulk_insert_empty_is_noop() {
     drop(db);
 }
 
-/// Pins #111: `EmbeddedClient::insert` routes through the same
-/// `create_rows_batch_columnar` port as `bulk_insert`, so a single
-/// `insert` call should leave pending WAL records exactly like a 1-row
-/// `bulk_insert`. If anyone re-introduces the `build_insert_sql` +
-/// `execute_query` round-trip, the SQL parser path changes the write
-/// shape and these stats diverge.
 #[test]
 fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
-    // Run 1: a single `insert` of one row.
     let insert_path = unique_db_path("insert-one");
     let insert_lag = {
         let db = EmbeddedClient::open(insert_path.to_path_buf()).expect("open insert db");
@@ -225,10 +191,6 @@ fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
         drop(db);
         after
     };
-
-    // Run 2: a 1-row `bulk_insert` of the same payload — known to
-    // route through `create_rows_batch_columnar` post-#110. Both runs
-    // hit the same port with the same row, so the stats should match.
     let bulk_path = unique_db_path("bulk-one");
     let bulk_lag = {
         let db = EmbeddedClient::open(bulk_path.to_path_buf()).expect("open bulk db");
@@ -249,11 +211,6 @@ fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
     };
 
     eprintln!("pending WAL records for 1 row: insert={insert_lag}, bulk_insert(1)={bulk_lag}");
-
-    // The direct columnar port shares the same write shape as the 1-row
-    // bulk path. Identical lag pins that `insert` hits
-    // `create_rows_batch_columnar`, not the SQL `execute_query`
-    // round-trip.
     assert_eq!(
         insert_lag, bulk_lag,
         "insert pending WAL records ({insert_lag}) should match 1-row bulk_insert ({bulk_lag})"

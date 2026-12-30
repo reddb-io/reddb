@@ -1,4 +1,3 @@
-//! The native optional-value Expr evaluator, exercised in native and WASM.
 use reddb_engine::query::runtime::expression::{
     evaluate_runtime_expr_with_host, RuntimeExpressionHost,
 };
@@ -78,8 +77,6 @@ impl RuntimeExpressionHost for Host {
         if self.special_hit {
             return Some(Value::Integer(42));
         }
-        // Test-only special resolver. The production native host retains its
-        // context/authorization/key semantics; this verifies callback traversal.
         match name {
             "CONFIG" => arguments.get(1).and_then(evaluate).or(Some(Value::Null)),
             "KV" => arguments.get(2).and_then(evaluate).or(Some(Value::Null)),
@@ -437,7 +434,6 @@ fn secret_policy_and_depth() {
         Some(Value::Boolean(false)),
         "unvisited branches stay lazy"
     );
-    // A special default cannot reset the recursion counter on each callback.
     let mut expression = function("unvisited", vec![]);
     for _ in 0..=reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
         expression = function("CONFIG", vec![field("unvisited"), expression]);

@@ -1,33 +1,20 @@
-//! Retrieval Context
-//!
-//! Represents the contextual information retrieved for a query,
-//! including chunks from various sources with relevance scoring.
-
 use std::collections::HashMap;
 
 use super::EntityType;
 use reddb_types::Value;
 use std::cmp::Ordering;
 
-/// Complete context retrieved for a query
 #[derive(Debug, Clone)]
 pub struct RetrievalContext {
-    /// Original query
     pub query: String,
-    /// Retrieved context chunks
     pub chunks: Vec<ContextChunk>,
-    /// Overall relevance score
     pub overall_relevance: f32,
-    /// Sources used in retrieval
     pub sources_used: Vec<ChunkSource>,
-    /// Total retrieval time in microseconds
     pub retrieval_time_us: u64,
-    /// Explanation of retrieval strategy
     pub explanation: Option<String>,
 }
 
 impl RetrievalContext {
-    /// Create a new retrieval context
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
@@ -39,7 +26,6 @@ impl RetrievalContext {
         }
     }
 
-    /// Add a chunk to the context
     pub fn add_chunk(&mut self, chunk: ContextChunk) {
         if !self.sources_used.contains(&chunk.source) {
             self.sources_used.push(chunk.source.clone());
@@ -47,7 +33,6 @@ impl RetrievalContext {
         self.chunks.push(chunk);
     }
 
-    /// Sort chunks by relevance (descending)
     pub fn sort_by_relevance(&mut self) {
         self.chunks.sort_by(|a, b| {
             b.relevance
@@ -63,14 +48,11 @@ impl RetrievalContext {
         });
     }
 
-    /// Calculate overall relevance from chunks
     pub fn calculate_overall_relevance(&mut self) {
         if self.chunks.is_empty() {
             self.overall_relevance = 0.0;
             return;
         }
-
-        // Use weighted average, with top results weighted higher
         let total_weight: f32 = (1..=self.chunks.len()).map(|i| 1.0 / i as f32).sum();
 
         let weighted_sum: f32 = self
@@ -83,13 +65,11 @@ impl RetrievalContext {
         self.overall_relevance = weighted_sum / total_weight;
     }
 
-    /// Limit to top N chunks
     pub fn limit(&mut self, n: usize) {
         self.sort_by_relevance();
         self.chunks.truncate(n);
     }
 
-    /// Get chunks for a specific entity type
     pub fn chunks_for_type(&self, entity_type: EntityType) -> Vec<&ContextChunk> {
         self.chunks
             .iter()
@@ -97,27 +77,22 @@ impl RetrievalContext {
             .collect()
     }
 
-    /// Get chunks from a specific source
     pub fn chunks_from_source(&self, source: &ChunkSource) -> Vec<&ContextChunk> {
         self.chunks.iter().filter(|c| &c.source == source).collect()
     }
 
-    /// Check if context is empty
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
 
-    /// Number of chunks
     pub fn len(&self) -> usize {
         self.chunks.len()
     }
 
-    /// Get the top chunk
     pub fn top_chunk(&self) -> Option<&ContextChunk> {
         self.chunks.first()
     }
 
-    /// Convert to a text representation for LLM context
     pub fn to_context_string(&self) -> String {
         let mut s = String::new();
 
@@ -130,7 +105,6 @@ impl RetrievalContext {
         s
     }
 
-    /// Get entity IDs mentioned in the context
     pub fn entity_ids(&self) -> Vec<&str> {
         self.chunks
             .iter()
@@ -138,7 +112,6 @@ impl RetrievalContext {
             .collect()
     }
 
-    /// Merge another context into this one
     pub fn merge(&mut self, other: RetrievalContext) {
         for chunk in other.chunks {
             self.add_chunk(chunk);
@@ -146,36 +119,25 @@ impl RetrievalContext {
         self.retrieval_time_us += other.retrieval_time_us;
     }
 
-    /// Set explanation
     pub fn with_explanation(mut self, explanation: impl Into<String>) -> Self {
         self.explanation = Some(explanation.into());
         self
     }
 }
 
-/// A single chunk of context
 #[derive(Debug, Clone)]
 pub struct ContextChunk {
-    /// The content of this chunk
     pub content: String,
-    /// Source of this chunk
     pub source: ChunkSource,
-    /// Relevance score (0.0-1.0)
     pub relevance: f32,
-    /// Entity type if applicable
     pub entity_type: Option<EntityType>,
-    /// Entity ID if applicable
     pub entity_id: Option<String>,
-    /// Additional metadata
     pub metadata: HashMap<String, Value>,
-    /// Distance/similarity score from vector search (if applicable)
     pub vector_distance: Option<f32>,
-    /// Graph depth from query entity (if applicable)
     pub graph_depth: Option<u32>,
 }
 
 impl ContextChunk {
-    /// Create a new chunk
     pub fn new(content: impl Into<String>, source: ChunkSource, relevance: f32) -> Self {
         Self {
             content: content.into(),
@@ -189,28 +151,25 @@ impl ContextChunk {
         }
     }
 
-    /// Create from vector search result
     pub fn from_vector(
         content: impl Into<String>,
         collection: impl Into<String>,
         distance: f32,
         id: u64,
     ) -> Self {
-        let relevance = 1.0 / (1.0 + distance); // Convert distance to relevance
+        let relevance = 1.0 / (1.0 + distance);
         let mut chunk = Self::new(content, ChunkSource::Vector(collection.into()), relevance);
         chunk.vector_distance = Some(distance);
         chunk.entity_id = Some(id.to_string());
         chunk
     }
 
-    /// Create from graph traversal
     pub fn from_graph(
         content: impl Into<String>,
         depth: u32,
         entity_type: EntityType,
         entity_id: impl Into<String>,
     ) -> Self {
-        // Relevance decreases with depth
         let relevance = 1.0 / (1.0 + depth as f32);
         let mut chunk = Self::new(content, ChunkSource::Graph, relevance);
         chunk.graph_depth = Some(depth);
@@ -219,7 +178,6 @@ impl ContextChunk {
         chunk
     }
 
-    /// Create from table query
     pub fn from_table(
         content: impl Into<String>,
         table: impl Into<String>,
@@ -231,32 +189,24 @@ impl ContextChunk {
         chunk
     }
 
-    /// Set entity type
     pub fn with_entity_type(mut self, entity_type: EntityType) -> Self {
         self.entity_type = Some(entity_type);
         self
     }
 
-    /// Set entity ID
     pub fn with_entity_id(mut self, id: impl Into<String>) -> Self {
         self.entity_id = Some(id.into());
         self
     }
 
-    /// Add metadata
     pub fn with_metadata(mut self, key: impl Into<String>, value: Value) -> Self {
         self.metadata.insert(key.into(), value);
         self
     }
 
-    /// Convert to text representation
     pub fn to_text(&self) -> String {
         let mut parts = Vec::new();
-
-        // Source info
         parts.push(format!("[{}]", self.source.name()));
-
-        // Entity info
         if let Some(ref id) = self.entity_id {
             if let Some(entity_type) = self.entity_type {
                 parts.push(format!("{:?}:{}", entity_type, id));
@@ -264,34 +214,22 @@ impl ContextChunk {
                 parts.push(format!("id:{}", id));
             }
         }
-
-        // Score info
         parts.push(format!("relevance:{:.2}", self.relevance));
-
-        // Content
         format!("{}: {}", parts.join(" "), self.content)
     }
 }
 
-/// Source of a context chunk
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChunkSource {
-    /// From vector similarity search
-    Vector(String), // collection name
-    /// From graph traversal
+    Vector(String),
     Graph,
-    /// From table/structured query
-    Table(String), // table name
-    /// From cross-reference expansion
+    Table(String),
     CrossRef,
-    /// From intelligence layer
     Intelligence,
-    /// Cached/previously retrieved
     Cache,
 }
 
 impl ChunkSource {
-    /// Get a display name for the source
     pub fn name(&self) -> &str {
         match self {
             Self::Vector(_) => "vector",
@@ -303,7 +241,6 @@ impl ChunkSource {
         }
     }
 
-    /// Get the collection/table name if applicable
     pub fn collection(&self) -> Option<&str> {
         match self {
             Self::Vector(c) | Self::Table(c) => Some(c),
@@ -312,30 +249,22 @@ impl ChunkSource {
     }
 }
 
-// ============================================================================
-// Context Builder
-// ============================================================================
-
-/// Builder for creating retrieval contexts
 pub struct ContextBuilder {
     context: RetrievalContext,
 }
 
 impl ContextBuilder {
-    /// Start building a new context
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             context: RetrievalContext::new(query),
         }
     }
 
-    /// Add a chunk
     pub fn chunk(mut self, chunk: ContextChunk) -> Self {
         self.context.add_chunk(chunk);
         self
     }
 
-    /// Add a vector result
     pub fn vector_result(
         mut self,
         content: impl Into<String>,
@@ -348,7 +277,6 @@ impl ContextBuilder {
         self
     }
 
-    /// Add a graph result
     pub fn graph_result(
         mut self,
         content: impl Into<String>,
@@ -365,7 +293,6 @@ impl ContextBuilder {
         self
     }
 
-    /// Add a table result
     pub fn table_result(
         mut self,
         content: impl Into<String>,
@@ -378,29 +305,22 @@ impl ContextBuilder {
         self
     }
 
-    /// Set retrieval time
     pub fn time_us(mut self, time: u64) -> Self {
         self.context.retrieval_time_us = time;
         self
     }
 
-    /// Set explanation
     pub fn explanation(mut self, explanation: impl Into<String>) -> Self {
         self.context.explanation = Some(explanation.into());
         self
     }
 
-    /// Build the context
     pub fn build(mut self) -> RetrievalContext {
         self.context.sort_by_relevance();
         self.context.calculate_overall_relevance();
         self.context
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -422,8 +342,6 @@ mod tests {
 
         assert_eq!(context.len(), 3);
         assert!(context.overall_relevance > 0.0);
-
-        // Top chunk should be the closest vector result
         let top = context.top_chunk().unwrap();
         assert!(matches!(top.source, ChunkSource::Vector(_)));
     }
@@ -436,8 +354,6 @@ mod tests {
         context.add_chunk(ContextChunk::new("C", ChunkSource::Graph, 0.25));
 
         context.calculate_overall_relevance();
-
-        // Weighted average should be between min and max
         assert!(context.overall_relevance > 0.25);
         assert!(context.overall_relevance < 1.0);
     }

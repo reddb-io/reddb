@@ -1,8 +1,3 @@
-//! Persisted graph node/edge record frames.
-//!
-//! The graph engine owns indexes, label resolution, and page locations. This
-//! module owns the durable byte layout for graph records stored inside pages.
-
 pub const GRAPH_MAX_ID_SIZE: usize = 256;
 pub const GRAPH_MAX_LABEL_SIZE: usize = 512;
 

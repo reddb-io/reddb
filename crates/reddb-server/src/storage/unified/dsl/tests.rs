@@ -1,5 +1,3 @@
-//! DSL tests
-
 use super::helpers::cosine_similarity;
 use super::*;
 

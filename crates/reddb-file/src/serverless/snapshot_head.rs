@@ -3,16 +3,8 @@ use super::*;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 pub const SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION: u64 = 1;
-/// Head format that points at a physical generation plus the archived WAL
-/// stream. Binaries that only know format 1 refuse it instead of hydrating the
-/// generation's data file without its WAL.
 pub const SERVERLESS_GENERATION_HEAD_FORMAT_VERSION: u64 = 2;
 
-/// Canonical pointer for lease-fenced serverless snapshot publication.
-///
-/// Snapshot payloads are immutable. Writers compete only on this small head
-/// object with backend CAS, so a writer from an older lease generation may
-/// finish its payload upload but cannot make that payload current.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessSnapshotHead {
     pub database_key: String,
@@ -21,12 +13,7 @@ pub struct ServerlessSnapshotHead {
     pub lease_generation: u64,
     pub publication_sequence: u64,
     pub snapshot_key: String,
-    /// Physical generation and WAL stream ownership (format 2). `None` for a
-    /// single-file snapshot head (format 1).
     pub generation: Option<ServerlessGenerationRef>,
-    /// Random id of the claim that owns this head. The data folder of the
-    /// owner keeps it too. `None` when an older version wrote the head: it
-    /// drops fields it doesn't know.
     pub claim_id: Option<String>,
 }
 

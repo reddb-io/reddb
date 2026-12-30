@@ -1,4 +1,3 @@
-//! One hex-encoded input per line, so raw controls and malformed UTF-8 survive transport.
 use primitive_compat::{hexadecimal, serde_json, utils::json::parse_json};
 use std::io::{self, BufRead, Write};
 
@@ -35,7 +34,6 @@ fn main() -> io::Result<()> {
                 json.as_bytes()
             );
         }
-        // Empty fields signal rejection. Even the empty JSON string encodes to two bytes.
         writeln!(
             out,
             "{}\t{}",

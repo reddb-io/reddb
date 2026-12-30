@@ -1,4 +1,3 @@
-//! Hybrid ranking and one-hop expansion share one authorized snapshot.
 use super::*;
 use crate::storage::unified::dsl::{
     calculate_entity_similarity, extract_searchable_text, match_filter,
@@ -24,8 +23,6 @@ fn matches_node(entity: &UnifiedEntity, pattern: &RuntimeGraphPattern) -> bool {
             && pattern.node_type.as_ref().is_none_or(|kind| *kind == node.node_type))
 }
 
-/// The value of a column, a property or a field of a document, as in `WHERE`.
-/// `columns` names the values of a row that is stored without names.
 pub(crate) fn search_field_value(
     entity: &UnifiedEntity,
     columns: Option<&[String]>,
@@ -146,8 +143,6 @@ impl RedDBRuntime {
                         Some(&snapshot),
                         entity,
                     ) {
-                        // Own candidate payloads, ranking copies and adjacency keys. Reserve
-                        // from the sampled ledger here; never evict under a storage lock.
                         let bytes = crate::storage::unified::memory_size::entity_bytes(entity)
                             .saturating_mul(3)
                             .saturating_add(collection.len().saturating_mul(4))
@@ -168,7 +163,6 @@ impl RedDBRuntime {
             let columns = manager.column_schema();
             let columns = columns.as_deref().map(Vec::as_slice);
             let stored = super::record_search::StoredRows::of(&self.db(), &collection);
-            // RLS may read metadata or query storage; evaluate outside segment locks.
             for entity in rows {
                 super::function_budget::charge(1)?;
                 if !self.search_entity_allowed(&collection, &entity, &snapshot, &mut policies) {
@@ -253,8 +247,6 @@ impl RedDBRuntime {
                 item.score >= min_score
                     && !filtered_out.contains(&item.entity.id)
                     && graph_pattern.as_ref().is_none_or(|pattern| {
-                        // Legacy vector patterns boost nodes; relation patterns and
-                        // text-only patterns constrain the returned node types.
                         (!relations && vector.is_some()) || matches_node(item.entity, pattern)
                     })
             })
@@ -492,8 +484,6 @@ mod tests {
             .len()
     }
 
-    /// B-626: a filter found nothing, whatever it said, and documents were not
-    /// found even without one.
     #[test]
     fn hybrid_search_filters_rows_and_documents() {
         use RuntimeFilterValue::{Bool, Float, Int, List, Range, String as Text};

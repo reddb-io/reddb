@@ -230,7 +230,6 @@ fn header_row_and_zstd_window_above_old_limits_resume_with_bounded_reads() {
     let directory = tempfile::tempdir().expect("temp");
     let path = directory.path().join("large.raos");
     std::fs::write(&path, &bytes).expect("segment");
-    // Drop in the middle of the header, then reopen as a cold boot would.
     for interrupted in [true, false] {
         let file = StdVfs.open(&path, OpenMode::read_only()).expect("open");
         let mut reader = StreamingAppendOnlySegment::new(

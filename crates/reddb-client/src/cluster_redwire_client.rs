@@ -1,11 +1,3 @@
-//! Topology-aware smart binary RedWire cluster client backed by [`RoutingCache`].
-//!
-//! Fetches `GET /cluster/topology` from HTTP seed endpoints, resolves each
-//! range's `owner_redwire_addr` (binary TCP, `TCP_NODELAY`), computes 16,384
-//! `blake3` hash slots locally for **1-hop owner routing**, handles canonical
-//! RedWire `MessageKind::MovedRedirect` (`0x31`) frames transparently, and
-//! reconnects / refreshes topology automatically on owner failover.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -23,7 +15,6 @@ use crate::routing_cache::{ClusterRangeRoute, RoutingCache};
 const DEFAULT_FAILOVER_RETRY_BUDGET: Duration = Duration::from_millis(2_500);
 const FAILOVER_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
-/// Topology-aware smart binary RedWire client for sharded RedDB clusters.
 #[derive(Debug, Clone)]
 pub struct ClusterRedWireClient {
     http_seeds: Arc<RwLock<Vec<String>>>,
@@ -39,8 +30,6 @@ pub struct ClusterRedWireClient {
 }
 
 impl ClusterRedWireClient {
-    /// Construct a smart binary cluster client from one or more HTTP seed URLs
-    /// (used to poll `GET /cluster/topology` for `owner_redwire_addr` slots).
     pub fn new(http_seeds: impl IntoIterator<Item = impl Into<String>>, auth: Auth) -> Self {
         let normalized: Vec<String> = http_seeds
             .into_iter()
@@ -70,10 +59,6 @@ impl ClusterRedWireClient {
         }
     }
 
-    /// Enable strict per-connection read-only mode (`Hello.read_only = true` +
-    /// `hot_mirror_replicas` read preference). Defaults `allow_primary_fallback`
-    /// to `false` when `read_only` is `true` so BI/dashboard traffic never hits
-    /// a range owner unless explicitly opted in.
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         if read_only {
@@ -82,28 +67,20 @@ impl ClusterRedWireClient {
         self
     }
 
-    /// Explicitly control whether a read-only client may fall back to the range
-    /// owner when no `hot_mirror_replicas` endpoint is healthy.
     pub fn with_allow_primary_fallback(mut self, allow: bool) -> Self {
         self.allow_primary_fallback = allow;
         self
     }
 
-    /// Configure how long [`Self::query_for_key`] refreshes topology and retries
-    /// transient owner disconnect / range-failover errors before returning an
-    /// error (`Duration::ZERO` disables multi-attempt failover retries).
     pub fn with_failover_retry_budget(mut self, budget: Duration) -> Self {
         self.failover_retry_budget = budget;
         self
     }
 
-    /// Snapshot of the local [`RoutingCache`].
     pub fn routing_cache(&self) -> RoutingCache {
         self.cache.read().expect("routing cache lock").clone()
     }
 
-    /// Poll `GET /cluster/topology` from the first reachable HTTP seed and
-    /// populate [`RoutingCache`] with each range's `owner_redwire_addr`.
     pub async fn refresh_topology(&self) -> Result<usize> {
         let seeds = self.http_seeds.read().expect("seeds lock").clone();
         let agent = self.http_agent.clone();
@@ -221,7 +198,6 @@ impl ClusterRedWireClient {
         Ok(count)
     }
 
-    /// Resolve the direct RedWire `host:port` owner for `(collection, shard_key)`.
     pub fn target_redwire_owner_for(&self, collection: &str, shard_key: &[u8]) -> Option<String> {
         self.cache
             .read()
@@ -230,8 +206,6 @@ impl ClusterRedWireClient {
             .map(|r| r.owner_addr.clone())
     }
 
-    /// Resolve a `hot_mirror_replicas` RedWire `host:port` for `(collection, shard_key)`
-    /// using round-robin selection across advertised hot-mirror replicas.
     pub fn target_redwire_read_replica_for(
         &self,
         collection: &str,
@@ -272,11 +246,6 @@ impl ClusterRedWireClient {
             })
     }
 
-    /// Execute a single-key parameterized query in **1 hop** over binary RedWire
-    /// TCP directly against the owning node (or `hot_mirror_replicas` when
-    /// `read_only = true`), updating [`RoutingCache`] on
-    /// `MessageKind::MovedRedirect` (`0x31`) and boundedly retrying reads while
-    /// NEVER auto-retrying ambiguous writes after network errors.
     pub async fn query_for_key(
         &self,
         collection: &str,
@@ -341,7 +310,6 @@ impl ClusterRedWireClient {
                     }
                 }
                 Err(err) => {
-                    // NEVER auto-retry ambiguous writes after a transport error.
                     if !is_safe_read
                         || !is_retryable_redwire_failover_error(&err)
                         || (attempts > 1 && Instant::now() >= deadline)

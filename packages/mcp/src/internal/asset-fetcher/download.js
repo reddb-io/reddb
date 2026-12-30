@@ -3,13 +3,6 @@ import { request as httpRequest } from 'node:http'
 
 const MAX_REDIRECTS = 5
 
-/**
- * Hosts a release download may be served from. The postinstall script writes
- * the response to disk and then executes it, so an unrestricted redirect
- * chain (or a plain-http hop) turns any network position into code
- * execution on the installing machine. GitHub serves release assets from
- * `github.com` and redirects to its object storage.
- */
 const ALLOWED_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
@@ -17,10 +10,6 @@ const ALLOWED_HOSTS = new Set([
   'raw.githubusercontent.com',
 ])
 
-/**
- * Ceiling on a downloaded asset. The `red` binary is tens of megabytes; a
- * response without this cap is buffered in full whatever its size.
- */
 const MAX_BODY_BYTES = 512 * 1024 * 1024
 
 export class DisallowedHostError extends Error {
@@ -42,15 +31,6 @@ export class ResponseTooLargeError extends Error {
   }
 }
 
-/**
- * Reject anything that is not https on an allowlisted host. Applied to the
- * initial URL and to every redirect target, since a redirect is exactly how
- * an attacker would leave the allowlist.
- *
- * `allowedHosts` exists so the test suite can point the transport at a local
- * server; production callers never pass it and get {@link ALLOWED_HOSTS}
- * plus the https requirement.
- */
 export function assertDownloadableUrl(url, allowedHosts = ALLOWED_HOSTS) {
   let parsed
   try {

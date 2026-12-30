@@ -32,13 +32,6 @@ mod row_stream;
 pub(crate) mod table;
 mod vector;
 
-// Re-export public helpers so call sites outside this module
-// (e.g. `super::*` in runtime/*.rs, and `crate::runtime::query_exec::X`
-// in wire/listener.rs) keep working.
-//
-// `pub(crate)` is needed for the two helpers because wire/listener.rs
-// reaches them via `crate::runtime::query_exec::X` (cross-module path,
-// not just super-path).
 pub(crate) use expression_residual::before_session_tests;
 pub(super) use filter_compiled::is_geo_test;
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
@@ -60,7 +53,6 @@ pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 #[cfg(test)]
 pub(crate) use {aggregate::INDEXED_AGGREGATES, expression_residual::EXPRESSION_RESIDUAL_READS};
 
-// Private imports used by functions still in query_exec.rs.
 use aggregate::has_aggregate_projections;
 use table::{
     execute_runtime_canonical_table_node, execute_runtime_canonical_table_query_indexed,
@@ -78,14 +70,6 @@ pub(crate) fn runtime_indexes_queryable(
     index_store.collection_indexes_queryable(table)
 }
 
-/// Public table-query entry. Produces its result through the #806
-/// bounded-memory streaming channel ([`RowStream`]) and collects the
-/// chunks internally, so the existing `/query` route consumes the new
-/// streaming path with no observable change. Ordering / snapshot /
-/// error semantics are unchanged: the underlying execution still runs
-/// under the statement snapshot, and a failure surfaces as the same
-/// `Err` it always did (the stream's terminal error frame maps back to
-/// it in `collect_unified`).
 pub(super) fn execute_runtime_table_query(
     db: &RedDB,
     query: &TableQuery,
@@ -94,14 +78,6 @@ pub(super) fn execute_runtime_table_query(
     execute_runtime_table_query_in(db, query, index_store, None)
 }
 
-/// Arena-aware variant of [`execute_runtime_table_query`] (#885). When a
-/// `StatementFrame`-owned [`RowBufferArena`] is supplied, the streaming
-/// channel's chunk buffers are leased from / recycled to it instead of
-/// allocated fresh per chunk, reusing one buffer across the chunk-fetches
-/// of the statement. Passing `None` reproduces the original
-/// allocate-per-chunk behaviour exactly, so observable results are
-/// byte-identical either way. Dispatch paths without a frame-owned arena
-/// (prepared statements and view/CTE subqueries) call the `None` form above.
 pub(super) fn execute_runtime_table_query_in(
     db: &RedDB,
     query: &TableQuery,
@@ -169,9 +145,6 @@ fn execute_runtime_table_query_materialized_with_exists(
     if !query.distinct_on.is_empty() && !table_query_is_implicit_scalar_select(query) {
         return enhanced_select::execute_distinct_on(db, query, index_store);
     }
-
-    // Scalar SELECT without FROM: evaluate once against an empty row
-    // instead of scanning implicit universal records.
     if table_query_is_implicit_scalar_select(query)
         && !has_aggregate_projections(&effective_projections)
         && effective_group_by.is_empty()
@@ -215,13 +188,9 @@ fn execute_runtime_table_query_materialized_with_exists(
         return Ok(UnifiedResult {
             columns,
             records,
-            stats: Default::default(),
-            pre_serialized_json: None,
+            ..Default::default()
         });
     }
-
-    // ── AGGREGATE PATH: COUNT, AVG, SUM, MIN, MAX, GROUP BY, HAVING ──
-    // GROUP BY without aggregates in SELECT still requires grouping collapse.
     if has_aggregate_projections(&effective_projections)
         || !effective_group_by.is_empty()
         || effective_having.is_some()
@@ -234,11 +203,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             || aggregate::execute_aggregate_query(db, query, index_store, exists),
         );
     }
-
-    // ── FAST ENTITY-ID PATH: point lookup for WHERE rid = N ──
-    //
-    // The row leaves the server as a record, like the row of a scan, so
-    // every interface writes its values in the same way.
     if effective_filter.is_some()
         && !query.distinct
         && query.order_by.is_empty()
@@ -254,11 +218,8 @@ fn execute_runtime_table_query_materialized_with_exists(
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
         && !is_universal_query_source(&query.table)
-        // Only a collection can be read by `rid`. The rows of a subquery have
-        // the name of no collection.
         && matches!(query.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
     {
-        // `deep.rid = N` is a condition on a field of the document.
         if let Some(entity_id) = extract_point_entity_id(&effective_filter)
             .and_then(|_| extract_point_entity_id(&bound_table_filter(db, query)))
         {
@@ -266,7 +227,6 @@ fn execute_runtime_table_query_materialized_with_exists(
                 resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?
                     .filter(|entity| db.entity_visible_at_read(&query.table, entity))
             {
-                // The scan, which masks its own rows, does not build this one.
                 let schema = db
                     .store()
                     .get_collection(&query.table)
@@ -276,14 +236,8 @@ fn execute_runtime_table_query_materialized_with_exists(
                     entity,
                     schema.as_deref().map(Vec::as_slice),
                 );
-                // Honor explicit column projections on the fast
-                // entity-id path; the bare-`from_entity` materialiser
-                // only emits the lean envelope, so an explicitly named
-                // column would otherwise come back missing.
-                // A new name or a path inside a value is not in the row itself.
                 let document_path =
                     table::runtime_projections_use_document_path(&effective_projections, query);
-                // A path starts at its object, so it needs the whole row.
                 let explicit_cols = if document_path {
                     Vec::new()
                 } else {
@@ -340,10 +294,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             return Ok(UnifiedResult::default());
         }
     }
-
-    // The table scan applies its own pagination. Feed DISTINCT the entire
-    // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
-    // A window function sees every row too.
     let needs_all_rows = query.distinct
         || effective_projections
             .iter()
@@ -366,26 +316,14 @@ fn execute_runtime_table_query_materialized_with_exists(
         index_store,
     )?;
     let segment_scan_stats = take_last_segment_scan_stats();
-    // Issue #580 — DeclarativeRetention slice 1. Lazy-on-scan: drop
-    // rows older than `now - retention_duration_ms` after the scan
-    // assembles them, before the result reaches the caller. No-op for
-    // collections without a retention policy on the contract.
     let contract = db.collection_contract_arc(query.table.as_str());
     crate::runtime::retention_filter::apply(&mut records, contract.as_deref());
-    // Issue #585 slice 8 — SESSIONIZE post-scan operator. Annotates
-    // each row with `session_id` (opaque base32) based on the
-    // (actor_col, gap_ms, order_col) supplied either explicitly on
-    // the clause or by the source contract's SESSION_KEY/SESSION_GAP
-    // descriptor defaults. Errors as `RedDBError::Query(
-    // "MissingSessionKey: …")` when neither side supplies the
-    // required fields.
     if let Some(clause) = query.sessionize.as_ref() {
         crate::runtime::sessionize::apply(&mut records, contract.as_deref(), clause)?;
     }
     let columns = projected_columns(&records, &effective_projections);
     if !selects_whole_row(&effective_projections) {
         if query.sessionize.is_some() {
-            // Added to every row, named or not.
             let mut kept = columns.clone();
             kept.push(crate::runtime::sessionize::SESSION_ID_COLUMN.to_string());
             keep_named_columns(query, &mut records, &kept);
@@ -429,16 +367,7 @@ fn selects_whole_row(projections: &[Projection]) -> bool {
             .any(|projection| matches!(projection, Projection::All))
 }
 
-/// Leaves in each record only what the statement names, and what the server
-/// itself says about the row.
-///
-/// Some reads build the whole row, also for a statement that names columns.
-/// The rights were checked for those columns alone, and what is left in a
-/// record can reach the caller: gRPC sends every field, HTTP the ones that
-/// look like the server's, and `SELECT *` from a CTE makes columns of them.
 fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns: &[String]) {
-    // The server's own value can also be found under these names, unless the
-    // row has a field of that name.
     const ALIASES: [(&str, &str); 5] = [
         ("collection", "rcollection"),
         ("kind", "rkind"),
@@ -447,18 +376,15 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
         ("updated_at", "rupdated_at"),
     ];
     let named = |name: &str| columns.iter().any(|column| column == name);
-    // `rtenant` repeats a field of the row, which can be a denied one.
     let hides_tenant = super::authz::denied_columns::hides_tenant;
     let universal = is_universal_query_source(&query.table);
     let mut hide_tenant = !universal && hides_tenant(&query.table);
     let mut hidden_tenants: HashMap<String, bool> = HashMap::new();
-    // The rows of a scan mostly share one list of names: look at it once.
     struct Checked {
         names: Arc<Vec<Arc<str>>>,
         aliases: Vec<(usize, usize)>,
         lost: Option<Lost>,
     }
-    /// The places that a row of this `kind` loses, and the layout after that.
     struct Lost {
         kind: (usize, Value),
         places: Vec<usize>,
@@ -504,8 +430,6 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
             _ => None,
         };
         let graph = matches!(kind.as_deref(), Some("node" | "edge"));
-        // Removed after the loop: an alias needs the server's own value, and
-        // the names come in any order.
         let mut unnamed = Vec::new();
         for name in record.column_names() {
             if named(&name) {
@@ -572,10 +496,6 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
     }
 }
 
-/// The sort drops a key that it can't compute, without an error. Refuse the
-/// keys that it never can: a window function (B-464), EXISTS (B-458), and an
-/// expression with a name that only the select list has (B-471). Grouping sorts
-/// its own output, so it can read those names.
 fn validate_sort_keys(
     order_by: &[OrderByClause],
     items: &[SelectItem],
@@ -633,7 +553,6 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
             } = expr
             {
                 if rhs.any_array_operand().is_some() {
-                    // ANY is part of the comparison syntax, rather than a scalar function.
                     quantified_operands.push(rhs.as_ref());
                 }
             }
@@ -656,13 +575,6 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
     Ok(())
 }
 
-/// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue
-/// #1126). Two rows are duplicates when every projected column holds an
-/// equal value; the first occurrence is kept. Like the UNION DISTINCT
-/// set operator (`storage::query::executors::set_ops`), dedup is keyed on
-/// a row hash — `Value` is not `Hash`/`Eq`, so each cell is folded in via
-/// its deterministic `Debug` rendering, which distinguishes both kind and
-/// payload (`Integer(1)` vs `Float(1.0)` vs `String("1")`).
 fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::HashSet;
@@ -683,7 +595,6 @@ fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) 
 }
 
 fn extract_point_entity_id(filter: &Option<Filter>) -> Option<u64> {
-    // A point shortcut returns the record without evaluating residual predicates.
     if matches!(filter, Some(Filter::Compare { .. })) {
         extract_entity_id_from_filter(filter)
     } else {
@@ -697,7 +608,6 @@ fn resolve_table_row_by_logical_id(
     logical_id: EntityId,
 ) -> RedDBResult<Option<UnifiedEntity>> {
     let store = db.store();
-    // The resident version map does not cover rows evicted by a checkpoint.
     if let Some(entity) =
         crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
             .try_resolve_logical_id(&store, table, logical_id)?
@@ -706,9 +616,6 @@ fn resolve_table_row_by_logical_id(
             .entity_visible_at_read(table, &entity)
             .then(|| super::record_search::StoredRows::of(db, table).read_owned(entity)));
     }
-    // Non-TableRow entities (e.g. TimeSeries points, vectors, graph nodes)
-    // carry their physical EntityId as `rid` and are skipped by the
-    // TableRow-only MVCC resolver above (`B-88b`, mirroring `dml_target_scan`).
     if let Some(entity) = store.try_get(table, logical_id, usize::MAX)? {
         if !matches!(entity.kind, EntityKind::TableRow { .. })
             && db.entity_visible_at_read(table, &entity)
@@ -723,11 +630,6 @@ fn resolve_table_row_by_logical_id(
 
 pub(super) use reddb_engine::query::runtime::field_resolution::runtime_record_has_document_capability;
 
-/// A source-free scalar SELECT (no `FROM`) parses to the synthetic `any`
-/// table with only source-free scalar projections (literals, session
-/// functions like `CURRENT_USER()`, `CONFIG(...)`, ...). It reads no user
-/// table, so table-read authorization must not gate it — the authz layer
-/// consults this to skip projection checks for such queries.
 pub(crate) fn table_query_is_implicit_scalar_select(query: &TableQuery) -> bool {
     query.table == "any"
         && query.alias.is_none()
@@ -739,7 +641,6 @@ pub(crate) fn table_query_is_implicit_scalar_select(query: &TableQuery) -> bool 
             .all(select_item_is_source_free_scalar)
 }
 
-/// Exact storage-free branch used by scalar evaluation and authorization.
 pub(crate) fn table_query_is_storage_free(query: &TableQuery) -> bool {
     table_query_is_implicit_scalar_select(query)
         && !has_aggregate_projections(&effective_table_projections(query))
@@ -803,12 +704,6 @@ fn expr_is_path_like(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal { .. } | Expr::Column { .. })
 }
 
-/// Evaluate a source-free scalar SELECT list via [`evaluator::evaluate`].
-///
-/// Used for `SELECT expr [AS alias] FROM any` when every expression is
-/// column-free (no table scan needed). Falls back to
-/// `join_filter::project_runtime_record_with_db` per-projection for special
-/// functions (CONFIG, KV, ML_*) that the new evaluator doesn't handle yet.
 fn project_scalar_via_evaluator(
     db: Option<&RedDB>,
     items: &[SelectItem],
@@ -829,8 +724,6 @@ fn project_scalar_via_evaluator(
         } else {
             match super::expr_eval::evaluate_typed_expr_with_secret_literals(expr, empty_row) {
                 Ok(v) => v,
-                // Fall back for CONFIG, KV, ML_* and any other special-cased
-                // functions the evaluator does not cover yet.
                 Err(evaluator::EvalError::UnknownFunction { .. }) => {
                     super::join_filter::project_runtime_record_with_db(
                         db,
@@ -869,19 +762,12 @@ fn project_scalar_via_evaluator(
         columns.push(std::sync::Arc::from(col_name));
         values.push(value);
     }
-    // SQL projections can repeat a label. Keep each evaluated value in its
-    // own slot so positional consumers can return both without renaming them.
     Ok(UnifiedRecord::with_schema(
         std::sync::Arc::new(columns),
         values,
     ))
 }
 
-/// Resolve the PG session-context functions (`CURRENT_USER`, `CURRENT_ROLE`,
-/// `CURRENT_TENANT`, and their SQL aliases) against the thread-local auth
-/// identity installed by the transport layer (e.g. the PG-Wire password-auth
-/// flow). Returns `None` for any other expression so the caller falls through
-/// to the ordinary evaluator.
 fn session_context_scalar_value(expr: &Expr) -> Option<Value> {
     let name = match expr {
         Expr::FunctionCall { name, args, .. } if args.is_empty() => name.as_str(),
@@ -909,15 +795,6 @@ fn session_context_scalar_value(expr: &Expr) -> Option<Value> {
         ),
         _ => None,
     }
-}
-
-pub(super) fn evaluate_runtime_document_filter(
-    record: &UnifiedRecord,
-    filter: &reddb_rql::ast::Filter,
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) -> bool {
-    evaluate_runtime_filter(record, filter, table_name, table_alias)
 }
 
 pub(super) fn runtime_record_rank_score(record: &UnifiedRecord) -> f64 {
@@ -970,8 +847,6 @@ pub(super) fn execute_runtime_canonical_expr_node(
                     )
                 )
             {
-                // HYBRID's structured lane and vector-source subqueries must
-                // not bypass the relational authorization entry point.
                 let mut side = table.clone();
                 super::view_select::name_columns(&mut side, true);
                 let side = QueryExpr::Table(side);

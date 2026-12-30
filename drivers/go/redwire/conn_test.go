@@ -13,9 +13,6 @@ import (
 	"time"
 )
 
-// fakeServer drives one side of net.Pipe with a scripted reply pattern. We
-// don't try to fake a full RedWire server — just enough to walk the client
-// through the handshake states the tests want to cover.
 type fakeServer struct {
 	t           *testing.T
 	server      net.Conn
@@ -80,9 +77,6 @@ func (s *fakeServer) writeFrame(f *Frame) {
 	}
 }
 
-// connectViaPipe runs Conn.handshake against the supplied client side of a
-// net.Pipe. We can't go through Dial() because that opens a real socket — so
-// drive the same logic in-process.
 func connectViaPipe(t *testing.T, clientSide net.Conn, opts ConnOptions) (*Conn, error) {
 	t.Helper()
 	c := &Conn{raw: clientSide}
@@ -94,8 +88,6 @@ func connectViaPipe(t *testing.T, clientSide net.Conn, opts ConnOptions) (*Conn,
 	return c, nil
 }
 
-// Anonymous handshake — server picks `anonymous`, client sends empty
-// AuthResponse, server replies AuthOk.
 func TestHandshake_AnonymousHappyPath(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -147,7 +139,6 @@ func TestHandshake_AnonymousHappyPath(t *testing.T) {
 	}
 }
 
-// Bearer happy path — server picks bearer, client sends token, server AuthOks.
 func TestHandshake_BearerHappyPath(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -185,8 +176,6 @@ func TestHandshake_BearerHappyPath(t *testing.T) {
 	}
 }
 
-// AuthFail at HelloAck — server can refuse before even revealing the chosen
-// method.
 func TestHandshake_AuthFailAtHelloAck(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -211,7 +200,6 @@ func TestHandshake_AuthFailAtHelloAck(t *testing.T) {
 	}
 }
 
-// AuthFail at AuthOk stage — credentials rejected after reaching the auth-ok step.
 func TestHandshake_AuthFailAtAuthOk(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -239,7 +227,6 @@ func TestHandshake_AuthFailAtAuthOk(t *testing.T) {
 	}
 }
 
-// HelloAck with unparseable JSON — must surface a protocol error.
 func TestHandshake_MalformedHelloAck(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -258,7 +245,6 @@ func TestHandshake_MalformedHelloAck(t *testing.T) {
 	}
 }
 
-// Server sends an unexpected kind instead of HelloAck.
 func TestHandshake_UnexpectedKindInsteadOfHelloAck(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -268,7 +254,6 @@ func TestHandshake_UnexpectedKindInsteadOfHelloAck(t *testing.T) {
 		defer srv.wg.Done()
 		srv.consumeMagic()
 		_ = srv.readFrame()
-		// Send a Pong instead of HelloAck.
 		srv.writeFrame(NewFrame(KindPong, 1, nil))
 	}()
 
@@ -281,8 +266,6 @@ func TestHandshake_UnexpectedKindInsteadOfHelloAck(t *testing.T) {
 	}
 }
 
-// Server picks bearer but the client only offered anonymous — driver must
-// abort cleanly with a refusal.
 func TestHandshake_ServerPicksBearerButNoToken(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -304,8 +287,6 @@ func TestHandshake_ServerPicksBearerButNoToken(t *testing.T) {
 	}
 }
 
-// SCRAM happy path — full 3-RTT exchange. Server runs the matching server-side
-// math so the client's proof verifies; AuthOk carries server signature.
 func TestHandshake_ScramHappyPath(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -322,7 +303,6 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		ackBody, _ := json.Marshal(map[string]any{"auth": "scram-sha-256"})
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, ackBody))
 
-		// Read client-first (JSON {client_first: "n,,n=...,r=..."}).
 		first := srv.readFrame()
 		var firstObj map[string]any
 		if err := json.Unmarshal(first.Payload, &firstObj); err != nil {
@@ -341,7 +321,6 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		serverFirst := []byte("r=" + combined + ",s=" + EncodeBase64Std(salt) + ",i=" + itoa(iter))
 		srv.writeFrame(NewFrame(KindAuthRequest, first.CorrelationID, serverFirst))
 
-		// Read client-final (JSON {client_final: "c=biws,r=...,p=..."}).
 		final := srv.readFrame()
 		var finalObj map[string]any
 		_ = json.Unmarshal(final.Payload, &finalObj)
@@ -349,15 +328,13 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		clientFinalNoProof := stripProof(clientFinal)
 		am := AuthMessage(bare, string(serverFirst), clientFinalNoProof)
 
-		// Server-side: verify proof.
 		salted := PBKDF2SHA256(password, salt, iter)
 		clientKey := HMACSHA256(salted[:], []byte("Client Key"))
 		storedKey := SHA256(clientKey[:])
 		expected := HMACSHA256(storedKey[:], am)
 		expectedProof := XOR(clientKey[:], expected[:])
-		_ = expectedProof // sanity; we only check via the same primitives
+		_ = expectedProof
 
-		// Build server signature for AuthOk.v.
 		serverKey := HMACSHA256(salted[:], []byte("Server Key"))
 		serverSig := HMACSHA256(serverKey[:], am)
 		okBody, _ := json.Marshal(map[string]any{
@@ -389,7 +366,6 @@ func stripProof(s string) string {
 }
 
 func itoa(u uint32) string {
-	// Small inline int-to-string to avoid pulling strconv into hot path tests.
 	if u == 0 {
 		return "0"
 	}
@@ -403,12 +379,10 @@ func itoa(u uint32) string {
 	return string(buf[i:])
 }
 
-// Round-trip Query against a fake server that responds with Result.
 func TestQuery_RoundTrip(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
 
-	// Run a minimal handshake then answer one Query.
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -419,7 +393,6 @@ func TestQuery_RoundTrip(t *testing.T) {
 		_ = srv.readFrame()
 		ok, _ := json.Marshal(map[string]any{"session_id": "s1"})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
-		// Now serve one query.
 		q := srv.readFrame()
 		if q.Kind != KindQuery {
 			t.Errorf("expected Query, got 0x%02x", q.Kind)
@@ -440,7 +413,6 @@ func TestQuery_RoundTrip(t *testing.T) {
 	}
 }
 
-// Engine-error path: server sends Error frame; driver returns a wrapped error.
 func TestQuery_ServerError(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
@@ -472,7 +444,6 @@ func TestQuery_ServerError(t *testing.T) {
 	}
 }
 
-// Reading from a closed connection must error rather than block.
 func TestReadFrame_OnClosedPipe(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	_ = serverSide.Close()
@@ -483,7 +454,6 @@ func TestReadFrame_OnClosedPipe(t *testing.T) {
 		t.Fatal("expected error on closed pipe")
 	}
 	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
-		// timeouts are also acceptable
 		t.Logf("got error: %v", err)
 	}
 	_ = clientSide.Close()

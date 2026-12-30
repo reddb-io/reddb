@@ -1,12 +1,7 @@
-//! Reference Types for Cross-Entity Linking
-//!
-//! TableRef, NodeRef, VectorRef, and AnyRef for metadata linking.
-
 use std::collections::HashMap;
 
 use super::super::{EntityId, MetadataValue};
 
-/// Reference to a table row (for metadata linking)
 #[derive(Debug, Clone)]
 pub struct TableRef {
     pub table: String,
@@ -21,7 +16,6 @@ impl TableRef {
         }
     }
 
-    /// Convert to MetadataValue for storage
     pub fn to_metadata(&self) -> MetadataValue {
         MetadataValue::Object(HashMap::from([
             (
@@ -37,7 +31,6 @@ impl TableRef {
     }
 }
 
-/// Reference to a graph node (for metadata linking)
 #[derive(Debug, Clone)]
 pub struct NodeRef {
     pub collection: String,
@@ -70,7 +63,6 @@ impl NodeRef {
     }
 }
 
-/// Reference to a vector (for metadata linking)
 #[derive(Debug, Clone)]
 pub struct VectorRef {
     pub collection: String,
@@ -103,7 +95,6 @@ impl VectorRef {
     }
 }
 
-/// Universal reference enum - can point to anything
 #[derive(Debug, Clone)]
 pub enum AnyRef {
     Table(TableRef),

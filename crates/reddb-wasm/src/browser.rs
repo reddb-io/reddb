@@ -6,7 +6,6 @@ use wasm_bindgen::prelude::*;
 
 const MAX_EXACT_OFFSET: u64 = (1u64 << 53) - 1;
 
-/// Contract shared by the JS worker and foreign-language browser adapters.
 #[wasm_bindgen(js_name = runtimeInfo)]
 pub fn runtime_info() -> Result<JsValue, JsValue> {
     let info = reddb_engine::json!({
@@ -90,7 +89,6 @@ fn exact_integer(value: f64) -> io::Result<u64> {
             "browser value must be an exact nonnegative integer",
         ));
     }
-    // The checks above reject fractions and values outside the exact JS range.
     #[allow(clippy::cast_possible_truncation)]
     let integer = value as u64;
     Ok(integer)
@@ -168,21 +166,16 @@ impl VfsFile for BrowserFile {
     }
 }
 
-/// Canonical `.rdb` artifact I/O. The worker owns and closes the underlying
-/// exclusive access handle; freeing this wrapper never unlocks it early.
 #[wasm_bindgen]
 pub struct BrowserArtifact {
     file: EmbeddedRdbFile<BrowserFile>,
 }
 
-/// Local SQL over the same canonical snapshot/WAL publication and recovery path.
-/// The worker retains the exclusive OPFS handle until this wrapper is freed.
 #[wasm_bindgen]
 pub struct BrowserDatabase {
     database: reddb_engine::query::local_database::LocalDatabase<BrowserFile>,
 }
 
-/// Opaque, zeroizing key owned by the initialized Worker session, not JS storage.
 #[wasm_bindgen]
 pub struct BrowserVaultKey {
     key: reddb_engine::query::local_database::vault::LocalVaultKey,
@@ -222,7 +215,6 @@ fn query_parameter(value: JsValue) -> Result<reddb_types::Value, JsValue> {
             if value.abs() > MAX_EXACT_OFFSET as f64 {
                 return Err(invalid());
             }
-            // Finite, integral and bounded to JS's safe range, which fits i64.
             #[allow(clippy::cast_possible_truncation)]
             let integer = value as i64;
             Ok(Value::Integer(integer))
@@ -470,7 +462,6 @@ impl BrowserArtifact {
         self.file.read_snapshot().map_err(js_error)
     }
 
-    /// String-valued counters preserve all u64 bits across JavaScript.
     pub fn generation(&mut self) -> Result<String, JsValue> {
         Ok(self
             .file
@@ -487,7 +478,6 @@ pub fn validate_query(sql: &str) -> Result<(), JsValue> {
     reddb_rql::parse_frontend(sql).map(|_| ()).map_err(js_error)
 }
 
-/// Experimental storage-free execution, using the native scalar evaluator.
 #[wasm_bindgen(js_name = executeScalar)]
 pub fn execute_scalar(sql: &str) -> Result<JsValue, JsValue> {
     use reddb_engine::query::scalar::{execute, ScalarError};
@@ -499,7 +489,6 @@ pub fn execute_scalar(sql: &str) -> Result<JsValue, JsValue> {
             ScalarError::Evaluation(_) => "QUERY_EVALUATION_ERROR",
         };
         let error = Error::new(&failure.to_string());
-        // Own, extensible Error object; Reflect failure is still propagated.
         match js_sys::Reflect::set(&error, &"code".into(), &code.into()) {
             Ok(_) => error.into(),
             Err(error) => error,

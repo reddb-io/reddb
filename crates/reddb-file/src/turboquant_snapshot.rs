@@ -220,7 +220,6 @@ mod tests {
 
     #[test]
     fn reads_and_writes_legacy_snapshot_checksums() {
-        // Version 1 snapshot produced with the original bitwise IEEE CRC-32.
         let legacy = [
             46, 84, 86, 83, 78, 65, 80, 1, 1, 0, 0, 0, 2, 0, 0, 0, 123, 0, 0, 0, 0, 0, 0, 0, 42, 0,
             0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 190, 90, 15, 164, 24, 250, 127, 132, 7, 0, 0,

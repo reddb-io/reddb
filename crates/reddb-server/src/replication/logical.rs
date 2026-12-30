@@ -1,5 +1,3 @@
-//! Logical replication helpers shared by replica apply and point-in-time restore.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
@@ -18,17 +16,11 @@ use crate::storage::unified::{DeferredStoreWalActions, Metadata};
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedEntity, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
 
-// Checkpoints upgrade each peer independently. The range payload must carry
-// its own codec version even when the receiver still stores v11 pages.
 pub(crate) use reddb_wire::replication::change_record::{
     OP_DEDUP_SYSTEM_COLLECTION, RANGE_METRICS_KIND,
 };
 pub(crate) const RANGE_METRICS_FORMAT: u32 = reddb_file::native_store::STORE_VERSION_V14;
 
-/// Strictly verify an op-dedup replication record before mutating storage or WAL.
-///
-/// Enforces canonical key syntax, matching `range_id`, BLAKE3 record checksum,
-/// and exact `client_op_id` parity between the wire key and decoded record body.
 fn decode_and_verify_op_dedup_record<'a>(
     record: &'a ChangeRecord,
     range_fence: Option<&RangeAuthority>,
@@ -59,11 +51,6 @@ fn decode_and_verify_op_dedup_record<'a>(
     Ok((target_collection, range_id, decoded))
 }
 
-/// Resolve the user collection name whose `RangeCursor` tracks `record`.
-///
-/// For op-dedup records, resolves to the target user collection rather than
-/// `red.cluster.op_dedup`. For `Transaction` envelopes whose outer `collection`
-/// is empty, resolves from the first member record.
 fn range_cursor_collection_for_record<'a>(
     record: &'a ChangeRecord,
     tx_members: Option<&'a [ChangeRecord]>,
@@ -352,9 +339,6 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
             .get()
             .and_then(crate::runtime::WeakRuntime::upgrade)
         {
-            // The primary already built and registered the index locally before
-            // enqueuing the CreateIndex record (and still holds the collection
-            // topology write lock); only replicas/restore paths need to build it.
             if runtime.primary_replication().is_none() {
                 if spec.drop {
                     runtime.apply_replicated_drop_index(&spec)?;
@@ -382,8 +366,6 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
         let name = &record.collection;
         let exists = catalog_already_installed(db, &contract, &options)?;
         if let Some(column) = &options.tenant_column {
-            // Replay can resume from a crash after the marker became durable.
-            // Publish the live policy before the collection can receive rows.
             if !exists {
                 store.try_set_config_tree(
                     &format!("tenant_tables.{name}.column"),
@@ -391,15 +373,12 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                 )?;
             }
             if let Some(runtime) = &runtime {
-                // The definition of the table comes after this.
                 let declared = keyword_columns::column_names(&contract);
                 let column = keyword_columns::declared_tenant_column(declared, column);
                 runtime.install_tenant_policy(name, &column);
             }
         }
         if !exists {
-            // Install ownership and the model before exposing the collection.
-            // After a crash, either metadata write may already be durable.
             if let Some(runtime) = &runtime {
                 runtime.sync_table_masking_from_contract(&contract);
             }
@@ -435,9 +414,6 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
     }
     if let Some(runtime) = runtime {
-        // On a primary, execute_create_table installs PK and tenant indexes
-        // right after releasing vault_publication_lock. On replicas/restore,
-        // install them here so point lookups use O(1) indexes instead of scans.
         if runtime.primary_replication().is_none() {
             if !pk_columns.is_empty() {
                 runtime.ensure_primary_key_index(&record.collection, &pk_columns);
@@ -451,8 +427,6 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
     Ok(())
 }
 
-/// Under the storage publication fence, distinguish an idempotent delivery
-/// from a conflicting name or owner. Check on the primary before outbox admission.
 fn catalog_already_installed(
     db: &RedDB,
     contract: &crate::physical::CollectionContract,
@@ -462,9 +436,6 @@ fn catalog_already_installed(
     let name = &contract.name;
     let exists = db.store().get_collection(name).is_some();
     let saved = db.collection_contract(name);
-    // After a restart a replica can receive CREATE again when it already has a
-    // later ALTER of the same table, or a later table with the same name. That
-    // ALTER, or the DROP in between, is on its way too.
     if exists
         && saved.as_ref().is_some_and(|saved| {
             (saved.created_at_unix_ms, saved.version)
@@ -489,7 +460,6 @@ fn catalog_already_installed(
     if saved.as_ref().is_some_and(|saved| {
         collection_contract_to_json(saved) != collection_contract_to_json(contract)
     }) || (exists && saved.is_none())
-        // Without the collection, this is the owner of one that was dropped.
         || (exists && owner != options.owner.as_deref().map(reddb_types::Value::text))
         || tenant_conflict
     {
@@ -506,11 +476,6 @@ pub enum ApplyMode {
     Restore,
 }
 
-/// PLAN.md Phase 11.5 — counters the replica apply loop bumps when an
-/// invariant breaks. Surfaced via `reddb_replica_apply_errors_total`.
-/// Decode errors aren't strictly apply errors but they share the same
-/// observability lane so dashboards alert on "replica is ingesting
-/// trash from primary regardless of cause".
 #[derive(Debug, Default)]
 pub struct ReplicaApplyMetrics {
     #[cfg(test)]
@@ -519,28 +484,9 @@ pub struct ReplicaApplyMetrics {
     pub divergence_total: std::sync::atomic::AtomicU64,
     pub apply_error_total: std::sync::atomic::AtomicU64,
     pub decode_error_total: std::sync::atomic::AtomicU64,
-    /// Issue #814 — a delete (or other apply) that found no target on the
-    /// replica: a missing collection or a missing entity. Non-fatal (the
-    /// LSN chain still advances so idempotent re-pull converges, see
-    /// #813), but recorded so a missed delete that drives collection-count
-    /// drift leaves a trail instead of being swallowed by `let _ =`.
     pub apply_miss_total: std::sync::atomic::AtomicU64,
-    /// Issue #835 — a record carrying a term *behind* the replica's current
-    /// term was fenced at the apply boundary (a returning ex-primary on a
-    /// stale term). Fail-closed: the record is rejected and the LSN/term
-    /// chain does not advance, so the deposed primary cannot move any
-    /// watermark until it re-syncs under the new term.
     pub fenced_total: std::sync::atomic::AtomicU64,
-    /// Issue #1242 — entity-payload bytes from successfully applied WAL
-    /// records (entity_bytes for insert/update, refresh payload for
-    /// refresh; deletes carry no payload and contribute 0). Monotonic
-    /// within one process lifetime; reset-aware for readers after restart.
-    /// Surfaced via `reddb_replication_apply_bytes_total`.
     pub bytes_applied_total: std::sync::atomic::AtomicU64,
-    /// Issue #1242 — count of WAL records successfully applied (Applied
-    /// outcome only; Idempotent and Skipped are excluded). Monotonic
-    /// within one process lifetime. Surfaced via
-    /// `reddb_replication_apply_records_total`.
     pub records_applied_total: std::sync::atomic::AtomicU64,
 }
 
@@ -587,10 +533,6 @@ impl ReplicaApplyMetrics {
         ]
     }
 
-    /// Issue #1242 — throughput snapshot: `(bytes_applied_total,
-    /// records_applied_total)`. Both are monotonic within a process
-    /// lifetime and zero after restart, so callers that track rate must
-    /// detect a reset (new value < prior value) and treat it as a restart.
     pub fn snapshot_throughput(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (
@@ -606,11 +548,7 @@ pub enum ApplyErrorKind {
     Divergence,
     Apply,
     Decode,
-    /// Issue #814 — apply ran against a missing target (delete on an
-    /// absent collection/entity). Non-fatal divergence signal.
     Miss,
-    /// Issue #835 — a record from a term behind the replica's current term
-    /// was fenced at the apply boundary (a stale ex-primary). Fail-closed.
     Fenced,
 }
 
@@ -639,18 +577,10 @@ impl LogicalApplyError {
     }
 }
 
-/// Outcome of a single `apply` call. `Applied` advances the chain;
-/// `Idempotent` and `Skipped` are no-ops (we already saw an
-/// equal-or-newer LSN). `Gap` and `Divergence` (returned via
-/// `LogicalApplyError`) are fail-closed — callers (replica fetcher,
-/// restore loop) should mark the instance unhealthy and stop applying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// Normal monotonic advance.
     Applied,
-    /// Same LSN as last applied with same payload hash — log + skip.
     Idempotent,
-    /// Older LSN than what we already have — log + skip.
     Skipped,
 }
 
@@ -671,22 +601,11 @@ pub enum LogicalApplyError {
         lsn: u64,
         source: RedDBError,
     },
-    /// Issue #835 — the record's term is behind the replica's current
-    /// term: a returning ex-primary streaming on a stale, superseded term.
-    /// Rejected at the apply boundary so the deposed primary cannot apply
-    /// or advance any watermark until it re-syncs under the new term.
     StaleTermFenced {
         record_term: u64,
         current_term: u64,
         lsn: u64,
     },
-    /// Issue #991 — the record is stamped for a range whose authority
-    /// watermark has moved past it: a write from a deposed range owner
-    /// (stale ownership epoch) or a superseded timeline (stale term) for the
-    /// target range. Rejected at the apply boundary before the LSN state
-    /// machine runs — fail-closed, so a stale owner cannot apply or advance
-    /// the chain/watermark for that range. Shares the `Fenced` metrics lane
-    /// with the global stale-term fence.
     RangeFenced {
         range_id: u64,
         lsn: u64,
@@ -793,10 +712,6 @@ impl std::fmt::Display for BookmarkWaitError {
 
 impl std::error::Error for BookmarkWaitError {}
 
-/// Shared logical change applier so replica replay and PITR converge on the
-/// same semantics. Stateful (PLAN.md Phase 11.5): tracks the last applied
-/// LSN + payload hash so duplicates / older LSNs / gaps / divergences are
-/// detected explicitly.
 pub struct LogicalChangeApplier {
     last_applied_term: AtomicU64,
     term_fence: TermFence<crate::replication::fence::SharedTermStore>,
@@ -805,18 +720,10 @@ pub struct LogicalChangeApplier {
     last_payload_hash: Mutex<Option<[u8; 32]>>,
     apply_wait: (Mutex<()>, Condvar),
     apply_lock: Mutex<()>,
-    /// Issue #814 — metrics the apply path bumps when a record runs
-    /// against a missing target. The production replica loop shares the
-    /// runtime's `ReplicaApplyMetrics` here so `/metrics` surfaces misses;
-    /// other callers (PITR, tests) get a private default that no one reads.
     metrics: std::sync::Arc<ReplicaApplyMetrics>,
 }
 
 impl LogicalChangeApplier {
-    /// Build a fresh applier. `starting_lsn` is the LSN already
-    /// covered by the snapshot (or `0` for an empty replica). The
-    /// next acceptable record is any positive LSN; from there the
-    /// chain advances by 1.
     pub fn new(starting_lsn: u64) -> Self {
         Self::with_metrics(
             starting_lsn,
@@ -824,10 +731,6 @@ impl LogicalChangeApplier {
         )
     }
 
-    /// Build an applier that records apply misses / errors into a shared
-    /// `ReplicaApplyMetrics` (issue #814). The production replica loop
-    /// passes the runtime's metrics so a swallowed delete leaves a trail
-    /// on `reddb_replica_apply_errors_total{kind="apply_miss"}`.
     pub fn with_metrics(starting_lsn: u64, metrics: std::sync::Arc<ReplicaApplyMetrics>) -> Self {
         Self::with_watermark(
             starting_lsn,
@@ -868,7 +771,6 @@ impl LogicalChangeApplier {
         }
     }
 
-    /// The metrics handle this applier records misses/errors into.
     pub fn metrics(&self) -> &std::sync::Arc<ReplicaApplyMetrics> {
         &self.metrics
     }
@@ -885,8 +787,6 @@ impl LogicalChangeApplier {
         self.last_applied_term.load(Ordering::Acquire)
     }
 
-    /// Advance this applier's watermark after a fenced full-range snapshot
-    /// install so subsequent incremental LSNs continue monotonically with zero gap.
     pub fn set_snapshot_watermark(&self, term: u64, lsn: u64) {
         self.last_applied_term.store(term, Ordering::Release);
         self.last_applied_lsn.store(lsn, Ordering::Release);
@@ -941,13 +841,6 @@ impl LogicalChangeApplier {
         }
     }
 
-    /// Apply one logical change record. The state machine:
-    /// - first record after `starting_lsn == 0` → apply, anchor.
-    /// - `lsn == last + 1` → apply, advance.
-    /// - `lsn == last` && payload hash equal → idempotent skip.
-    /// - `lsn == last` && payload hash differs → `Divergence` (fail closed).
-    /// - `lsn < last` → older replay, skip with debug log.
-    /// - `lsn > last + 1` → `Gap` (fail closed; caller marks unhealthy).
     pub fn apply(
         &self,
         db: &RedDB,
@@ -957,14 +850,6 @@ impl LogicalChangeApplier {
         self.apply_fenced(db, record, mode, None)
     }
 
-    /// Apply one record, first gating it against the target range's authority
-    /// watermark (issue #991). When `range_fence` is `Some`, a record stamped
-    /// for that range whose term or ownership epoch is behind the watermark is
-    /// rejected before the global term fence and the LSN state machine run —
-    /// fail-closed, so a deposed range owner cannot advance anything. Records
-    /// for a different range, or with no range identity (legacy /
-    /// non-range-replicated), pass the range fence untouched. `apply` is the
-    /// unfenced shorthand for callers that do not yet hold range authority.
     pub fn apply_fenced(
         &self,
         db: &RedDB,
@@ -983,16 +868,9 @@ impl LogicalChangeApplier {
         range_fence: Option<&RangeAuthority>,
         publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
     ) -> Result<ApplyOutcome, LogicalApplyError> {
-        // Serialize validation, publication and frontier advancement. Keep this
-        // separate from bookmark waits so their deadlines still work during I/O.
         let _apply = self.apply_lock.lock().expect("apply mutex");
         let last = self.last_applied_lsn.load(Ordering::Acquire);
         let last_term = self.last_applied_term.load(Ordering::Acquire);
-
-        // Per-range authority fence (issue #991). Runs before the global
-        // term fence so a stale ownership epoch is rejected even when the
-        // record's term is otherwise current. Only records stamped for the
-        // fence's range are gated; the rest fall through.
         if let Some(fence) = range_fence {
             if let Err(reason) = fence.admit(record) {
                 self.metrics.record(ApplyErrorKind::Fenced);
@@ -1003,11 +881,6 @@ impl LogicalChangeApplier {
                 });
             }
         }
-
-        // Stale-term fence (issue #835, ADR 0030). Run the shared primitive
-        // before the LSN state machine so a stale ex-primary can neither
-        // apply nor advance the chain/watermark. TermFence also adopts a
-        // higher term before admitting its record.
         if let FenceVerdict::Fenced(rejection) = self
             .term_fence
             .admit_record(record.term)
@@ -1060,13 +933,6 @@ impl LogicalChangeApplier {
         Ok(ApplyOutcome::Applied)
     }
 
-    /// Apply a contiguous batch of records inside a single durable deferred WAL
-    /// flush (`StoreWalCaptureGuard`) so multi-row batches and coalesced
-    /// hot-mirror writes pay ONE group-commit `fsync` instead of one per row.
-    ///
-    /// Enforces `RangeAuthority`, `TermFence`, and LSN monotonicity fail-closed
-    /// before mutating storage, and only advances `last_applied_lsn` AFTER the
-    /// durable WAL batch commit succeeds.
     pub fn apply_fenced_batch(
         &self,
         db: &RedDB,
@@ -1078,10 +944,6 @@ impl LogicalChangeApplier {
     }
 }
 
-/// Deferred applied-LSN publication handle returned by
-/// [`LogicalChangeApplier::apply_range_batch_staged`] so a multi-range
-/// hot-mirror stream drain can coalesce ONE `.rdb` WAL `fdatasync` across all
-/// ranges before advancing any range's `last_applied_lsn` watermark.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingRangeAppliedPublish {
     term: u64,
@@ -1090,8 +952,6 @@ pub(crate) struct PendingRangeAppliedPublish {
 }
 
 impl LogicalChangeApplier {
-    /// Apply a hot-mirror batch of one cluster range and commit the position
-    /// it reaches in the same WAL group, so a restart finds both or neither.
     pub(crate) fn apply_range_batch(
         &self,
         db: &RedDB,
@@ -1111,11 +971,6 @@ impl LogicalChangeApplier {
         Ok(applied)
     }
 
-    /// Staged variant of [`Self::apply_range_batch`] for callers running inside
-    /// a `DeferredFsyncScope`: installs rows + cursor and enqueues the WAL
-    /// actions, returning a [`PendingRangeAppliedPublish`] handle that the
-    /// caller MUST pass to [`Self::commit_pending_applied`] ONLY AFTER
-    /// `complete_deferred_fsyncs` confirms durability on disk.
     pub(crate) fn apply_range_batch_staged(
         &self,
         db: &RedDB,
@@ -1133,8 +988,6 @@ impl LogicalChangeApplier {
         )
     }
 
-    /// Advance this applier's published watermark after the caller's deferred
-    /// WAL `fdatasync` succeeds.
     pub(crate) fn commit_pending_applied(&self, pending: PendingRangeAppliedPublish) {
         let _wait = self.apply_wait.0.lock().expect("apply wait mutex");
         self.last_applied_term
@@ -1237,8 +1090,6 @@ impl LogicalChangeApplier {
             || (records.len() == 1 && position.is_none() && publish_progress.is_none())
         {
             if let Some(range_id) = position {
-                // Each record below commits alone. Forget the position first,
-                // so a crash between two of them cannot leave it stale.
                 let tail_collection = range_cursor_collection_for_record(tail, None);
                 db.store()
                     .stage_range_cursor(tail_collection, range_id, None)
@@ -1263,11 +1114,6 @@ impl LogicalChangeApplier {
         let initial_last = self.last_applied_lsn.load(Ordering::Acquire);
         let last_term = self.last_applied_term.load(Ordering::Acquire);
         let initial_hash = *self.last_payload_hash.lock().expect("payload hash mutex");
-
-        // Fail-closed pre-validation of every record in the batch before
-        // touching storage or WAL. Hashing is lazy: monotonic LSNs avoid
-        // N-1 throwaway SHA-256 passes, computing payload hashes only on
-        // same-LSN duplicate/divergence checks and once for the batch tail.
         let mut expected_last = initial_last;
         let mut expected_hash = initial_hash;
         let mut expected_record: Option<&ChangeRecord> = None;
@@ -1346,11 +1192,6 @@ impl LogicalChangeApplier {
         let store = db.store();
         let last_rec = *to_apply.last().expect("non-empty batch");
         let last_hash = expected_hash.unwrap_or_else(|| record_payload_hash(last_rec));
-        // Pre-validate and decode any plain DML `ChangeOperation::Transaction`
-        // envelopes (e.g., atomic KV replacements `[Delete(old), Insert(new)]`
-        // and multi-row `BEGIN..COMMIT` DML batches) before touching storage or
-        // WAL so an entire coalesced Stage-2 wave shares ONE `StoreWalCaptureGuard`
-        // and ONE `RRP1` stage-backed progress bookmark (`B-48`).
         let mut decoded_txs: Vec<Option<Vec<ChangeRecord>>> = Vec::with_capacity(to_apply.len());
         let mut all_members_plain = true;
         let mut has_op_dedup = false;
@@ -1359,8 +1200,6 @@ impl LogicalChangeApplier {
                 all_members_plain = false;
                 decoded_txs.push(None);
             } else if rec.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                // Pre-verify top-level op-dedup records fail-closed BEFORE
-                // acquiring locks or mutating any user rows.
                 decode_and_verify_op_dedup_record(rec, range_fence).map_err(|source| {
                     LogicalApplyError::Apply {
                         lsn: rec.lsn,
@@ -1599,9 +1438,6 @@ impl LogicalChangeApplier {
                     }
                 }
             }
-            // Release `vault_publication_lock` and index topology guards before
-            // awaiting the coalesced `WalDurableGrouped` fsync so concurrent
-            // hot-mirror range streams and local owner writes share ONE fsync!
             drop(_storage_publication);
             drop(_topology);
             drop(_publication);
@@ -1647,8 +1483,6 @@ impl LogicalChangeApplier {
             self.publish_applied(last_rec, last_hash);
             return Ok((to_apply.len(), None));
         }
-
-        // `has_catalog_envelope` sent every other batch the other way.
         Err(LogicalApplyError::Apply {
             lsn: last_rec.lsn,
             source: RedDBError::Internal("a batch of rows contains a catalog change".into()),
@@ -1656,7 +1490,6 @@ impl LogicalChangeApplier {
     }
 
     fn publish_applied(&self, record: &ChangeRecord, payload_hash: [u8; 32]) {
-        // Coordinate the predicate and notification with Condvar::wait_timeout.
         let _wait = self.apply_wait.0.lock().expect("apply wait mutex");
         self.last_applied_term.store(record.term, Ordering::Release);
         self.last_applied_lsn.store(record.lsn, Ordering::Release);
@@ -1691,24 +1524,10 @@ impl LogicalChangeApplier {
         })
     }
 
-    /// Stateless apply — applies the record without monotonicity
-    /// checks. Kept for callers that don't yet thread the stateful
-    /// applier through. New code should prefer
-    /// `LogicalChangeApplier::new()` + `apply()`. Apply misses (delete
-    /// against a missing target) are recorded into a throwaway metrics
-    /// handle; use [`apply_record_with_metrics`] to surface them.
     pub fn apply_record(db: &RedDB, record: &ChangeRecord, mode: ApplyMode) -> RedDBResult<()> {
         Self::apply_record_with_metrics(db, record, mode, &ReplicaApplyMetrics::default())
     }
 
-    /// Stateless apply that records apply misses (issue #814) into
-    /// `metrics`. A delete against a missing collection or a missing
-    /// entity is a non-fatal divergence signal: it bumps
-    /// `ApplyErrorKind::Miss` and emits a structured warn line, but still
-    /// returns `Ok(())` so the LSN chain advances and idempotent re-pull
-    /// (#813) converges. A genuine (non-missing-target) store error on a
-    /// delete propagates as a real apply error — counted, fail-closed —
-    /// rather than being swallowed by the old `let _ =`.
     pub fn apply_record_with_metrics(
         db: &RedDB,
         record: &ChangeRecord,
@@ -1744,9 +1563,6 @@ impl LogicalChangeApplier {
                 "cannot apply logical changes to a read-only database".into(),
             ));
         }
-        // ADR 0089 Step 4: intercept op-dedup replication records BEFORE normal
-        // entity deserialization, verify BLAKE3 integrity fail-closed, and stage
-        // into `red.cluster.op_dedup` inside the caller's active WAL capture.
         if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
             let (target_collection, range_id, decoded) =
                 decode_and_verify_op_dedup_record(record, None)?;
@@ -1775,10 +1591,6 @@ impl LogicalChangeApplier {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        // Issue #1242 — compute payload bytes before the apply so we can
-        // increment the throughput counter unconditionally at the end (early
-        // `return Err` paths skip the counter, correctly counting only
-        // successful applies).
         let payload_bytes: u64 = match record.operation {
             ChangeOperation::Insert | ChangeOperation::Update => record
                 .entity_bytes
@@ -1833,8 +1645,6 @@ impl LogicalChangeApplier {
             Some((_, has_idx, _)) => *has_idx,
             None => indexes.is_some_and(|idx| idx.has_any_index_for_collection(&record.collection)),
         };
-        // Decode before changing either data or indexes. Collect only affected
-        // physical versions, except Refresh which replaces the whole collection.
         let mut incoming = record
             .entity_bytes
             .as_ref()
@@ -1857,14 +1667,10 @@ impl LogicalChangeApplier {
                 "replication entity identity does not match its payload".into(),
             ));
         }
-        // Range copies transport native series tags inline. Rebuild the local
-        // dictionary and its tag index in the same WAL capture as the point.
         if record.range_id.is_some() && record.entity_kind != RANGE_METRICS_KIND {
             if let Some(crate::storage::EntityData::TimeSeries(point)) =
                 incoming.as_mut().map(|entity| &mut entity.data)
             {
-                // Older senders encoded only a dictionary ID. Even a matching
-                // local ID can describe a different host on this replica.
                 if point.series_id.is_some() {
                     return Err(RedDBError::InvalidOperation(
                         "range replication requires inline time series tags".into(),
@@ -1923,9 +1729,6 @@ impl LogicalChangeApplier {
                 undo = None;
             }
         }
-        // A local transaction that is still open may have marked a version. The
-        // mark of this change replaces it: `COMMIT` of that transaction then
-        // finds that somebody came before it, and is refused.
         let is_open = |xid: u64| {
             xid != 0
                 && transaction_xid != Some(xid)
@@ -1943,19 +1746,10 @@ impl LogicalChangeApplier {
                 );
             }
         };
-        // Perf: fresh `INSERT`s carry a unique `EntityId` with
-        // `logical_id == entity.id` (idempotent replay of the same `entity_id`
-        // is already captured by the `store.get` lookup above). Skip the O(N)
-        // `table_row_versions_by_logical_id` full-collection scan unless this
-        // record is an `Update` or a versioned MVCC successor
-        // (`logical_id != entity.id`).
         if let Some(entity) = &incoming {
             if matches!(entity.kind, EntityKind::TableRow { .. })
                 && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
-                // The store knows one live version of a row. Close the others
-                // that an older fault left, or that row stays visible twice.
-                // What an open transaction of this server wrote doesn't count.
                 let mut superseded = store
                     .try_superseded_open_versions(&record.collection, |xid| {
                         is_aborted(xid) || is_open(xid)
@@ -1973,9 +1767,6 @@ impl LogicalChangeApplier {
                 superseded.retain(|version| version.logical_id() != entity.logical_id());
                 let one_version = superseded.len() == found;
                 previous.append(&mut superseded);
-                // The live version can't be used when it comes from an earlier
-                // attempt at this change, because the version before that one is
-                // then live again, nor when an open transaction made it.
                 let head = store
                     .try_live_table_row_head(&record.collection, entity.logical_id())
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
@@ -1990,11 +1781,6 @@ impl LogicalChangeApplier {
                         previous.push(head);
                     }
                 } else {
-                    // Scan both resident segments AND the paged disk base so MVCC
-                    // updates after a checkpoint/restart still supersede the prior
-                    // cold physical version instead of leaving duplicate live rows.
-                    // The scan also finds the live versions of the other rows, so
-                    // their next change needs none.
                     store
                         .try_for_each_table_row_version(
                             &record.collection,
@@ -2010,8 +1796,6 @@ impl LogicalChangeApplier {
                 }
             }
         }
-        // Only stage fresh rows in an existing collection. A failed combined
-        // publication can then remove the insert without restoring preimages.
         let publish_progress = publish_progress.filter(|_| {
             record.entity_id != 0
                 && previous.is_empty()
@@ -2027,8 +1811,6 @@ impl LogicalChangeApplier {
                     true,
                 )
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            // A tombstone survives in its segment. Retrying this WAL record
-            // must restore the same physical ID in a successor segment.
             store
                 .get_collection(&record.collection)
                 .expect("prepared insert has an existing collection")
@@ -2041,8 +1823,6 @@ impl LogicalChangeApplier {
         let mut replayed_xid = 0;
         match record.operation {
             ChangeOperation::Delete => {
-                // Runtime readers may still hold snapshots of this table row.
-                // Retain a durable tombstone until normal MVCC reclamation.
                 let deletion =
                     if let (Some(runtime), Some(entity)) = (
                         runtime.as_ref(),
@@ -2073,11 +1853,7 @@ impl LogicalChangeApplier {
                 match deletion {
                     Ok(true) => {}
                     Ok(false) => {
-                        // Target collection existed but no such entity —
-                        // the delete found nothing to remove.
                         metrics.record(ApplyErrorKind::Miss);
-                        // Normal for a message that was consumed before the
-                        // primary logged its insert.
                         if record.entity_kind != "queue_message" {
                             tracing::warn!(
                                 target: "reddb::replication::apply",
@@ -2089,8 +1865,6 @@ impl LogicalChangeApplier {
                         }
                     }
                     Err(crate::storage::StoreError::CollectionNotFound(name)) => {
-                        // The whole collection is absent on the replica —
-                        // a missed delete that can drive count drift.
                         metrics.record(ApplyErrorKind::Miss);
                         tracing::warn!(
                             target: "reddb::replication::apply",
@@ -2101,22 +1875,11 @@ impl LogicalChangeApplier {
                         );
                     }
                     Err(err) => {
-                        // A real store error is a genuine apply failure:
-                        // surface it instead of discarding it so the
-                        // caller counts it and the replica fails closed.
                         return Err(RedDBError::Internal(err.to_string()));
                     }
                 }
             }
             ChangeOperation::Refresh => {
-                // Issue #596 slice 9d — replica replay of
-                // `REFRESH MATERIALIZED VIEW v`. The primary
-                // emitted the serialized backing-collection
-                // contents in `refresh_records`; apply the
-                // atomic swap on the replica's local store
-                // (which also persists a `RefreshCollection`
-                // WAL action so the post-swap contents survive
-                // a replica restart).
                 let records = record.refresh_records.clone().ok_or_else(|| {
                     RedDBError::Internal(
                         "replication refresh record missing refresh_records payload".to_string(),
@@ -2129,7 +1892,6 @@ impl LogicalChangeApplier {
                     replayed_xid = replayed_xid.max(entity.max_transaction_id());
                 }
                 let view = materialized_view::of_refresh(record)?;
-                // Older versions sent only the tenant of the owner.
                 let owner = match &view {
                     Some(view) => view.owner.as_ref().map(|owner| owner.tenant()),
                     None => record
@@ -2166,8 +1928,6 @@ impl LogicalChangeApplier {
                                 !runtime.snapshot_manager().is_aborted(old.xmin)
                             })
                     });
-                    // Replaying a durable physical version after a lost ACK
-                    // cannot transfer its visibility to a new, abortable xid.
                     entity.set_xmin(existing.map(|old| old.xmin).unwrap_or(xid));
                     if entity.xmax != 0 {
                         entity.set_xmax(
@@ -2186,9 +1946,6 @@ impl LogicalChangeApplier {
                     }
                 } else if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax == 0 {
                     if let Some(runtime) = runtime {
-                        // Source and replica allocators are independent. A source
-                        // xid already in a local snapshot's past must not make a
-                        // newly arriving physical version visible retroactively.
                         if let Some(existing) = previous.iter().find(|old| old.id == entity.id) {
                             entity.set_xmin(existing.xmin);
                         } else {
@@ -2202,11 +1959,6 @@ impl LogicalChangeApplier {
                 }
 
                 let replaced = previous.iter().find(|old| old.id == entity.id);
-                // Issue #813 — MVCC table-row supersession on the replica.
-                //
-                // Reuse `previous` (populated under `vault_publication_lock`
-                // above whenever `operation == Update || logical_id != id`)
-                // instead of scanning the collection a second time.
                 if matches!(entity.kind, EntityKind::TableRow { .. })
                     && (record.operation == ChangeOperation::Update
                         || entity.logical_id() != entity.id)
@@ -2283,16 +2035,11 @@ impl LogicalChangeApplier {
                     .context_index()
                     .index_entity(&record.collection, &entity);
                 db.refresh_turbo_vector(&record.collection, &entity);
-                // Keep HypertableRegistry chunk bounds synchronized on hot-mirrors
-                // and rebalanced nodes so promoted owners retain accurate chunk
-                // pruning and columnar sealing metadata without full scans.
                 if let Some(spec) = db.hypertables().get(&record.collection) {
                     if let RowTime::At(time) = spec.time_of(&entity, None) {
                         let _ = db.hypertables().route(&record.collection, time);
                     }
                 }
-                // Publish the visibility floor only after this record's WAL
-                // batch and metadata have become durable.
                 replayed_xid = entity.max_transaction_id();
             }
             ChangeOperation::CreateKv
@@ -2373,8 +2120,6 @@ impl LogicalChangeApplier {
                 }
             }
             if let Err(error) = publish {
-                // A partially repaired index must never answer subsequent
-                // queries. Keep durable declarations for rebuild on restart.
                 for index in indexes.list_indices(&record.collection) {
                     indexes.drop_index(&index.name, &record.collection);
                 }
@@ -2386,8 +2131,6 @@ impl LogicalChangeApplier {
             }
         }
         if let Some(publish_progress) = publish_progress {
-            // Keep the store and index guards until both the row and the
-            // progress that proves it are durable. Index errors precede ACK.
             let actions = capture
                 .expect("replica insert takes its own WAL capture")
                 .finish();
@@ -2402,8 +2145,6 @@ impl LogicalChangeApplier {
             }
             observe_committed_xid();
         }
-        // Issue #1242 — only reached on successful apply (all early `return
-        // Err` paths skip this). Fenced and error records never reach here.
         metrics
             .bytes_applied_total
             .fetch_add(payload_bytes, Ordering::Relaxed);
@@ -2413,10 +2154,6 @@ impl LogicalChangeApplier {
         Ok(())
     }
 
-    /// Decode and fail-closed pre-validate a plain DML `Transaction` envelope
-    /// (`1..=65_536` members, `<= 16 MiB`, every member `Insert | Update |
-    /// Delete`). Returns `Ok(None)` for single-member catalog-create envelopes
-    /// so they stay on the barrier path.
     fn decode_plain_dml_transaction_members(
         store: &UnifiedStore,
         record: &ChangeRecord,
@@ -2517,7 +2254,6 @@ impl LogicalChangeApplier {
             }
         }
         let store = db.store();
-        // Reject malformed or recursive envelopes before mutating any member.
         for member in &members {
             if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
                 let _ = decode_and_verify_op_dedup_record(member, None)?;
@@ -2615,16 +2351,12 @@ impl LogicalChangeApplier {
     }
 }
 
-// A range position must also distinguish metadata, entity kind and the other
-// wire fields omitted by the original idempotency hash.
 pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
     let bytes =
         reddb_wire::replication::encode_change_record_fragments(std::slice::from_ref(record));
     *blake3::hash(&bytes).as_bytes()
 }
 
-/// A replacement of one large row travels as a transaction, so a transaction
-/// may be as large as the message that brought it.
 fn max_transaction_bytes() -> usize {
     crate::transport::grpc_max_message_bytes().max(16 * 1024 * 1024)
 }
@@ -2636,11 +2368,6 @@ fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
     hasher.update(&[record.operation as u8]);
     hasher.update(record.collection.as_bytes());
     hasher.update(&record.entity_id.to_le_bytes());
-    // Issue #991 — range authority participates in the payload hash so two
-    // records at the same LSN that differ only in range identity or ownership
-    // epoch are flagged divergent rather than silently treated as idempotent.
-    // `u64::MAX` stands in for an absent field (a value real epochs/ids never
-    // reach) so `None` and `Some(MAX)` stay distinguishable.
     hasher.update(&record.range_id.unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(&record.ownership_epoch.unwrap_or(u64::MAX).to_le_bytes());
     if let Some(bytes) = &record.entity_bytes {
@@ -2651,9 +2378,6 @@ fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
             hasher.update(key.as_bytes());
         }
     }
-    // Issue #596 slice 9d — refresh payload participates in the
-    // payload-hash so the same-LSN-idempotent / different-payload-
-    // divergence state machine works for Refresh records too.
     if let Some(records) = &record.refresh_records {
         hasher.update(&(records.len() as u64).to_le_bytes());
         for r in records {
@@ -2676,8 +2400,6 @@ mod tests {
     use reddb_types::Value;
     use std::sync::Arc;
 
-    /// An older version sent no definition with the rows of a view, only
-    /// the tenant that they belong to.
     #[test]
     fn b196_a_refresh_tells_the_replica_whose_rows_it_holds() {
         use crate::runtime::continuous_materialized_view::view_ownership;
@@ -2702,7 +2424,6 @@ mod tests {
         };
         let acme = vec![Some("acme".to_string())];
         let owned_by = |tenant: Option<&str>| Some(serde_json::json!({ "owner_tenant": tenant }));
-        // An older primary says nothing, and changes nothing.
         apply(1, None);
         assert!(owners().is_empty());
         apply(2, owned_by(Some("acme")));
@@ -2717,8 +2438,6 @@ mod tests {
         assert!(owners().is_empty());
     }
 
-    /// A primary publishes a table that it has made already when an earlier
-    /// write was still open, and a replica can receive one again after a restart.
     #[test]
     fn a_table_with_a_primary_key_can_arrive_twice() {
         let primary =
@@ -2726,11 +2445,9 @@ mod tests {
         let replica = RedDB::new();
         for turn in 0..20 {
             let name = format!("made{turn}");
-            primary
-                .execute_query(&format!(
-                    "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
-                ))
-                .expect("create");
+            primary.exec(&format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
+            ));
             let contract = primary.db().collection_contract(&name).expect("contract");
             let record = |contract: crate::physical::CollectionContract| {
                 let mut record = record(1, b"");
@@ -2756,17 +2473,9 @@ mod tests {
     fn transaction_members_become_visible_together() {
         let replica =
             crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("schema");
-        // Initialize the durable result-cache format before the test pauses a
-        // transaction while holding the publication lock. A real transaction
-        // completes without this test-only barrier; letting the first read
-        // create cache metadata inside the pause would deadlock the harness
-        // rather than exercise transaction visibility.
+        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         assert!(replica
-            .execute_query("SELECT id FROM users")
-            .expect("initialize read metadata")
+            .exec("SELECT id FROM users")
             .result
             .records
             .is_empty());
@@ -2791,15 +2500,7 @@ mod tests {
             .expect("apply worker")
             .expect("apply transaction");
         assert!(during.expect("concurrent query").result.records.is_empty());
-        assert_eq!(
-            replica
-                .execute_query("SELECT id FROM users")
-                .expect("query")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(replica.exec("SELECT id FROM users").result.records.len(), 2);
     }
 
     #[test]
@@ -2836,9 +2537,7 @@ mod tests {
     fn transaction_retry_supersedes_versions_from_aborted_apply() {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica should open");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("users table should be created");
+        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         let applier = LogicalChangeApplier::new(0);
         applier
             .apply(
@@ -2871,15 +2570,7 @@ mod tests {
         assert!(applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .is_err());
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after failed apply")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 1);
         applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .expect("transaction retry should apply");
@@ -2890,12 +2581,7 @@ mod tests {
             .expect("users collection should exist")
             .query_all(|_| true);
         assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after retry")
-                .result
-                .records
-                .len(),
+            replica.exec("SELECT * FROM users").result.records.len(),
             1,
             "versions: {:?}",
             versions
@@ -2906,7 +2592,6 @@ mod tests {
         assert_eq!(applier.last_applied_lsn(), 2);
     }
 
-    /// B-749: every update read the whole table for the version before it.
     #[test]
     fn updates_do_not_read_the_whole_table_for_each_row() {
         use crate::storage::unified::store::ROW_VERSION_WALKS;
@@ -2914,8 +2599,6 @@ mod tests {
         const ROWS: u64 = 40;
         let (db, path) = open_db();
         let version = |db: &RedDB, lsn: u64, id: u64, row: u64| {
-            // The API version predates logical row ids. Encode the change in
-            // the store's format, just as the primary does.
             let mut entity = table_row_entity(row);
             entity.id = EntityId::new(id);
             entity.set_logical_id(EntityId::new(row));
@@ -2957,7 +2640,6 @@ mod tests {
                 .apply(db, &version(db, lsn, id, row), ApplyMode::Replica)
                 .expect("apply");
         };
-
         let applier = LogicalChangeApplier::new(0);
         for row in 1..=ROWS {
             apply(&db, &applier, row, row, row);
@@ -2973,8 +2655,6 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 3000 + row)).collect();
         assert_eq!(live(&db), expected);
-
-        // After a restart nothing is known, but one look is enough for all rows.
         ROW_VERSION_WALKS.with(|walks| walks.set(0));
         db.flush().expect("flush");
         drop(db);
@@ -2987,10 +2667,6 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
         assert_eq!(live(&db), expected);
-
-        // Old physical versions may have been reclaimed at the first restart.
-        // The runtime test a_row_that_was_visible_twice_stays_repaired seeds
-        // duplicates before reopening. Here check a second cold replay.
         db.flush().expect("flush");
         drop(db);
         let db = RedDB::open(&path).expect("reopen");
@@ -3005,8 +2681,6 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 5000 + row)).collect();
         assert_eq!(live(&db), expected);
-
-        // The same changes once more, as after a lost position.
         let applier = LogicalChangeApplier::new(lsn - ROWS);
         for row in 1..=ROWS {
             apply(&db, &applier, lsn - ROWS + row, 5000 + row, row);
@@ -3019,12 +2693,8 @@ mod tests {
     #[test]
     fn failed_same_id_replay_restores_the_secondary_index() {
         let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
-        receiver
-            .execute_query("CREATE TABLE users (balance INT)")
-            .expect("table");
-        receiver
-            .execute_query("CREATE INDEX by_balance ON users (balance) USING BTREE")
-            .expect("index");
+        receiver.exec("CREATE TABLE users (balance INT)");
+        receiver.exec("CREATE INDEX by_balance ON users (balance) USING BTREE");
         let db = receiver.db();
         let change = |lsn, operation, value| {
             let mut row = table_row_entity(1);
@@ -3051,10 +2721,9 @@ mod tests {
                 .any(|index| index.name == "by_balance"));
             let counts = [10, 17].map(|value| {
                 receiver
-                    .execute_query(&format!(
+                    .exec(&format!(
                         "SELECT balance FROM users WHERE balance = {value}"
                     ))
-                    .expect("indexed read")
                     .result
                     .records
                     .len()
@@ -3533,9 +3202,7 @@ mod tests {
     fn failed_replay_cannot_hide_an_already_committed_transaction() {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica should open");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("users table should be created");
+        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         let transaction =
             ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
         LogicalChangeApplier::new(0)
@@ -3549,18 +3216,9 @@ mod tests {
         assert!(LogicalChangeApplier::new(0)
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .is_err());
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after failed replay")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 2);
     }
 
-    /// Only the primary can know whether the row is really gone.
     #[test]
     fn a_replica_refuses_an_insert_without_its_row() {
         let (db, path) = open_db();
@@ -3635,13 +3293,7 @@ mod tests {
             collection: collection.to_string(),
             entity_id,
             entity_kind: "row".to_string(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
     }
 
@@ -3663,9 +3315,6 @@ mod tests {
         entity
     }
 
-    // Issue #814 — a delete against a missing collection must record an
-    // apply miss (not a silent no-op) and still return Ok so the LSN
-    // chain advances (idempotent re-pull, #813).
     #[test]
     fn delete_against_missing_collection_records_apply_miss() {
         let (db, path) = open_db();
@@ -3688,8 +3337,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #814 — a delete against an existing collection but absent
-    // entity is likewise a recorded miss, not a swallowed no-op.
     #[test]
     fn delete_against_missing_entity_records_apply_miss() {
         let (db, path) = open_db();
@@ -3712,8 +3359,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #814 — the normal path (target present) deletes without
-    // firing the miss signal. No behavioral regression.
     #[test]
     fn delete_of_present_target_records_no_apply_miss() {
         let (db, path) = open_db();
@@ -3744,8 +3389,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #814 — the shared-metrics handle on the stateful applier
-    // surfaces the miss so `/metrics` (which reads the same Arc) sees it.
     #[test]
     fn stateful_apply_surfaces_delete_miss_via_metrics_handle() {
         let (db, path) = open_db();
@@ -3769,24 +3412,14 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #1242 — bytes_applied_total and records_applied_total must
-    // reflect observed apply throughput: Applied increments both, Idempotent
-    // and Skipped increment neither, and deletes contribute 0 bytes but 1
-    // record.
     #[test]
     fn throughput_counters_reflect_applied_bytes_and_records() {
         let (db, path) = open_db();
         let metrics = Arc::new(ReplicaApplyMetrics::default());
         let applier = LogicalChangeApplier::with_metrics(0, Arc::clone(&metrics));
-
-        // Three insert records with payloads of different sizes.
         let r1 = record(1, b"hello");
         let r2 = record(2, b"world-longer-payload");
         let r3 = record(3, b"x");
-
-        // Compute expected bytes from the serialized entity_bytes (not the raw
-        // payload, which goes through entity serialization before it lands in
-        // entity_bytes).
         let expected_bytes: u64 = [&r1, &r2, &r3]
             .iter()
             .map(|r| r.entity_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0))
@@ -3810,8 +3443,6 @@ mod tests {
             expected_bytes,
             "bytes counter must match the sum of entity_bytes across applied records"
         );
-
-        // Idempotent replay must not increment either counter.
         assert_eq!(
             applier.apply(&db, &r3, ApplyMode::Replica).unwrap(),
             ApplyOutcome::Idempotent
@@ -3826,9 +3457,6 @@ mod tests {
             expected_bytes,
             "idempotent replay must not increment the bytes counter"
         );
-
-        // A delete-miss (non-fatal) increments records by 1 but contributes
-        // 0 bytes — deletes carry no entity payload.
         let del = delete_record(4, "ghost_collection", 999);
         applier
             .apply(&db, &del, ApplyMode::Replica)
@@ -4005,23 +3633,15 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #835 — a record from a term behind the replica's adopted term
-    // is fenced at the apply boundary: rejected, counted, and crucially the
-    // LSN/term chain does NOT advance, so a returning ex-primary on a stale
-    // term cannot move any watermark.
     #[test]
     fn apply_fences_stale_term_record() {
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-
-        // Replica adopts term 5 from the legitimate primary at lsn 1.
         applier
             .apply(&db, &record(1, b"a").with_term(5), ApplyMode::Replica)
             .unwrap();
         assert_eq!(applier.last_applied_term(), 5);
         assert_eq!(applier.last_applied_lsn(), 1);
-
-        // A returning ex-primary streams the next record on the old term 4.
         let before = applier.metrics().fenced_total.load(Ordering::Relaxed);
         let err = applier
             .apply(&db, &record(2, b"b").with_term(4), ApplyMode::Replica)
@@ -4043,7 +3663,6 @@ mod tests {
             before + 1,
             "the fence must leave a metrics trail"
         );
-        // The fenced record advanced nothing — no apply, no watermark move.
         assert_eq!(applier.last_applied_lsn(), 1, "watermark must not advance");
         assert_eq!(applier.last_applied_term(), 5);
         assert_eq!(
@@ -4054,30 +3673,22 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // The fence only bites a *behind* term. A record on the same term
-    // applies normally, and a record on a higher term is the new primary's
-    // timeline — adopted on apply.
     #[test]
     fn apply_admits_same_term_and_adopts_higher_term() {
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-
         applier
             .apply(&db, &record(1, b"a").with_term(3), ApplyMode::Replica)
             .unwrap();
-        // Same term → admitted.
         applier
             .apply(&db, &record(2, b"b").with_term(3), ApplyMode::Replica)
             .unwrap();
         assert_eq!(applier.last_applied_term(), 3);
-        // Higher term → adopted.
         applier
             .apply(&db, &record(3, b"c").with_term(7), ApplyMode::Replica)
             .unwrap();
         assert_eq!(applier.last_applied_term(), 7);
         assert_eq!(applier.last_applied_lsn(), 3);
-
-        // Now a record back on term 3 is fenced.
         let err = applier
             .apply(&db, &record(4, b"d").with_term(3), ApplyMode::Replica)
             .unwrap_err();
@@ -4088,10 +3699,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #991 — a record stamped for the target range but carrying an
-    // ownership epoch behind the range's accepted epoch is a write from a
-    // deposed owner. It is fenced at the apply boundary: rejected, counted on
-    // the Fenced lane, and the LSN/term chain does not advance.
     #[test]
     fn apply_fenced_rejects_stale_ownership_epoch() {
         let (db, path) = open_db();
@@ -4135,8 +3742,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #991 — the same fence applies on the recovery/restore path: a
-    // record on a stale term for the target range is rejected there too.
     #[test]
     fn apply_fenced_rejects_stale_range_term_on_restore() {
         let (db, path) = open_db();
@@ -4168,8 +3773,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #991 — a record current for the range applies through the fence,
-    // and a record for a *different* range is not gated by this fence.
     #[test]
     fn apply_fenced_admits_current_and_ignores_other_ranges() {
         let (db, path) = open_db();
@@ -4179,8 +3782,6 @@ mod tests {
             min_term: 1,
             min_ownership_epoch: 5,
         };
-
-        // Current epoch for the fenced range → applies and advances.
         applier
             .apply_fenced(
                 &db,
@@ -4190,9 +3791,6 @@ mod tests {
             )
             .expect("current record applies");
         assert_eq!(applier.last_applied_lsn(), 1);
-
-        // A record stamped for a different (stale-looking) range is not this
-        // fence's concern and still applies.
         applier
             .apply_fenced(
                 &db,
@@ -4205,19 +3803,12 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // Issue #992 — end-to-end range-indexed catch-up over the single physical
-    // WAL: a follower plans its range's work out of the shared stream, then
-    // applies exactly that work through the same `apply_fenced` gate. The other
-    // range's records and a deposed-owner write never reach apply.
     #[test]
     fn range_catchup_plan_applies_only_its_range_through_the_fence() {
         use crate::replication::cdc::{plan_range_catchup, RangeStreamPosition, RangeStreamReject};
 
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-
-        // One sequential WAL slice: range 7 at LSN 1..3 (epoch 5), range 9 at
-        // 4..5, and a returning ex-owner of range 7 at LSN 6 on a stale epoch.
         let stream = vec![
             record(1, b"a").with_range_authority(7, 5),
             record(2, b"b").with_range_authority(7, 5),
@@ -4226,13 +3817,8 @@ mod tests {
             record(5, b"e").with_range_authority(9, 2),
             record(6, b"f").with_range_authority(7, 4),
         ];
-
-        // Range-7 follower resumes from origin, already knowing owner epoch 5.
         let position = RangeStreamPosition::new(7, 0, 1, 5);
         let plan = plan_range_catchup(&position, &stream);
-
-        // Only range 7's current records were selected; the stale-epoch write
-        // is rejected, not selected.
         assert_eq!(plan.apply, vec![0, 1, 2]);
         assert_eq!(
             plan.rejected,
@@ -4245,8 +3831,6 @@ mod tests {
             }]
         );
         assert_eq!(plan.resume.applied_lsn, 3);
-
-        // Apply exactly the planned records through the per-range fence.
         let fence = position.authority();
         for index in &plan.apply {
             applier
@@ -4254,9 +3838,6 @@ mod tests {
                 .expect("planned record applies through the fence");
         }
         assert_eq!(applier.last_applied_lsn(), 3);
-
-        // The deposed-owner record the plan refused is exactly what the apply
-        // fence would also reject, never advancing the chain.
         let stale = &stream[5];
         let err = applier
             .apply_fenced(&db, stale, ApplyMode::Replica, Some(&fence))
@@ -4329,8 +3910,6 @@ mod tests {
             rec.ownership_epoch = Some(epoch);
             rec
         };
-
-        // Valid 5-record batch commits in one durable WAL flush.
         let batch = vec![
             stamped(1, 2, 3, b"r1"),
             stamped(2, 2, 3, b"r2"),
@@ -4343,15 +3922,11 @@ mod tests {
             .expect("valid batch applies");
         assert_eq!(applied, 5);
         assert_eq!(applier.last_applied_lsn(), 5);
-
-        // Idempotent replay of already-applied batch applies 0 and stays at LSN 5.
         let replayed = applier
             .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
             .expect("idempotent batch replay");
         assert_eq!(replayed, 0);
         assert_eq!(applier.last_applied_lsn(), 5);
-
-        // Batch containing a stale-epoch record is rejected fail-closed BEFORE applying any row.
         let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
         let err = applier
             .apply_fenced_batch(&db, &poisoned, ApplyMode::Replica, Some(&fence))
@@ -4361,8 +3936,6 @@ mod tests {
             LogicalApplyError::RangeFenced { range_id: 4, .. }
         ));
         assert_eq!(applier.last_applied_lsn(), 5);
-
-        // Batch with an LSN gap is rejected fail-closed without partial progress.
         let gapped = vec![stamped(6, 2, 3, b"r6"), stamped(8, 2, 3, b"gap")];
         let err = applier
             .apply_fenced_batch(&db, &gapped, ApplyMode::Replica, Some(&fence))
@@ -4374,7 +3947,7 @@ mod tests {
     #[test]
     fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
         let replica = crate::RedDBRuntime::in_memory().unwrap();
-        replica.execute_query("CREATE TIMESERIES samples").unwrap();
+        replica.exec("CREATE TIMESERIES samples");
         let db = replica.db();
         let store = db.store();
         let id = crate::runtime::intern_timeseries_series(
@@ -4384,7 +3957,6 @@ mod tests {
             &std::collections::HashMap::from([("host".into(), "west".into())]),
         )
         .unwrap();
-        // A legacy owner used this ID for host east and omitted the tags.
         let point = UnifiedEntity::new(
             EntityId::new(42),
             EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
@@ -4396,8 +3968,7 @@ mod tests {
                 series_id: Some(id),
                 timestamp_ns: 1,
                 value: 42.0,
-                tags: Default::default(),
-                fields: Default::default(),
+                ..Default::default()
             })),
         );
         let change = change_record_from_entity(
@@ -4448,14 +4019,13 @@ mod tests {
                 })),
                 EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                     metric: metric.into(),
-                    series_id: None,
                     timestamp_ns: id * 100,
                     value: id as f64,
-                    tags: Default::default(),
                     fields: std::collections::HashMap::from([(
                         "region".to_string(),
                         reddb_types::Value::text(format!("r{id}")),
                     )]),
+                    ..Default::default()
                 })),
             )
         };
@@ -4470,10 +4040,10 @@ mod tests {
         ];
         for index in indexes {
             let replica = crate::RedDBRuntime::in_memory().unwrap();
-            replica.execute_query("CREATE TIMESERIES samples").unwrap();
+            replica.exec("CREATE TIMESERIES samples");
             if !index.is_empty() {
                 let sql = format!("CREATE INDEX i ON samples ({index}");
-                replica.execute_query(&sql).unwrap();
+                replica.exec(&sql);
             }
             let db = replica.db();
             let applier = LogicalChangeApplier::new(0);
@@ -4492,7 +4062,7 @@ mod tests {
             }
             let found = conditions.map(|condition| {
                 let sql = format!("SELECT metric FROM samples WHERE {condition}");
-                replica.execute_query(&sql).unwrap().result.records.len()
+                replica.exec(&sql).result.records.len()
             });
             assert_eq!(found, [2, 2, 1], "index ({index}");
         }
@@ -4527,7 +4097,6 @@ mod tests {
             applier
                 .apply_range_batch(&db, &[stamped(1), stamped(2)], &fence)
                 .expect("batch applies");
-            // A lone record joins a group too. It must not commit on its own.
             applier
                 .apply_range_batch(&db, &[stamped(3)], &fence)
                 .expect("single record applies");
@@ -4557,9 +4126,7 @@ mod tests {
     ) {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica");
-        replica
-            .execute_query("CREATE TABLE metrics (id INT, val INT)")
-            .expect("create table");
+        replica.exec("CREATE TABLE metrics (id INT, val INT)");
         let db = replica.db();
         let format_version = db.store().format_version();
         let applier = LogicalChangeApplier::new(0);
@@ -4598,8 +4165,6 @@ mod tests {
                 rec.ownership_epoch = Some(1);
                 rec
             };
-
-        // 1. Fresh monotonic INSERT batch (logical_id == entity_id) takes the O(1) fast path.
         let inserts: Vec<ChangeRecord> = (1..=64)
             .map(|i| make_row_record(i, ChangeOperation::Insert, i, i, i as i64 * 10))
             .collect();
@@ -4609,16 +4174,9 @@ mod tests {
         assert_eq!(applied, 64);
         assert_eq!(applier.last_applied_lsn(), 64);
         assert_eq!(
-            replica
-                .execute_query("SELECT id FROM metrics")
-                .expect("query metrics")
-                .result
-                .records
-                .len(),
+            replica.exec("SELECT id FROM metrics").result.records.len(),
             64
         );
-
-        // 2. Lazy hashing still catches cross-batch divergence at the batch tail LSN (64).
         let divergent_cross = vec![make_row_record(
             64,
             ChangeOperation::Insert,
@@ -4638,8 +4196,6 @@ mod tests {
             matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }),
             "expected cross-batch divergence at LSN 64, got {err:?}"
         );
-
-        // 3. Lazy hashing still catches in-batch duplicate LSN divergence before mutating storage.
         let divergent_in_batch = vec![
             make_row_record(65, ChangeOperation::Insert, 65, 65, 650),
             make_row_record(65, ChangeOperation::Insert, 65, 65, 651),
@@ -4657,9 +4213,6 @@ mod tests {
             "expected in-batch divergence at LSN 65, got {err:?}"
         );
         assert_eq!(applier.last_applied_lsn(), 64);
-
-        // 4. Versioned MVCC UPDATE (new physical entity_id=1001, logical_id=1) MUST still
-        // supersede the prior physical row (entity_id=1) so only 64 live rows remain.
         let update_batch = vec![make_row_record(
             65,
             ChangeOperation::Update,
@@ -4673,8 +4226,7 @@ mod tests {
         assert_eq!(applied_upd, 1);
         assert_eq!(applier.last_applied_lsn(), 65);
         let live_after = replica
-            .execute_query("SELECT id, val FROM metrics WHERE id = 1")
-            .expect("select updated row")
+            .exec("SELECT id, val FROM metrics WHERE id = 1")
             .result
             .records;
         assert_eq!(
@@ -4683,18 +4235,11 @@ mod tests {
             "MVCC update must supersede old physical version, leaving exactly 1 live row for id=1"
         );
         assert_eq!(
-            replica
-                .execute_query("SELECT id FROM metrics")
-                .expect("count all live rows")
-                .result
-                .records
-                .len(),
+            replica.exec("SELECT id FROM metrics").result.records.len(),
             64
         );
     }
 
-    /// A replica logs a transaction, and commits its xid a moment later. A
-    /// checkpoint in between cuts the log, and must save the rows (B-739).
     #[test]
     fn a_checkpoint_saves_a_logged_transaction_of_a_replica() {
         use crate::runtime::MutationTestPhase;
@@ -4758,7 +4303,6 @@ mod tests {
         );
         replace.operation = ChangeOperation::Transaction;
         replace.entity_kind = "transaction".into();
-        // A batch of one record commits before it gives back the lock.
         let batch = [replace, insert(3, 402, "beta", "second")];
 
         let (logged, is_logged) = std::sync::mpsc::channel();
@@ -4788,8 +4332,7 @@ mod tests {
         replica.index_store_ref().set_mutation_test_hook(None);
         for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
             let rows = runtime
-                .execute_query("SELECT value FROM cache ORDER BY key")
-                .expect("read")
+                .exec("SELECT value FROM cache ORDER BY key")
                 .result
                 .records;
             let values: Vec<_> = rows.iter().map(|row| row.get("value").cloned()).collect();
@@ -4800,7 +4343,6 @@ mod tests {
         }
     }
 
-    /// The files as a kill at this moment would leave them.
     fn copy_files(from: &std::path::Path, to: &std::path::Path) {
         for file in std::fs::read_dir(from).expect("list files") {
             let file = file.expect("file");
@@ -4860,8 +4402,6 @@ mod tests {
             env.entity_kind = "transaction".into();
             env
         };
-
-        // Seed `cache.alpha = 'v0'` at LSN 1 on the replica (creating collection `cache`).
         let applier = LogicalChangeApplier::new(0);
         let seed_id = 400u64;
         applier
@@ -4872,26 +4412,14 @@ mod tests {
             )
             .expect("seed insert applies");
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.alpha")
-                .expect("read seed")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v0"))
         );
-
-        // Wave combines a plain Insert (LSN 2) and two compact KV replacement
-        // Transaction envelopes (LSN 3 & 4) overwriting the same key twice in
-        // ONE coalesced wave.
         let wave = vec![
             make_kv_insert(2, 500, "beta", "b0"),
             make_compact_kv_replace(3, seed_id, 501, "alpha", "v1"),
             make_compact_kv_replace(4, 501, 502, "alpha", "v2"),
         ];
-
-        // 1. Failing `publish_progress` must roll back all transaction XIDs so
-        //    replica MVCC readers still observe `'v0'` and LSN stays at 1.
         let mut fail_progress = |_actions: crate::storage::unified::DeferredStoreWalActions| {
             Err(RedDBError::Internal("injected progress failure".into()))
         };
@@ -4904,18 +4432,10 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(applier.last_applied_lsn(), 1);
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.alpha")
-                .expect("read after rollback")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v0")),
             "failed wave must roll back transaction XIDs and preserve prior live value"
         );
-
-        // 2. Retrying the exact same wave must invoke `publish_progress` ONCE
-        //    for all 3 records and converge to `alpha='v2'`, `beta='b0'`.
         let mut publish_calls = 0usize;
         let mut ok_progress = |actions: crate::storage::unified::DeferredStoreWalActions| {
             publish_calls += 1;
@@ -4940,27 +4460,16 @@ mod tests {
         );
         assert_eq!(applier.last_applied_lsn(), 4);
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.alpha")
-                .expect("read alpha")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v2"))
         );
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.beta")
-                .expect("read beta")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.beta").result.records[0].get("value"),
             Some(&Value::text("b0"))
         );
         assert_eq!(
             replica
-                .execute_query("SELECT key, value FROM cache")
-                .expect("select live cache rows")
+                .exec("SELECT key, value FROM cache")
                 .result
                 .records
                 .len(),
@@ -5029,9 +4538,6 @@ mod tests {
             let db = RedDB::open(&path).expect("open db");
             let fv = db.store().format_version();
             let applier = LogicalChangeApplier::new(0);
-
-            // 1. Top-level batch `[user_row, op_dedup]` applies atomically inside
-            //    ONE StoreWalCaptureGuard and advances RangeCursor for `users`.
             let row1 = make_user_row(1, 101, fv);
             let dedup1 = ChangeRecord::for_op_dedup(
                 2,
@@ -5056,16 +4562,12 @@ mod tests {
                     .get("op-top-level"),
                 Some(&op1)
             );
-            // Advance committed_lsn on RangeCursor v2 before next batch.
             assert_eq!(
                 db.store()
                     .stage_range_committed_lsn("users", 4, 2)
                     .expect("advance committed_lsn"),
                 2
             );
-
-            // 2. `ChangeOperation::Transaction` envelope carrying `[user_row, op_dedup]`
-            //    applies atomically and preserves prior `committed_lsn` in RangeCursor v2.
             let row2 = make_user_row(3, 102, fv);
             let dedup2 = ChangeRecord::for_op_dedup(
                 3,
@@ -5093,9 +4595,6 @@ mod tests {
                     .map(|(cursor, committed)| (cursor.lsn, committed)),
                 Some((3, 2))
             );
-
-            // 3. Tampered BLAKE3 payload in either a top-level batch or Transaction
-            //    envelope fails closed WITHOUT applying the accompanying user row!
             let row3 = make_user_row(4, 103, fv);
             let mut tampered_bytes = encode_record(&op3_bad).expect("encode op3");
             let last_idx = tampered_bytes.len() - 1;
@@ -5138,9 +4637,6 @@ mod tests {
             assert_eq!(applier.last_applied_lsn(), 3);
             assert!(db.store().get("users", EntityId::new(103)).is_none());
         }
-
-        // 4. Reopen from disk: both committed rows, both op-dedup records, and
-        //    RangeCursor v2 `(lsn=3, committed_lsn=2)` survive durably.
         let reopened = RedDB::open(&path).expect("reopen db");
         assert!(reopened.store().get("users", EntityId::new(101)).is_some());
         assert!(reopened.store().get("users", EntityId::new(102)).is_some());

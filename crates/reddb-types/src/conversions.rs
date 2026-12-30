@@ -1,12 +1,3 @@
-//! Ergonomic `From<primitive>` conversions into [`Value`].
-//!
-//! These fluent-API conversions previously lived in
-//! `reddb-server`'s `storage::unified::devx::conversions`. Once [`Value`]
-//! moved to this keystone crate (ADR 0052) the orphan rule required them to
-//! live with the type they construct: both sides — `Value` and the std
-//! primitive — must have a local anchor, and that anchor is `Value` here.
-//! The bodies are byte-faithful relocations; behaviour is unchanged.
-
 use crate::Value;
 
 impl From<&str> for Value {

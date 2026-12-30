@@ -1,10 +1,3 @@
-//! A message goes to its consumers `MAX_ATTEMPTS` times and then to the dead
-//! letter queue, also when the server dies while it stores a failed delivery.
-//!
-//! The writer process runs one command and is killed. The log is then cut after
-//! each record of that command, as if the kill had come right there, and every
-//! copy must still hand the message out the right number of times.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,17 +13,14 @@ const LOCK_MS: u64 = 200;
 #[derive(Clone, Copy)]
 struct Case {
     mode: &'static str,
-    /// Deliveries that `workers` got from the writer process.
     delivered: usize,
     last: Last,
 }
 
-/// The command that the kill interrupts.
 #[derive(Clone, Copy, PartialEq)]
 enum Last {
     Nack,
     DelayedNack,
-    /// A READ of another group takes back the expired delivery of `workers`.
     Expiry,
 }
 
@@ -70,7 +60,6 @@ fn wal(path: &Path) -> PathBuf {
     reddb_file::layout::unified_wal_path(path)
 }
 
-/// Where each record of the log starts, and where the last one ends.
 fn record_starts(path: &Path) -> Vec<u64> {
     let mut records = WalReader::open(wal(path)).expect("log").iter();
     let mut starts = Vec::new();
@@ -123,7 +112,6 @@ fn child(path: &Path, case: Case) -> ! {
     }
 }
 
-/// Returns the end of the log before the last command.
 fn run_and_kill(test: &str, path: &Path) -> u64 {
     let ready = path.with_extension("ready");
     let mut process = Command::new(std::env::current_exe().expect("test executable"))
@@ -165,7 +153,6 @@ fn copy_directory(from: &Path, to: &Path) {
     }
 }
 
-/// Fail every further delivery until the message is in the dead letter queue.
 fn remaining_deliveries(rt: &RedDBRuntime) -> usize {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut deliveries = 0;
@@ -185,7 +172,6 @@ fn remaining_deliveries(rt: &RedDBRuntime) -> usize {
                 deliveries += 1;
                 nack(rt, &delivery, "");
             }
-            // The interrupted delivery still has to expire.
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -256,7 +242,6 @@ fn a_kill_while_a_fanout_delivery_expires_counts_it_once() {
     );
 }
 
-/// The count of a first delivery is only in the row that the delay replaces.
 #[test]
 fn a_kill_during_a_delayed_nack_keeps_the_count() {
     counts_every_delivery_once(
@@ -269,8 +254,6 @@ fn a_kill_during_a_delayed_nack_keeps_the_count() {
     );
 }
 
-/// The same check on a command whose writes may be separated: the count is in
-/// the row of the delivery until the last of them.
 #[test]
 fn a_kill_during_a_work_nack_keeps_the_count() {
     counts_every_delivery_once(

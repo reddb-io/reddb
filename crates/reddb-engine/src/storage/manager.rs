@@ -1,18 +1,4 @@
-//! Segment Manager
-//!
-//! Manages the lifecycle of unified segments: creation, sealing, consolidation,
-//! and archival. Coordinates writes to growing segments and queries across
-//! all segments.
-//!
-//! # Responsibilities
-//!
-//! - Route writes to the active growing segment
-//! - Auto-seal segments when thresholds are met
-//! - Coordinate queries across multiple segments
-//! - Paced consolidation of sealed segments (ADR 0073 §5)
-//! - Archive old segments to cold storage
-
-#![allow(clippy::too_many_arguments)] // Relocated native host entrypoints.
+#![allow(clippy::too_many_arguments)]
 
 mod backing;
 pub use backing::{
@@ -39,56 +25,26 @@ use super::visibility_map::VisibilityMap;
 use crate::storage::visibility::entity_visible_with_context;
 use crate::transaction::read::SnapshotContext;
 
-/// Fraction of a collection's sealed entities that must be tombstoned before
-/// consolidation is worth its cost.
-///
-/// Tunable implementation constant, not a contract: it is surfaced read-only in
-/// `red.stats` so an operator can see what the engine decided, and it may move
-/// between releases without notice.
 pub const CONSOLIDATION_TOMBSTONE_RATIO: f64 = 0.20;
 
-/// Fraction of a collection's sealed bytes that consolidation would return to
-/// the budget (dead entity payloads plus the tombstone sets that bury them)
-/// before consolidation is worth its cost. See [`CONSOLIDATION_TOMBSTONE_RATIO`]
-/// on tunability.
 pub const CONSOLIDATION_FRAGMENTATION_RATIO: f64 = 0.30;
 
-/// Entities copied into the merged segment per maintenance tick.
-///
-/// ADR 0038 §3: consolidation is paced. A tick copies at most this many
-/// entities and returns; the half-built merged segment is carried to the next
-/// tick. No consolidation ever runs to completion in one unbounded pass.
 pub const CONSOLIDATION_ENTITIES_PER_TICK: usize = 4_096;
 
-/// How long VACUUM waits in total for queries that read a segment in batches.
 const SCAN_END_WAIT: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
 const SCAN_END_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Configuration for the segment manager
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
-    /// Segment configuration
     pub segment_config: SegmentConfig,
-    /// Maximum number of sealed segments before consolidation
     pub max_sealed_segments: usize,
-    /// Idle time (seconds) before auto-sealing
     pub idle_seal_secs: u64,
-    /// Enable paced sealed-segment consolidation
     pub enable_consolidation: bool,
-    /// Entities copied per maintenance tick while a consolidation is running
     pub consolidation_entities_per_tick: usize,
-    /// Enable background archival
     pub enable_archival: bool,
-    /// Age threshold for archival (seconds)
     pub archive_age_secs: u64,
-    /// Track per-entity dirty revision logs for incremental paged checkpoints.
-    /// Disabled automatically by non-paged (embedded/in-memory) stores.
     pub track_checkpoint_mutations: bool,
-    /// Seal a full growing segment also between batches, not only between
-    /// single rows. For stores whose rows never leave the memory: one segment
-    /// with all rows needs a second copy of its tables to grow or to be cleaned
-    /// (B-880).
     pub seal_between_batches: bool,
 }
 
@@ -97,51 +53,34 @@ impl Default for ManagerConfig {
         Self {
             segment_config: SegmentConfig::default(),
             max_sealed_segments: 10,
-            idle_seal_secs: 300, // 5 minutes
+            idle_seal_secs: 300,
             enable_consolidation: true,
             consolidation_entities_per_tick: CONSOLIDATION_ENTITIES_PER_TICK,
             enable_archival: true,
-            archive_age_secs: 86400 * 7, // 7 days
+            archive_age_secs: 86400 * 7,
             track_checkpoint_mutations: true,
             seal_between_batches: false,
         }
     }
 }
 
-/// Consolidation counters for one collection (ADR 0073 §5).
-///
-/// These replace the `compact_ops` counter, which only ever counted a
-/// do-nothing branch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConsolidationStats {
-    /// Consolidations that crossed a threshold and began copying.
     pub runs_started: u64,
-    /// Consolidations that finished the swap.
     pub runs_completed: u64,
-    /// Source segments retired by a completed swap.
     pub segments_merged: u64,
-    /// Tombstones garbage-collected by completed swaps.
     pub tombstones_reclaimed: u64,
-    /// Logical source-to-merged footprint reduction; readers may retain sources.
     pub bytes_reclaimed: u64,
 }
 
-/// Manager statistics
 #[derive(Debug, Clone, Default)]
 pub struct ManagerStats {
-    /// Total entities across all segments
     pub total_entities: usize,
-    /// Number of growing segments
     pub growing_count: usize,
-    /// Number of sealed segments
     pub sealed_count: usize,
-    /// Number of archived segments
     pub archived_count: usize,
-    /// Total memory usage
     pub total_memory_bytes: usize,
-    /// Number of seal operations
     pub seal_ops: u64,
-    /// Consolidation counters
     pub consolidation: ConsolidationStats,
 }
 
@@ -152,7 +91,6 @@ pub struct SegmentScanStats {
     pub segments_pruned: u64,
 }
 
-/// Lifecycle events for monitoring
 #[derive(Debug, Clone)]
 pub enum LifecycleEvent {
     SegmentCreated(SegmentId),
@@ -166,41 +104,19 @@ pub enum LifecycleEvent {
     EntityDeleted(EntityId, SegmentId),
 }
 
-/// A consolidation in flight, carried across maintenance ticks.
-///
-/// The merged segment is built off to the side and is invisible to readers
-/// until the swap. Nothing here is durable: sealed segments are the truth (via
-/// the normal checkpoint path), so a crash mid-consolidation simply drops this
-/// state and the next boot starts over.
 struct Consolidation {
-    /// Source segments, frozen when the run started.
     sources: Vec<SourceProgress>,
-    /// Id reserved for the merged segment.
     merged_id: SegmentId,
-    /// The half-built merged segment.
     merged: GrowingSegment,
-    /// Index into `sources` of the segment currently being copied.
     cursor: usize,
-    /// Live ids of `sources[cursor]`, snapshotted when that source was opened.
     pending_ids: Vec<EntityId>,
-    /// How many of `pending_ids` have been consumed.
     pending_cursor: usize,
-    /// Entities copied so far, across every tick of this run.
     entities_copied: u64,
 }
 
-/// Per-source bookkeeping for a consolidation in flight.
 struct SourceProgress {
     id: SegmentId,
-    /// Ids copied out of this source into the merged segment.
     copied: Vec<EntityId>,
-    /// The source's mutation counter when the run opened it, and `None` before
-    /// that. The swap brings every row that was deleted or changed since then
-    /// up to date.
-    ///
-    /// Recording this when the source is *opened*, not when it is drained, is
-    /// what makes the check sound: a row deleted between two copy ticks would
-    /// otherwise be invisible to the swap and get resurrected.
     revision_at_open: Option<u64>,
 }
 
@@ -210,8 +126,6 @@ struct PhysicalRootCacheEntry {
     root: u64,
 }
 
-/// Resumable physical maintenance positions. Weak sources let consolidation
-/// release retired payloads; a later sweep revisits any replacement segments.
 #[doc(hidden)]
 pub struct PhysicalScanCursor {
     sources: Vec<(Weak<ShardedRwLock<GrowingSegment>>, SegmentScanCursor)>,
@@ -224,13 +138,6 @@ struct MetadataExpiryIndex {
     by_entity: HashMap<EntityId, u64>,
 }
 
-/// `RwLock<MetadataExpiryIndex>` paired with lock-free atomics synchronized
-/// automatically on every write-guard drop so hot point-read paths check
-/// `has_any_metadata_expiry_versions()` with zero locks (`M-14`, `B-95`).
-///
-/// `historical_retained` is stored with `Release` BEFORE `count` drops to `0`
-/// on guard drop so lock-free readers checking `count != 0 || historical_retained`
-/// can never observe a transient `(0, false)` window during a concurrent sweep.
 #[derive(Default)]
 struct TrackedMetadataExpiry {
     inner: RwLock<MetadataExpiryIndex>,
@@ -252,12 +159,10 @@ impl TrackedMetadataExpiryWriteGuard<'_> {
             self.historical_retained.store(true, Ordering::Release);
         }
     }
-
     #[inline]
     fn mark_historical_retained(&self) {
         self.historical_retained.store(true, Ordering::Release);
     }
-
     #[inline]
     fn replace_all(&mut self, entries: &[(u64, EntityId)]) {
         self.guard.replace_all(entries);
@@ -292,7 +197,6 @@ impl TrackedMetadataExpiry {
     fn read(&self) -> parking_lot::RwLockReadGuard<'_, MetadataExpiryIndex> {
         self.inner.read()
     }
-
     #[inline]
     fn write(&self) -> TrackedMetadataExpiryWriteGuard<'_> {
         TrackedMetadataExpiryWriteGuard {
@@ -301,12 +205,10 @@ impl TrackedMetadataExpiry {
             historical_retained: &self.historical_retained,
         }
     }
-
     #[inline]
     fn scheduled_count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
-
     #[inline]
     fn has_any_or_historical(&self) -> bool {
         self.count.load(Ordering::Acquire) != 0 || self.historical_retained.load(Ordering::Acquire)
@@ -400,14 +302,6 @@ fn metadata_u64(value: &MetadataValue) -> Option<u64> {
     }
 }
 
-/// Calculate the absolute expiration deadline in unix milliseconds.
-///
-/// When `_expires_at` is present, it is the single authoritative millisecond
-/// deadline anchored at write/renewal time — never clamped down by
-/// whole-second `entity.created_at * 1000 + _ttl_ms` truncation. `_ttl_ms` and
-/// `_ttl` remain as a legacy fallback for persisted rows that predate
-/// authoritative `_expires_at` and continue to carry relative duration for
-/// explicit TTL renewal.
 pub fn metadata_expiry_deadline_ms(entity: &UnifiedEntity, metadata: &Metadata) -> Option<u64> {
     if let Some(absolute_ms) = metadata.get("_expires_at").and_then(metadata_u64) {
         return Some(absolute_ms);
@@ -433,13 +327,8 @@ impl PhysicalScanCursor {
     }
 }
 
-/// Roughly 64 MiB of hint entries per collection at the cap.
 const LIVE_ROW_VERSION_HINTS_MAX: usize = 2_000_000;
 
-/// Where the live versions of replaced rows are: logical id to physical id.
-/// Two halves bound it. When the newer half is full it takes the place of the
-/// older one, so the rows written last keep their hints. One map that was
-/// emptied when full sent the next readers of every row to a scan.
 #[derive(Default)]
 struct LiveRowVersionHints {
     newer: HashMap<EntityId, EntityId>,
@@ -461,8 +350,6 @@ impl LiveRowVersionHints {
         self.newer.insert(logical_id, physical_id);
     }
 
-    /// A hint that is already present was written with a newer version. Hints
-    /// from a walk only use free room of the older half.
     fn remember_walked(&mut self, logical_id: EntityId, physical_id: EntityId, max: usize) -> bool {
         if self.older.len() >= max / 2 {
             return false;
@@ -479,8 +366,6 @@ struct UuidCheck {
     segments: Vec<(u64, u64)>,
 }
 
-/// 128-byte cache-line-pair padded mutex preventing false sharing across
-/// adjacent PK stripes on x86 adjacent-line prefetchers and ARM64 128B L2 lines.
 #[repr(align(128))]
 pub struct CachePaddedMutex(parking_lot::Mutex<()>);
 
@@ -500,9 +385,6 @@ impl Default for CachePaddedMutex {
     }
 }
 
-/// 128-byte cache-line-pair padded wrapper (`#[repr(align(128))]`) preventing
-/// cross-core L1/L2 false sharing between write-hot atomic counters and
-/// read-hot segment locks.
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
@@ -521,9 +403,6 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
-/// Number of 128-byte-padded reader lock slots inside [`ShardedRwLock`].
-/// Eliminates cross-core MESI cache-line bouncing across 2..=16 concurrent
-/// reader threads on read-mostly segment structures (`M-14`).
 const SHARDED_RWLOCK_SLOTS: usize = 16;
 
 static NEXT_SHARDED_RWLOCK_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -540,17 +419,11 @@ fn sharded_rwlock_thread_slot() -> usize {
 #[repr(align(128))]
 struct PaddedReadSlot(RwLock<()>);
 
-/// Reader-sharded `RwLock` with 16 cache-line-pair-padded (`#[repr(align(128))]`)
-/// reader slots. Readers only touch their own thread-assigned 128-byte cache line
-/// (zero cross-core coherence traffic); writers acquire all 16 slots in strict
-/// ascending order `0..16` (deadlock-free, strictly mutually exclusive).
 struct ShardedRwLock<T> {
     slots: [PaddedReadSlot; SHARDED_RWLOCK_SLOTS],
     data: UnsafeCell<T>,
 }
 
-// SAFETY: Synchronizes shared `&T` access via per-slot read guards and exclusive
-// `&mut T` access via all-slot write guards, matching `parking_lot::RwLock<T>`.
 unsafe impl<T: Send> Send for ShardedRwLock<T> {}
 unsafe impl<T: Send + Sync> Sync for ShardedRwLock<T> {}
 
@@ -596,55 +469,44 @@ impl<T> ShardedRwLock<T> {
             data: UnsafeCell::new(value),
         }
     }
-
     #[inline]
     fn read(&self) -> ShardedRwLockReadGuard<'_, T> {
         let guard = self.slots[sharded_rwlock_thread_slot()].0.read_recursive();
-        // SAFETY: Holding any slot's read guard excludes all writers.
         ShardedRwLockReadGuard {
             _guard: guard,
             data: unsafe { &*self.data.get() },
         }
     }
-
     #[inline]
     fn read_recursive(&self) -> ShardedRwLockReadGuard<'_, T> {
         self.read()
     }
-
     #[inline]
     fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }
-
     #[inline]
     fn try_read(&self) -> Option<ShardedRwLockReadGuard<'_, T>> {
         let guard = self.slots[sharded_rwlock_thread_slot()]
             .0
             .try_read_recursive()?;
-        // SAFETY: Holding any slot's read guard excludes all writers.
         Some(ShardedRwLockReadGuard {
             _guard: guard,
             data: unsafe { &*self.data.get() },
         })
     }
-
     #[inline]
     fn try_read_recursive(&self) -> Option<ShardedRwLockReadGuard<'_, T>> {
         self.try_read()
     }
-
     #[inline]
     fn write(&self) -> ShardedRwLockWriteGuard<'_, T> {
         let guards = std::array::from_fn(|i| self.slots[i].0.write());
-        // SAFETY: Holding all 16 write guards in ascending order guarantees
-        // exclusive access against all readers and all other writers.
         ShardedRwLockWriteGuard {
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
         }
     }
-
     #[inline]
     fn try_write(&self) -> Option<ShardedRwLockWriteGuard<'_, T>> {
         let mut acquired: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; SHARDED_RWLOCK_SLOTS] =
@@ -656,13 +518,11 @@ impl<T> ShardedRwLock<T> {
             }
         }
         let guards = acquired.map(|g| g.expect("all slots acquired"));
-        // SAFETY: Holding all 16 write guards guarantees exclusive access.
         Some(ShardedRwLockWriteGuard {
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
         })
     }
-
     #[inline]
     fn try_write_for(
         &self,
@@ -692,8 +552,6 @@ impl<T> ShardedRwLock<T> {
             }
         }
         let guards = acquired.map(|g| g.expect("all slots acquired"));
-        // SAFETY: Holding all 16 write guards in ascending order guarantees
-        // exclusive access against all readers and all other writers.
         Some(ShardedRwLockWriteGuard {
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
@@ -783,135 +641,60 @@ impl UnifiedSegment for Arc<ShardedRwLock<GrowingSegment>> {
     }
 }
 
-/// Bounded cap on distinct observed custom row field names tracked per
-/// collection for semi-structured (`FLEXIBLE`) missing-field evaluation.
 const MAX_OBSERVED_EXTRA_ROW_FIELDS: usize = 4_096;
 
-/// Number of primary-key hash stripes for single-row constraint admission.
-/// Power of two so stripe selection is a single bitmask after hashing.
 pub const ROW_CONSTRAINT_STRIPES: usize = 64;
 
-/// Segment manager for a collection
 pub struct SegmentManager {
-    /// Statement-scoped constraint admission. Reentrant because SQL upserts
-    /// invoke the same typed mutation APIs while holding this collection gate.
     row_constraint_lock: Arc<parking_lot::ReentrantMutex<()>>,
-    /// Coordinates exclusive collection-wide constraint holders (`write`) with
-    /// concurrent single-PK striped inserts (`read` + per-stripe mutex).
     row_constraint_stripe_gate: Arc<RwLock<()>>,
     row_constraint_stripes: Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]>,
     row_update_gate: Arc<RwLock<()>>,
-    /// How often `TRUNCATE` has emptied this collection since the start.
     truncations: AtomicU64,
-    /// Collection name
     collection: String,
-    /// Configuration
     config: ManagerConfig,
-    /// Next segment ID counter
     next_segment_id: AtomicU64,
-    /// Write-hot atomic counters isolated on dedicated 64-byte cache lines so
-    /// concurrent inserts/deletes never bounce the L1 lines holding `growing`
-    /// or `sealed` read locks.
     next_entity_id: CachePadded<AtomicU64>,
     next_sequence_id: CachePadded<AtomicU64>,
-    /// Per-table auto-increment row ID (1, 2, 3... per collection)
     next_row_id: CachePadded<AtomicU64>,
-    /// Hot-path entity counter — lock-free, updated by every insert/delete.
-    /// Replaces stats.total_entities on the write path to eliminate a lock
-    /// acquisition per row (from 4 lock ops per insert → 2).
     total_entities_atomic: CachePadded<AtomicU64>,
     sealed_row_count: Arc<parking_lot::Mutex<super::segment::SealedRowCount>>,
-    /// Rows in memory that were gone through one by one.
     rows_walked: Arc<AtomicU64>,
-    /// Currently active growing segment (reader-sharded to eliminate cross-core
-    /// MESI cache-line bouncing on concurrent point reads).
     growing: ShardedRwLock<Option<Arc<ShardedRwLock<GrowingSegment>>>>,
-    /// Sealed segments (immutable, queryable, reader-sharded).
     sealed: ShardedRwLock<Vec<Arc<ShardedRwLock<GrowingSegment>>>>,
-    /// Retired sources still owned by readers. Weak handles never prolong payload lifetime.
     retired: RwLock<Vec<Weak<ShardedRwLock<GrowingSegment>>>>,
-    /// Payload and resident bytes of the last sample `memory_usage` could
-    /// take without waiting for a lock.
     memory_sample: (AtomicU64, AtomicU64),
-    /// Archived segment IDs (stored externally)
     archived: RwLock<Vec<SegmentId>>,
-    /// Entity to segment mapping (for fast lookups by individually-inserted entities).
-    /// Bulk-inserted entities skip this map; their segment is found by sequential scan
-    /// of growing + sealed segments in get()/update()/delete().
     entity_segment: RwLock<HashMap<EntityId, SegmentId>>,
-    /// Hint only: logical row id -> physical id of the live version last
-    /// inserted for it. Readers validate the hinted entity against storage, so
-    /// a stale or missing entry costs the version scan, never a wrong row.
     live_row_version_hints: RwLock<LiveRowVersionHints>,
-    /// Absolute deadlines derived from per-entity TTL metadata. Current paged
-    /// files persist this projection in their resume trailer; older files
-    /// rebuild it in bounded maintenance ticks. Sweeps are O(log N + batch).
     metadata_expiry: TrackedMetadataExpiry,
-    /// False only while an older paged generation is being inventoried in
-    /// bounded background ticks. New stores and versioned resume projections
-    /// start complete, including the empty case.
     metadata_expiry_projection_ready: AtomicBool,
-    /// Shared column schema: column_name → index in Vec<Value>.
-    /// Populated on first bulk_insert. Enables columnar storage (Vec instead of HashMap per row).
     column_schema: RwLock<Option<Arc<Vec<String>>>>,
-    /// True only when private snapshot recovery proved every resident row
-    /// already shares `column_schema` by `Arc::ptr_eq` with `named == None`,
-    /// allowing `compact_recovered_rows` to return in O(1) (`B-72c`). Cleared
-    /// on any subsequent mutation or schema replacement.
     snapshot_rows_aligned: AtomicBool,
-    /// Monotonic epoch incremented whenever `column_schema` changes so fast-path
-    /// point lookups can validate their cached schema Arc with one atomic load.
     schema_epoch: CachePadded<AtomicU64>,
-    // A bounded set of exact named-row shapes. Dynamic collections have no
-    // declared schema; sharing their names must not invent a table contract.
     recovery_row_schemas: RwLock<Vec<Arc<Vec<String>>>>,
-    /// Distinct named-row fields observed outside `column_schema` (used by
-    /// `FLEXIBLE` / `SemiStructured` tables so sparse custom fields evaluate to
-    /// `NULL` on rows that omit them without masking genuine column typos).
     extra_row_fields: RwLock<HashSet<String>>,
-    /// Lock-free gate: false on homogeneous / positional tables (zero overhead).
     has_extra_row_fields: AtomicBool,
-    /// Set if a collection exceeds `MAX_OBSERVED_EXTRA_ROW_FIELDS` distinct custom names.
     extra_row_fields_overflowed: AtomicBool,
-    /// One-shot flag ensuring cold paged-reopen hydration from storage metadata
-    /// runs at most once per collection open.
     custom_fields_metadata_hydrated: AtomicBool,
-    /// Subset of undeclared custom fields already flushed to durable
-    /// `red.storage.metadata` so repeat writes of the same custom fields avoid
-    /// redundant metadata writes.
     persisted_custom_fields: RwLock<HashSet<String>>,
-    /// Statistics (slow path — not updated on every insert).
     stats: RwLock<ManagerStats>,
-    /// Consolidation in flight, if any. Only `run_maintenance` touches it, so
-    /// at most one consolidation runs per collection at a time.
     consolidation: RwLock<Option<Consolidation>>,
-    /// Event listeners (simplified - would be channels in production)
     events: RwLock<Vec<LifecycleEvent>>,
-    /// Visibility map: sealed segment entity ranges marked as all-visible.
-    /// Growing segment is never all-visible (writes are in-flight).
-    /// Used by index-only scan decisions.
     visibility_map: VisibilityMap,
     uuid_check: parking_lot::Mutex<Option<UuidCheck>>,
     physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
-    /// Another number each time the collection is opened.
     opening: u64,
-    /// Disk-backed published collection view (reader-sharded to eliminate
-    /// cross-core MESI cache-line bouncing on concurrent published point reads,
-    /// `M-14`).
     backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
-    /// Removals whose WAL record was appended while a reader held the backing.
-    /// The next holder of the backing lock folds them into its proof.
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
 }
 
 impl SegmentManager {
-    /// Create a new segment manager
     pub fn new(collection: impl Into<String>) -> Self {
         Self::with_config(collection, ManagerConfig::default())
     }
 
-    /// Create with custom configuration
     pub fn with_config(collection: impl Into<String>, config: ManagerConfig) -> Self {
         Self {
             row_constraint_lock: Arc::new(parking_lot::ReentrantMutex::new(())),
@@ -958,9 +741,6 @@ impl SegmentManager {
             visibility_map: VisibilityMap::new(),
         }
     }
-
-    /// For new rows in the place of `previous`: whoever waits for a lock of the
-    /// old ones, or holds it, has the one of the new ones too.
     #[doc(hidden)]
     pub fn with_locks_of(mut self, previous: Option<&Self>) -> Self {
         if let Some(previous) = previous {
@@ -972,38 +752,31 @@ impl SegmentManager {
         }
         self
     }
-
     #[doc(hidden)]
     pub fn row_constraint_lock(&self) -> Arc<parking_lot::ReentrantMutex<()>> {
         Arc::clone(&self.row_constraint_lock)
     }
-
     #[doc(hidden)]
     pub fn row_constraint_stripe_gate(&self) -> Arc<RwLock<()>> {
         Arc::clone(&self.row_constraint_stripe_gate)
     }
-
     #[doc(hidden)]
     pub fn row_constraint_stripes(&self) -> Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]> {
         Arc::clone(&self.row_constraint_stripes)
     }
-
     #[doc(hidden)]
     pub fn note_truncation(&self) {
         self.truncations.fetch_add(1, Ordering::AcqRel);
     }
-
     #[doc(hidden)]
     pub fn truncations(&self) -> u64 {
         self.truncations.load(Ordering::Acquire)
     }
-
     #[doc(hidden)]
     pub fn row_update_gate(&self) -> Arc<RwLock<()>> {
         Arc::clone(&self.row_update_gate)
     }
 
-    /// Get or create the shared column schema from first row's named fields.
     pub fn get_or_init_schema(
         &self,
         named: &HashMap<String, reddb_types::Value>,
@@ -1022,8 +795,6 @@ impl SegmentManager {
         arc
     }
 
-    /// Monotonic upper bound of `(xmin, xmax)` across all resident segments
-    /// (growing + sealed) in O(segments) without scanning entities (`B-72c`).
     pub fn resident_max_xid(&self) -> u64 {
         let mut max_xid = 0u64;
         if let Some(growing) = self.growing.read().as_ref() {
@@ -1034,29 +805,18 @@ impl SegmentManager {
         }
         max_xid
     }
-
-    /// Rows in memory that all reads together have gone through one by one, not
-    /// found by an index. A search for one key must not add to it: the rows
-    /// changed since the last checkpoint can be millions. For tests.
     #[doc(hidden)]
     pub fn rows_walked_in_memory(&self) -> u64 {
         self.rows_walked.load(Ordering::Relaxed)
     }
 
-    /// Get the column schema if it exists.
     pub fn column_schema(&self) -> Option<Arc<Vec<String>>> {
         self.column_schema.read().clone()
     }
-
-    /// Lock-free monotonic epoch for `column_schema` validation on point reads.
     #[inline]
     pub fn column_schema_epoch(&self) -> u64 {
         self.schema_epoch.load(Ordering::Acquire)
     }
-
-    /// Record any named or non-canonical schema row field names on `entity`
-    /// into the bounded observed field set. Zero-cost no-op for non-row
-    /// entities and positional rows matching `self.column_schema` by pointer.
     #[inline]
     fn record_observed_row_fields(&self, entity: &UnifiedEntity) {
         let super::entity::EntityData::Row(ref row) = entity.data else {
@@ -1096,7 +856,6 @@ impl SegmentManager {
             if row_schema.is_empty() {
                 return;
             }
-            // Fast path: positional row sharing the collection's primary schema Arc.
             if self
                 .column_schema
                 .read()
@@ -1131,9 +890,6 @@ impl SegmentManager {
         }
     }
 
-    /// Register custom field names (e.g. hydrated from durable config on cold
-    /// paged reopen or newly written on a `FLEXIBLE` table). Returns `true`
-    /// when at least one genuinely new field name was added.
     pub fn register_observed_row_fields<I>(&self, names: I) -> bool
     where
         I: IntoIterator<Item = String>,
@@ -1170,9 +926,6 @@ impl SegmentManager {
         }
         added
     }
-
-    /// True if `name` has been observed on any row in this collection (either
-    /// in `column_schema` or in `extra_row_fields`).
     #[inline]
     pub fn has_observed_row_field(&self, name: &str) -> bool {
         if self
@@ -1192,7 +945,6 @@ impl SegmentManager {
         self.extra_row_fields.read().contains(name)
     }
 
-    /// Sorted list of observed extra row fields (empty when none recorded).
     pub fn observed_extra_row_fields(&self) -> Vec<String> {
         if !self.has_extra_row_fields.load(Ordering::Acquire) {
             return Vec::new();
@@ -1201,15 +953,10 @@ impl SegmentManager {
         out.sort_unstable();
         out
     }
-
-    /// True if at least one extra row field was observed in memory.
     #[inline]
     pub fn has_observed_extra_row_fields(&self) -> bool {
         self.has_extra_row_fields.load(Ordering::Acquire)
     }
-
-    /// Claim one-shot cold-reopen hydration from `red.storage.metadata`.
-    /// Returns `true` for the first caller after open, `false` thereafter.
     #[inline]
     pub fn try_mark_custom_fields_hydrated(&self) -> bool {
         !self
@@ -1217,8 +964,6 @@ impl SegmentManager {
             .swap(true, Ordering::AcqRel)
     }
 
-    /// Record custom field names as persisted to `red.storage.metadata`.
-    /// Returns `true` when at least one name had not yet been persisted.
     pub fn mark_custom_fields_persisted(&self, names: &[String]) -> bool {
         if names.is_empty() {
             return false;
@@ -1242,7 +987,6 @@ impl SegmentManager {
         added
     }
 
-    /// Sorted list of custom field names recorded as persisted.
     pub fn persisted_custom_fields_snapshot(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .persisted_custom_fields
@@ -1253,10 +997,6 @@ impl SegmentManager {
         out.sort_unstable();
         out
     }
-
-    // Positional file records omit the shared column names. Restore them on
-    // owned reads before callers update fields or rebuild secondary indexes.
-    // Existing per-row names remain authoritative; segment contents stay raw.
     #[doc(hidden)]
     pub fn restore_owned_row_schemas<'a>(
         &self,
@@ -1271,7 +1011,6 @@ impl SegmentManager {
             }
         }
     }
-
     #[doc(hidden)]
     pub fn set_column_schema_if_empty(&self, columns: Vec<String>) {
         if columns.is_empty()
@@ -1308,15 +1047,6 @@ impl SegmentManager {
             self.schema_epoch.fetch_add(1, Ordering::Release);
         }
     }
-
-    /// Name the rows an old file stores by position only (multi-row `INSERT`s).
-    /// Owned reads add the names, but filters, row policies and aggregates read
-    /// resident rows as they are and would see empty columns. Call before
-    /// serving requests. Nothing is written.
-    ///
-    /// A wrong name is worse than none, so the table definition must match the
-    /// stored column list and no row may hold more values than it has columns.
-    /// Returns the rows left without names.
     #[doc(hidden)]
     pub fn name_positional_rows(&self, declared: &[String]) -> usize {
         if self.recovery_preserves_named_rows()
@@ -1345,16 +1075,11 @@ impl SegmentManager {
         for segment in growing.iter_mut().chain(sealed.iter_mut()) {
             match Arc::get_mut(segment) {
                 Some(segment) => segment.get_mut().name_positional_rows(&schema),
-                // A captured segment must never change under its cursor.
                 None => unnamed += segment.read().positional_rows().0,
             }
         }
         unnamed
     }
-
-    /// Compact named records after recovery has restored the authoritative
-    /// column schema, before serving requests. Captured segments are skipped:
-    /// a cursor's immutable view must never change under it.
     #[doc(hidden)]
     pub fn compact_recovered_rows(&self) -> usize {
         if self.recovery_preserves_named_rows() {
@@ -1385,18 +1110,14 @@ impl SegmentManager {
         compacted
     }
 
-    /// Get collection name
     pub fn collection(&self) -> &str {
         &self.collection
     }
 
-    /// Get configuration
     pub fn config(&self) -> &ManagerConfig {
         &self.config
     }
 
-    /// Get statistics. Entity counts cover active segments; memory also covers
-    /// retained sources and unpublished consolidation work.
     pub fn stats(&self) -> ManagerStats {
         let mut s = self.stats.read().clone();
         s.total_entities = self.total_entities_atomic.load(Ordering::Relaxed) as usize;
@@ -1404,28 +1125,14 @@ impl SegmentManager {
         s
     }
 
-    /// Approximate resident segment memory, including tombstones, retired sources,
-    /// and the in-flight merge and its bookkeeping. This feeds budget admission.
     pub fn resident_bytes(&self) -> u64 {
         self.memory_usage().1
     }
 
-    /// Resident segment payload/directory bytes and consolidation bookkeeping,
-    /// including retired sources. Unlike `resident_bytes`, excludes tombstones.
     pub fn memory_bytes(&self) -> u64 {
         self.memory_usage().0
     }
 
-    /// Sample payload and resident bytes under the publication lock order:
-    /// consolidation, growing, sealed, retired. No entity scan or strong handle
-    /// is retained beyond this call; expired weak entries are pruned in place.
-    ///
-    /// Memory accounting calls this wherever a statement reserves or releases
-    /// memory, including from inside the callbacks of a scan that holds this
-    /// manager's read guards, and it visits every collection. It therefore
-    /// never waits: a reader that already holds a lock must not park behind a
-    /// writer queued on it, and a writer must not wait for itself. When a lock
-    /// is not available it reports the last sample it could take.
     fn memory_usage(&self) -> (u64, u64) {
         if let Some((payload, resident)) = self.try_memory_usage() {
             self.memory_sample.0.store(payload, Ordering::Relaxed);
@@ -1495,7 +1202,6 @@ impl SegmentManager {
         ))
     }
 
-    /// Bytes a pressure-triggered consolidation could plausibly return.
     pub fn reclaimable_bytes(&self) -> u64 {
         let growing = self.growing.read();
         let sealed = self.sealed.read();
@@ -1506,12 +1212,10 @@ impl SegmentManager {
             .fold(0, u64::saturating_add)
     }
 
-    /// Generate a new entity ID
     pub fn next_entity_id(&self) -> EntityId {
         EntityId::new(self.next_entity_id.fetch_add(1, Ordering::SeqCst))
     }
 
-    /// Durable allocator state may be ahead of every surviving record.
     pub fn identity_counters(&self) -> (u64, u64) {
         (
             self.next_entity_id.load(Ordering::SeqCst),
@@ -1544,21 +1248,15 @@ impl SegmentManager {
         self.next_sequence_id.fetch_max(next, Ordering::SeqCst);
     }
 
-    /// Generate a per-table sequential row ID (1, 2, 3... per collection)
     pub fn next_row_id(&self) -> u64 {
         self.next_row_id.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// Reserve `n` contiguous per-table row IDs with one atomic
-    /// fetch_add. Caller assigns `row_id = start + i` per entity.
-    /// Saves N-1 atomic RMWs on bulk inserts (25k atomics → 1).
     pub fn reserve_row_ids(&self, n: u64) -> std::ops::Range<u64> {
         let start = self.next_row_id.fetch_add(n, Ordering::SeqCst);
         start..start + n
     }
 
-    /// Advance the per-table row_id counter to at least `id + 1`.
-    /// Called during load to restore the counter from existing data.
     pub fn register_row_id(&self, id: u64) {
         let candidate = id.saturating_add(1);
         let mut current = self.next_row_id.load(Ordering::SeqCst);
@@ -1575,15 +1273,6 @@ impl SegmentManager {
         }
     }
 
-    /// Get or create the active growing segment.
-    ///
-    /// Fast path: read lock only — no write contention when the segment already exists.
-    /// Concurrent writers each clone the `Arc` under a shared read lock, then compete
-    /// on the segment's own write lock. This eliminates the global write-lock serialisation
-    /// that previously throttled concurrent inserts to ~238 ops/s.
-    /// Atomically reserve `n` contiguous sequence numbers on the active growing
-    /// segment so parallel multi-row batch inserts can pre-assign `sequence_id`
-    /// and pre-serialize WAL records outside segment and publication locks (M-14).
     pub fn reserve_sequence_range(&self, n: u64) -> u64 {
         let seg = self.get_or_create_growing();
         let start = seg.read().reserve_sequence_range(n);
@@ -1593,17 +1282,13 @@ impl SegmentManager {
     }
 
     fn get_or_create_growing(&self) -> Arc<ShardedRwLock<GrowingSegment>> {
-        // Common case: segment already exists — shared read lock, zero contention.
         {
             let growing = self.growing.read();
             if let Some(segment) = growing.as_ref() {
                 return Arc::clone(segment);
             }
         }
-
-        // Slow path: segment missing — take exclusive write lock to create it.
         let mut growing = self.growing.write();
-        // Double-check: another thread may have created it between the two lock acquisitions.
         if let Some(segment) = growing.as_ref() {
             return Arc::clone(segment);
         }
@@ -1619,16 +1304,11 @@ impl SegmentManager {
         *growing = Some(Arc::clone(&segment_arc));
 
         self.emit(LifecycleEvent::SegmentCreated(id));
-
-        // Update growing_count in the slow-path stats struct.
-        // This is the rare segment-creation path — locking is fine here.
         self.stats.write().growing_count += 1;
 
         segment_arc
     }
 
-    /// The logical id a live, unbranched row version answers for when its
-    /// physical id differs (i.e. it replaced an earlier version).
     fn live_row_version_key(entity: &UnifiedEntity) -> Option<EntityId> {
         let logical_id = entity.logical_id();
         (matches!(entity.kind, EntityKind::TableRow { .. })
@@ -1638,7 +1318,6 @@ impl SegmentManager {
         .then_some(logical_id)
     }
 
-    /// Record where the live version of `logical_id` was last seen.
     pub fn remember_live_row_version(&self, logical_id: EntityId, physical_id: EntityId) {
         self.live_row_version_hints.write().remember(
             logical_id,
@@ -1647,10 +1326,6 @@ impl SegmentManager {
         );
     }
 
-    /// Record the live versions a walk of the collection passed. A hint that
-    /// is already present was written when a newer version was inserted, so
-    /// it is kept. Nothing is recorded once the hints are full: a walk must
-    /// not throw away the hints of rows that are being written.
     pub fn remember_walked_live_row_versions(&self, walked: Vec<(EntityId, EntityId)>) {
         if walked.is_empty() {
             return;
@@ -1662,19 +1337,12 @@ impl SegmentManager {
             }
         }
     }
-
-    /// How many live versions one walk may hand to
-    /// [`remember_walked_live_row_versions`](Self::remember_walked_live_row_versions).
     pub const WALKED_LIVE_ROW_VERSIONS_MAX: usize = LIVE_ROW_VERSION_HINTS_MAX / 2;
-
-    /// Forget where the live versions are, as a restart does.
     #[doc(hidden)]
     pub fn forget_live_row_versions(&self) {
         *self.live_row_version_hints.write() = LiveRowVersionHints::default();
     }
 
-    /// The live version of `logical_id`, if the hint still names one. Rows
-    /// that never changed are found by their own id and need no hint.
     pub fn hinted_live_row_version(&self, logical_id: EntityId) -> Option<UnifiedEntity> {
         let physical_id = self.live_row_version_hints.read().get(logical_id)?;
         let entity = self.get(physical_id)?;
@@ -1682,8 +1350,6 @@ impl SegmentManager {
             .then_some(entity)
     }
 
-    /// Like [`Self::hinted_live_row_version`], but also finds a hinted version
-    /// that a checkpoint moved to the backing. Read failures propagate.
     pub fn try_hinted_live_row_version(
         &self,
         logical_id: EntityId,
@@ -1697,14 +1363,10 @@ impl SegmentManager {
         }))
     }
 
-    /// Insert a new entity
     pub fn insert(&self, entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
         self.insert_and_map(entity, |_| ()).map(|(id, ())| id)
     }
 
-    /// Insert a new entity and invoke `map` on the stored entity (including its
-    /// segment-assigned sequence identity) while still holding the growing
-    /// segment lock, avoiding a second lock + lookup on single-row WAL commits.
     pub fn insert_and_map<R>(
         &self,
         mut entity: UnifiedEntity,
@@ -1719,7 +1381,6 @@ impl SegmentManager {
         }
         self.next_entity_id
             .fetch_max(entity.id.raw().saturating_add(1), Ordering::SeqCst);
-        // Check if we need to seal the current segment first
         self.maybe_seal_growing()?;
 
         self.snapshot_rows_aligned.store(false, Ordering::Release);
@@ -1729,7 +1390,6 @@ impl SegmentManager {
         let (segment_id, mapped) = loop {
             let segment_arc = self.get_or_create_growing();
             let mut segment = segment_arc.write();
-            // Another writer can have sealed it just now.
             if !segment.state().is_writable() {
                 continue;
             }
@@ -1742,34 +1402,18 @@ impl SegmentManager {
         if let Some(logical_id) = version_hint {
             self.remember_live_row_version(logical_id, entity_id);
         }
-
-        // Lock-free counter update — eliminates the stats write lock on the hot path.
         self.total_entities_atomic.fetch_add(1, Ordering::Relaxed);
-
-        // entity_segment map is intentionally NOT updated here.
-        // update() and update_hot() first probe the growing segment directly
-        // (growing.contains(entity.id)) before consulting this map, so entities
-        // that were just inserted are found without entity_segment. The map is
-        // only consulted for entities that may have been moved to sealed segments,
-        // which can't be updated anyway (state().is_writable() == false).
-        // Skipping this write removes one exclusive HashMap lock per insert.
-
         self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
 
         Ok((entity_id, mapped))
     }
 
-    /// Borrow the active growing segment under a single read lock for batch
-    /// operations (such as lock-free parallel WAL serialization over flat slices).
     pub fn with_growing_read<R>(&self, f: impl FnOnce(&GrowingSegment) -> R) -> Option<R> {
         let growing = self.growing.read().clone()?;
         let seg = growing.read();
         Some(f(&seg))
     }
 
-    // A tombstone belongs to its segment for the lifetime of captured cursors.
-    // Restoring that physical ID must use a successor segment, retaining both
-    // the original tombstone ordinal and the existing scan-position boundary.
     fn with_restoration_segment<T>(
         &self,
         id: EntityId,
@@ -1790,9 +1434,6 @@ impl SegmentManager {
     }
 
     fn recovery_preserves_named_rows(&self) -> bool {
-        // Internal catalog/configuration readers still consume named maps
-        // directly, including bootstrap before runtime initialization. Keep
-        // their established representation on both recovery compaction paths.
         self.collection.starts_with("red_") || self.collection.starts_with("red.")
     }
 
@@ -1831,10 +1472,6 @@ impl SegmentManager {
         schemas.push(Arc::clone(&schema));
         Some(schema)
     }
-
-    /// Apply the ordinary recovery row layout without retaining the entity.
-    /// Hosts comparing disk-backed views with resident recovery must use the
-    /// same bounded schema cache and positional-value preservation rules.
     #[doc(hidden)]
     pub fn restore_snapshot_row_layout(&self, entity: &mut UnifiedEntity) {
         self.restore_recovery_row_layout(entity, self.column_schema());
@@ -1851,15 +1488,11 @@ impl SegmentManager {
             }
         }
     }
-
-    /// Restore a snapshot image without allocating a new sequence identity.
     #[doc(hidden)]
     pub fn restore_snapshot_entity(&self, entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
         self.restore_checked_snapshot_entity(entity, true)
     }
 
-    /// A fresh, private dump target advances its allocator for every adopted ID.
-    /// An ID above its prior high-water mark cannot occur in an earlier segment.
     #[cfg(test)]
     pub(super) fn restore_private_snapshot_entity(
         &self,
@@ -1870,11 +1503,6 @@ impl SegmentManager {
         self.restore_checked_snapshot_entity(entity, check_duplicate)
     }
 
-    /// Bulk counterpart of [`Self::restore_private_snapshot_entity`] for
-    /// private snapshot reconstruction (`B-72c`): validates uniqueness in O(N)
-    /// via a monotonic high-water fast path, records extra row fields once per
-    /// distinct schema `Arc`, preserves TTL metadata expiry projections, and
-    /// adopts each segment-sized chunk under one exclusive segment lock.
     pub(super) fn restore_private_snapshot_batch(
         &self,
         mut entities: Vec<UnifiedEntity>,
@@ -2076,7 +1704,6 @@ impl SegmentManager {
             .fetch_max(entity_id.raw().saturating_add(1), Ordering::SeqCst);
         self.with_restoration_segment(entity_id, |segment| {
             let segment_id = segment.id();
-            // Adoption retains sequence identity and advances its allocator.
             segment.adopt_entity(entity, None);
             self.total_entities_atomic.fetch_add(1, Ordering::Relaxed);
             self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
@@ -2084,7 +1711,6 @@ impl SegmentManager {
         })
     }
 
-    /// Insert multiple entities (batch) — sequential, one lock per item.
     pub fn insert_batch(
         &self,
         entities: Vec<UnifiedEntity>,
@@ -2096,16 +1722,10 @@ impl SegmentManager {
         Ok(ids)
     }
 
-    /// Turbo bulk insert — single lock acquisition for the entire batch.
-    /// Skips bloom filter and cross-ref indexing for maximum speed.
     pub fn bulk_insert(&self, entities: Vec<UnifiedEntity>) -> Result<Vec<EntityId>, SegmentError> {
         self.bulk_insert_with_mode(entities, false)
     }
 
-    /// Parallel-prep bulk insert: entities already carry pre-allocated
-    /// `EntityId`, `row_id`, and `sequence_id` (from `reserve_sequence_range`)
-    /// and pre-normalized columnar rows so WAL records could be serialized
-    /// outside all locks (M-14).
     pub fn bulk_insert_preserving_sequence(
         &self,
         entities: Vec<UnifiedEntity>,
@@ -2119,9 +1739,6 @@ impl SegmentManager {
         preserve_sequence: bool,
     ) -> Result<Vec<EntityId>, SegmentError> {
         self.snapshot_rows_aligned.store(false, Ordering::Release);
-        // Reject the complete cold batch before publishing any of it (`B-35a`):
-        // acquire `backing`, `growing`, and `sealed` locks once per batch and
-        // elide published B-tree seeks when all explicit IDs exceed `max_entity_id`.
         if self.has_backing() {
             let mut any_explicit = false;
             let mut strictly_ascending = true;
@@ -2173,8 +1790,6 @@ impl SegmentManager {
                 }
             }
         }
-        // Assign IDs and per-table row_ids using two batched `fetch_max`
-        // updates instead of 2 * N per-row `SeqCst` atomic CAS loops.
         let mut max_entity_id: u64 = 0;
         let mut max_row_id: u64 = 0;
         for entity in &mut entities {
@@ -2197,11 +1812,6 @@ impl SegmentManager {
         if max_row_id > 0 {
             self.register_row_id(max_row_id);
         }
-
-        // Convert named HashMap → positional Vec (compact memory representation)
-        // The schema (column order) is shared across all rows in the collection.
-        // A row with a field the schema does not name (a column added after the
-        // schema was fixed) stays named: its positional form would lose it.
         if let Some(first_row) = entities.first() {
             if let super::entity::EntityData::Row(ref row) = first_row.data {
                 if let Some(ref named) = row.named {
@@ -2248,7 +1858,6 @@ impl SegmentManager {
         let ids = loop {
             let segment_arc = self.get_or_create_growing();
             let mut segment = segment_arc.write();
-            // Another writer can have sealed it just now.
             if !segment.state().is_writable() {
                 continue;
             }
@@ -2257,54 +1866,39 @@ impl SegmentManager {
                 self.seal_current_if(is_full)?;
                 continue;
             }
-            // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)
             break if preserve_sequence {
                 segment.bulk_insert_preserving_sequence(entities)?
             } else {
                 segment.bulk_insert(entities)?
             };
         };
-
-        // Skip entity-segment mapping for bulk inserts (saves ~56 bytes/entity).
-        // The get() method scans growing+sealed segments directly.
-
-        // Lock-free batch counter update.
         self.total_entities_atomic
             .fetch_add(ids.len() as u64, Ordering::Relaxed);
 
         Ok(ids)
     }
 
-    /// Get an entity by ID — scans growing then sealed segments.
     pub fn get(&self, id: EntityId) -> Option<UnifiedEntity> {
         let mut entity = self.get_with(id, Clone::clone)?;
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         Some(entity)
     }
-
-    /// Inspect under the segment lock, for example to bound a payload clone.
-    /// The callback must not re-enter storage or runtime memory admission.
     #[doc(hidden)]
     pub fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
         self.get_with_metadata(id, |entity, _| visit(entity))
     }
-
-    /// [`Self::get_with`], with a look-up for the entity's metadata fields.
     #[doc(hidden)]
     pub fn get_with_metadata<T>(
         &self,
         id: EntityId,
         visit: impl for<'a> FnOnce(&'a UnifiedEntity, &dyn Fn() -> Option<&'a MetadataFields>) -> T,
     ) -> Option<T> {
-        // Growing segment first (most likely for recent inserts)
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             if let Some(entity) = growing.get(id) {
                 return Some(visit(entity, &|| growing.metadata_fields(id)));
             }
         }
-
-        // Then sealed segments
         let sealed = self.sealed.read();
         for segment in sealed.iter() {
             let seg = segment.read();
@@ -2315,12 +1909,6 @@ impl SegmentManager {
 
         None
     }
-
-    /// Resolve a physical graph node reference without cloning historical payloads:
-    /// the logical node, and the transaction that wrote this version of it.
-    /// This deliberately ignores MVCC: callers must authorize the visible logical
-    /// node separately. The callback bounds every segment probe, including misses,
-    /// and the read of a node that a checkpoint left only on disk.
     #[doc(hidden)]
     pub fn graph_node_logical_id(
         &self,
@@ -2352,11 +1940,6 @@ impl SegmentManager {
         }
         Ok(self.try_get(id, usize::MAX)?.as_ref().and_then(identity))
     }
-
-    /// Pin the source inventory across sealing/consolidation. Consumers hydrate
-    /// IDs through the current manager and run outside all storage locks.
-    /// Admission is also outside storage locks; a growing inventory retries only
-    /// its small handle array. Each indexed candidate buffer has a fixed size.
     #[doc(hidden)]
     pub fn visit_graph_index_batches<E>(
         &self,
@@ -2432,10 +2015,6 @@ impl SegmentManager {
         Ok(true)
     }
 
-    /// Batch-fetch multiple entities by ID in a single lock acquisition per segment.
-    ///
-    /// For indexed-scan result sets (up to ~5000 ids from range/bitmap lookup) this
-    /// is 2-3 lock acquisitions total vs N×3 with individual `get()` calls.
     pub fn get_many(&self, ids: &[EntityId]) -> Vec<Option<UnifiedEntity>> {
         let schema = self.column_schema();
         let clone_row = |entity: &UnifiedEntity| {
@@ -2448,10 +2027,7 @@ impl SegmentManager {
             owned
         };
         let mut out: Vec<Option<UnifiedEntity>> = vec![None; ids.len()];
-        let mut remaining: Vec<usize> = (0..ids.len()).collect(); // indices still unfound
-
-        // Growing segment — one read lock for the entire batch.
-        // Non-blocking first: if a writer is active, fall back to blocking.
+        let mut remaining: Vec<usize> = (0..ids.len()).collect();
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = if let Some(g) = growing_arc.try_read() {
                 g
@@ -2461,9 +2037,9 @@ impl SegmentManager {
             remaining.retain(|&i| {
                 if let Some(entity) = growing.get(ids[i]) {
                     out[i] = Some(clone_row(entity));
-                    false // remove from remaining
+                    false
                 } else {
-                    true // keep — not found yet
+                    true
                 }
             });
         }
@@ -2472,8 +2048,6 @@ impl SegmentManager {
             self.restore_owned_row_schemas(out.iter_mut().flatten());
             return out;
         }
-
-        // Sealed segments — one read lock per segment
         let sealed = self.sealed.read();
         for segment in sealed.iter() {
             if remaining.is_empty() {
@@ -2495,30 +2069,10 @@ impl SegmentManager {
         out
     }
 
-    /// Visitor-pattern batch fetch. Invokes `f(&UnifiedEntity, usize_index)`
-    /// for each id that resolves, never cloning the entity.
-    ///
-    /// Used by scan hot paths (select_range, select_filtered) that
-    /// materialize each entity into an output record and don't need
-    /// an owned `UnifiedEntity`. Eliminates ~20% of scan CPU spent in
-    /// `UnifiedEntity::clone` when `get_batch` is followed by
-    /// `runtime_table_record_lean(entity)`.
-    ///
-    /// The closure runs while the segment read lock is held, so it
-    /// must be short — avoid doing I/O or taking unrelated locks in
-    /// `f`.
     pub fn for_each_id<F>(&self, ids: &[EntityId], mut f: F)
     where
         F: FnMut(usize, &UnifiedEntity),
     {
-        // Thread-local scratch buffer for the "pending" index list.
-        // Previous code allocated a fresh `Vec<usize>` of capacity
-        // N on every call — 4200 × 1000 queries / scenario on the
-        // select_range bench path. Take-and-restore pattern (vs
-        // RefCell::borrow_mut) so user closures that recurse into
-        // another `for_each_id` don't panic on a re-borrow; worst
-        // case they allocate a fresh buffer and we lose the caching
-        // win for that nested call.
         thread_local! {
             static REMAINING_SCRATCH: std::cell::Cell<Vec<usize>> =
                 const { std::cell::Cell::new(Vec::new()) };
@@ -2566,37 +2120,11 @@ impl SegmentManager {
         REMAINING_SCRATCH.with(|cell| cell.set(remaining));
     }
 
-    /// Scan all segments for an entity
-    #[allow(dead_code)] // Retain the existing native helper during extraction.
-    fn scan_for_entity(&self, id: EntityId) -> Option<UnifiedEntity> {
-        // Check growing
-        if let Some(growing_arc) = self.growing.read().as_ref() {
-            let growing = growing_arc.read();
-            if let Some(entity) = growing.get(id) {
-                return Some(entity.clone());
-            }
-        }
-
-        // Check sealed
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
-            if let Some(entity) = segment.get(id) {
-                return Some(entity.clone());
-            }
-        }
-
-        None
-    }
-
-    /// Change a row in the sealed segment that holds it. A row that left its
-    /// segment for the growing one would be in neither for a moment, and a full
-    /// read that has already passed the growing segment would never see it.
     fn update_sealed(
         &self,
         entity: &UnifiedEntity,
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
-        // Held until the change is done: a merge replaces segments in this list.
         let sealed = self.sealed.read();
         for segment in sealed.iter() {
             if segment.read().contains(entity.id) {
@@ -2608,11 +2136,6 @@ impl SegmentManager {
         Err(SegmentError::NotFound(entity.id))
     }
 
-    /// Stamp `xmax` (or `branch_xmax`) in place on all growing-segment entities
-    /// in `ids` under a single growing write lock, avoiding per-row locks,
-    /// zone rescans, and value re-indexing. Entities living in sealed or
-    /// disk-backed segments return `None` in the corresponding slot so the
-    /// caller can apply the standard `update` fallback for those rows.
     pub fn set_xmax_batch_growing(
         &self,
         ids: &[EntityId],
@@ -2641,9 +2164,6 @@ impl SegmentManager {
         results
     }
 
-    /// Zero-clone in-place `xmax` stamp for growing-segment bulk deletes and
-    /// `BulkStampXmax` WAL replay. Returns any IDs that were not found in the
-    /// writable growing segment so callers can fall back to `try_get` + `update`.
     pub fn set_xmax_batch_growing_in_place(
         &self,
         ids: &[EntityId],
@@ -2678,22 +2198,17 @@ impl SegmentManager {
         ids.to_vec()
     }
 
-    /// Update an entity
     pub fn update(&self, entity: UnifiedEntity) -> Result<(), SegmentError> {
         self.record_observed_row_fields(&entity);
         self.materialize_backing_entity(entity.id)?;
         let entity_id = entity.id;
         let mut entity = Some(entity);
-
-        // Try growing segment directly (covers bulk-inserted entities without entity_segment map)
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.contains(entity_id) && growing.state().is_writable() {
                 return growing.update(entity.take().expect("entity already moved"));
             }
         }
-
-        // Try entity_segment mapping for individually inserted entities
         let segment_id = self.entity_segment.read().get(&entity_id).copied();
         if let Some(seg_id) = segment_id {
             if let Some(growing_arc) = self.growing.read().as_ref() {
@@ -2711,8 +2226,6 @@ impl SegmentManager {
         Err(SegmentError::NotFound(entity_id))
     }
 
-    /// Update an entity and, optionally, replace its metadata while holding
-    /// the segment write lock only once.
     pub fn update_with_metadata(
         &self,
         entity: UnifiedEntity,
@@ -2724,8 +2237,6 @@ impl SegmentManager {
         let deadline_ms =
             metadata.and_then(|metadata| metadata_expiry_deadline_ms(&entity, metadata));
         let mut entity = Some(entity);
-
-        // Try growing segment directly (covers bulk-inserted entities without entity_segment map)
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.contains(entity_id) && growing.state().is_writable() {
@@ -2737,8 +2248,6 @@ impl SegmentManager {
                 return Ok(());
             }
         }
-
-        // Try entity_segment mapping for individually inserted entities
         let segment_id = self.entity_segment.read().get(&entity_id).copied();
         if let Some(seg_id) = segment_id {
             if let Some(growing_arc) = self.growing.read().as_ref() {
@@ -2765,9 +2274,6 @@ impl SegmentManager {
         Err(SegmentError::NotFound(entity_id))
     }
 
-    /// HOT-update: like update but skips index work for unchanged columns.
-    /// `modified_columns` is the list of column names actually changed by the
-    /// UPDATE statement — lets us skip pk_index and cross_ref when safe.
     pub fn update_hot(
         &self,
         entity: UnifiedEntity,
@@ -2777,7 +2283,6 @@ impl SegmentManager {
         self.materialize_backing_entity(entity.id)?;
         let entity_id = entity.id;
         let mut entity = Some(entity);
-
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.contains(entity_id) && growing.state().is_writable() {
@@ -2787,7 +2292,6 @@ impl SegmentManager {
                 );
             }
         }
-
         let segment_id = self.entity_segment.read().get(&entity_id).copied();
         if let Some(seg_id) = segment_id {
             if let Some(growing_arc) = self.growing.read().as_ref() {
@@ -2808,8 +2312,6 @@ impl SegmentManager {
         Err(SegmentError::NotFound(entity_id))
     }
 
-    /// HOT-update an entity and, optionally, replace its metadata while
-    /// holding the segment write lock only once.
     pub fn update_hot_with_metadata(
         &self,
         entity: UnifiedEntity,
@@ -2822,7 +2324,6 @@ impl SegmentManager {
         let deadline_ms =
             metadata.and_then(|metadata| metadata_expiry_deadline_ms(&entity, metadata));
         let mut entity = Some(entity);
-
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.contains(entity_id) && growing.state().is_writable() {
@@ -2837,7 +2338,6 @@ impl SegmentManager {
                 return Ok(());
             }
         }
-
         let segment_id = self.entity_segment.read().get(&entity_id).copied();
         if let Some(seg_id) = segment_id {
             if let Some(growing_arc) = self.growing.read().as_ref() {
@@ -2867,8 +2367,6 @@ impl SegmentManager {
         Err(SegmentError::NotFound(entity_id))
     }
 
-    /// Batch HOT-update multiple entities while holding the growing-segment
-    /// write lock only once when possible.
     pub fn update_hot_batch_with_metadata<'a, I>(&self, items: I) -> Result<(), SegmentError>
     where
         I: IntoIterator<Item = (&'a UnifiedEntity, &'a [String], Option<&'a Metadata>)>,
@@ -2907,16 +2405,9 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Delete an entity
     pub fn delete(&self, id: EntityId) -> Result<bool, SegmentError> {
         self.materialize_backing_entity(id)?;
         let deleted = if self.has_backing() {
-            // Fence resident removal and `backing.removed` publication under the
-            // same `backing.write()` lock (preserving canonical `backing -> segment`
-            // lock order) so a concurrent backed scan holding `backing.read()` can
-            // never observe `id` gone from the resident overlay before it is
-            // recorded in `backing.removed`, which would otherwise resurrect the
-            // superseded cold base row alongside its live replacement.
             let mut backing = self.backing.write();
             let deleted = self.delete_resident(id)?;
             if deleted {
@@ -2933,8 +2424,6 @@ impl SegmentManager {
     }
 
     fn delete_resident(&self, id: EntityId) -> Result<bool, SegmentError> {
-        // Fast path: probe the growing segment directly — covers entities inserted via
-        // insert() which no longer writes to entity_segment, and bulk-inserted entities.
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.contains(id) && growing.state().is_writable() {
@@ -2948,9 +2437,6 @@ impl SegmentManager {
                 return Ok(deleted);
             }
         }
-
-        // Fallback: check entity_segment map (populated for older insert() paths
-        // or entities that were in a previous growing segment).
         let segment_id = self.entity_segment.read().get(&id).copied();
 
         if let Some(seg_id) = segment_id {
@@ -2967,9 +2453,6 @@ impl SegmentManager {
                 }
             }
         }
-
-        // Fallback: entity is in a sealed segment (bulk-inserted, not in entity_segment map).
-        // Single write-lock per segment to avoid TOCTOU race between contains() and force_delete().
         {
             let sealed = self.sealed.read();
             for segment_arc in sealed.iter() {
@@ -2991,12 +2474,6 @@ impl SegmentManager {
         Ok(false)
     }
 
-    /// Remove rows the way [`delete_batch`](Self::delete_batch) does, but
-    /// never queue behind a walk of the disk base. Removing a row from the
-    /// base excludes such a walk, and a writer waiting for one makes every
-    /// reader that arrives meanwhile wait too. A statement has to wait;
-    /// maintenance stops at the first row it cannot remove within `wait` and
-    /// returns what it removed, leaving the rest for a later pass.
     pub fn delete_batch_between_walks(
         &self,
         ids: &[EntityId],
@@ -3077,10 +2554,6 @@ impl SegmentManager {
             .copied()
             .filter(|id| !deleted_set.contains(id))
             .collect();
-
-        // Batch-delete across sealed segments with ONE write lock per sealed
-        // segment instead of calling self.delete(id) per entity (O(1) locks
-        // instead of O(N) locks during MVCC VACUUM reclamation).
         if !remaining.is_empty() {
             let sealed = self.sealed.read();
             for segment_arc in sealed.iter() {
@@ -3128,23 +2601,13 @@ impl SegmentManager {
         Ok(deleted_ids)
     }
 
-    /// Get metadata for an entity
-    ///
-    /// Callbacks of the entity scans call this for the row they are visiting,
-    /// on the thread that already holds the read guards the scan took. A plain
-    /// `read()` parks behind any writer that queued in between, while that
-    /// writer waits for the scan's guards: neither ever proceeds. These are
-    /// point reads, so they take the locks without yielding to a queued writer.
     pub fn get_metadata(&self, id: EntityId) -> Option<Metadata> {
-        // Fast path: probe growing segment directly (no entity_segment needed).
         if let Some(growing_arc) = self.growing.read_recursive().as_ref() {
             let growing = growing_arc.read_recursive();
             if growing.contains(id) {
                 return growing.get_metadata(id);
             }
         }
-
-        // Fallback: entity_segment map (for pre-existing or sealed entities)
         let segment_id = self.entity_segment.read_recursive().get(&id).copied();
 
         let sealed = self.sealed.read_recursive();
@@ -3155,7 +2618,6 @@ impl SegmentManager {
                     return growing.get_metadata(id);
                 }
             }
-
             for segment in sealed.iter() {
                 let segment = segment.read_recursive();
                 if segment.id() == seg_id {
@@ -3173,7 +2635,6 @@ impl SegmentManager {
             .flatten()
     }
 
-    /// Set metadata for an entity
     pub fn set_metadata(&self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
         self.materialize_backing_entity(id)?;
         let entity = self.get(id).ok_or(SegmentError::NotFound(id))?;
@@ -3192,16 +2653,12 @@ impl SegmentManager {
     }
 
     fn set_metadata_resident(&self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
-        // Fast path: probe growing segment directly — covers entities inserted via
-        // insert() which no longer writes to entity_segment.
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.contains(id) && growing.state().is_writable() {
                 return growing.set_metadata(id, metadata);
             }
         }
-
-        // Fallback: entity_segment map (sealed or pre-atomic-path entities)
         let segment_id = self.entity_segment.read().get(&id).copied();
 
         if let Some(seg_id) = segment_id {
@@ -3220,14 +2677,10 @@ impl SegmentManager {
         Err(SegmentError::NotFound(id))
     }
 
-    /// Return at most `limit` entity IDs whose persisted TTL metadata is due.
-    /// The index is ordered by absolute deadline, so this does no entity scan.
     pub fn expired_metadata_ids(&self, now_ms: u64, limit: usize) -> Vec<EntityId> {
         self.metadata_expiry.read().expired(now_ms, limit)
     }
 
-    /// Paginate due `(deadline_ms, entity_id)` entries strictly after `after`
-    /// without holding the expiry index lock across caller ownership filters.
     pub fn expired_metadata_entries_after(
         &self,
         now_ms: u64,
@@ -3239,7 +2692,6 @@ impl SegmentManager {
             .expired_entries_after(now_ms, after, limit)
     }
 
-    /// O(1) lookup of an entity's projected millisecond TTL deadline, if any.
     pub fn metadata_expiry_deadline(&self, entity_id: EntityId) -> Option<u64> {
         if self.metadata_expiry.scheduled_count() == 0 {
             return None;
@@ -3247,17 +2699,9 @@ impl SegmentManager {
         self.metadata_expiry.read().deadline_for(entity_id)
     }
 
-    /// Number of live entities currently scheduled for TTL sweeping.
     pub fn scheduled_metadata_expiry_count(&self) -> usize {
         self.metadata_expiry.scheduled_count()
     }
-
-    /// Lock-free check indicating whether this collection has ANY live scheduled
-    /// TTL expiry OR retains historical swept/MVCC-deleted TTL versions that may
-    /// still be visible to open snapshots (`B-95`).
-    ///
-    /// Read/count/projection/cluster fast-path shortcuts MUST gate on this
-    /// method rather than `scheduled_metadata_expiry_count() == 0`.
     #[inline]
     pub fn has_any_metadata_expiry_versions(&self) -> bool {
         self.metadata_expiry.has_any_or_historical()
@@ -3297,8 +2741,6 @@ impl SegmentManager {
         }
     }
 
-    /// Rebuild the volatile deadline projection while recovery is already
-    /// decoding a persisted record. This does not materialize the entity.
     pub fn restore_metadata_expiry(&self, entity: &UnifiedEntity, metadata: Option<&Metadata>) {
         let raw_deadline_ms = metadata.and_then(|value| metadata_expiry_deadline_ms(entity, value));
         let mut expiry = self.metadata_expiry.write();
@@ -3312,7 +2754,6 @@ impl SegmentManager {
         }
     }
 
-    /// Check if growing segment should be sealed. `true`: it was.
     fn maybe_seal_growing(&self) -> Result<bool, SegmentError> {
         let should_seal = |growing: &GrowingSegment| {
             growing.should_seal(&self.config.segment_config)
@@ -3324,12 +2765,9 @@ impl SegmentManager {
                 .as_ref()
                 .is_some_and(|growing| should_seal(&growing.read()))
         };
-        // Ask again: another writer can have sealed it.
         Ok(seal && self.seal_current_if(should_seal)?.is_some())
     }
 
-    /// Store the rows of the segment that was sealed last as a server that was
-    /// never stopped stores them: in less memory.
     fn compact_restored_segment(&self) {
         let sealed = self.sealed.write();
         let Some(segment) = sealed.last() else {
@@ -3343,8 +2781,6 @@ impl SegmentManager {
         }
     }
 
-    /// Give back the memory of rows that the log of changes deletes again. A
-    /// segment that a query reads keeps them until the next VACUUM.
     pub(super) fn free_replayed_deletes(&self) {
         let sealed = self.sealed.write();
         for segment in sealed.iter() {
@@ -3354,7 +2790,6 @@ impl SegmentManager {
         }
     }
 
-    /// Seal the current growing segment
     pub fn seal_current(&self) -> Result<SegmentId, SegmentError> {
         self.seal_current_if(|_| true)?
             .ok_or(SegmentError::InvalidState(SegmentState::Sealed))
@@ -3364,39 +2799,24 @@ impl SegmentManager {
         &self,
         should_seal: impl FnOnce(&GrowingSegment) -> bool,
     ) -> Result<Option<SegmentId>, SegmentError> {
-        // Keep topology publication atomic for cursors that capture growing
-        // and sealed under the same lock order: growing, then sealed.
         let mut growing_slot = self.growing.write();
         if let Some(growing_arc) = growing_slot.as_ref() {
             let mut growing = growing_arc.write();
             if !should_seal(&growing) {
                 return Ok(None);
             }
-            // A segment can adopt high sequence numbers even without a paged
-            // backing. Pass them on before a successor can take this slot.
             self.restore_sequence_id_next(growing.sequence_id_next());
             let seg_id = growing.id();
             let entity_count = growing.stats().entity_count as u64;
-
-            // Seal it
             growing.seal()?;
             growing.attach_count(&self.sealed_row_count);
-
-            // Move to sealed list (we need to extract it from the Arc)
-            drop(growing); // Release write lock
-
-            // In a real implementation, we'd convert to SealedSegment here
-            // For now, we keep it as-is since GrowingSegment implements UnifiedSegment
+            drop(growing);
             let growing_arc = growing_slot
                 .take()
                 .expect("sealed source remains published");
             self.sealed.write().push(growing_arc);
             drop(growing_slot);
-
-            // Mark sealed segment pages all-visible — they're now immutable
             self.mark_sealed_pages_visible(entity_count);
-
-            // Update stats
             {
                 let mut stats = self.stats.write();
                 stats.growing_count = stats.growing_count.saturating_sub(1);
@@ -3412,7 +2832,6 @@ impl SegmentManager {
         Ok(None)
     }
 
-    /// Force seal (for testing/manual control)
     pub fn force_seal(&self) -> Result<Option<SegmentId>, SegmentError> {
         let has_growing = self.growing.read().is_some();
         if has_growing {
@@ -3422,15 +2841,6 @@ impl SegmentManager {
         }
     }
 
-    /// Fraction of "pages" in sealed segments that are marked all-visible.
-    ///
-    /// Sealed segments are immutable so all their rows are safe for
-    /// index-only scans. The growing segment is never counted (writes
-    /// may be in-flight). Uses `rows_per_page = 256` (matching 8 KB pages
-    /// with ~32-byte rows).
-    ///
-    /// Returns a value in `[0.0, 1.0]`. 1.0 when all sealed rows are
-    /// visible; 0.0 when there are no sealed segments.
     pub fn all_visible_fraction(&self) -> f64 {
         const ROWS_PER_PAGE: u32 = 256;
         let sealed = self.sealed.read();
@@ -3451,21 +2861,14 @@ impl SegmentManager {
         (visible as f64 / total_pages as f64).min(1.0)
     }
 
-    /// Mark all pages of newly sealed segments as all-visible in the
-    /// visibility map. Called internally after `seal_current`.
     fn mark_sealed_pages_visible(&self, seg_entity_count: u64) {
         const ROWS_PER_PAGE: u32 = 256;
         let existing_visible = self.visibility_map.all_visible_count();
-        // Append pages starting after the last known visible page
         let start_page = existing_visible as u32;
         let new_pages = seg_entity_count.div_ceil(ROWS_PER_PAGE as u64);
         let end_page = start_page + new_pages as u32;
         self.visibility_map.mark_range_visible(start_page, end_page);
     }
-
-    /// Probe a unique-key lookup in each segment under the same entity
-    /// locks used by scans and writes. Lookup state is rebuilt lazily after
-    /// recovery, consolidation, or a key-changing mutation.
     #[doc(hidden)]
     pub fn find_unique_key_conflict(
         &self,
@@ -3500,11 +2903,6 @@ impl SegmentManager {
         None
     }
 
-    /// Iterate over all entities in-place without collecting into a Vec.
-    ///
-    /// The callback receives a reference to each entity. Return `true` to
-    /// continue iteration, `false` to stop early (e.g. when a LIMIT is reached).
-    /// This avoids the allocation and cloning overhead of `query_all`.
     pub fn for_each_entity<F>(&self, callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
@@ -3512,9 +2910,6 @@ impl SegmentManager {
         self.for_each_entity_in_segments(|_| true, || true, callback);
     }
 
-    /// Read the sealed subtotal and the writable segment under the same topology
-    /// fence as sealing. Only segments whose writer range overlaps a hidden
-    /// transaction need to visit rows.
     pub fn resident_row_count(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3563,8 +2958,6 @@ impl SegmentManager {
         Some(scan)
     }
 
-    /// What the entities in memory show, as a walk over all of them would. Rows
-    /// that are only on disk are not part of it.
     pub fn resident_summary(&self) -> ResidentSummary {
         let mut summary = ResidentSummary::default();
         let (growing, sealed) = self.segments_at_once();
@@ -3573,8 +2966,6 @@ impl SegmentManager {
         }
         summary
     }
-
-    /// Segment identities and mutation counters, sampled without scanning rows.
     #[doc(hidden)]
     pub fn checkpoint_revisions(&self) -> Vec<(u64, u64)> {
         let growing = self.growing.read();
@@ -3588,9 +2979,6 @@ impl SegmentManager {
             })
             .collect()
     }
-
-    /// Conservative foreground pacing estimate, with no row scans. An ID in
-    /// multiple segments or in the removal set can only inflate this bound.
     #[doc(hidden)]
     pub fn checkpoint_row_bound(&self, before: &[(u64, u64)]) -> Option<usize> {
         let backing = self.backing.try_read()?;
@@ -3611,28 +2999,14 @@ impl SegmentManager {
         }
         (retained == before.len() && previous.len() == before.len()).then_some(rows)
     }
-
     #[doc(hidden)]
     pub fn checkpoint_mutations_since(&self, before: &[(u64, u64)]) -> Option<Vec<EntityId>> {
         let growing = self.growing.read();
         let sealed = self.sealed.read();
-        // Sealing moves the same segment from growing to sealed, and a later
-        // write creates a new growing segment. Neither operation invalidates
-        // the old segments' mutation journals. Match identities rather than
-        // positions so these ordinary lifecycle changes retain sparse proofs.
         let previous: HashMap<_, _> = before.iter().copied().collect();
         if previous.len() != before.len() {
             return None;
         }
-        // Ask every journal whether it reaches back before any of them is read.
-        // The growing segment comes first and may hold thousands of rows. Next
-        // to a sealed one whose journal is exhausted they were collected for
-        // nothing, by a statement every few milliseconds and for each table,
-        // until the server did little else.
-        //
-        // This pass can only refuse. "Nothing changed" and every other answer
-        // comes from the journals below, which refuse by the same rule: a row
-        // missing from the answer would be missing from the checkpoint.
         let mut retained_sources = 0;
         for segment in growing.iter().chain(sealed.iter()) {
             let segment = segment.read();
@@ -3640,16 +3014,12 @@ impl SegmentManager {
             retained_sources += usize::from(revision.is_some());
             segment.checkpoint_row_bound(revision.unwrap_or(0))?;
         }
-        // Consolidation or removal can hide changes from an old source. Keep
-        // conservative full validation whenever a previous identity is absent.
         if retained_sources != previous.len() {
             return None;
         }
         let mut changed = std::collections::BTreeSet::new();
         for segment in growing.iter().chain(sealed.iter()) {
             let segment = segment.read();
-            // A new segment must account for its entire history from revision
-            // zero. A journal exhausted since the question still ends here.
             let revision = previous.get(&segment.id()).copied().unwrap_or(0);
             changed.extend(segment.checkpoint_mutations_since(revision)?);
             if changed.len() > super::segment::CHECKPOINT_MUTATIONS_MAX {
@@ -3658,7 +3028,6 @@ impl SegmentManager {
         }
         Some(changed.into_iter().collect())
     }
-
     #[doc(hidden)]
     pub fn checkpoint_tracking_bytes(&self) -> usize {
         let growing = self.growing.read();
@@ -3670,7 +3039,6 @@ impl SegmentManager {
             .sum()
     }
 
-    /// Called during exclusive startup, after restoring or checking a table.
     pub fn remember_verified_uuid(&self, signature: [u8; 32]) {
         *self.uuid_check.lock() = Some(UuidCheck {
             signature,
@@ -3683,9 +3051,6 @@ impl SegmentManager {
         let check = check.as_ref()?;
         (check.segments == self.checkpoint_revisions()).then_some(check.signature)
     }
-
-    /// Older servers call this when linked against a newer 1.x engine.
-    /// Reuse the derived metadata fingerprint only while its rows and stats match.
     #[doc(hidden)]
     pub fn cached_physical_root(&self, seed: u64, compute: impl FnOnce() -> u64) -> u64 {
         let segments = self.checkpoint_revisions();
@@ -3703,25 +3068,14 @@ impl SegmentManager {
         });
         root
     }
-
-    /// Changes with every change of the rows in memory, without reading them.
-    /// The revisions start again when the collection is opened, so the number
-    /// of the opening is part of it.
     #[doc(hidden)]
     pub fn content_revision(&self) -> (u64, Vec<(u64, u64)>) {
         (self.opening, self.checkpoint_revisions())
     }
-
-    /// Visit rows in the same stable ID order as sorting `query_all`, without
-    /// cloning their payloads. The caller fences mutations while fingerprinting.
-    /// Pin source segments, but hold only one segment guard during each visit.
-    /// Callbacks must not re-enter storage while that guard is held.
     #[doc(hidden)]
     pub fn for_each_entity_in_id_order(&self, mut visit: impl FnMut(&UnifiedEntity) -> bool) {
         self.for_each_entity_source_in_id_order(|_, entity| visit(entity));
     }
-
-    /// Keep the physical scan's global ID order while cloning only its page.
     #[doc(hidden)]
     pub fn page_in_id_order(&self, offset: usize, limit: usize) -> (usize, Vec<UnifiedEntity>) {
         let end = offset.saturating_add(limit);
@@ -3737,7 +3091,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(items.iter_mut());
         (total, items)
     }
-
     #[doc(hidden)]
     pub fn for_each_entity_with_metadata_in_id_order(
         &self,
@@ -3762,9 +3115,6 @@ impl SegmentManager {
             }
         }
     }
-
-    /// Every row in memory by ID, with the position of its segment. An ID that
-    /// is in several segments keeps their order.
     #[allow(clippy::type_complexity)]
     fn rows_in_id_order(
         &self,
@@ -3777,7 +3127,6 @@ impl SegmentManager {
         let mut order = Vec::new();
         for (source, segment) in segments.iter().enumerate() {
             let segment = segment.read();
-            // Growing by doubling would need up to three times the memory.
             order.reserve_exact(segment.stats().entity_count);
             segment.for_each_fast(|entity| {
                 order.push((entity.id, source));
@@ -3787,9 +3136,6 @@ impl SegmentManager {
         order.sort_by_key(|(id, _)| id.raw());
         (segments, order)
     }
-
-    /// Visit borrowed rows with metadata under the same segment read guard.
-    /// Callbacks must not re-enter this manager while the guard is held.
     #[doc(hidden)]
     pub fn for_each_entity_with_metadata(
         &self,
@@ -3799,11 +3145,6 @@ impl SegmentManager {
             callback(entity, segment.get_metadata(entity.id))
         });
     }
-
-    /// The growing segment and the sealed ones as they are at one moment, in
-    /// the lock order of sealing. Looking at one list after the other finds a
-    /// segment twice that is sealed in between. No list stays locked, so a long
-    /// read doesn't hold up a seal, and with it every writer.
     #[allow(clippy::type_complexity)]
     fn segments_at_once(
         &self,
@@ -3844,9 +3185,6 @@ impl SegmentManager {
         F: FnMut(&UnifiedEntity) -> bool,
     {
         let (growing, sealed) = self.segments_at_once();
-        // Growing segment — direct iteration (no Box<dyn>)
-        // Try non-blocking read first; fall back to blocking only when a writer
-        // is actively holding the write lock (rare in read-heavy workloads).
         if let Some(growing_arc) = growing {
             if !before_segment() {
                 return;
@@ -3860,8 +3198,6 @@ impl SegmentManager {
                 return;
             }
         }
-
-        // Sealed segments
         for segment_arc in sealed.iter() {
             if !before_segment() {
                 return;
@@ -3873,8 +3209,6 @@ impl SegmentManager {
         }
     }
 
-    /// Count resident rows using at most two tasks. A predicate can decline a row.
-    /// On fallback, only resident visits are reported so EXPLAIN includes the retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_parallel_resident_count<P>(
         &self,
@@ -3889,8 +3223,6 @@ impl SegmentManager {
         if backing.is_some() {
             return None;
         }
-        // Capture membership in the same lock order as sealing. A segment that
-        // moves from growing to sealed during execution must be counted once.
         let segments: Vec<_> = {
             let growing = self.growing.read();
             let sealed = self.sealed.read();
@@ -3903,7 +3235,6 @@ impl SegmentManager {
             let mut counts = CountScan::default();
             for segment in segments {
                 let segment = segment.read();
-                // A writer needs this same lock to change authoritative TTL metadata.
                 if segment.has_entity_metadata() {
                     return (counts, false);
                 }
@@ -3935,21 +3266,6 @@ impl SegmentManager {
         Some((counts, complete))
     }
 
-    /// Parallel fold across all entities. Each sealed segment is
-    /// processed on its own rayon task; the growing segment stays on
-    /// the caller thread (its read lock is briefly held).
-    ///
-    /// - `init` builds a fresh accumulator per thread.
-    /// - `fold` mutates an accumulator with one entity at a time.
-    /// - `reduce` combines two accumulators into one.
-    ///
-    /// The returned value is the reduction of every per-thread
-    /// accumulator. Use this for aggregate-shape workloads (GROUP BY)
-    /// where per-thread partial state can be merged cheaply.
-    ///
-    /// NOTE: when there are 0 or 1 sealed segments, the parallel path
-    /// is skipped and the work runs sequentially to avoid rayon
-    /// overhead on tiny tables.
     pub fn fold_entities_parallel<T, FInit, FFold, FReduce>(
         &self,
         init: FInit,
@@ -3964,9 +3280,6 @@ impl SegmentManager {
     {
         #[cfg(not(target_arch = "wasm32"))]
         use rayon::prelude::*;
-
-        // Growing segment — always sequential (single writer lock,
-        // usually small working set).
         let mut acc = init();
         let (growing, segments) = self.segments_at_once();
         if let Some(growing_arc) = growing {
@@ -3980,8 +3293,6 @@ impl SegmentManager {
                 true
             });
         }
-
-        // Sealed segments: rayon workers fan out without blocking writers.
         if segments.len() <= 1 {
             for seg_arc in &segments {
                 let seg = seg_arc.read();
@@ -4014,8 +3325,6 @@ impl SegmentManager {
         reduce(acc, sealed_acc)
     }
 
-    /// Parallel fold across growing + sealed segments using `&mut T` so `init`
-    /// is invoked once per segment rather than once per row.
     pub fn fold_entities_parallel_mut<T, FInit, FFold, FReduce>(
         &self,
         init: FInit,
@@ -4030,7 +3339,6 @@ impl SegmentManager {
     {
         #[cfg(not(target_arch = "wasm32"))]
         use rayon::prelude::*;
-
         let mut acc = init();
         let (growing, segments) = self.segments_at_once();
         if let Some(growing_arc) = growing {
@@ -4044,7 +3352,6 @@ impl SegmentManager {
                 true
             });
         }
-
         if segments.len() <= 1 {
             for seg_arc in &segments {
                 let seg = seg_arc.read();
@@ -4077,14 +3384,6 @@ impl SegmentManager {
         reduce(acc, sealed_acc)
     }
 
-    /// Zone-map-aware iteration across all segments.
-    ///
-    /// Like `for_each_entity`, but checks `zone_preds` against each segment's
-    /// column zone maps before iterating. Segments where any predicate can
-    /// definitively prove no rows match are skipped entirely.
-    ///
-    /// `zone_preds`: slice of `(column_name, ZoneColPred)` extracted from the WHERE clause.
-    /// Empty slice → same behaviour as `for_each_entity` (no pruning).
     pub fn for_each_entity_zoned<F>(&self, zone_preds: &[(&str, ZoneColPred<'_>)], mut callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
@@ -4101,11 +3400,6 @@ impl SegmentManager {
         F: FnMut(&UnifiedEntity) -> bool,
     {
         let mut scan_stats = SegmentScanStats::default();
-        // Growing segment — never skip (it's receiving writes, zones are partial).
-        // Try a non-blocking read first: if a writer is currently inserting
-        // (holding the write lock), try_read() returns None and we fall back to
-        // the blocking read.  In low-contention workloads (reads far outnumber
-        // writes) the try_read() almost always succeeds and readers never stall.
         let (growing, sealed) = self.segments_at_once();
         if let Some(growing_arc) = growing {
             scan_stats.segments_total += 1;
@@ -4119,14 +3413,12 @@ impl SegmentManager {
                 return scan_stats;
             }
         }
-
-        // Sealed segments — check zone maps before iterating
         for segment_arc in sealed.iter() {
             scan_stats.segments_total += 1;
             let segment = segment_arc.read();
             if !zone_preds.is_empty() && segment.can_skip_zone_preds(zone_preds) {
                 scan_stats.segments_pruned += 1;
-                continue; // entire segment pruned
+                continue;
             }
             scan_stats.segments_scanned += 1;
             if !segment.for_each_fast(&mut callback) {
@@ -4136,15 +3428,6 @@ impl SegmentManager {
         scan_stats
     }
 
-    /// Zone-map-aware parallel query.
-    ///
-    /// Like `query_all` but applies `zone_preds` on the main thread to
-    /// prune sealed segments before spawning workers — segments that
-    /// provably contain no matching rows are skipped entirely.
-    ///
-    /// Zone check runs single-threaded (it reads per-segment metadata,
-    /// not row data), so it's cheap. Surviving segments are then scanned
-    /// in parallel using `std::thread::scope` when there are > 1 of them.
     pub fn query_all_zoned<F>(
         &self,
         zone_preds: &[(&str, ZoneColPred<'_>)],
@@ -4180,9 +3463,6 @@ impl SegmentManager {
     {
         let mut results = Vec::new();
         let mut scan_stats = SegmentScanStats::default();
-
-        // Growing segment — always scan, no zone skip (zones are partial).
-        // Non-blocking try_read() avoids stalling behind in-progress inserts.
         let (growing, sealed) = self.segments_at_once();
         if let Some(growing_arc) = growing {
             scan_stats.segments_total += 1;
@@ -4194,9 +3474,6 @@ impl SegmentManager {
             };
             results.extend(growing.iter().filter_map(&project));
         }
-
-        // Sealed segments: zone-prune on main thread, then scan in parallel.
-        // Collect only the segments that survive zone-predicate pruning.
         let surviving: Vec<_> = sealed
             .iter()
             .filter(|seg_arc| {
@@ -4253,11 +3530,6 @@ impl SegmentManager {
         (results, scan_stats)
     }
 
-    /// Visibility predicate for the `scan_*` family. `Some` delegates to the
-    /// canonical `entity_visible_with_context`; `None` supports low-level
-    /// callers that intentionally scan without a statement snapshot and keeps
-    /// the documented resolver fallback — moderation gate plus hiding
-    /// superseded physical versions — instead of showing every version.
     pub fn scan_entity_visible(snapshot: Option<&SnapshotContext>, entity: &UnifiedEntity) -> bool {
         match snapshot {
             Some(ctx) => entity_visible_with_context(Some(ctx), entity),
@@ -4267,23 +3539,12 @@ impl SegmentManager {
         }
     }
 
-    /// Scan every segment under an explicit MVCC snapshot.
-    ///
-    /// Visibility is evaluated while each segment iterator is active, before
-    /// the caller's filter. Unlike the raw iteration methods, this entry point
-    /// does not consult thread-local snapshot state, so it preserves the same
-    /// view when invoked from a different thread.
     pub fn scan<F>(&self, snapshot: Option<&SnapshotContext>, filter: F) -> Vec<UnifiedEntity>
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
         self.query_all(|entity| Self::scan_entity_visible(snapshot, entity) && filter(entity))
     }
-
-    /// Probe each segment's physical key index, retaining MVCC history candidates.
-    /// Cost is O(segment count + versions of this key), rather than all collection rows.
-    /// `project` runs under a segment read guard: keep it bounded and do not
-    /// re-enter storage. Only the owned projection leaves the guard.
     #[doc(hidden)]
     pub fn project_key_entity<T>(
         &self,
@@ -4294,9 +3555,6 @@ impl SegmentManager {
     ) -> Option<T> {
         self.project_key_entity_with_metadata(key, snapshot, versioned, |entity, _| project(entity))
     }
-
-    /// Like [`Self::project_key_entity`], also passing the matched row's
-    /// metadata under the same segment read guard without re-entering storage.
     #[doc(hidden)]
     pub fn project_key_entity_with_metadata<T>(
         &self,
@@ -4332,7 +3590,6 @@ impl SegmentManager {
         best.map(|(_, projected)| projected)
     }
 
-    /// Resident half of [`Self::try_visible_key_entities`], in no order.
     fn resident_key_entities(
         &self,
         key: &str,
@@ -4356,9 +3613,6 @@ impl SegmentManager {
         }
         rows
     }
-
-    /// Indexed resident producer-dedup lookup; disk candidates are merged by
-    /// the store. The callback borrows rows under the segment read guard.
     #[doc(hidden)]
     pub fn visit_queue_dedup(
         &self,
@@ -4389,8 +3643,6 @@ impl SegmentManager {
             }
         }
     }
-
-    /// Collect visible graph items, pruning only under the segment read guard.
     #[doc(hidden)]
     pub fn scan_graph_kind(
         &self,
@@ -4402,10 +3654,6 @@ impl SegmentManager {
             |entity| Self::scan_entity_visible(snapshot, entity) && kind.matches(&entity.kind),
         )
     }
-
-    /// Hydrate one bounded graph batch at a time. Payloads and policy callbacks
-    /// leave storage locks; pinned cursors survive sealing and consolidation.
-    /// Work is charged for pruned sources and every inspected physical slot.
     #[doc(hidden)]
     pub fn scan_graph_batches(
         &self,
@@ -4445,8 +3693,6 @@ impl SegmentManager {
                 if !before_work() {
                     return false;
                 }
-                // Hydration groups lookups by their current segment. Restore the
-                // cursor's order when an update moved a candidate between sources.
                 let mut batch = vec![None; count];
                 self.for_each_id(&ids[..count], |position, entity| {
                     if kind.matches(&entity.kind) && Self::scan_entity_visible(snapshot, entity) {
@@ -4460,11 +3706,6 @@ impl SegmentManager {
         }
         true
     }
-
-    /// Visit visible candidates in segments that may contain the requested kind.
-    /// Non-graph items in those segments still reach the callback so work budgets
-    /// charge every inspected visible candidate. RLS must run outside this callback.
-    /// `before_segment` runs even for pruned segments; false stops the entire scan.
     #[doc(hidden)]
     pub fn scan_graph_candidates_for_each<F>(
         &self,
@@ -4481,10 +3722,6 @@ impl SegmentManager {
             |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
         );
     }
-
-    /// Visit every resident entity of the segments that may hold a graph
-    /// record, whatever its visibility. A collection without any costs one
-    /// check per segment.
     #[doc(hidden)]
     pub fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
         self.for_each_entity_in_segments(
@@ -4497,10 +3734,6 @@ impl SegmentManager {
         );
     }
 
-    /// Visit every entity visible under an explicit MVCC snapshot.
-    ///
-    /// Returning `false` from `callback` stops the scan early. Hidden entities
-    /// never reach the callback and therefore cannot stop the scan.
     pub fn scan_for_each<F>(&self, snapshot: Option<&SnapshotContext>, mut callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
@@ -4509,7 +3742,6 @@ impl SegmentManager {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         });
     }
-
     #[doc(hidden)]
     pub fn physical_scan_cursor(&self) -> PhysicalScanCursor {
         let growing = self.growing.read();
@@ -4523,9 +3755,6 @@ impl SegmentManager {
             source: 0,
         }
     }
-
-    /// At most one small ID batch; every inspected slot or retired source
-    /// consumes work, including deleted entries that produce no candidate.
     #[doc(hidden)]
     pub fn physical_scan_batch(
         &self,
@@ -4565,12 +3794,6 @@ impl SegmentManager {
         }
         ids
     }
-
-    /// Capture segment membership and append boundaries, then hydrate bounded
-    /// batches. The consumer runs outside topology and segment locks, so scoring
-    /// and RLS may re-enter storage and writers can progress between batches.
-    /// Retired sources pin positions only; hydration uses current segments so
-    /// mutations after consolidation are visible to the snapshot predicate.
     #[doc(hidden)]
     pub fn scan_batches(
         &self,
@@ -4584,10 +3807,6 @@ impl SegmentManager {
             consume,
         )
     }
-
-    /// [`scan_batches`](Self::scan_batches) over every stored version, visible
-    /// or not. For state shared between snapshots; the caller must check the
-    /// visibility of each entity before it reaches a result.
     #[doc(hidden)]
     pub fn scan_physical_batches(
         &self,
@@ -4631,8 +3850,6 @@ impl SegmentManager {
                         return false;
                     }
                 }
-                // Sources can retire between batches. Consult authoritative storage
-                // after releasing the source guard, just as the former ID-list scan did.
                 if !before_work() {
                     return false;
                 }
@@ -4652,7 +3869,6 @@ impl SegmentManager {
         true
     }
 
-    /// Fold entities visible under an explicit MVCC snapshot in parallel.
     pub fn scan_fold_parallel<T, FInit, FFold, FReduce>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -4719,7 +3935,6 @@ impl SegmentManager {
         (complete && !self.has_backing()).then_some(stats)
     }
 
-    /// Visit zone-map candidates visible under an explicit MVCC snapshot.
     pub fn scan_for_each_zoned_with_stats<F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -4734,7 +3949,6 @@ impl SegmentManager {
         })
     }
 
-    /// Collect zone-map candidates visible under an explicit MVCC snapshot.
     pub fn scan_zoned_with_stats<F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -4749,9 +3963,6 @@ impl SegmentManager {
         })
     }
 
-    /// Project visible zone-map candidates while borrowing each source entity.
-    /// Only the owned projection leaves the segment read guard. The callback
-    /// must not mutate or re-enter the source collection.
     pub fn scan_project_zoned_with_stats<T, F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -4771,8 +3982,6 @@ impl SegmentManager {
         })
     }
 
-    /// Query across all segments. Uses parallel scanning for sealed segments
-    /// when more than one sealed segment exists.
     pub fn query_all<F>(&self, filter: F) -> Vec<UnifiedEntity>
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
@@ -4791,9 +4000,6 @@ impl SegmentManager {
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
         let mut results = Vec::new();
-
-        // Query growing segment — try non-blocking read first (avoids stalling
-        // behind an in-progress insert; falls back to blocking if writer is active).
         let (growing, sealed) = self.segments_at_once();
         if let Some(growing_arc) = growing {
             let growing = if let Some(g) = growing_arc.try_read() {
@@ -4805,8 +4011,6 @@ impl SegmentManager {
                 results.extend(growing.iter().filter(|e| filter(e)).cloned());
             }
         }
-
-        // Query sealed segments — parallel when multiple exist AND multi-core
         let use_parallel = sealed.len() > 1 && crate::execution::should_parallelize();
         if use_parallel {
             let filter_ref = &filter;
@@ -4848,10 +4052,6 @@ impl SegmentManager {
         results
     }
 
-    /// Probe exact segment membership for a key without materializing matching entities.
-    ///
-    /// Returns `false` only when every consulted segment proves absence.
-    /// Missing segment state is conservative and returns `true`.
     pub fn bloom_may_contain_key(&self, key: &[u8]) -> bool {
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
@@ -4861,7 +4061,6 @@ impl SegmentManager {
         } else {
             return true;
         }
-
         let sealed = self.sealed.read();
         for segment_arc in sealed.iter() {
             let segment = segment_arc.read();
@@ -4873,18 +4072,13 @@ impl SegmentManager {
         false
     }
 
-    /// Filter by metadata across all segments
     pub fn filter_metadata(&self, filters: &[(String, MetadataFilter)]) -> Vec<EntityId> {
         let mut results = Vec::new();
-
-        // Growing segment
         let (growing, sealed) = self.segments_at_once();
         if let Some(growing_arc) = growing {
             let growing = growing_arc.read();
             results.extend(growing.filter_metadata(filters));
         }
-
-        // Sealed segments
         for segment in sealed.iter() {
             results.extend(segment.filter_metadata(filters));
         }
@@ -4892,11 +4086,8 @@ impl SegmentManager {
         results
     }
 
-    /// Get entities by kind
     pub fn get_by_kind(&self, kind: &str) -> Vec<UnifiedEntity> {
         let mut results = Vec::new();
-
-        // Growing segment
         let (growing, sealed) = self.segments_at_once();
         if let Some(growing_arc) = growing {
             let growing = growing_arc.read();
@@ -4904,11 +4095,6 @@ impl SegmentManager {
                 results.push(entity.clone());
             }
         }
-
-        // Sealed segments. Iterate through the read guard, not the
-        // `Arc<RwLock<GrowingSegment>>` impl of `iter_kind` — that one cannot
-        // hand out references across the lock, so it returns an empty iterator
-        // and every sealed entity was silently missing from the result.
         for segment_arc in sealed.iter() {
             let segment = segment_arc.read();
             for entity in segment.iter_kind(kind) {
@@ -4919,9 +4105,6 @@ impl SegmentManager {
         results
     }
 
-    /// Physically compact tombstoned slots and shrink container excess
-    /// capacities across all resident segments (invoked by `VACUUM FULL`).
-    /// Returns how many segments keep deleted rows because a query reads them.
     pub fn compact_resident_tombstones(&self, clear_checkpoint_mutations: bool) -> usize {
         self.compact_resident_tombstones_within(SCAN_END_WAIT, clear_checkpoint_mutations)
     }
@@ -4942,11 +4125,6 @@ impl SegmentManager {
         self.for_each_segment_to_compact(wait, compact, || {})
     }
 
-    /// Give back the memory of deleted rows, one segment after the other, and
-    /// leave segments without any alone. Segments with other rows are left too
-    /// if `only_empty`: their rows would have to move. `freed` runs after each
-    /// segment without a lock, so that the next one can use its memory. A
-    /// segment that a query reads keeps its rows; the caller doesn't wait.
     pub fn free_deleted_rows(&self, only_empty: bool, freed: impl Fn()) {
         let free = |segment: &mut GrowingSegment, may_move_rows| {
             let frees = may_move_rows
@@ -4960,19 +4138,12 @@ impl SegmentManager {
         self.for_each_segment_to_compact(std::time::Duration::ZERO, free, freed);
     }
 
-    /// Whether a segment still holds rows that are deleted.
     pub fn has_deleted_rows(&self) -> bool {
         let (growing, sealed) = self.segments_at_once();
         let mut segments = growing.iter().chain(sealed.iter());
         segments.any(|segment| segment.read().has_deleted_rows())
     }
 
-    /// Visit each segment. The removal of deleted rows moves the others, and a
-    /// query that reads in batches holds its segments and continues at a
-    /// position. Wait up to `wait` in total for the end of such queries, without
-    /// a lock; then the segment is visited with `false` and must keep its rows
-    /// in place until the next VACUUM. Returns how many still have deleted rows.
-    /// After a visit that returns `true`, `freed` runs without a lock.
     fn for_each_segment_to_compact(
         &self,
         wait: std::time::Duration,
@@ -4989,7 +4160,6 @@ impl SegmentManager {
         let mut left = 0;
         for wanted in segments {
             loop {
-                // Nobody can start to use a segment while the lists are locked.
                 let growing = self.growing.write();
                 let sealed = self.sealed.write();
                 let mut listed = growing.iter().chain(sealed.iter());
@@ -5023,15 +4193,9 @@ impl SegmentManager {
         left
     }
 
-    /// Count entities
     pub fn count(&self) -> usize {
         self.total_entities_atomic.load(Ordering::Relaxed) as usize
     }
-
-    /// Returns `true` when this manager has at most one non-empty resident
-    /// segment across `growing` and `sealed`.
-    ///
-    /// Lock ordering matches `seal_current_if`: `growing`, then `sealed`.
     #[inline]
     pub fn has_at_most_one_resident_segment(&self) -> bool {
         let growing = self.growing.read();
@@ -5048,14 +4212,12 @@ impl SegmentManager {
         true
     }
 
-    /// Get all segment IDs
     pub fn segment_ids(&self) -> Vec<SegmentId> {
         let mut ids = Vec::new();
 
         if let Some(growing_arc) = self.growing.read().as_ref() {
             ids.push(growing_arc.read().id());
         }
-
         let sealed = self.sealed.read();
         for segment in sealed.iter() {
             ids.push(segment.id());
@@ -5065,32 +4227,15 @@ impl SegmentManager {
 
         ids
     }
-
-    /// Emit a lifecycle event.
-    ///
-    /// Perf: this used to push onto a `RwLock<Vec<LifecycleEvent>>`
-    /// on every insert / delete / seal. Nobody consumes that vec
-    /// today (no subscription API, `drain_events` has no callers),
-    /// so the write lock + push was pure tax — and the vec grew
-    /// unbounded in long-running processes.
-    ///
-    /// Current behaviour: no-op. If we ever want the hooks back,
-    /// replace this with a bounded channel or an actual subscriber
-    /// registry; the callers (`insert`, `delete`, `maybe_seal_growing`)
-    /// already pass well-typed events.
     #[inline]
     #[allow(clippy::unused_self)]
     fn emit(&self, _event: LifecycleEvent) {}
 
-    /// Drain events. Kept for API compatibility; always returns
-    /// empty because `emit` no longer buffers.
     pub fn drain_events(&self) -> Vec<LifecycleEvent> {
         std::mem::take(&mut *self.events.write())
     }
 
-    /// Run maintenance (would be called periodically in production)
     pub fn run_maintenance(&self) -> Result<(), SegmentError> {
-        // Auto-seal idle segments
         self.maybe_seal_growing()?;
 
         if self.config.enable_consolidation {
@@ -5100,26 +4245,11 @@ impl SegmentManager {
         Ok(())
     }
 
-    // ========================================================================
-    // Consolidation — ADR 0073 §5
-    // ========================================================================
-
-    /// One paced step of sealed-segment consolidation.
-    ///
-    /// Starts a run when a threshold has been crossed, copies at most
-    /// `consolidation_entities_per_tick` live entities into the merged segment,
-    /// and swaps once every source has been drained. Returns without finishing
-    /// otherwise — the half-built merged segment waits for the next tick.
     fn consolidation_tick(&self) {
-        // Drop the read guard before `start_consolidation` takes the write
-        // guard: `parking_lot` locks are not reentrant.
         let running = self.consolidation.read().is_some();
         if !running && !self.start_consolidation() {
             return;
         }
-
-        // Keep the accounting guard through publication: the merged allocation
-        // must never disappear between the in-flight and active inventories.
         let mut guard = self.consolidation.write();
         let Some(run) = guard.as_mut() else {
             return;
@@ -5132,9 +4262,6 @@ impl SegmentManager {
         }
     }
 
-    /// Evaluate the trigger and, when it fires, open a consolidation run.
-    ///
-    /// Returns `true` when a run was started.
     fn start_consolidation(&self) -> bool {
         let sources = self.select_candidates();
         self.start_consolidation_from_sources(sources)
@@ -5173,10 +4300,6 @@ impl SegmentManager {
         true
     }
 
-    /// Run one paced consolidation tick because admission pressure needs
-    /// reclaimable bytes, even if the background thresholds have not fired.
-    ///
-    /// Returns true when the call started or advanced a consolidation run.
     pub fn pressure_consolidation_tick(&self) -> bool {
         if !self.config.enable_consolidation {
             return false;
@@ -5184,9 +4307,6 @@ impl SegmentManager {
 
         let running = self.consolidation.read().is_some();
         if !running {
-            // Foreground churn can exhaust the budget before a growing segment
-            // reaches its ordinary size threshold. Publish only a dirty source;
-            // the existing paced consolidation then reclaims its dead slots.
             if self
                 .seal_current_if(|segment| segment.reclaimable_bytes() > 0)
                 .is_err()
@@ -5203,20 +4323,6 @@ impl SegmentManager {
         true
     }
 
-    /// Which sealed segments this collection should merge, if any.
-    ///
-    /// Three thresholds, any of which arms consolidation:
-    ///
-    /// * **sealed-segment count** above `max_sealed_segments` — every sealed
-    ///   segment merges, which is what that knob always claimed to do.
-    /// * **tombstone ratio** — dead entities over total entities across the
-    ///   sealed set, past [`CONSOLIDATION_TOMBSTONE_RATIO`].
-    /// * **fragmentation** — reclaimable bytes over held bytes, past
-    ///   [`CONSOLIDATION_FRAGMENTATION_RATIO`].
-    ///
-    /// The count trigger takes every sealed segment; the two budget triggers
-    /// take only the segments that actually carry tombstones, so a clean
-    /// segment is never rewritten for nothing.
     fn select_candidates(&self) -> Vec<SegmentId> {
         let sealed = self.sealed.read();
         if sealed.is_empty() {
@@ -5276,8 +4382,6 @@ impl SegmentManager {
             .collect()
     }
 
-    /// A single candidate is still worth merging when it carries tombstones —
-    /// the merge drops them. A single clean candidate is not.
     fn candidates_carry_tombstones(&self, sources: &[SegmentId]) -> bool {
         if sources.is_empty() {
             return false;
@@ -5297,19 +4401,12 @@ impl SegmentManager {
             .map(Arc::clone)
     }
 
-    /// Copy at most one tick's worth of live entities into the merged segment.
-    ///
-    /// The per-tick bound is the pacing contract: a tick's cost is O(bound),
-    /// independent of how many entities the run still has to move.
     fn copy_bounded(&self, run: &mut Consolidation) {
         let mut budget = self.config.consolidation_entities_per_tick;
 
         while budget > 0 && run.cursor < run.sources.len() {
             let source_id = run.sources[run.cursor].id;
             let Some(source_arc) = self.sealed_segment(source_id) else {
-                // The source vanished. Only consolidation removes sealed
-                // segments and it is single-threaded per collection, so this
-                // cannot happen today — skip it rather than resurrect its rows.
                 run.cursor += 1;
                 run.pending_ids.clear();
                 run.pending_cursor = 0;
@@ -5322,16 +4419,12 @@ impl SegmentManager {
                 run.pending_cursor = 0;
                 run.sources[run.cursor].revision_at_open = Some(source.checkpoint_revision());
             }
-
             {
                 let source = source_arc.read();
                 while budget > 0 && run.pending_cursor < run.pending_ids.len() {
                     let id = run.pending_ids[run.pending_cursor];
                     run.pending_cursor += 1;
                     budget -= 1;
-
-                    // Tombstoned between the snapshot and now — it must not be
-                    // resurrected into the merged segment.
                     let Some(entity) = source.get(id) else {
                         continue;
                     };
@@ -5350,12 +4443,6 @@ impl SegmentManager {
         }
     }
 
-    /// Atomically replace the source segments with the merged one.
-    ///
-    /// The `sealed` write lock is the boundary: a reader takes the whole list
-    /// under the read lock, so it observes either the old set or the new set,
-    /// never a gap and never both copies of a row. A change of a sealed row
-    /// holds the read lock too, so none is lost in a source that is replaced.
     fn finish_consolidation(&self, mut run: Consolidation) {
         let mut sealed = self.sealed.write();
 
@@ -5372,9 +4459,6 @@ impl SegmentManager {
             return;
         }
         positions.sort_unstable();
-
-        // Rows deleted from a source after we copied them must not come back,
-        // and changed ones not in their old form.
         for source in &run.sources {
             let Some(source_arc) = sealed
                 .iter()
@@ -5432,8 +4516,6 @@ impl SegmentManager {
         let insert_at = positions[0].min(sealed.len());
         sealed.insert(insert_at, Arc::clone(&merged_arc));
         drop(sealed);
-
-        // Remap the entity→segment hints that pointed at the retired sources.
         let source_ids: Vec<SegmentId> = run.sources.iter().map(|source| source.id).collect();
         {
             let mut entity_segment = self.entity_segment.write();
@@ -5443,7 +4525,6 @@ impl SegmentManager {
                 }
             }
         }
-
         {
             let mut stats = self.stats.write();
             stats.sealed_count = stats
@@ -5463,8 +4544,6 @@ impl SegmentManager {
         });
     }
 
-    /// Entities copied by the consolidation currently in flight, or `None` when
-    /// none is running. Exposed for the pacing tests.
     #[cfg(test)]
     fn consolidation_progress(&self) -> Option<u64> {
         self.consolidation
@@ -5575,8 +4654,6 @@ mod tests {
         let mut hints = LiveRowVersionHints::default();
         for row in 1..=25 {
             hints.remember(id(row), id(row + 100), 10);
-            // The rows written last are always known, also right after a half
-            // was dropped.
             for recent in row.saturating_sub(4).max(1)..=row {
                 assert_eq!(
                     hints.get(id(recent)),
@@ -5587,12 +4664,8 @@ mod tests {
             assert!(hints.newer.len() + hints.older.len() <= 10);
         }
         assert_eq!(hints.get(id(1)), None);
-
-        // A newer version wins, also over one in the older half.
         hints.remember(id(20), id(500), 10);
         assert_eq!(hints.get(id(20)), Some(id(500)));
-
-        // A walk neither replaces a hint nor drops one.
         let mut hints = LiveRowVersionHints::default();
         for row in 1..=3 {
             hints.remember(id(row), id(row + 100), 10);
@@ -5725,7 +4798,6 @@ mod tests {
         let logged = EntityId::new(2);
         manager.remember_backing_delete(logged);
         {
-            // A base reader in the middle of a page read.
             let _reader = manager.backing.read();
             manager.confirm_logged_removals(&[logged]);
         }
@@ -5737,8 +4809,6 @@ mod tests {
             "the confirmation was lost: {}",
             manager.backing_delta_refusal(7, 8).reason()
         );
-
-        // A removal nobody confirmed still needs the collection published again.
         manager.remember_backing_delete(EntityId::new(3));
         assert!(manager
             .try_with_unshared_backing_delta(7, 8, |_| ((), None))
@@ -5785,10 +4855,6 @@ mod tests {
             assert_eq!(wait, Duration::from_millis(wait_ms));
             assert_eq!(wait > scan, outwaits);
             assert_eq!(manager.backing_delta_wait(scan), wait.min(scan));
-
-            // Under load the caller may not run until after a timed reader
-            // has already left. Hold the base through the actual refusal,
-            // then require the same delta to succeed once the reader leaves.
             if !timed {
                 let base = manager.backing.read();
                 let writer = Arc::clone(&manager);
@@ -5834,12 +4900,11 @@ mod tests {
                 let mut entity =
                     UnifiedEntity::table_row(EntityId::new(id), collection, id, vec![]);
                 entity.data = EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(HashMap::from([
                         (field.clone(), Value::Integer(id as i64)),
                         ("id".into(), Value::Integer(id as i64)),
                     ]))),
-                    schema: None,
+                    ..Default::default()
                 });
                 manager.restore_snapshot_row_layout(&mut entity);
                 let row = entity.data.as_row().expect("row");
@@ -6590,9 +5655,6 @@ mod tests {
 
     #[test]
     fn frameless_scan_hides_superseded_versions_and_moderated_rows() {
-        // A `None` snapshot is the autocommit / prepared-fast-path read: it
-        // must keep the resolver fallback (xmax == 0), never show every
-        // version, and never panic (issue #2136 review).
         let manager = SegmentManager::new("accounts");
         let mut live =
             UnifiedEntity::table_row(EntityId::new(1), "accounts", 1, vec![Value::Integer(1)]);
@@ -6840,8 +5902,6 @@ mod tests {
         };
 
         let manager = SegmentManager::with_config("test", config);
-
-        // Insert first entity
         manager
             .insert(UnifiedEntity::vector(
                 manager.next_entity_id(),
@@ -6849,8 +5909,6 @@ mod tests {
                 vec![0.1],
             ))
             .unwrap();
-
-        // Insert second entity (triggers seal check)
         manager
             .insert(UnifiedEntity::vector(
                 manager.next_entity_id(),
@@ -6858,8 +5916,6 @@ mod tests {
                 vec![0.2],
             ))
             .unwrap();
-
-        // Insert third entity (should trigger auto-seal of first segment)
         manager
             .insert(UnifiedEntity::vector(
                 manager.next_entity_id(),
@@ -6889,8 +5945,6 @@ mod tests {
         assert!(manager.get(id).is_none());
     }
 
-    /// A scan callback reads the metadata of the row it is visiting while a
-    /// writer queues for the same segment.
     #[test]
     fn metadata_read_inside_a_scan_does_not_wait_for_a_queued_writer() {
         use std::sync::mpsc;
@@ -6921,7 +5975,6 @@ mod tests {
                     let mut seen = None;
                     manager.for_each_entity(|entity| {
                         visiting.send(()).unwrap();
-                        // Long enough for the writer to queue behind this scan.
                         std::thread::sleep(Duration::from_millis(300));
                         seen = manager.get_metadata(entity.id);
                         true
@@ -6949,8 +6002,6 @@ mod tests {
         }
     }
 
-    /// Memory accounting samples a manager from inside its own scan callbacks
-    /// and while one of its segments is being written.
     #[test]
     fn memory_sample_never_waits_for_a_segment_lock() {
         use std::sync::mpsc;
@@ -6967,8 +6018,6 @@ mod tests {
             .unwrap();
         let settled = manager.resident_bytes();
         assert!(settled > 0);
-
-        // Inside a scan, with a writer queued for the visited segment.
         let (visiting, writer_may_queue) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let scan = {
@@ -7000,8 +6049,6 @@ mod tests {
         );
         scan.join().unwrap();
         writer.join().unwrap();
-
-        // While another thread holds the segment exclusively: the last sample.
         let last = manager.resident_bytes();
         let segment = manager.growing.read().as_ref().map(Arc::clone).unwrap();
         let held = segment.write();
@@ -7104,8 +6151,6 @@ mod tests {
 
     #[test]
     fn b67_metadata_expiry_deadline_prefers_authoritative_expires_at_over_truncated_ttl() {
-        // Row created at second 1_700_000_000 (wall time 1_700_000_000_942 ms)
-        // with a 1_000 ms TTL anchored at 1_700_000_001_942 ms.
         let mut entity = UnifiedEntity::table_row(EntityId::new(1), "kv_ttl", 1, vec![]);
         entity.created_at = 1_700_000_000;
 
@@ -7117,8 +6162,6 @@ mod tests {
             Some(1_700_000_001_942),
             "authoritative _expires_at must never be clamped down by whole-second created_at * 1000 + _ttl_ms"
         );
-
-        // Legacy persisted rows carrying only `_ttl_ms` or `_ttl` preserve fallback semantics.
         let mut legacy_ms = Metadata::new();
         legacy_ms.set("_ttl_ms", MetadataValue::Int(1_000));
         assert_eq!(
@@ -7179,18 +6222,10 @@ mod tests {
             .expect("set expiry metadata");
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
         assert!(manager.has_any_metadata_expiry_versions());
-
-        // Sweeper unschedules the expired row: live scheduled count drops to 0 so
-        // it is never re-swept, while `has_any_metadata_expiry_versions()` stays
-        // true so open snapshots cannot short-circuit TTL checks.
         manager.remove_metadata_expiry_batch(&[EntityId::new(1)]);
         assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
         assert!(manager.has_any_metadata_expiry_versions());
         assert!(manager.expired_metadata_ids(2_000, 16).is_empty());
-
-        // Cold recovery of a dead (`xmax != 0`) row carrying a TTL deadline also
-        // keeps `scheduled_metadata_expiry_count == 0` while marking
-        // `has_any_metadata_expiry_versions() == true`.
         let reopened = SegmentManager::new("b95_ttl_reopen");
         assert!(!reopened.has_any_metadata_expiry_versions());
         entity.xmax = 34;
@@ -7211,7 +6246,6 @@ mod tests {
                 vec![],
             ))
             .unwrap();
-
         manager
             .insert(UnifiedEntity::vector(
                 manager.next_entity_id(),
@@ -7219,7 +6253,6 @@ mod tests {
                 vec![0.1],
             ))
             .unwrap();
-
         manager
             .insert(UnifiedEntity::table_row(
                 manager.next_entity_id(),
@@ -7236,12 +6269,6 @@ mod tests {
         assert_eq!(vectors.len(), 1);
     }
 
-    // ========================================================================
-    // Consolidation — ADR 0073 §5
-    // ========================================================================
-
-    /// A manager whose sealed set never trips the count trigger, so tests can
-    /// exercise the tombstone/fragmentation triggers in isolation.
     fn consolidating_manager(entities_per_tick: usize) -> SegmentManager {
         SegmentManager::with_config(
             "test",
@@ -7253,9 +6280,6 @@ mod tests {
         )
     }
 
-    /// Bulk-load `count` rows into a fresh segment and seal it. Bulk-inserted
-    /// entities land in flat storage, where a tombstone keeps its payload
-    /// resident — which is the memory consolidation reclaims.
     fn seal_bulk_segment(manager: &SegmentManager, count: usize) -> Vec<EntityId> {
         let entities: Vec<UnifiedEntity> = (0..count)
             .map(|i| {
@@ -7344,7 +6368,6 @@ mod tests {
         check_sequence_after_seal(false);
     }
 
-    /// Rows 1 and 2 in one sealed segment, 3 and 4 in another, 5 in the growing one.
     fn rows_in_three_segments() -> SegmentManager {
         let manager = SegmentManager::new("users");
         for id in 1..=5 {
@@ -7391,7 +6414,6 @@ mod tests {
                 let manager = rows_in_three_segments();
                 let mut seen = Vec::new();
                 read(&manager, &mut |row| {
-                    // The read has passed the growing segment by now.
                     if row.id.raw() == 1 {
                         std::thread::scope(|scope| {
                             scope.spawn(|| {
@@ -7440,8 +6462,6 @@ mod tests {
                 });
                 seen
             });
-            // A read that looks at one list after the other has seen row 5 now
-            // and waits for the second list, where it would find it again.
             if first_row
                 .recv_timeout(std::time::Duration::from_millis(500))
                 .is_ok()
@@ -7457,7 +6477,6 @@ mod tests {
 
     #[test]
     fn a_merge_keeps_what_changes_in_its_sources_meanwhile() {
-        // Without tracking a source only tells that something has changed.
         for track_checkpoint_mutations in [true, false] {
             let manager = SegmentManager::with_config(
                 "users",
@@ -7472,8 +6491,6 @@ mod tests {
             ids.extend(seal_bulk_segment(&manager, 5));
             manager.run_maintenance().expect("first tick");
             assert_eq!(manager.consolidation_progress(), Some(6));
-
-            // Copied already: 0 to 5. Still to copy: 6 to 9.
             for position in [1, 8] {
                 let mut row = manager.get(ids[position]).expect("row");
                 row.set_xmax(9);
@@ -7820,8 +6837,6 @@ mod tests {
         }
     }
 
-    /// VACUUM moves the rows of a segment. A query that reads it in batches
-    /// must still see every row once.
     #[test]
     fn a_scan_keeps_its_rows_while_vacuum_compacts() {
         for sealed in [false, true] {
@@ -7854,9 +6869,6 @@ mod tests {
             assert!(complete && batches > 1, "sealed={sealed}");
             assert_eq!(found, (1..=2_000).collect::<Vec<_>>(), "sealed={sealed}");
             assert_eq!(left, 1, "sealed={sealed}");
-
-            // Without the query its memory comes back. A maintenance cursor
-            // doesn't keep it and still finds every row.
             let before = manager.resident_bytes();
             assert!(manager.has_deleted_rows());
             assert_eq!(manager.compact_resident_tombstones(false), 0);
@@ -7870,7 +6882,6 @@ mod tests {
         }
     }
 
-    /// While VACUUM waits for a long search, others write and read.
     #[test]
     fn a_waiting_vacuum_holds_nobody_up() {
         let manager = SegmentManager::new("users");
@@ -7918,8 +6929,6 @@ mod tests {
         assert_eq!(manager.count(), 4_000 - 2);
     }
 
-    /// The background cleanup keeps its position from one round to the next and
-    /// doesn't keep the segment. VACUUM may leave fewer rows than it passed.
     #[test]
     fn a_cleanup_goes_on_after_vacuum_removed_rows() {
         for sealed in [false, true] {
@@ -7949,8 +6958,6 @@ mod tests {
         }
     }
 
-    /// A start restores rows one by one, a little out of order. They must not
-    /// need more memory than in the server that was stopped.
     #[test]
     fn restored_and_deleted_rows_give_back_memory() {
         let mut config = ManagerConfig::default();
@@ -7986,8 +6993,6 @@ mod tests {
         assert!(manager.get(kept).is_some());
     }
 
-    /// `VACUUM` at the memory limit has no room for a hash map next to the
-    /// rows it keeps, however the deleted rows are spread.
     #[test]
     fn vacuum_keeps_rows_flat_after_deletes_all_over_a_table() {
         let mut config = ManagerConfig::default();
@@ -8014,8 +7019,6 @@ mod tests {
             let found = manager.get_with(EntityId::new(id), |row| row.id.raw());
             assert_eq!(found, (id % 2 == 1).then_some(id));
         }
-
-        // The next rows find their place too.
         for id in [6_001, 6_002, 6_010] {
             manager.insert(row(id)).expect("insert");
         }
@@ -8038,8 +7041,6 @@ mod tests {
         assert!(manager.get(EntityId::new(6_025)).is_some());
     }
 
-    /// Eight writers with batches: no segment gets much larger than its limit,
-    /// and no write fails because another writer sealed the segment.
     #[test]
     fn batches_seal_a_full_segment_if_rows_stay_in_memory() {
         let row = |id: u64| {
@@ -8074,8 +7075,6 @@ mod tests {
         let (growing, sealed) = manager.segments_at_once();
         assert!(sealed.len() >= 30, "{} segments", sealed.len());
         for segment in growing.iter().chain(sealed.iter()) {
-            // One batch over the limit, and one single row of each writer that
-            // looked at the segment just before that batch.
             assert!(segment.read().live_entity_count() < 500 + 20 + 8);
         }
 
@@ -8196,14 +7195,9 @@ mod tests {
         let ids = seal_bulk_segment(&manager, 100);
 
         let bytes_before_delete = manager.resident_bytes();
-
-        // 40% tombstones — past CONSOLIDATION_TOMBSTONE_RATIO.
         for id in ids.iter().take(40) {
             assert!(manager.delete(*id).expect("delete"));
         }
-
-        // Tombstones cost memory: the payload stays resident in flat storage
-        // and the tombstone set grows.
         let bytes_with_tombstones = manager.resident_bytes();
         assert!(bytes_with_tombstones > bytes_before_delete);
 
@@ -8218,8 +7212,6 @@ mod tests {
         assert_eq!(stats.consolidation.segments_merged, 1);
         assert_eq!(stats.consolidation.tombstones_reclaimed, 40);
         assert!(stats.consolidation.bytes_reclaimed > 0);
-
-        // The reclaimed memory is at least the tombstoned entities' share.
         let bytes_after = manager.resident_bytes();
         assert!(
             bytes_after <= bytes_before_delete,
@@ -8248,9 +7240,6 @@ mod tests {
         let before = live_ids(&manager);
         let survivor = *ids.last().expect("at least one row");
         let tombstoned = ids[0];
-
-        // Every mid-tick observation matches the pre-consolidation snapshot:
-        // point reads, full scans, and the kind index (rebuilt by the merge).
         let mut mid_tick_observations = 0;
         while manager.consolidation.read().is_some() || mid_tick_observations == 0 {
             manager.run_maintenance().expect("maintenance");
@@ -8277,10 +7266,6 @@ mod tests {
         let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
         let ids = seal_bulk_segment(&manager, 5);
         assert!(manager.delete(ids[0]).expect("delete"));
-
-        // The sealed list is walked through the segment read guard; the
-        // `Arc<RwLock<GrowingSegment>>` impl of `iter_kind` cannot hand out
-        // references across the lock and yields nothing.
         assert_eq!(manager.get_by_kind("table").len(), 4);
         assert_eq!(manager.get_by_kind("vector").len(), 0);
     }
@@ -8293,13 +7278,8 @@ mod tests {
         for id in ids.iter().take(30) {
             assert!(manager.delete(*id).expect("delete"));
         }
-
-        // First tick opens the run and copies exactly one bound's worth.
         manager.run_maintenance().expect("maintenance");
         assert_eq!(manager.consolidation_progress(), Some(PER_TICK as u64));
-
-        // Each subsequent tick advances by no more than the bound, and the run
-        // is still in flight — it never completes in one unbounded pass.
         let mut previous = PER_TICK as u64;
         let mut ticks = 1;
         while let Some(copied) = manager.consolidation_progress() {
@@ -8313,9 +7293,6 @@ mod tests {
             ticks += 1;
             assert!(ticks < 100);
         }
-
-        // 30 survivors at 4 per tick: the run cannot have finished before the
-        // eighth tick.
         assert!(ticks >= 8, "consolidation completed in only {ticks} ticks");
         assert_eq!(manager.stats().consolidation.runs_completed, 1);
         assert_eq!(live_ids(&manager).len(), 30);
@@ -8337,9 +7314,6 @@ mod tests {
 
         let before = live_ids(&manager);
         drain_maintenance(&manager);
-
-        // The knob finally does what it claimed: the sealed set collapses even
-        // though not a single row was deleted.
         assert_eq!(manager.sealed.read().len(), 1);
         assert_eq!(manager.stats().consolidation.segments_merged, 4);
         assert_eq!(manager.stats().consolidation.tombstones_reclaimed, 0);
@@ -8354,7 +7328,6 @@ mod tests {
         let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
         let known = seal_bulk_segment(&manager, 1);
         let before = manager.checkpoint_revisions();
-        // One changed row in a new segment: only its journal has to be read.
         let row = |n: u64| {
             UnifiedEntity::table_row(
                 manager.next_entity_id(),
@@ -8371,8 +7344,6 @@ mod tests {
             "the sealed row {known:?} did not change"
         );
         assert_eq!(read(), 1);
-
-        // The first segment now changed more rows than its journal keeps.
         let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
         let first = manager.insert(row(1)).expect("insert");
         let before = manager.checkpoint_revisions();
@@ -8387,8 +7358,6 @@ mod tests {
         assert_eq!(read(), 0, "the growing segment was read for nothing");
     }
 
-    /// With one and two sealed segments, each with a journal that reaches back
-    /// or not: every changed row is in the answer, or there is no answer.
     #[test]
     fn a_journal_that_does_not_reach_back_always_refuses() {
         use crate::storage::segment::{CHECKPOINT_JOURNALS_READ, CHECKPOINT_MUTATIONS_MAX};
@@ -8416,7 +7385,6 @@ mod tests {
             let (mut before, mut sealed) = (Vec::new(), Vec::new());
             for &exhausted in exhausted {
                 let ids: Vec<_> = (0..4).map(|n| insert(&manager, n)).collect();
-                // The growing segment is the first one.
                 before.push(manager.checkpoint_revisions()[0]);
                 if exhausted {
                     for n in 0..=CHECKPOINT_MUTATIONS_MAX as u64 {
@@ -8495,8 +7463,6 @@ mod tests {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     let mut scans = 0u64;
-                    // Do-while: every reader scans at least once even when the
-                    // drain finishes before this thread is first scheduled.
                     loop {
                         let mut seen: Vec<u64> = manager
                             .query_all(|_| true)
@@ -8504,8 +7470,6 @@ mod tests {
                             .map(|entity| entity.id.raw())
                             .collect();
                         seen.sort_unstable();
-                        // Sorting is not enough: a duplicated row would keep
-                        // the set equal but change the length.
                         assert_eq!(seen, expected, "reader saw a torn sealed set");
                         scans += 1;
                         if stop.load(Ordering::Relaxed) {
@@ -8536,8 +7500,6 @@ mod tests {
         for id in ids.iter().take(6) {
             assert!(manager.delete(*id).expect("delete"));
         }
-
-        // Copy the first bound's worth, then delete a row we just copied.
         manager.run_maintenance().expect("maintenance");
         assert_eq!(manager.consolidation_progress(), Some(4));
         let doomed = ids[6];
@@ -8569,10 +7531,6 @@ mod tests {
         manager.run_maintenance().expect("maintenance");
         manager.run_maintenance().expect("maintenance");
         assert!(manager.consolidation.read().is_some());
-
-        // A crash between ticks drops the half-built merged segment. Sealed
-        // segments are the durable truth, so nothing was lost — and the run is
-        // simply started over.
         *manager.consolidation.write() = None;
 
         assert_eq!(live_ids(&manager), before);

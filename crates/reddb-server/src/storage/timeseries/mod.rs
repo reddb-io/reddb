@@ -1,12 +1,3 @@
-//! Time-Series Storage Module
-//!
-//! Optimized storage for time-stamped metric data with:
-//! - Delta-of-delta timestamp encoding
-//! - Gorilla XOR float compression
-//! - Automatic downsampling
-//! - Retention policies
-//! - Time-bucket aggregation
-
 pub mod adaptive_regions;
 pub mod aggregation;
 pub mod chunk;

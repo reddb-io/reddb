@@ -240,11 +240,9 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
             membership.primary.addr = primary.clone();
             membership.replicas.push(ReplicaInfo {
                 addr: replica,
-                region: String::new(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 100,
-                rebootstrapping: false,
+                ..Default::default()
             });
         }
         let mut uri = url::Url::parse(&primary).expect("test URI");
@@ -515,9 +513,6 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
     let directory = tempfile::tempdir().expect("certificate directory");
     let certificate = directory.path().join("ca.pem");
     std::fs::write(&certificate, cert.pem()).expect("write test CA");
-
-    // Stale pre-promotion bookmark from term 7, LSN 100 while promoted cluster
-    // advertises a coincidentally higher LSN 500 without term verification.
     let stale_term_bookmark = CausalBookmark::new(7, 100);
     let causal = QueryOptions::causal(
         stale_term_bookmark,
@@ -561,11 +556,9 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             membership.primary.addr = primary.clone();
             membership.replicas.push(ReplicaInfo {
                 addr: replica,
-                region: String::new(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 500,
-                rebootstrapping: false,
+                ..Default::default()
             });
         }
         let mut uri = url::Url::parse(&primary).expect("test URI");
@@ -759,7 +752,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
             last_applied_lsn: 100,
             rebootstrapping: false,
         });
-        // Healthy replica 3 lags past BoundedStaleness(50ms), so only r1 & r2 are eligible.
         membership.replicas.push(ReplicaInfo {
             addr: r3.clone(),
             region: "eu-west".into(),
@@ -772,9 +764,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
 
     let mut uri = url::Url::parse(&primary).expect("test URI");
     uri.query_pairs_mut().append_pair("token", "test-token");
-
-    // 1. two_of_three via BoundedStaleness: must spread smoothly across r1 & r2 without
-    //    old cursor+1 burst runs (max_run == 200) or remap-to-replicas[0] skew.
     let db = Reddb::connect(uri.as_str()).await.expect("connect red");
     let bounded = QueryOptions::bounded_staleness(Duration::from_millis(50));
     let mut seq = Vec::with_capacity(120);
@@ -814,8 +803,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
         max_run <= 20,
         "smooth routing must avoid burst runs (got max_run={max_run}, r1={c1}, r2={c2})"
     );
-
-    // 2. zero_eligible (max_lag = 1ms < all replicas' lag_ms): cleanly falls back to primary.
     let zero_eligible = QueryOptions::bounded_staleness(Duration::from_millis(1));
     let res = db
         .query_with_options("SELECT node FROM users", zero_eligible)
@@ -827,9 +814,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
     );
     assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
     db.close().await.expect("close");
-
-    // 3. Multi-client initial phase offset: 8 independent clients connecting to [r1, r2]
-    //    must split their very first local read evenly (4:4), never 8:0 on r1.
     {
         let mut membership = topology.write().await;
         membership.replicas.truncate(2);
@@ -864,8 +848,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
 async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_by_default() {
     use reddb_client::{ClientConnectOptions, ConnectionMode, JsonValue, RoutingMode};
     use std::sync::atomic::AtomicBool;
-
-    // --- 1. RedWire: Hello.read_only=true + zero primary fallback by default ---
     let primary_queries = Arc::new(AtomicU64::new(0));
     let replica_queries = Arc::new(AtomicU64::new(0));
     let saw_ro_hello_primary = Arc::new(AtomicBool::new(false));
@@ -995,8 +977,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
             rebootstrapping: false,
         }];
     }
-
-    // 1a. Healthy replica within maxLagMs=50 serves read; Hello.read_only=true sent.
     let db = Reddb::connect(&format!(
         "{primary_addr}?mode=read-only&routing=direct&maxLagMs=50"
     ))
@@ -1012,8 +992,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
     assert!(saw_ro_hello_replica.load(Ordering::SeqCst));
     assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_queries.load(Ordering::SeqCst), 1);
-
-    // 1b. Writes rejected locally with ErrorCode::ReadOnly without hitting primary.
     let write_err = db
         .query("INSERT INTO t (id) VALUES (1)")
         .await
@@ -1031,9 +1009,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
     assert_eq!(del_err.code, ErrorCode::ReadOnly);
     assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
     db.close().await.expect("close");
-
-    // 1c. Replica exceeds maxLagMs=10 -> default allowPrimaryFallback=false FAILS CLOSED,
-    //     NEVER silently falling back to primary!
     let strict_db = Reddb::connect(&format!(
         "{primary_addr}?mode=read-only&routing=direct&maxLagMs=10"
     ))
@@ -1050,8 +1025,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         "primary MUST NEVER be hit when allowPrimaryFallback=false"
     );
     strict_db.close().await.expect("close");
-
-    // 1d. Explicit allowPrimaryFallback=true allows fallback to primary with Hello.read_only=true.
     let fallback_db = Reddb::connect_with_options(
         &primary_addr,
         ClientConnectOptions::new()
@@ -1076,8 +1049,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
 
     primary_task.abort();
     replica_task.abort();
-
-    // --- 2. HTTP: X-RedDB-Read-Only: true header + fail-closed zero primary fallback ---
     let http_primary_hits = Arc::new(AtomicU64::new(0));
     let http_replica_hits = Arc::new(AtomicU64::new(0));
     let http_saw_ro_header = Arc::new(AtomicBool::new(false));
@@ -1185,11 +1156,10 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         t.primary.addr = hp_addr.clone();
         t.replicas = vec![ReplicaInfo {
             addr: hr_addr.clone(),
-            region: String::new(),
             healthy: true,
             lag_ms: 10,
             last_applied_lsn: 50,
-            rebootstrapping: false,
+            ..Default::default()
         }];
     }
 
@@ -1251,11 +1221,9 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
         },
         replicas: vec![ReplicaInfo {
             addr: peer_wire_addr.clone(),
-            region: String::new(),
             healthy: true,
-            lag_ms: 0,
             last_applied_lsn: 10,
-            rebootstrapping: false,
+            ..Default::default()
         }],
     }));
     let (seed_addr, seed_task) = start_node(
@@ -1296,9 +1264,6 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
 #[tokio::test]
 async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_retry() {
     use reddb_client::RoutingMode;
-
-    // Choose deterministic keys in slot range 0..8192 (range 1, no mirror) and
-    // slot range 8192..16384 (range 2, with hot_mirror_replica).
     let key_range1 = (0..1000u32)
         .map(|i| format!("k1-{i}"))
         .find(|k| reddb_wire::routing::hash_shard_key_to_slot(k.as_bytes()) < 8192)
@@ -1377,7 +1342,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
                                 {
                                     write_attempts.fetch_add(1, Ordering::SeqCst);
                                     if drop_write.load(Ordering::SeqCst) {
-                                        // Drop connection mid-write: client MUST NOT auto-retry!
                                         drop(stream);
                                         return;
                                     }
@@ -1467,8 +1431,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )
     .await;
-
-    // HTTP `/cluster/topology` seed advertising both ranges + hot_mirror_replicas.
     let topo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind topo");
     let topo_http_url = format!("http://{}", topo_listener.local_addr().unwrap());
     let topo_json = serde_json::json!({
@@ -1529,8 +1491,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
             });
         }
     });
-
-    // 1. RW direct client: 1-hop owner routing straight to owner-b for range 2!
     let rw_db = Reddb::connect(&format!(
         "red://{owner_a_addr}?routing=direct&clusterHttpSeed={topo_http_url}"
     ))
@@ -1552,8 +1512,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
     );
     assert_eq!(owner_b_hits.load(Ordering::SeqCst), 1);
     assert_eq!(owner_a_hits.load(Ordering::SeqCst), 0);
-
-    // 2. 0x31 MovedRedirect invalidation + bounded retry: owner-b redirects to owner-a!
     moved_once_b.store(true, Ordering::SeqCst);
     let moved_res = rw_db
         .query_for_key(
@@ -1569,8 +1527,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         reddb_client::ValueOut::String("owner-a".into())
     );
     assert_eq!(owner_a_hits.load(Ordering::SeqCst), 1);
-
-    // 3. Ambiguous write after TCP drop MUST NEVER be auto-retried!
     drop_write_a.store(true, Ordering::SeqCst);
     let write_err = rw_db
         .query_for_key(
@@ -1588,9 +1544,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         "ambiguous write must NEVER be auto-retried"
     );
     rw_db.close().await.expect("close rw");
-
-    // 4. RO direct client: routes range 2 reads to hot_mirror_replicas (`mirror-b`)
-    //    and fails closed on range 1 (zero hot_mirror_replicas, allowPrimaryFallback=false)!
     let ro_db = Reddb::connect(&format!(
         "red://{owner_a_addr}?mode=read-only&routing=direct&clusterHttpSeed={topo_http_url}"
     ))
@@ -1640,8 +1593,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
 #[tokio::test]
 async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable() {
     use reddb_client::RoutingMode;
-
-    // Bind & immediately drop a listener to get a guaranteed-closed port (fast ECONNREFUSED).
     let dead_port = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral")
@@ -1658,11 +1609,9 @@ async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable()
         },
         replicas: vec![ReplicaInfo {
             addr: unreachable_peer,
-            region: String::new(),
             healthy: true,
-            lag_ms: 0,
             last_applied_lsn: 10,
-            rebootstrapping: false,
+            ..Default::default()
         }],
     }));
     let (seed_addr, seed_task) = start_node(

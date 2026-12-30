@@ -22,7 +22,6 @@ export async function priceHistory(data: Rows): Promise<Result> {
     series: [{ id: 'quote', label: 'Quoted fare', data: samples }, { id: 'forecast', label: 'Three-quote forecast', data: forecasts }] }
 }
 
-// The file remains with its exclusive owner. The service worker only routes the fixed GET.
 export function serveFareRequests(event: MessageEvent) {
   if (event.source !== navigator.serviceWorker.controller || event.data?.type !== 'read-latest-fare' || !event.ports.length) return
   const port = event.ports[0]
@@ -58,7 +57,6 @@ export async function prepareLabWorker() {
 
 export async function fetchFare(refresh: boolean) {
   await prepareLabWorker()
-  // Firefox bypasses the service worker for no-store/reload requests while offline.
   return fetch(new URL('./api/latest-fare', document.baseURI), {
     headers: refresh ? { 'X-Fare-Refresh': '1' } : undefined,
   })

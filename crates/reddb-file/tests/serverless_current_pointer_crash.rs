@@ -134,10 +134,6 @@ fn extent_index(generation: u64, payload: &[u8]) -> ServerlessExtentIndex {
     index
 }
 
-/// Auto-cleaning temp root: the returned [`tempfile::TempDir`] guard removes the
-/// directory and all artifacts under it on drop, including on panic. The caller
-/// keeps the binding alive across the crash child + assertions and reads the
-/// path via `root.path()`.
 fn temp_root(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-serverless-current-crash-{label}-"))

@@ -13,15 +13,12 @@ AIRPORTS = "https://raw.githubusercontent.com/davidmegginson/ourairports-data/21
 PLACES = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/ca96624a56bd078437bca8184e78163e5039ad19/geojson/ne_10m_populated_places_simple.geojson"
 OUTPUT = Path(__file__).resolve().parents[1] / "src" / "flight-directory.json"
 
-
 def csv_rows(filename):
     with urlopen(AIRPORTS + filename) as response:
         return list(csv.DictReader(io.TextIOWrapper(response, encoding="utf-8-sig")))
 
-
 def fold(name):
     return "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c))
-
 
 def main():
     with urlopen(PLACES) as response:
@@ -43,7 +40,6 @@ def main():
     names = {}
     cities = {}
     codes = set()
-    # Keep bookmarks, query history and the original five-city SQL sample compatible.
     legacy = {("Lisbon", "PT-11"), ("Madrid", "ES-MD"), ("Rome", "IT-62"),
               ("Oslo", "NO-32"), ("Paris", "FR-IDF")}
     for a in sorted(airports, key=lambda a: (a["type"] != "large_airport", a["id"])):
@@ -77,7 +73,6 @@ def main():
                       json.dumps(city, ensure_ascii=False, separators=(",", ":")))
         out.write("\n}}\n")
     print(f"{len(cities):,} city/region entries, {len(codes):,} airports, {len(used)} countries and territories")
-
 
 if __name__ == "__main__":
     main()

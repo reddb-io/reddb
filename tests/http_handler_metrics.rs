@@ -1,12 +1,3 @@
-//! Integration test for HTTP admission and execution metrics.
-//!
-//! Drives a known traffic shape against a real `RedDBServer`:
-//!   - one happy-path request (recorded into duration and queue histograms)
-//!   - one cap_exhausted rejection (limiter cap saturated)
-//!   - one handler_timeout rejection (slice-2 deadline trip)
-//! then scrapes `/metrics` and asserts the admission and execution series are
-//! present with the expected label sets and monotonic counter relationships.
-
 #[allow(dead_code)]
 mod support;
 
@@ -78,19 +69,11 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
     let cap = 2;
     let handler_timeout = Duration::from_millis(3_000);
     let (_db, addr, server) = boot(cap, handler_timeout);
-
-    // (1) Happy-path request — records one sample in the http
-    // duration histogram. Use a separate connection from later steps.
     let happy = send_request(&addr, "/");
     assert!(
         happy.starts_with("HTTP/1.1 2"),
         "happy-path root request should succeed: {happy:?}"
     );
-
-    // (2) Saturate the cap with real in-flight requests. The async edge
-    // limits requests, not idle sockets, so the test slow-inject hook
-    // keeps each request occupying a permit long enough to observe the
-    // cap-exhausted path.
     server.set_test_slow_inject_ms(2_000);
     let mut held = Vec::new();
     for _ in 0..cap {
@@ -107,16 +90,11 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         cap,
         "limiter should be saturated by held connections"
     );
-
-    // Next connection is rejected by the limiter with the static
-    // 503 + Retry-After path — this is the cap_exhausted reason.
     let rejected = send_request(&addr, "/__test/rejected-query");
     assert!(
         rejected.starts_with("HTTP/1.1 503"),
         "expected limiter 503, got: {rejected:?}"
     );
-
-    // Drain held requests so the cap recovers.
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let body = handle.join().expect("held request thread");
@@ -131,12 +109,7 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-
-    // Settle: the accept loop may still be returning the just-drained
-    // sockets to the limiter pool.
     thread::sleep(Duration::from_millis(100));
-
-    // (3) Trip the slice-2 deadline once — handler_timeout reason.
     server.set_test_slow_inject_ms(4_000);
     let timed_out = send_request(&addr, "/__test/timed-out-query");
     assert!(
@@ -144,25 +117,18 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         "expected deadline 503, got: {timed_out:?}"
     );
     server.set_test_slow_inject_ms(0);
-
-    // Wait for the permit to drop after the deadline-503 handler
-    // exits — otherwise `current()` reported via /metrics will be 1.
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-
-    // (4) Scrape /metrics and parse out the admission and execution series.
     let metrics = send_request(&addr, "/metrics");
     assert!(
         metrics.starts_with("HTTP/1.1 200"),
         "scrape should succeed: {metrics:?}"
     );
     let body = metrics.split("\r\n\r\n").nth(1).unwrap_or("");
-
-    // http_handler_cap — both labels match the configured cap.
     assert_eq!(
         metric_value(body, "http_handler_cap{transport=\"http\"} "),
         cap as u64
@@ -176,10 +142,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
     assert_eq!(metric_value(body, "http_execution_active "), 1);
     assert_eq!(metric_value(body, "http_execution_queued "), 0);
     assert_eq!(metric_value(body, "http_execution_queue_capacity "), 1);
-
-    // http_active_handler_threads — the /metrics handler itself holds
-    // a permit while it serves the scrape, so the value seen inside
-    // the response body is exactly 1.
     assert_eq!(
         metric_value(body, "http_active_handler_threads{transport=\"http\"} "),
         1
@@ -188,11 +150,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         metric_value(body, "http_active_handler_threads{transport=\"https\"} "),
         1
     );
-
-    // http_handler_rejected_total — cap_exhausted on http should be
-    // at least 1 (the limiter-reject above), handler_timeout on http
-    // should be at least 1 (the deadline trip), and the https labels
-    // should be present at 0 (no TLS traffic in this test).
     let http_cap_rejected = metric_value(
         body,
         "http_handler_rejected_total{transport=\"http\",reason=\"cap_exhausted\"} ",
@@ -223,9 +180,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         ),
         0
     );
-
-    // http_handler_duration_seconds — histogram has at least one
-    // sample on http (the happy-path root request) and zero on https.
     let http_count = metric_value(
         body,
         "http_handler_duration_seconds_count{transport=\"http\"} ",
@@ -241,8 +195,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         ),
         0
     );
-    // The `+Inf` bucket must equal the total count for any valid
-    // Prometheus histogram.
     assert_eq!(
         metric_value(
             body,
@@ -271,9 +223,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         ),
         0
     );
-
-    // (5) Second scrape — counters are monotonic. Active gauge can
-    // float (1 during the scrape, 0 between); counters cannot regress.
     let metrics2 = send_request(&addr, "/metrics");
     let body2 = metrics2.split("\r\n\r\n").nth(1).unwrap_or("");
     let http_cap_rejected_2 = metric_value(

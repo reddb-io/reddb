@@ -1,8 +1,3 @@
-//! Audit-log file lifecycle helpers.
-//!
-//! The server owns audit schema, emission policy, and fallback logging. This
-//! module owns the rotated audit-log artifact lifecycle.
-
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -43,18 +38,12 @@ pub fn rotate_audit_log(active: &Path, timestamp_nanos: u128) -> io::Result<Audi
     })
 }
 
-/// What [`prune_audit_log_archives`] removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditArchivePrune {
     pub removed: Vec<PathBuf>,
-    /// `prev_hash` of the oldest kept archive's first event: the hash of the
-    /// last removed event, so the remaining chain stays anchored.
     pub last_removed_hash: Option<String>,
 }
 
-/// Remove the oldest rotated archives of `active` so at most `keep` remain.
-/// Archives are ordered by the rotation timestamp in their name, not by file
-/// time. Returns `None` when nothing was removed.
 pub fn prune_audit_log_archives(
     active: &Path,
     keep: usize,
@@ -160,7 +149,6 @@ mod tests {
             zstd::bulk::compress(anchored.as_bytes(), 3).expect("compress"),
         )
         .expect("anchored archive");
-        // A rotation whose compression failed leaves a plaintext archive.
         fs::write(
             crate::layout::audit_log_rotated_plain_path(&active, 7),
             b"p",

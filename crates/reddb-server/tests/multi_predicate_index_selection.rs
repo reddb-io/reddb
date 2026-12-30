@@ -1,13 +1,3 @@
-//! Regression suite for multi-predicate secondary index selection, selectivity-first
-//! ranking, paged hash intersection, and 3-way nested `AND` execution (Bug #2).
-//!
-//! Exercises 10,000-row skewed datasets across:
-//! - Resident (in-memory) and paged (checkpointed + reopened) tables
-//! - BTREE, pure HASH, and mixed PRIMARY KEY (HASH) + BTREE schemas
-//! - Both without `ANALYZE` and after `ANALYZE`
-//! - Exact result parity against unindexed twin tables
-//! - Zero full-table scans (`NoScan`) and tight primary-row fetch counts on paged tables
-
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
@@ -124,18 +114,6 @@ fn query_ordered_i64_col(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec
         .collect()
 }
 
-/// Seed 10,000-row skewed `turn_items` (and unindexed twin `plain_turn_items`) plus
-/// 10,000-row skewed `orchestration_events` (and unindexed twin `plain_events`).
-///
-/// Cardinality profile:
-/// - `turn_item_id`: PK / unique (1 row)
-/// - `thread_id`: hot thread `'thread-hot'` has 2,000 rows; cold threads have 5 rows each
-/// - `type`: NDV=5, heavily skewed (`'run_interrupt_request'` = 5 rows total; `'user_message'` ~ 3,000 rows)
-/// - `run_id`: 5 rows per `run_id` (NDV=2,000)
-/// - `node_id`: 1 row per `node_id` (NDV=10,000)
-/// - `status`: NDV=3 (`'completed'`, `'running'`, `'cancelled'`)
-/// - `aggregate_kind`: NDV=2 (`'thread'` = 5,000 rows, `'run'` = 5,000 rows)
-/// - `stream_id`: 5 rows per `stream_id` (NDV=2,000)
 fn seed_skewed_tables(runtime: &RedDBRuntime, index_ddl: &[&str]) {
     for table in ["turn_items", "plain_turn_items"] {
         let pk_clause = if table == "turn_items" {
@@ -238,7 +216,6 @@ fn seed_skewed_tables(runtime: &RedDBRuntime, index_ddl: &[&str]) {
 }
 
 fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
-    // Pattern 1: hot thread (2,000 rows) AND rare type (5 rows) AND inequality residual.
     let p1_sql = "SELECT turn_item_id FROM {t}
                   WHERE thread_id = 'thread-hot'
                     AND type = 'run_interrupt_request'
@@ -263,8 +240,6 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
             PAGED_POINT_FETCHES.get()
         );
     }
-
-    // Pattern 2: selective 20-element run_id IN (...) AND hot thread_id AND broad type.
     let run_list = (10..30)
         .map(|r| format!("'run-{r}'"))
         .collect::<Vec<_>>()
@@ -289,15 +264,12 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
     assert_eq!(actual_p2, expected_p2, "{label}: pattern 2 parity");
     assert!(!actual_p2.is_empty(), "{label}: pattern 2 non-empty");
     if paged {
-        // 20 run_ids × 5 rows = 100 candidate rows; even with hash verify + fetch <= 250.
         assert!(
             PAGED_POINT_FETCHES.get() <= 260,
             "{label}: pattern 2 fetched {} rows (must use run_id IN, not hot thread=2,000 or type=3,000)",
             PAGED_POINT_FETCHES.get()
         );
     }
-
-    // Pattern 3: 1-element node_id IN ($1) (1 row) AND hot thread_id (2,000 rows).
     let p3_sql = "SELECT turn_item_id FROM {t}
                   WHERE node_id IN ('node-123') AND thread_id = 'thread-hot'";
     let expected_p3 = query_text_col(
@@ -320,9 +292,6 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
             PAGED_POINT_FETCHES.get()
         );
     }
-
-    // Pattern 4: low-cardinality aggregate_kind (5,000 rows) AND selective stream_id (5 rows)
-    // with ORDER BY stream_version DESC LIMIT 1.
     let p4_sql = "SELECT event_id FROM {t}
                   WHERE aggregate_kind = 'thread' AND stream_id = 'stream-42'
                   ORDER BY stream_version DESC LIMIT 1";
@@ -343,8 +312,6 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
             PAGED_POINT_FETCHES.get()
         );
     }
-
-    // Pattern 5: hot thread_id (2,000 rows) first in AST AND unique PK turn_item_id (1 row) second.
     let p5_sql = "SELECT turn_item_id FROM {t}
                   WHERE thread_id = 'thread-hot' AND turn_item_id = 'item-777'
                   LIMIT 1";
@@ -368,9 +335,6 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
             PAGED_POINT_FETCHES.get()
         );
     }
-
-    // Pattern 6: unindexed first Eq conjunct AND selective later Eq conjunct, plus
-    // inequality first AND IN second inside Filter::And.
     let p6_sql = "SELECT turn_item_id FROM {t}
                   WHERE status = 'running' AND node_id = 'node-121'";
     let expected_p6 = query_text_col(
@@ -419,7 +383,6 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
 #[test]
 fn skewed_multi_predicate_btree_resident_and_paged_without_and_with_analyze() {
     let index_ddl = [
-        // Deliberately adverse alphabetical names on low-cardinality columns.
         "CREATE INDEX idx_a_thread ON turn_items (thread_id) USING BTREE",
         "CREATE INDEX idx_b_type ON turn_items (type) USING BTREE",
         "CREATE INDEX idx_c_run ON turn_items (run_id) USING BTREE",
@@ -445,15 +408,12 @@ fn skewed_multi_predicate_btree_resident_and_paged_without_and_with_analyze() {
                 continue;
             }
         }
-        // Reopen cold paged store so every index and base table is disk-backed.
         {
             let runtime = open_runtime(&path, true);
             deny_scan_and_count(&runtime, "turn_items");
             deny_scan_and_count(&runtime, "orchestration_events");
             verify_all_five_patterns(&runtime, true, "btree-paged-no-analyze");
         }
-        // Reopen without NoScan so ANALYZE can scan disk pages and persist stats,
-        // then enforce NoScan again for all indexed queries.
         {
             let runtime = open_runtime(&path, true);
             run(&runtime, "ANALYZE turn_items");
@@ -511,9 +471,6 @@ fn skewed_multi_predicate_hash_resident_and_paged_without_and_with_analyze() {
 
 #[test]
 fn mixed_pk_hash_and_btree_prefers_unique_pk_and_selective_hash() {
-    // Models the exact real-world schema where PRIMARY KEY creates a HASH index
-    // (`__pk_idx_*`) while secondary indexes mix BTREE (on hot `thread_id`) and
-    // HASH (on selective `node_id` / `run_id`).
     let index_ddl = [
         "CREATE INDEX idx_a_thread ON turn_items (thread_id) USING BTREE",
         "CREATE INDEX idx_b_type ON turn_items (type) USING BTREE",

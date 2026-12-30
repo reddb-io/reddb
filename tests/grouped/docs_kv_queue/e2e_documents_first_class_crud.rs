@@ -1,25 +1,19 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{http_request, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::TcpListener;
 
 use reddb::application::{
-    CreateDocumentInput, ExecuteQueryInput, PatchEntityInput, PatchEntityOperation,
-    PatchEntityOperationType,
+    CreateDocumentInput, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
 use reddb::json::Value as RedJsonValue;
 use reddb::server::RedDBServer;
 use reddb::EntityUseCases;
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn text_field<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
@@ -53,63 +47,20 @@ fn spawn_http_server() -> (support::TempDbFile, String) {
     (db, addr.to_string())
 }
 
-fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -> (u16, JsonValue) {
-    let body_text = body.map(|body| body.to_string());
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    if let Some(body_text) = &body_text {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body_text.len(),
-            body_text
-        ));
-    } else {
-        request.push_str("\r\n");
-    }
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    let status = response
-        .split_whitespace()
-        .nth(1)
-        .and_then(|part| part.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or_default();
-    let parsed = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
-    (status, parsed)
-}
-
 #[test]
 fn create_document_insert_returning_select_and_reopen() {
     let path = PersistentDbPath::new("documents_first_class");
     let rt = path.open_runtime();
 
-    rt.execute_query("CREATE DOCUMENT events")
-        .expect("CREATE DOCUMENT should succeed");
-    let catalog = rt
-        .execute_query("SELECT name, model FROM red.collections WHERE name = 'events'")
-        .expect("document collection should be cataloged");
+    rt.exec("CREATE DOCUMENT events");
+    let catalog = rt.exec("SELECT name, model FROM red.collections WHERE name = 'events'");
     assert_eq!(catalog.result.records.len(), 1);
     assert_eq!(text_field(&catalog.result.records[0], "model"), "document");
 
     let inserted = rt
-        .execute_query(
+        .exec(
             r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","success":true,"attempts":2,"details":{"ip":"10.0.0.5","agent":"cli"},"roles":["admin","ops"]}) RETURNING *"#,
-        )
-        .expect("document insert returning should succeed");
+        );
     assert_eq!(inserted.affected_rows, 1);
     assert_eq!(inserted.result.records.len(), 1);
     assert!(
@@ -122,9 +73,8 @@ fn create_document_insert_returning_select_and_reopen() {
     );
     assert_eq!(number_field(&inserted.result.records[0], "attempts"), 2.0);
 
-    let selected = rt
-        .execute_query("SELECT event_type, attempts, body FROM events WHERE event_type = 'login'")
-        .expect("document rows should be SQL-queryable");
+    let selected =
+        rt.exec("SELECT event_type, attempts, body FROM events WHERE event_type = 'login'");
     assert_eq!(selected.result.records.len(), 1);
     assert_eq!(
         text_field(&selected.result.records[0], "event_type"),
@@ -136,9 +86,8 @@ fn create_document_insert_returning_select_and_reopen() {
     ));
 
     let reopened = checkpoint_and_reopen(&path, rt);
-    let after = reopened
-        .execute_query("SELECT event_type, attempts, body FROM events WHERE event_type = 'login'")
-        .expect("document rows should survive reopen");
+    let after =
+        reopened.exec("SELECT event_type, attempts, body FROM events WHERE event_type = 'login'");
     assert_eq!(after.result.records.len(), 1);
     assert_eq!(text_field(&after.result.records[0], "event_type"), "login");
     assert_eq!(number_field(&after.result.records[0], "attempts"), 2.0);
@@ -304,8 +253,7 @@ fn rql_document_update_body_replaces_full_body_by_id() {
     let rt = runtime();
     let entity = EntityUseCases::new(&rt);
 
-    rt.execute_query("CREATE DOCUMENT issue1366_rql_replace")
-        .expect("CREATE DOCUMENT should succeed");
+    rt.exec("CREATE DOCUMENT issue1366_rql_replace");
     let created = entity
         .create_document(CreateDocumentInput {
             collection: "issue1366_rql_replace".into(),
@@ -324,22 +272,18 @@ fn rql_document_update_body_replaces_full_body_by_id() {
         })
         .expect("create document");
 
-    let replaced = rt
-        .execute_query(&format!(
-            "UPDATE issue1366_rql_replace \
+    let replaced = rt.exec(&format!(
+        "UPDATE issue1366_rql_replace \
              SET body = '{{\"event_type\":\"replaced\",\"details\":{{\"ip\":\"127.0.0.1\"}}}}' \
              WHERE id = {}",
-            created.id.raw()
-        ))
-        .expect("unmarked UPDATE SET body should replace by id");
+        created.id.raw()
+    ));
     assert_eq!(replaced.affected_rows, 1);
 
-    let selected = rt
-        .execute_query(&format!(
-            "SELECT body, event_type FROM issue1366_rql_replace WHERE id = {}",
-            created.id.raw()
-        ))
-        .expect("select replaced document");
+    let selected = rt.exec(&format!(
+        "SELECT body, event_type FROM issue1366_rql_replace WHERE id = {}",
+        created.id.raw()
+    ));
     assert_eq!(selected.result.records.len(), 1);
     assert_eq!(
         text_field(&selected.result.records[0], "event_type"),
@@ -352,9 +296,7 @@ fn rql_document_update_body_replaces_full_body_by_id() {
         body.get("roles").is_none(),
         "full replacement should remove omitted body fields: {body}"
     );
-    let stale_match = rt
-        .execute_query("SELECT event_type FROM issue1366_rql_replace WHERE success = true")
-        .expect("stale promoted field query should succeed");
+    let stale_match = rt.exec("SELECT event_type FROM issue1366_rql_replace WHERE success = true");
     assert_eq!(stale_match.result.records.len(), 0);
 }
 
@@ -439,8 +381,7 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
     let rt = path.open_runtime();
     let entity = EntityUseCases::new(&rt);
 
-    rt.execute_query("CREATE DOCUMENT profiles")
-        .expect("CREATE DOCUMENT should succeed");
+    rt.exec("CREATE DOCUMENT profiles");
     let created = entity
         .create_document(CreateDocumentInput {
             collection: "profiles".into(),
@@ -514,11 +455,7 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
 
     let reopened = checkpoint_and_reopen(&path, rt);
     let query = &reopened;
-    let after = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, body FROM profiles WHERE name = 'Ada'".into(),
-        })
-        .expect("select patched document");
+    let after = query.exec("SELECT name, body FROM profiles WHERE name = 'Ada'");
     assert_eq!(after.result.records.len(), 1);
     let body = json_field(&after.result.records[0], "body");
     assert_eq!(body["contact"]["verified"], json!(true));
@@ -534,30 +471,22 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
     let path = PersistentDbPath::new("document_crud_conformance");
     let rt = path.open_runtime();
 
-    rt.execute_query("CREATE DOCUMENT conformance_docs")
-        .expect("CREATE DOCUMENT should succeed");
-    rt.execute_query(
+    rt.exec("CREATE DOCUMENT conformance_docs");
+    rt.exec(
         r#"INSERT INTO conformance_docs DOCUMENT
            VALUES ({"name":"alpha","score":10,"keep":"sibling","status":"draft"})"#,
-    )
-    .expect("insert document");
+    );
 
-    let initial = rt
-        .execute_query(
-            "SELECT name, score, keep, status FROM conformance_docs WHERE name = 'alpha'",
-        )
-        .expect("read inserted document");
+    let initial =
+        rt.exec("SELECT name, score, keep, status FROM conformance_docs WHERE name = 'alpha'");
     assert_eq!(initial.result.records.len(), 1);
     assert_eq!(text_field(&initial.result.records[0], "name"), "alpha");
     assert_eq!(number_field(&initial.result.records[0], "score"), 10.0);
     assert_eq!(text_field(&initial.result.records[0], "keep"), "sibling");
     assert_eq!(text_field(&initial.result.records[0], "status"), "draft");
 
-    rt.execute_query("UPDATE conformance_docs SET score += 5 WHERE name = 'alpha'")
-        .expect("partial update document");
-    let partial = rt
-        .execute_query("SELECT body FROM conformance_docs WHERE name = 'alpha'")
-        .expect("read partially updated document body");
+    rt.exec("UPDATE conformance_docs SET score += 5 WHERE name = 'alpha'");
+    let partial = rt.exec("SELECT body FROM conformance_docs WHERE name = 'alpha'");
     let partial_body = json_field(&partial.result.records[0], "body");
     assert_eq!(partial_body["score"], json!(15));
     assert_eq!(
@@ -567,17 +496,15 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
     );
     assert_eq!(partial_body["status"], json!("draft"));
 
-    rt.execute_query(
+    rt.exec(
         "UPDATE conformance_docs \
          SET name = 'beta', score = 99, keep = 'replacement', status = 'done' \
          WHERE name = 'alpha'",
-    )
-    .expect("replace document fields");
+    );
 
     let reopened = checkpoint_and_reopen(&path, rt);
-    let after_reopen = reopened
-        .execute_query("SELECT name, score, keep, status FROM conformance_docs WHERE name = 'beta'")
-        .expect("read replaced document after reopen");
+    let after_reopen =
+        reopened.exec("SELECT name, score, keep, status FROM conformance_docs WHERE name = 'beta'");
     assert_eq!(after_reopen.result.records.len(), 1);
     assert_eq!(text_field(&after_reopen.result.records[0], "name"), "beta");
     assert_eq!(number_field(&after_reopen.result.records[0], "score"), 99.0);
@@ -590,13 +517,10 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
         "done"
     );
 
-    reopened
-        .execute_query("DELETE FROM conformance_docs WHERE name = 'beta'")
-        .expect("delete document");
+    reopened.exec("DELETE FROM conformance_docs WHERE name = 'beta'");
     let reopened = checkpoint_and_reopen(&path, reopened);
-    let after_delete = reopened
-        .execute_query("SELECT COUNT(*) AS remaining FROM conformance_docs WHERE name = 'beta'")
-        .expect("read back deleted document after reopen");
+    let after_delete =
+        reopened.exec("SELECT COUNT(*) AS remaining FROM conformance_docs WHERE name = 'beta'");
     assert_eq!(
         number_field(&after_delete.result.records[0], "remaining"),
         0.0

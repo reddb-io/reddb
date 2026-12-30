@@ -1,10 +1,3 @@
-//! Give a literal the type of the column it is compared with (B-402).
-//!
-//! Dates and exact decimals arrive as text or as another kind of number. Read
-//! once per statement, they compare by value, match the keys of an index and
-//! can be looked up in a long `IN` list. Text that the type cannot read has no
-//! place in the order of its values, and `NOT` would match every row.
-
 use crate::catalog::CollectionModel;
 use crate::physical::{CollectionContract, DeclaredColumnContract};
 use crate::{RedDB, RedDBError, RedDBResult};
@@ -21,7 +14,6 @@ use reddb_types::{CronSchedule, DataType, SqlTypeName, Value};
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-/// The types of the columns of one table, read from its contract at most once.
 pub(super) struct ColumnTypes<'a> {
     db: &'a RedDB,
     table: &'a str,
@@ -50,7 +42,6 @@ impl<'a> ColumnTypes<'a> {
         }
     }
 
-    /// The column, if the field belongs to this table.
     fn name_of<'f>(&self, field: &'f FieldRef) -> Option<&'f str> {
         match field {
             FieldRef::TableColumn { table, column }
@@ -67,8 +58,6 @@ impl<'a> ColumnTypes<'a> {
         columns.iter().find(|declared| declared.name == column)
     }
 
-    /// The literal as a value of the column's type, if that says the same. An
-    /// index has only keys of that type.
     pub(super) fn literal(&self, field: &FieldRef, value: &Value) -> Option<Value> {
         let target = self.get(field)?;
         if target == DataType::Enum {
@@ -95,7 +84,6 @@ impl<'a> ColumnTypes<'a> {
         typed
     }
 
-    /// A CRON rule in the time zone that the column declares.
     fn schedule(&self, field: &FieldRef, text: &str) -> Option<Value> {
         let declared = self.declared(self.name_of(field)?)?;
         let sql_type = SqlTypeName::parse_declared(&declared.data_type);
@@ -104,7 +92,6 @@ impl<'a> ColumnTypes<'a> {
         Some(Value::Cron(Arc::new(rule)))
     }
 
-    /// The name of a variant as its place in the list, which is what a row holds.
     fn variant(&self, field: &FieldRef, value: &Value) -> Option<Value> {
         let name = match value {
             Value::Null | Value::EnumValue(_) => return None,
@@ -121,8 +108,6 @@ impl<'a> ColumnTypes<'a> {
             .as_deref()
     }
 
-    /// Whether the rows hold values of the declared type. The pruning of
-    /// hypertable chunks needs the plain number.
     fn stores_moments(&self, field: &FieldRef) -> bool {
         self.name_of(field)
             .is_some_and(|column| self.declared(column).is_some() && !self.is_time_axis(column))
@@ -135,7 +120,6 @@ impl<'a> ColumnTypes<'a> {
             .is_some_and(|spec| spec.time_column == column)
     }
 
-    /// Columns that hold a moment as a plain number, without a declared type.
     fn is_time_column(&self, model: &CollectionModel, column: &str) -> bool {
         let built_in = matches!(
             column,
@@ -147,28 +131,20 @@ impl<'a> ColumnTypes<'a> {
                 built_in || matches!(column, "timestamp" | "timestamp_ns" | "time")
             }
             CollectionModel::Table(_) => built_in || self.is_time_axis(column),
-            // A document has its own fields under these names.
             _ => false,
         }
     }
 }
 
-/// Which comparisons with a literal that is no value of the type are refused.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refuse {
-    /// `<`, `>` and `BETWEEN`. `=` and `<>` have an answer: no value equals it.
     Order,
-    /// Also `=`, `<>` and `IN` with a plain column.
     OfColumns,
-    /// Also those with a computed value such as `COALESCE(n, 0)`.
     All,
 }
 
-/// The refusal of a write whose own condition compares a column with a literal
-/// that is no value of its type.
 pub(super) fn refuse_write(db: &RedDB, statement: &QueryExpr) -> Option<RedDBError> {
     let (table, condition, filter) = match statement {
-        // With another table in the statement, see `refuse_joined_write`.
         QueryExpr::Update(update) if update.source.is_none() => (
             &update.table,
             update.where_expr.as_ref(),
@@ -192,8 +168,6 @@ pub(super) fn refuse_write(db: &RedDB, statement: &QueryExpr) -> Option<RedDBErr
     unreadable(&columns, condition, filter, Refuse::All)
 }
 
-/// The same for a write with a second table. Call it after both tables were
-/// read with the rights of the caller: the refusal tells the type of a column.
 pub(super) fn refuse_joined_write(
     db: &RedDB,
     condition: Option<&Expr>,
@@ -206,8 +180,6 @@ pub(super) fn refuse_joined_write(
     })
 }
 
-/// The same for a read. `=` and `<>` keep their answer: no value equals the text.
-/// An ENUM refuses them too, because its rows hold no text to compare with.
 pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> {
     if query.source.is_some() {
         return None;
@@ -222,15 +194,11 @@ pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> 
     )
 }
 
-/// The same for the condition of a write after its subqueries ran. A row that
-/// meets such a value fails, and that would tell of rows that a policy hides.
 pub(super) fn refuse_filled(db: &RedDB, table: &str, condition: &Expr) -> Option<RedDBError> {
     let columns = ColumnTypes::new(db, table, table);
     unreadable(&columns, Some(condition), None, Refuse::Order)
 }
 
-/// The same for the condition of a row policy, also inside `NOT (...)`. A new
-/// policy follows the rules of a write.
 pub(super) fn refuse_policy(
     db: &RedDB,
     policy: &CreatePolicyQuery,
@@ -245,7 +213,6 @@ pub(super) fn refuse_policy(
     unreadable(&columns, None, Some(&*policy.using), refuse)
 }
 
-/// The condition of a join, with its literals as values of the columns' types.
 pub(super) fn bind_join_filter(db: &RedDB, query: &JoinQuery) -> RedDBResult<Option<Filter>> {
     fn bind(db: &RedDB, side: &QueryExpr, filter: &mut Filter) -> RedDBResult<()> {
         match side {
@@ -265,8 +232,6 @@ pub(super) fn bind_join_filter(db: &RedDB, query: &JoinQuery) -> RedDBResult<Opt
             _ => Ok(()),
         }
     }
-    // A view and a WITH arrive as their table with a list of their own, where
-    // `CAST(n AS TEXT) AS status` is not the column `status`.
     fn keeps_its_name(item: &SelectItem) -> bool {
         match item {
             SelectItem::Wildcard => true,
@@ -325,7 +290,6 @@ fn find(columns: &ColumnTypes<'_>, expr: &Expr, refuse: Refuse) -> Option<RedDBE
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 pair(lhs, rhs).or_else(|| pair(rhs, lhs))
             }
-            // `NOT ILIKE` and other conditions of one expression end in `= TRUE`.
             BinOp::Eq | BinOp::Ne => equal(lhs, rhs)
                 .or_else(|| equal(rhs, lhs))
                 .or_else(|| next(lhs)),
@@ -389,8 +353,6 @@ fn refusal(
     })
 }
 
-/// `NOT (n + 1 > 'abc')` in a write would match every row, as it does without
-/// the `+ 1`.
 fn expression_refusal(
     columns: &ColumnTypes<'_>,
     expr: &Expr,
@@ -413,8 +375,6 @@ fn not_comparable(target: DataType, literal: &Value) -> RedDBError {
     ))
 }
 
-/// The refusal of `COALESCE(n, 0) <> 'abc'`, if the literal is no value of any
-/// type that the expression can give (B-958).
 fn computed_refusal(columns: &ColumnTypes<'_>, expr: &Expr, literal: &Expr) -> Option<RedDBError> {
     let Expr::Literal { value: literal, .. } = literal else {
         return None;
@@ -430,7 +390,6 @@ fn computed_refusal(columns: &ColumnTypes<'_>, expr: &Expr, literal: &Expr) -> O
         .then(|| not_comparable(first, literal))
 }
 
-/// The types that the values of `expr` can have. `None` if one is not known.
 fn types_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<Vec<DataType>> {
     match expr {
         Expr::Literal { value, .. } => match value {
@@ -461,16 +420,12 @@ fn types_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<Vec<DataType>> {
                 .iter()
                 .map(|entry| entry.return_type)
                 .collect();
-            // Only a number can't be written as any text.
             (!types.is_empty() && types.iter().all(|target| is_number(*target))).then_some(types)
         }
         _ => None,
     }
 }
 
-/// The types of an expression that gives one of `values`. In
-/// `COALESCE(day, '2020-01-01')`, the text stands for a date, but in
-/// `COALESCE(n, 'none')` it is a value of its own.
 fn types_of_any<'e>(
     columns: &ColumnTypes<'_>,
     values: impl IntoIterator<Item = &'e Expr>,
@@ -504,7 +459,6 @@ fn is_number(data_type: DataType) -> bool {
     )
 }
 
-/// The type of `n + 1` and of `COALESCE(n, 0)`, if the columns say it.
 fn type_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<DataType> {
     let gives_number = |expr: &Expr| {
         let data_type = match expr {

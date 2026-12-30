@@ -1,6 +1,5 @@
 use super::*;
 
-/// Expired points that leave with one write to the log.
 const RETENTION_ROWS_PER_WRITE: usize = 1024;
 
 impl RedDBRuntime {
@@ -323,8 +322,6 @@ impl RedDBRuntime {
                 continue;
             };
             if self.vcs_is_versioned(&contract.name)? {
-                // A raw point may still belong to a branch or pinned commit.
-                // Shared rollup retention cannot reclaim its native history.
                 continue;
             }
             let cutoff_ns = now_ns.saturating_sub(raw_retention_ms.saturating_mul(1_000_000));
@@ -379,7 +376,6 @@ impl RedDBRuntime {
                 first_error.get_or_insert(error);
                 continue;
             }
-            // Also retry projection cleanup if a prior sweep already removed the rows.
             self.prune_expired_sealed_timeseries(&contract.name, cutoff_ns)?;
         }
 

@@ -1,4 +1,3 @@
-// Test-only owned-store I/O; the production SDK's database API is still pending.
 import init, { runResidentStoreFixture } from './wasm/pager.js'
 
 self.onmessage = async ({ data: { phase } }) => {

@@ -1,11 +1,8 @@
-//! Only include guides whose SQL fences contain complete frontend statements.
-//! Grammar templates, expected errors and server-only commands need other checks.
 use reddb_rql::{parse_frontend, Lexer, Token};
 use std::{fs, path::Path};
 
 #[test]
 fn parse_documented_sql() {
-    // Nested SELECTs can exceed the default Windows test stack in debug builds.
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(check_articles)
@@ -51,7 +48,6 @@ fn check_articles() {
                 sql.push_str(text);
                 sql.push('\n');
             }
-            // Split on real terminators, preserving quotes, comments and multiline SQL.
             let tokens = Lexer::new(&sql)
                 .tokenize()
                 .unwrap_or_else(|err| panic!("{article}:{}: {err}", line + 2));

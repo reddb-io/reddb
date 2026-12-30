@@ -1,10 +1,3 @@
-//! Durable range-colocated operation-ID deduplication store (ADR 0089 Step 4).
-//!
-//! Records and monotonic retention floors live in [`OP_DEDUP_COLLECTION`]
-//! (`red.cluster.op_dedup`) under deterministic range-scoped keys so they join
-//! the caller's active [`StoreWalCaptureGuard`] and commit atomically in the
-//! same WAL batch as user rows and [`RangeCursor`] updates.
-
 use std::collections::BTreeMap;
 
 use super::*;
@@ -182,13 +175,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Stage one verified [`OpDedupRecord`] at deterministic key
-    /// `"{range_id}/{collection}/op/{client_op_id}"` inside `red.cluster.op_dedup`.
-    ///
-    /// Automatically joins the caller's active [`StoreWalCaptureGuard`] so the
-    /// record commits atomically with user rows and [`RangeCursor`] updates.
-    /// Fails closed on invalid records, corrupt existing blobs, or conflicting
-    /// fingerprints/outcomes for the same `client_op_id`.
     pub(crate) fn stage_op_dedup_record(
         &self,
         collection: &str,
@@ -214,9 +200,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Monotonically advance the range's persisted `dedup_floor_ts_ms` at
-    /// `"{range_id}/{collection}/floor"`, refusing to regress below the
-    /// currently persisted floor. Returns the resulting persisted floor.
     pub(crate) fn stage_op_dedup_floor(
         &self,
         collection: &str,
@@ -246,12 +229,6 @@ impl UnifiedStore {
         Ok(effective_floor)
     }
 
-    /// Read-only reconstruction of a range's [`RangeOpDedupTable`] from disk.
-    ///
-    /// Verifies every persisted record and floor checksum with BLAKE3 and fails
-    /// closed on any corrupt, truncated, mismatched-key, or conflicting row.
-    /// Callers invoke [`RangeOpDedupTable::collect_garbage`] explicitly when
-    /// eviction is desired.
     pub(crate) fn load_range_op_dedup_table(
         &self,
         collection: &str,
@@ -330,11 +307,6 @@ impl UnifiedStore {
         Ok(table)
     }
 
-    /// Decode, BLAKE3-verify, and stage a full op-dedup snapshot and its
-    /// monotonic floor inside the caller's active [`StoreWalCaptureGuard`].
-    ///
-    /// Enforces `snapshot.dedup_floor_ts_ms >= max(persisted_floor, min_floor_ts_ms)`
-    /// so stale snapshot backfills can never regress the eviction floor.
     pub(crate) fn stage_op_dedup_snapshot(
         &self,
         collection: &str,
@@ -374,9 +346,6 @@ impl UnifiedStore {
             persisted_floor >= effective_min_floor && persisted_floor >= table.dedup_floor_ts_ms(),
             "invariant: snapshot backfill floor must stay monotonic"
         );
-
-        // Prune any pre-existing on-disk entries strictly below the new
-        // monotonic floor that were already evicted in the snapshot.
         if let Some(manager) = self.get_collection(OP_DEDUP_COLLECTION) {
             let op_prefix = op_dedup_record_prefix(collection, range_id);
             let mut stale_ids = Vec::new();
@@ -497,10 +466,6 @@ mod tests {
             lsn: 11,
             tail: Some([0x22; 32]),
         };
-
-        // 1. Commit user row + op-dedup record + monotonic floor + RangeCursor v2
-        //    atomically inside ONE StoreWalCaptureGuard, then simulate an aborted
-        //    guard drop (crash before WAL append).
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
             store.create_collection("orders").expect("create orders");
@@ -518,7 +483,6 @@ mod tests {
                     .stage_op_dedup_floor("orders", 7, 1_500)
                     .expect("stage floor 1500");
                 assert_eq!(floor, 1_500);
-                // Floor must refuse to regress immediately.
                 assert_eq!(
                     store
                         .stage_op_dedup_floor("orders", 7, 900)
@@ -533,8 +497,6 @@ mod tests {
                     .append_deferred_store_wal_actions(actions)
                     .expect("append atomic commit");
             }
-
-            // Simulate crash before WAL append: drop StoreWalCaptureGuard without finishing.
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let _aborted_capture = StoreWalCaptureGuard::begin(None);
@@ -550,12 +512,8 @@ mod tests {
                 store
                     .stage_range_cursor_with_committed_lsn("orders", 7, Some((cursor2_aborted, 11)))
                     .expect("stage aborted cursor");
-                // Intentionally drop `_aborted_capture` without finish/append!
             }
         }
-
-        // 2. Reopen after crash: committed row, op-dedup record, monotonic floor,
-        //    and RangeCursor v2 committed_lsn all survive; aborted guard left NONE.
         let reopened = UnifiedStore::open_with_config(&path, config.clone()).expect("reopen 1");
         assert!(
             reopened.get("orders", EntityId::new(101)).is_some(),
@@ -578,8 +536,6 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("op-committed"), Some(&rec1));
         assert_eq!(loaded.get("op-aborted"), None);
-
-        // Floor stays monotonic across restart and rejects stale snapshot backfill.
         assert_eq!(
             reopened
                 .stage_op_dedup_floor("orders", 7, 1_200)
@@ -595,9 +551,6 @@ mod tests {
                 .is_err(),
             "stale snapshot with floor < persisted floor must fail closed"
         );
-
-        // 3. Valid snapshot backfill advances floor monotonically, stages records,
-        //    and survives a checkpoint + second restart (paged backing scan!).
         let mut backfill = RangeOpDedupTable::with_floor(2_500);
         let rec3 = make_record("orders", 7, "op-backfill", 2_600, 12, 2, b"credit:50");
         backfill.record_applied(rec3.clone()).expect("insert rec3");
@@ -652,8 +605,6 @@ mod tests {
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
-
-        // 1. Corrupt record BLAKE3 checksum fails closed on reload.
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
             let rec = make_record("orders", 7, "op-bad", 5_000, 1, 1, b"payload");
@@ -669,8 +620,6 @@ mod tests {
                     None,
                 )
                 .expect("write tampered record");
-
-            // Also write a tampered floor blob on a separate range (range 8).
             let mut tampered_floor = encode_floor_blob(7_777);
             let floor_last = tampered_floor.len() - 1;
             tampered_floor[floor_last] ^= 0x55;
@@ -710,15 +659,12 @@ mod tests {
         store
             .stage_op_dedup_record("orders", 1, &rec_r1)
             .expect("stage range 1");
-        // Idempotent re-stage of identical record succeeds.
         store
             .stage_op_dedup_record("orders", 1, &rec_r1)
             .expect("idempotent re-stage");
-        // Same op ID on a different range is isolated.
         store
             .stage_op_dedup_record("orders", 2, &rec_r2)
             .expect("stage range 2");
-        // Different fingerprint for same op ID on same range fails closed.
         assert!(store
             .stage_op_dedup_record("orders", 1, &conflict_r1)
             .is_err());

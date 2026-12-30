@@ -1,5 +1,3 @@
-//! Single-owner SELECT over a committed native artifact. This is a local file-owner
-//! API, not a server principal/tenant session or an application transaction engine.
 #[cfg(feature = "full")]
 use crate::catalog::codec::deserialize_collection_contracts;
 use crate::catalog::enforcement::{
@@ -31,11 +29,8 @@ pub(crate) mod source;
 
 use source::StoreView;
 
-/// Bound materialization before cloning records, independently of SQL LIMIT.
 pub const LOCAL_READ_ROWS_MAX: usize = 100_000;
 
-/// Host-owned equality restriction, applied before the caller's SQL predicates.
-/// This is a local inspection boundary, not a server authentication policy.
 pub struct ReadScope {
     pub table: String,
     pub field: String,
@@ -105,8 +100,6 @@ impl From<EvalError> for LocalReadError {
     }
 }
 
-/// Holds the exclusively owned file and reconstructs snapshot + committed WAL once.
-/// Callers retain the file lock until this value is dropped. No mutator is exposed.
 #[cfg(feature = "full")]
 pub struct LocalReadDatabase<F: VfsFile> {
     store: EmbeddedResidentStore<F>,

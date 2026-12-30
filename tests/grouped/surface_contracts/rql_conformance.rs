@@ -1,15 +1,3 @@
-//! sqllogictest-format conformance harness (ADR 0053, S1 tracer bullet).
-//!
-//! Drives every `.slt` script under `crates/reddb-rql/tests/corpus/`
-//! end-to-end against the current **in-server engine** (`reddb-server`'s
-//! `RedDBRuntime`). The corpus is the standard-SQL slice sourced from the
-//! public SQLite sqllogictest corpus; this run is the behavioral net later
-//! extraction slices must keep green.
-//!
-//! The harness lives at the workspace umbrella level so the `reddb-io-rql`
-//! crate's own test graph stays focused on the language front-end and never
-//! pulls `reddb-server`/gRPC into pure lexer/parser/AST coverage.
-
 use std::path::{Path, PathBuf};
 
 use reddb_rql::{render_cell, CellType};
@@ -19,7 +7,6 @@ use sqllogictest::{DBOutput, DefaultColumnType, Runner, DB};
 
 use super::support::PersistentRuntime;
 
-/// One sqllogictest connection to the RedDB engine — a fresh persistent runtime.
 struct EngineDb {
     runtime: PersistentRuntime,
 }
@@ -32,9 +19,6 @@ impl EngineDb {
     }
 }
 
-/// The natural sqllogictest cell type for a logical value. Mirrors SQLite's
-/// three coercion classes so the engine's intrinsic value kinds render the
-/// same way the corpus's `query <types>` headers expect.
 fn natural_type(value: &Value) -> CellType {
     match value {
         Value::Integer(_)
@@ -104,8 +88,6 @@ pub(super) fn slt_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Runs the whole corpus slice against the server engine. Each script gets a
-/// fresh runtime so state never leaks between files.
 #[test]
 fn conformance_corpus_is_green_against_server_engine() {
     let dir = corpus_dir();

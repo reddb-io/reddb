@@ -5,7 +5,6 @@ use crate::runtime::impl_core::current_connection_id;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RedDBRuntime {
-    // Embedded WASM has local CDC but no PostgreSQL publication transport.
     #[cfg(target_family = "wasm")]
     pub(super) fn published_old_key(
         &self,
@@ -66,17 +65,11 @@ impl RedDBRuntime {
             .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata)))
     }
 
-    /// Repairs an insert or update without its row: the row was read again for
-    /// the record, and it was gone or could not be read. A row that provably
-    /// doesn't exist becomes a delete. One that exists is added as it is now;
-    /// its later changes have records of their own. Otherwise the record stays
-    /// as it is and a replica refuses it.
     fn complete_logical_record(&self, record: &mut ChangeRecord) {
         if !record.is_without_row() {
             return;
         }
         let store = self.inner.db.snapshot().store();
-        // Under this lock no other write has taken a row away to put it back.
         let _publication = store.vault_publication_lock.lock();
         let row = store
             .get_collection(&record.collection)
@@ -84,7 +77,6 @@ impl RedDBRuntime {
                 manager.try_get(EntityId::new(record.entity_id), usize::MAX)
             });
         match row {
-            // Not finished: the deletion can still be rolled back.
             Ok(Some(row)) if self.snapshot_manager().is_active(row.xmax) => {}
             Ok(Some(row)) => {
                 record.entity_bytes =
@@ -106,8 +98,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// [`Self::complete_logical_record`] for a record from the log, where an
-    /// earlier version can have left one. `None`: it is complete.
     pub(crate) fn completed_logical_record_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         if !ChangeRecord::lacks_row(bytes) {
             return None;
@@ -117,10 +107,6 @@ impl RedDBRuntime {
         (!record.is_without_row()).then(|| record.encode_compact())
     }
 
-    /// Keep the tenant of rows for the events of their deletion, so that
-    /// `/changes` can show it to the users of that tenant. Call it before the
-    /// rows leave the store; rows that only got a deletion mark can still be
-    /// read afterwards. Free for a table without a tenant column.
     pub(crate) fn note_deleted_tenants(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -139,17 +125,14 @@ impl RedDBRuntime {
         let Some(manager) = db.store().get_collection(collection) else {
             return;
         };
-        // The feed keeps only the newest events.
         let first = ids.len().saturating_sub(self.inner.cdc.max_size());
         let mut last: Option<Arc<str>> = None;
         let mut rows = Vec::new();
         for id in &ids[first..] {
-            // Gone already: the note was made before.
             let Some(entity) = manager.get(*id) else {
                 continue;
             };
             let mut tenant = super::query_exec::stored_text(&db, &entity, collection, &column);
-            // Most rows of one statement share a tenant: keep its text once.
             if tenant.is_some() && tenant == last {
                 tenant.clone_from(&last);
             } else {
@@ -160,7 +143,6 @@ impl RedDBRuntime {
         self.inner.cdc.note_deleted_tenants(collection, rows);
     }
 
-    /// Drop the changes of rows that the caller can't read.
     pub(crate) fn retain_readable_changes(
         &self,
         events: &mut Vec<crate::replication::cdc::ChangeEvent>,
@@ -176,7 +158,6 @@ impl RedDBRuntime {
         if limited.is_empty() {
             return Ok(());
         }
-        // One scope for all: a policy that fails hides the rows it protects.
         let _policies = self.row_policy_scope();
         for collection in limited {
             super::rls_injection::admitted(
@@ -186,7 +167,6 @@ impl RedDBRuntime {
         }
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = super::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
-        // One row often has several events.
         let mut known = std::collections::HashMap::<(String, u64), bool>::new();
         for event in std::mem::take(events) {
             let readable = if !super::rls_injection::caller_reads_a_part(self, &event.collection) {
@@ -218,8 +198,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Test the stored row of an event with the policy. Without a walk through
-    /// the collection: a row that isn't found this way is left out.
     fn changed_row_is_readable(
         &self,
         collection: &str,
@@ -238,7 +216,6 @@ impl RedDBRuntime {
         let row = stored.as_ref().map_or(id, UnifiedEntity::logical_id);
         let mut entity = stored.filter(visible);
         if entity.is_none() {
-            // An `UPDATE` stored the row under another number.
             entity = manager
                 .try_hinted_live_row_version(row, usize::MAX)?
                 .filter(visible);
@@ -257,11 +234,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Emit a CDC record without invalidating the result cache.
-    ///
-    /// Used by `MutationEngine::append_batch` which calls
-    /// `invalidate_result_cache` once for the whole batch before this
-    /// loop, avoiding N write-lock acquisitions.
     pub(crate) fn cdc_emit_no_cache_invalidate(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -271,8 +243,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         self.note_deleted_tenants(operation, collection, &[EntityId::new(entity_id)]);
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
-
-        // Append to logical WAL replication buffer (if primary mode)
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
@@ -333,7 +303,6 @@ impl RedDBRuntime {
         }
 
         self.note_deleted_tenants(operation, collection, ids);
-        // Reserve all CDC LSNs under one lock regardless of replication mode.
         let lsns = self.log_changes(
             operation,
             collection,
@@ -343,10 +312,6 @@ impl RedDBRuntime {
         if self.primary_replication().is_none() {
             return Ok(lsns);
         }
-
-        // Batch all logical WAL records for this statement into a single
-        // outbox + primary WAL segment + `LogicalWalSpool` commit instead of paying
-        // per-row fsyncs across multi-row INSERT / DELETE / COPY statements.
         let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();
         let term = self.current_replication_term();
@@ -427,14 +392,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         self.note_deleted_tenants(operation, collection, &[EntityId::new(entity_id)]);
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
-        // Perf: prior to this we called `invalidate_result_cache()`
-        // which wipes EVERY cached query, across every table, under
-        // a write lock — turning each INSERT into a serialisation
-        // point for all readers. Swap to the per-table variant so
-        // unrelated query caches survive.
         self.invalidate_result_cache_for_table(collection);
-
-        // Append to logical WAL replication buffer (if primary mode)
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
@@ -464,7 +422,6 @@ impl RedDBRuntime {
                 ownership_epoch: None,
             };
             self.complete_logical_record(&mut record);
-            // One source commit and one replica cursor for the entire keyed replacement.
             let record = if let Some(previous) = replaced_id {
                 let deletion = ChangeRecord {
                     term: record.term,
@@ -474,13 +431,9 @@ impl RedDBRuntime {
                     collection: collection.to_owned(),
                     entity_id: previous.raw(),
                     entity_kind: entity_kind.to_owned(),
-                    entity_bytes: None,
-                    metadata: None,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
                     range_id: record.range_id,
                     ownership_epoch: record.ownership_epoch,
+                    ..Default::default()
                 };
                 let term = record.term;
                 ChangeRecord::for_transaction(lsn, record.timestamp, vec![deletion, record])
@@ -493,9 +446,6 @@ impl RedDBRuntime {
         Ok(lsn)
     }
 
-    /// Byte ceiling for retained [`crate::replication::cdc::KvWatchEvent`]
-    /// payloads in the CDC ring (`1/64` of the resolved process memory budget,
-    /// clamped to `256 KiB ..= 4 MiB`, `B-46`).
     pub(crate) fn cdc_kv_payload_budget_bytes(&self) -> usize {
         const MIN_BYTES: u64 = 256 * 1024;
         const MAX_BYTES: u64 = crate::replication::cdc::DEFAULT_MAX_KV_PAYLOAD_BYTES as u64;
@@ -584,12 +534,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// `cdc_emit_prebuilt` plus the list of column names whose values
-    /// changed on this update. Callers that have already computed a
-    /// `RowDamageVector` pass it here so downstream CDC consumers can
-    /// filter events by touched column without re-diffing.
-    /// `changed_columns` is only meaningful for `Update` operations —
-    /// insert and delete events ignore it.
     pub(crate) fn cdc_emit_prebuilt_with_columns(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -629,8 +573,6 @@ impl RedDBRuntime {
 
         Ok(lsn)
     }
-
-    /// What a replica gets for `entity` as it is now.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prebuilt_record(
         &self,
@@ -674,7 +616,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// What replicas get for rows of `collection` that a statement deletes.
     pub(super) fn deletion_records(
         &self,
         collection: &str,
@@ -687,19 +628,14 @@ impl RedDBRuntime {
             .iter()
             .map(|id| ChangeRecord {
                 term,
-                lsn: 0,
                 timestamp,
                 operation: crate::replication::cdc::ChangeOperation::Delete,
                 collection: collection.to_string(),
                 entity_id: id.raw(),
                 entity_kind: "entity".into(),
-                entity_bytes: None,
                 metadata: self.latest_metadata_for(collection, id.raw()),
-                publication: None,
                 old_key: old_keys.get(id).cloned(),
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
+                ..Default::default()
             })
             .collect();
         for record in &mut records {
@@ -747,7 +683,6 @@ impl RedDBRuntime {
             }
             return Ok(());
         }
-
         let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();
         let term = self.current_replication_term();
@@ -783,7 +718,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Poll CDC events since a given LSN.
     pub fn cdc_poll(
         &self,
         since_lsn: u64,
@@ -792,20 +726,14 @@ impl RedDBRuntime {
         self.inner.cdc.poll(since_lsn, max_count)
     }
 
-    /// Current event cursor for CDC polling. A committed replication batch
-    /// can contain several events, so this is not a replica ACK position.
     pub fn cdc_current_lsn(&self) -> u64 {
         self.inner.cdc.current_lsn()
     }
 
-    /// Configured maximum number of change events retained in the in-memory CDC
-    /// ring buffer.
     pub fn cdc_buffer_capacity(&self) -> usize {
         self.inner.cdc.max_size()
     }
 
-    /// Published logical commit frontier; standalone instances retain their
-    /// local event cursor. Request-specific receipts are handled separately.
     pub fn replication_commit_lsn(&self) -> u64 {
         if self.primary_replication().is_some() {
             self.primary_logical_head_lsn()
@@ -814,9 +742,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Runs a write and returns the number that replicas must reach before the
-    /// client hears "done". That is the write's own last record, which an
-    /// earlier writer may still have to publish (B-406).
     pub(crate) fn with_commit_lsn<T>(&self, write: impl FnOnce() -> T) -> (T, u64) {
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
         let result = write();
@@ -949,7 +874,6 @@ mod hidden_rows_tests {
         })
     }
 
-    /// Two rows of `acme`, three of `globex`.
     fn shared_table() -> RedDBRuntime {
         let (runtime, _auth) = setup_auth_runtime();
         for sql in [
@@ -991,8 +915,6 @@ mod hidden_rows_tests {
         assert_eq!(inserted(&runtime), 5);
         assert_eq!(as_tenant("acme", || inserted(&runtime)), 2);
         assert_eq!(as_tenant("globex", || inserted(&runtime)), 3);
-
-        // The new version of the row has another number.
         let sql = "UPDATE notes SET n = 20 WHERE n = 2";
         let answer = as_tenant("acme", || runtime.execute_query(sql)).expect(sql);
         assert_eq!(answer.affected_rows, 1);
@@ -1004,7 +926,6 @@ mod hidden_rows_tests {
     fn a_deletion_is_listed_for_the_tenant_of_the_row() {
         let runtime = shared_table();
         let deleted = |runtime: &RedDBRuntime| changes(runtime, ChangeOperation::Delete);
-        // Without a tenant a statement changes no row of this table.
         for (tenant, sql) in [
             ("acme", "DELETE FROM notes WHERE n = 2"),
             ("globex", "DELETE FROM notes WHERE n = 2"),
@@ -1017,11 +938,7 @@ mod hidden_rows_tests {
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 1);
         assert_eq!(as_tenant("globex", || deleted(&runtime)), 2);
         assert_eq!(as_tenant("other", || deleted(&runtime)), 0);
-
-        // With another policy the tenant alone doesn't decide.
-        runtime
-            .execute_query("CREATE POLICY small ON notes FOR SELECT USING (n < 2)")
-            .expect("policy");
+        runtime.exec("CREATE POLICY small ON notes FOR SELECT USING (n < 2)");
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 0);
         assert_eq!(deleted(&runtime), 3);
     }

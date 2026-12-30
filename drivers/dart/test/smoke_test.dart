@@ -8,9 +8,6 @@ import 'dart:typed_data';
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
 
-/// End-to-end smoke. Skipped unless `RED_SMOKE=1` is set. Spawns the
-/// project `red` binary directly via `Process.start` (no cargo build —
-/// other agents may be holding the target dir).
 void main() {
   final smoke = Platform.environment['RED_SMOKE'] == '1';
   if (!smoke) {
@@ -32,7 +29,6 @@ void main() {
       '--bind',
       '127.0.0.1:$port',
     ]);
-    // Drain stderr so the process never blocks.
     server.stderr.listen((_) {});
     server.stdout.listen((_) {});
     final db = await _waitForConnect(port);

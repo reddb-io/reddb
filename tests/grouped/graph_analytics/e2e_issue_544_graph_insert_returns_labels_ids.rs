@@ -1,54 +1,14 @@
-//! Regression coverage for issue #544.
-//!
-//! Pins three graph-surface behaviors that have shipped under the #449
-//! parent so future breakage is localised to a file named after the issue:
-//!
-//! 1. `INSERT INTO <coll> NODE (...) ... RETURNING *` surfaces the user
-//!    `label` and a generated `rid` without the caller having to guess
-//!    them from the input.
-//! 2. A custom edge label (`HAS_TRAIT`) inserted via SQL round-trips and
-//!    is matchable via Cypher-style `MATCH (a)-[r:HAS_TRAIT]->(b)`.
-//! 3. `GRAPH PROPERTIES` does not overwrite a user-set `node_type` with
-//!    the runtime's internal node label.
-
+use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
 
 fn text_value(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
         other => panic!("expected text column {column}, got {other:?}"),
-    }
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
     }
 }
 

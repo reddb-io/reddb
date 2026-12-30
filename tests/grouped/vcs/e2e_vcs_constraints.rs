@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, MergeInput,
     MergeOpts, ResetInput, ResetMode, StatusInput,
@@ -11,16 +12,12 @@ const CONNECTION: u64 = 9301;
 fn pending_unique_keys_reserve_only_their_writer_branch() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(CONNECTION);
-    runtime
-        .execute_query("CREATE TABLE items (code INT UNIQUE)")
-        .expect("table");
+    runtime.exec("CREATE TABLE items (code INT UNIQUE)");
     runtime.vcs_set_versioned("items", true).expect("versioned");
     fork(&runtime);
     checkout(&runtime, "main");
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO items (code) VALUES (1)")
-        .expect("pending row");
+    runtime.exec("BEGIN");
+    runtime.exec("INSERT INTO items (code) VALUES (1)");
     set_current_connection_id(CONNECTION + 1);
     assert!(runtime
         .execute_query("INSERT INTO items (code) VALUES (1)")
@@ -32,14 +29,10 @@ fn pending_unique_keys_reserve_only_their_writer_branch() {
             force: false,
         })
         .expect("independent branch");
-    runtime
-        .execute_query("INSERT INTO items (code) VALUES (1)")
-        .expect("sibling does not reserve this key");
+    runtime.exec("INSERT INTO items (code) VALUES (1)");
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("ROLLBACK").expect("rollback");
-    runtime
-        .execute_query("INSERT INTO items (code) VALUES (1)")
-        .expect("aborted writer releases key");
+    runtime.exec("ROLLBACK");
+    runtime.exec("INSERT INTO items (code) VALUES (1)");
     clear_current_connection_id();
 }
 
@@ -56,9 +49,8 @@ fn commit(runtime: &RedDBRuntime) -> String {
             connection_id: CONNECTION,
             message: "test".into(),
             author: author(),
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .expect("commit")
         .hash
@@ -109,22 +101,16 @@ fn unique_keys_are_branch_local_and_rechecked_on_merge() {
         } else {
             "CREATE TABLE items (code INT UNIQUE, value TEXT)"
         };
-        runtime.execute_query(ddl).expect("table");
+        runtime.exec(ddl);
         if standalone {
-            runtime
-                .execute_query("CREATE UNIQUE INDEX items_code ON items (code)")
-                .expect("index");
+            runtime.exec("CREATE UNIQUE INDEX items_code ON items (code)");
         }
         runtime.vcs_set_versioned("items", true).expect("versioned");
         fork(&runtime);
-        runtime
-            .execute_query("INSERT INTO items (code,value) VALUES (1,'agent')")
-            .expect("source insert");
+        runtime.exec("INSERT INTO items (code,value) VALUES (1,'agent')");
         commit(&runtime);
         checkout(&runtime, "main");
-        runtime
-            .execute_query("INSERT INTO items (code,value) VALUES (1,'main')")
-            .expect("same key is allowed on an independent branch");
+        runtime.exec("INSERT INTO items (code,value) VALUES (1,'main')");
         assert!(runtime
             .execute_query("INSERT INTO items (code,value) VALUES (1,'duplicate')")
             .is_err());
@@ -142,32 +128,14 @@ fn unique_keys_are_branch_local_and_rechecked_on_merge() {
                 .head_commit,
             Some(head)
         );
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM items")
-                .expect("unchanged")
-                .result
-                .records
-                .len(),
-            1
-        );
-        runtime
-            .execute_query("UPDATE items SET code = 2")
-            .expect("resolve key");
+        assert_eq!(runtime.exec("SELECT * FROM items").result.records.len(), 1);
+        runtime.exec("UPDATE items SET code = 2");
         commit(&runtime);
         assert!(merge(&runtime)
             .expect("merge distinct keys")
             .conflicts
             .is_empty());
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM items")
-                .expect("merged")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(runtime.exec("SELECT * FROM items").result.records.len(), 2);
         clear_current_connection_id();
     }
 }
@@ -182,29 +150,21 @@ fn combined_fields_recheck_checks_and_recompute_generated_columns() {
         } else {
             "CREATE TABLE items (a INT, b INT CHECK (a < b))"
         };
-        runtime.execute_query(ddl).expect("table");
+        runtime.exec(ddl);
         runtime.vcs_set_versioned("items", true).expect("versioned");
-        runtime
-            .execute_query("INSERT INTO items (a,b) VALUES (1,10)")
-            .expect("base");
+        runtime.exec("INSERT INTO items (a,b) VALUES (1,10)");
         fork(&runtime);
-        runtime
-            .execute_query("UPDATE items SET b = 5")
-            .expect("source valid");
+        runtime.exec("UPDATE items SET b = 5");
         commit(&runtime);
         checkout(&runtime, "main");
-        runtime
-            .execute_query("UPDATE items SET a = 7")
-            .expect("target valid");
+        runtime.exec("UPDATE items SET a = 7");
         commit(&runtime);
         if generated {
             assert!(merge(&runtime)
                 .expect("derived field is recomputed")
                 .conflicts
                 .is_empty());
-            let rows = runtime
-                .execute_query("SELECT total FROM items")
-                .expect("sum");
+            let rows = runtime.exec("SELECT total FROM items");
             assert_eq!(
                 rows.result.records[0].get("total"),
                 Some(&reddb_types::Value::Integer(12))
@@ -223,17 +183,11 @@ fn combined_fields_recheck_checks_and_recompute_generated_columns() {
 fn head_movement_cannot_restore_data_invalid_under_current_contract() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(CONNECTION);
-    runtime
-        .execute_query("CREATE TABLE items (value INT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE items (value INT)");
     runtime.vcs_set_versioned("items", true).expect("versioned");
-    runtime
-        .execute_query("INSERT INTO items (value) VALUES (NULL)")
-        .expect("old row");
+    runtime.exec("INSERT INTO items (value) VALUES (NULL)");
     let old = commit(&runtime);
-    runtime
-        .execute_query("UPDATE items SET value = 1")
-        .expect("valid now");
+    runtime.exec("UPDATE items SET value = 1");
     let head = commit(&runtime);
     let mut contract = runtime.db().collection_contract("items").expect("contract");
     contract.declared_columns[0].not_null = true;

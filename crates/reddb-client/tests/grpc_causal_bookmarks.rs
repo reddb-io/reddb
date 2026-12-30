@@ -35,8 +35,6 @@ fn serve_grpc(runtime: RedDBRuntime, listener: TcpListener) -> SocketAddr {
     address
 }
 
-// Pause only responses from the primary to the replica. Both client-facing
-// listeners remain live, and the primary can commit while replay is held.
 async fn gate_wal(primary: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -129,7 +127,6 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
     let acknowledged = insert(&primary, 2);
     let primary_address = serve_grpc(primary.clone(), listen());
     let replica_path = directory.path().join("replica.rdb");
-    // Only a single server can open a file that it keeps on disk by itself.
     let options = RedDBOptions::persistent(&replica_path).with_bounded_disk_residency(false);
     RedDBRuntime::with_options(options.clone())
         .expect("initialize replica file")
@@ -190,7 +187,6 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
     let server = RedDBGrpcServer::new(replica.clone());
     let (close, closed) = tokio::sync::oneshot::channel();
     let server = tokio::task::spawn_blocking(move || {
-        // Dropping this executor also closes accepted gRPC connections.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -277,10 +273,7 @@ impl ReplicaFixture {
                 .execute_query("CREATE TABLE causal_items (id INT PRIMARY KEY, label TEXT)")
                 .expect("create initial schema");
             let seed_bookmark = insert(&primary, 1);
-            // Only a single server can open a file that it keeps on disk by itself.
             let options = RedDBOptions::persistent(replica_path).with_bounded_disk_residency(false);
-            // Boot a local store so the replica can start from WAL with no
-            // initial basebackup request to the gated listener.
             RedDBRuntime::with_options(options.clone())
                 .expect("empty store")
                 .flush()

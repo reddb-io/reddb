@@ -23,8 +23,6 @@ pub const CLUSTER_IDENTITY_TEMP_EXTENSION: &str = "cluster-identity.tmp";
 
 const _: () = assert!(CLUSTER_IDENTITY_VERSION >= 1);
 
-/// Closed tag discriminant for entries stored in [`FileControlPlaneLog`]
-/// (ADR 0052: only control-plane metadata, never user data).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DurableControlPlaneKind {
@@ -50,7 +48,6 @@ impl DurableControlPlaneKind {
     }
 }
 
-/// One durable entry in the supervisor control-plane consensus log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableControlPlaneEntry {
     pub index: u64,
@@ -59,7 +56,6 @@ pub struct DurableControlPlaneEntry {
     pub payload: Vec<u8>,
 }
 
-/// Complete durable snapshot of the supervisor control-plane log.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DurableControlPlaneLogState {
     pub commit_index: u64,
@@ -194,13 +190,6 @@ fn is_dense_entries(entries: &[DurableControlPlaneEntry]) -> bool {
         .all(|(pos, entry)| entry.index == pos as u64 + 1)
 }
 
-/// Durable, crash-safe file-backed control-plane consensus log.
-///
-/// Reads are served from an in-memory `RwLock` cache populated on first access
-/// and updated atomically only after durable persistence succeeds. Every
-/// mutation serializes through the write lock and atomically writes
-/// temp-file -> `sync_all` -> rename -> parent-dir sync, matching
-/// [`FileTermStore`] and [`FileLastVoteStore`].
 pub struct FileControlPlaneLog {
     path: PathBuf,
     cache: RwLock<Option<CachedControlPlaneLog>>,
@@ -222,14 +211,10 @@ impl FileControlPlaneLog {
         &self.path
     }
 
-    /// Number of full disk reads performed by this handle (1 on cold boot, 0
-    /// on cached hot-path reads).
     pub fn disk_read_count(&self) -> u64 {
         self.disk_reads.load(Ordering::Relaxed)
     }
 
-    /// Number of durable atomic disk writes (`sync_all` + rename) performed by
-    /// this handle.
     pub fn disk_write_count(&self) -> u64 {
         self.disk_writes.load(Ordering::Relaxed)
     }
@@ -253,13 +238,10 @@ impl FileControlPlaneLog {
         self.with_cached(|cached| cached.state.clone())
     }
 
-    /// Return all entries in the control-plane log from the in-memory cache.
     pub fn entries(&self) -> RdbFileResult<Vec<DurableControlPlaneEntry>> {
         self.with_cached(|cached| cached.state.entries.clone())
     }
 
-    /// Return `(commit_index, last_index, last_term)` in O(1) without cloning
-    /// any entries or touching disk once cached.
     pub fn summary(&self) -> RdbFileResult<(u64, u64, u64)> {
         self.with_cached(|cached| {
             (
@@ -270,31 +252,22 @@ impl FileControlPlaneLog {
         })
     }
 
-    /// Return the highest entry index in the log in O(1) from cache.
     pub fn last_index(&self) -> RdbFileResult<u64> {
         self.with_cached(|cached| cached.state.last_index())
     }
 
-    /// Return the term of the highest entry in the log in O(1) from cache.
     pub fn last_term(&self) -> RdbFileResult<u64> {
         self.with_cached(|cached| cached.state.last_term())
     }
 
-    /// Return the committed entry index in O(1) from cache.
     pub fn commit_index(&self) -> RdbFileResult<u64> {
         self.with_cached(|cached| cached.state.commit_index)
     }
 
-    /// Check whether `entry` is present identically in the log (O(1) for dense
-    /// 1-based logs, zero disk I/O).
     pub fn contains_entry(&self, entry: &DurableControlPlaneEntry) -> RdbFileResult<bool> {
         self.with_cached(|cached| cached.contains_entry(entry))
     }
 
-    /// Return `(commit_index, last_index, delta_entries)` containing only
-    /// entries with `index > since_index`. When `since_index >= last_index`,
-    /// returns an empty `Vec` in O(1) with zero entry allocations and zero disk
-    /// I/O.
     pub fn entries_after(
         &self,
         since_index: u64,
@@ -341,7 +314,6 @@ impl FileControlPlaneLog {
         Ok(())
     }
 
-    /// Append a new entry with the next monotonic 1-based index and sync to disk.
     pub fn append(
         &self,
         term: u64,
@@ -369,9 +341,6 @@ impl FileControlPlaneLog {
         Ok(entry)
     }
 
-    /// Replicate entries from a leader starting after `prev_log_index` (idempotent
-    /// on matching `(index, term)`, truncating any conflicting uncommitted suffix)
-    /// and advance `commit_index` monotonically.
     pub fn replicate_entries(
         &self,
         incoming: &[DurableControlPlaneEntry],
@@ -393,9 +362,6 @@ impl FileControlPlaneLog {
             *guard = Some(CachedControlPlaneLog::from_state(loaded));
         }
         let cached = guard.as_ref().expect("control-plane cache initialized");
-
-        // Fast-path no-op check without cloning the existing log when every
-        // incoming entry already matches and commit_index will not advance.
         let mut needs_mutation =
             leader_commit.min(cached.state.last_index()) > cached.state.commit_index;
         if !needs_mutation {
@@ -491,13 +457,10 @@ impl FileControlPlaneLog {
         Ok(state)
     }
 
-    /// Advance `commit_index` monotonically up to `target_index` (capped at `last_index`).
     pub fn advance_commit_index(&self, target_index: u64) -> RdbFileResult<u64> {
         Ok(self.commit(target_index, None)?.commit_index)
     }
 
-    /// A concurrent leader may have replaced the uncommitted suffix while the
-    /// proposal awaited quorum. Check the exact entry under the persistence lock.
     pub fn commit_entry(
         &self,
         entry: &DurableControlPlaneEntry,
@@ -685,8 +648,6 @@ impl FileTermStore {
     }
 }
 
-/// Durable monotonic commit-watermark store (used by witness nodes and
-/// supervisor voters to reject lagging candidates across restarts).
 pub struct FileWatermarkStore {
     path: PathBuf,
     write_lock: Mutex<()>,
@@ -712,8 +673,6 @@ impl FileWatermarkStore {
         self.load_unlocked()
     }
 
-    /// Persist `watermark` only if it strictly advances the stored value.
-    /// Returns the effective monotonic watermark on disk.
     pub fn persist_monotonic(&self, watermark: u64) -> RdbFileResult<u64> {
         let _guard = self
             .write_lock
@@ -808,8 +767,6 @@ fn write_bytes_atomically(path: &Path, temp_extension: &str, bytes: &[u8]) -> Rd
     Ok(())
 }
 
-/// Local snapshot installs, keyed by collection and range. The upper slot
-/// bound identifies children that inherit the fence on control-log replay.
 pub type PendingRangeInstalls =
     std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u16>>;
 
@@ -817,8 +774,6 @@ pub fn load_range_installs(data_path: &Path) -> RdbFileResult<PendingRangeInstal
     load_range_fences(data_path, "range-installs.json")
 }
 
-/// Highest placement version fenced by each local owner before requesting
-/// a transfer. A later committed version supersedes the marker.
 pub type PendingRangeHandoffs =
     std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u64>>;
 
@@ -835,18 +790,14 @@ fn load_range_fences<T: serde::de::DeserializeOwned + Default>(
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
             RdbFileError::InvalidOperation(format!("invalid range state {name}: {err}"))
         }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Windows also reports NotFound for a path through a regular file.
-            // Only an absent state directory or a missing marker is a clean boot.
-            match fs::metadata(root) {
-                Ok(meta) if meta.is_dir() => Ok(Default::default()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-                Ok(_) => Err(RdbFileError::InvalidOperation(
-                    "invalid range install state directory".into(),
-                )),
-                Err(e) => Err(e.into()),
-            }
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match fs::metadata(root) {
+            Ok(meta) if meta.is_dir() => Ok(Default::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Ok(_) => Err(RdbFileError::InvalidOperation(
+                "invalid range install state directory".into(),
+            )),
+            Err(e) => Err(e.into()),
+        },
         Err(err) => Err(err.into()),
     }
 }
@@ -874,7 +825,6 @@ fn persist_range_fences(
     let bytes = serde_json::to_vec(pending)
         .map_err(|err| RdbFileError::InvalidOperation(err.to_string()))?;
     write_bytes_atomically(&root.join(name), "install.tmp", &bytes)?;
-    // An eviction must never follow an unconfirmed directory publication.
     #[cfg(unix)]
     {
         fs::File::open(&root)?.sync_all()?;
@@ -885,7 +835,6 @@ fn persist_range_fences(
     Ok(())
 }
 
-/// Role of a cluster member recorded in its durable per-node identity file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterMemberKind {
@@ -902,10 +851,6 @@ impl fmt::Display for ClusterMemberKind {
     }
 }
 
-/// Durable per-node cluster identity persisted on first boot.
-///
-/// Pinning `entity_id_node_tag` on disk ensures a node keeps its non-zero
-/// `EntityId` prefix across restarts, joins, and peer removals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterNodeIdentityRecord {
     pub version: u32,
@@ -917,7 +862,6 @@ pub struct ClusterNodeIdentityRecord {
     pub failure_domains: BTreeMap<String, String>,
 }
 
-/// Structural validation failure for a [`ClusterNodeIdentityRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterIdentityValidationError {
     UnsupportedVersion { found: u32, expected: u32 },
@@ -964,7 +908,6 @@ impl fmt::Display for ClusterIdentityValidationError {
 
 impl std::error::Error for ClusterIdentityValidationError {}
 
-/// Typed identity mismatch detected when restarting against an existing data directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterIdentityMismatch {
     ClusterId {
@@ -1011,7 +954,6 @@ impl fmt::Display for ClusterIdentityMismatch {
 
 impl std::error::Error for ClusterIdentityMismatch {}
 
-/// Failure returned by [`bind_or_verify_cluster_identity`].
 #[derive(Debug)]
 pub enum ClusterIdentityBindError {
     Validation(ClusterIdentityValidationError),
@@ -1075,7 +1017,6 @@ impl ClusterNodeIdentityRecord {
         }
     }
 
-    /// Validate all structural invariants of this cluster node identity record.
     pub fn validate(&self) -> Result<(), ClusterIdentityValidationError> {
         if self.version != CLUSTER_IDENTITY_VERSION {
             return Err(ClusterIdentityValidationError::UnsupportedVersion {
@@ -1112,7 +1053,6 @@ impl ClusterNodeIdentityRecord {
         Ok(())
     }
 
-    /// Verify that this persisted identity matches the startup configuration.
     pub fn verify_matches(
         &self,
         expected_cluster_id: &str,
@@ -1161,15 +1101,10 @@ fn rdb_file_error_to_io(err: RdbFileError) -> io::Error {
     }
 }
 
-/// Canonical path to the per-node cluster identity file inside `root`.
 pub fn cluster_identity_path(root: &Path) -> PathBuf {
     root.join(CLUSTER_IDENTITY_FILE_NAME)
 }
 
-/// Load and validate the durable cluster identity record under `root`.
-///
-/// Returns `Ok(None)` only on a clean boot (absent directory or absent identity file).
-/// Truncated, corrupt, or schema-invalid files fail closed with `io::ErrorKind::InvalidData`.
 pub fn load_cluster_identity(root: &Path) -> io::Result<Option<ClusterNodeIdentityRecord>> {
     let path = cluster_identity_path(root);
     match fs::read(&path) {
@@ -1190,27 +1125,22 @@ pub fn load_cluster_identity(root: &Path) -> io::Result<Option<ClusterNodeIdenti
             assert_cluster_identity_invariants(&record);
             Ok(Some(record))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // Windows also reports NotFound for a path through a regular file.
-            // Only an absent root directory or a missing identity file is a clean boot.
-            match fs::metadata(root) {
-                Ok(meta) if meta.is_dir() => Ok(None),
-                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => Ok(None),
-                Ok(_) => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "cluster identity root is not a directory: {}",
-                        root.display()
-                    ),
-                )),
-                Err(meta_err) => Err(meta_err),
-            }
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::metadata(root) {
+            Ok(meta) if meta.is_dir() => Ok(None),
+            Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cluster identity root is not a directory: {}",
+                    root.display()
+                ),
+            )),
+            Err(meta_err) => Err(meta_err),
+        },
         Err(err) => Err(err),
     }
 }
 
-/// Validate and atomically persist `record` to `cluster-identity.json` under `root`.
 pub fn persist_cluster_identity(root: &Path, record: &ClusterNodeIdentityRecord) -> io::Result<()> {
     record
         .validate()
@@ -1223,11 +1153,6 @@ pub fn persist_cluster_identity(root: &Path, record: &ClusterNodeIdentityRecord)
         .map_err(rdb_file_error_to_io)
 }
 
-/// Bind this data directory to `candidate` on first boot, or verify that an
-/// existing durable identity matches `(cluster_id, node_id, member_kind)`.
-///
-/// On subsequent boots, the existing record is returned verbatim with its
-/// pinned `entity_id_node_tag` so node tags never shift across restarts.
 pub fn bind_or_verify_cluster_identity(
     root: &Path,
     candidate: &ClusterNodeIdentityRecord,
@@ -1408,8 +1333,6 @@ mod tests {
             .expect("append e2");
         assert_eq!(e2.index, 2);
         assert_eq!(log.advance_commit_index(1).expect("commit 1"), 1);
-
-        // Uncommitted entry at index 2 can be replaced by a higher-term leader.
         let replacement = DurableControlPlaneEntry {
             index: 2,
             term: 2,
@@ -1425,8 +1348,6 @@ mod tests {
         assert!(log.commit_entry(&missing).is_err());
         assert_eq!(log.commit_entry(&replacement).unwrap(), state);
         assert_eq!(state.entries, vec![e1.clone(), replacement]);
-
-        // Committed entry at index 1 must never be overwritten.
         let conflicting_committed = DurableControlPlaneEntry {
             index: 1,
             term: 9,
@@ -1434,8 +1355,6 @@ mod tests {
             payload: b"evil".to_vec(),
         };
         assert!(log.replicate_entries(&[conflicting_committed], 2).is_err());
-
-        // Survives reopen cleanly.
         let reopened = FileControlPlaneLog::new(&path)
             .load_state()
             .expect("reopen");
@@ -1449,13 +1368,9 @@ mod tests {
     fn control_plane_log_caches_reads_serves_deltas_and_skips_noop_disk_io() {
         let path = temp_path("cplog-cache");
         let log = FileControlPlaneLog::new(&path);
-
-        // Initial cold read hits disk once.
         assert_eq!(log.last_index().expect("cold last_index"), 0);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 0);
-
-        // Appends update the cache atomically after fsync without re-reading disk.
         let e1 = log
             .append(
                 1,
@@ -1478,12 +1393,9 @@ mod tests {
 
         assert_eq!(log.advance_commit_index(2).expect("commit 2"), 2);
         assert_eq!(log.disk_write_count(), 4);
-        // Repeating the same commit index performs 0 disk writes and 0 disk reads.
         assert_eq!(log.advance_commit_index(2).expect("noop commit"), 2);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 4);
-
-        // Cached read helpers perform 0 additional disk reads.
         assert_eq!(log.summary().expect("summary"), (2, 3, 2));
         assert_eq!(log.commit_index().expect("commit_index"), 2);
         assert_eq!(log.last_index().expect("last_index"), 3);
@@ -1493,8 +1405,6 @@ mod tests {
             log.entries().expect("entries"),
             vec![e1.clone(), e2.clone(), e3.clone()]
         );
-
-        // Delta slices return only entries strictly after `since_index`.
         assert_eq!(
             log.entries_after(0).expect("full"),
             (2, 3, vec![e1.clone(), e2.clone(), e3.clone()])
@@ -1515,8 +1425,6 @@ mod tests {
             log.entries_after(99).expect("beyond tail"),
             (2, 3, Vec::new())
         );
-
-        // No-op empty or replay replicate_entries performs 0 disk reads and 0 disk writes.
         let writes_before = log.disk_write_count();
         assert_eq!(
             log.replicate_entries(&[], 2)
@@ -1532,8 +1440,6 @@ mod tests {
         );
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), writes_before);
-
-        // Delta append via replicate_entries appends cleanly in O(1).
         let e4 = DurableControlPlaneEntry {
             index: 4,
             term: 2,
@@ -1547,8 +1453,6 @@ mod tests {
         assert_eq!(state.commit_index, 3);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), writes_before + 1);
-
-        // Reopen from disk confirms durability of cached updates.
         let reopened = FileControlPlaneLog::new(&path);
         assert_eq!(reopened.summary().expect("reopened summary"), (3, 4, 2));
         assert_eq!(
@@ -1565,8 +1469,6 @@ mod tests {
         let path = temp_path("cplog-persist-fail");
         let log = FileControlPlaneLog::new(&path);
         assert_eq!(log.last_index().expect("warm empty cache"), 0);
-
-        // Block atomic rename by placing a directory at the target file path.
         fs::create_dir(&path).expect("create blocking dir");
         assert!(log
             .append(
@@ -1633,16 +1535,12 @@ mod tests {
             .expect("invariant: reload persisted identity")
             .expect("invariant: identity exists after bind");
         assert_eq!(reloaded, initial);
-
-        // Restarting with a different candidate tag must keep the pinned tag (7).
         let restart_candidate =
             sample_cluster_identity("cluster-prod", "node-1", 42, ClusterMemberKind::Data);
         let rebound = bind_or_verify_cluster_identity(dir.path(), &restart_candidate)
             .expect("invariant: idempotent bind succeeds");
         assert_eq!(rebound.entity_id_node_tag, 7);
         assert_eq!(rebound, initial);
-
-        // Witness role serializes cleanly in snake_case too.
         let witness_dir = tempfile::tempdir().expect("invariant: create witness temp dir");
         let witness =
             sample_cluster_identity("cluster-prod", "witness-1", 3, ClusterMemberKind::Witness);
@@ -1764,8 +1662,6 @@ mod tests {
                 }
             ))
         ));
-
-        // Failed mismatch checks must leave the persisted record intact.
         assert_eq!(
             load_cluster_identity(dir.path()).expect("invariant: reload after mismatch"),
             Some(initial)
@@ -1778,9 +1674,6 @@ mod tests {
         let initial = sample_cluster_identity("cluster-prod", "node-1", 5, ClusterMemberKind::Data);
         persist_cluster_identity(dir.path(), &initial)
             .expect("invariant: persist initial identity");
-
-        // Simulate a crash mid-update leaving behind a truncated temporary file
-        // alongside the committed cluster-identity.json.
         let orphan_tmp = dir.path().join(format!(
             "cluster-identity.99999.0.{CLUSTER_IDENTITY_TEMP_EXTENSION}"
         ));
@@ -1798,9 +1691,6 @@ mod tests {
         )
         .expect("invariant: restart recovers stable identity despite orphan temp");
         assert_eq!(rebound.entity_id_node_tag, 5);
-
-        // Simulate a torn/truncated committed cluster-identity.json: must fail closed
-        // with InvalidData and NEVER silently overwrite the damaged file.
         let identity_path = cluster_identity_path(dir.path());
         let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-prod\",\"node_id\":\"no";
         fs::write(&identity_path, torn_bytes).expect("invariant: write torn identity file");
@@ -1819,8 +1709,6 @@ mod tests {
             fs::read(&identity_path).expect("invariant: read torn identity bytes back"),
             torn_bytes
         );
-
-        // A syntactically valid JSON file violating invariants (tag == 0) must also fail closed.
         let zero_tag_json = concat!(
             r#"{"version":1,"cluster_id":"cluster-prod","node_id":"node-1","#,
             r#""entity_id_node_tag":0,"member_kind":"data","failure_domains":{}}"#,

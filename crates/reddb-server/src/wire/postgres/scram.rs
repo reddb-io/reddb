@@ -9,8 +9,6 @@ use reddb_types::encoding::base64::Base64;
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// RFC 5929 tls-server-end-point uses the leaf certificate's signature hash.
-/// Only advertise PLUS when the binding for the actual certificate is known.
 pub(super) fn certificate_binding(der: &[u8]) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
     use x509_parser::{parse_x509_certificate, signature_algorithm::SignatureAlgorithm};
@@ -25,7 +23,6 @@ pub(super) fn certificate_binding(der: &[u8]) -> Option<Vec<u8>> {
         oid = params.hash_algorithm_oid().to_id_string();
     }
     match oid.as_str() {
-        // SHA-1 and MD5 signatures use SHA-256 for channel binding.
         "1.2.840.113549.1.1.4"
         | "1.2.840.113549.1.1.5"
         | "1.3.14.3.2.26"
@@ -52,7 +49,6 @@ fn random_secret() -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
-// Use a consistent salt for unknown accounts during this server lifetime.
 fn dummy_verifier(id: &UserId) -> Result<ScramVerifier, PgWireError> {
     static SECRET: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
     let secret = SECRET

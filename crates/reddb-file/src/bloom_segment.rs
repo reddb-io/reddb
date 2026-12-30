@@ -1,5 +1,3 @@
-//! Persisted bloom-segment frame shared by storage/index owners.
-
 use std::fmt;
 
 use crate::BLOOM_SEGMENT_V2_MAGIC;

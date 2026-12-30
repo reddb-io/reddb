@@ -1,5 +1,3 @@
-//! Runtime regressions over real published generations, without enabling the
-//! unfinished managed profile in the runtime factory.
 use super::*;
 use crate::storage::engine::BTree;
 use crate::storage::RowData;
@@ -140,7 +138,6 @@ fn mutable_scan_budget_is_shared_and_rotates_between_collections() {
 fn retention_scan_advances_past_live_rows_in_bounded_ticks() {
     let rt = RedDBRuntime::in_memory().unwrap();
     rt.background_tasks.as_ref().unwrap().shutdown();
-    // The tick budget below is exact; keep the ledger's default policy out of it.
     rt.execute_query("SET CONFIG control_events.retention = 'off'")
         .unwrap();
     rt.execute_query("CREATE TABLE events (id INTEGER) WITH timestamps = true")
@@ -683,8 +680,6 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
             )
             .expect("update affected rollout");
         runtime.execute_query("COMMIT").expect("commit update");
-        // The crash hook is set only after opening and committing, so it
-        // cannot fire in an unrelated startup checkpoint.
         let hook = std::env::var(CHILD_HOOK).expect("child crash hook");
         std::env::set_var(hook, "1");
         runtime.checkpoint().expect("checkpoint reaches crash hook");
@@ -747,8 +742,6 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
         );
         for phase in ["recovery", "second reopen"] {
             let runtime = open(path.clone());
-            // Probe the index before the authoritative scan can warm stale
-            // postings left by recovery of the interrupted checkpoint.
             let range = runtime
                 .execute_query(
                     "SELECT id,status FROM database_engine_rollouts \
@@ -927,7 +920,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
 
     {
         let mut runtime = open();
-        // Only this thread has the simulated legacy codec. Drive promotion here.
         runtime.stop_background_tasks_for_test();
         let status = runtime
             .index_statuses()
@@ -989,9 +981,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             missed_update.affected_rows, 0,
             "v2 equality candidates remained authoritative for DML"
         );
-
-        // Refill both cache paths after DML invalidation. The v2 artifact
-        // supplies the real false miss seen by the control-plane query.
         for query in [LITERAL_QUERY, L2_QUERY] {
             let result = runtime.execute_query(query).expect("cache legacy miss");
             assert!(result.result.records.is_empty(), "{query}");
@@ -1008,14 +997,9 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             before_cached_read.0 + 1,
             "legacy miss must be cached before the lifecycle gate closes"
         );
-
-        // The quiet period begins at insertion. Advance just this fixture's
-        // deadline and drive one promotion per entry without a wall-clock race.
         runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
         runtime.promote_volatile_result_cache_entry();
         runtime.promote_volatile_result_cache_entry();
-        // Keep the literal in volatile L1 and evict the second query only from
-        // the process map, leaving its encoded Blob Cache entry in L2.
         {
             let mut cache = runtime.inner.result_blob_entries.write();
             let literal_key = cache
@@ -1037,9 +1021,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             cache.1.retain(|key| key != &l2_key);
             cache.4.remove(&l2_key);
         }
-
-        // Model the exact gate-close -> invalidation window. Neither L1 nor a
-        // just-decoded L2 entry may replay the false miss; both must scan.
         runtime
             .index_store_ref()
             .mark_collection_non_queryable("database_engine_rollouts");
@@ -1058,8 +1039,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     drop(legacy);
 
     let runtime = open();
-    // Optional projections must not serve stale misses while waiting for
-    // their first checkpoint. Exercise both paths on either side of it.
     for query in [LITERAL_QUERY, L2_QUERY] {
         let result = runtime.execute_query(query).expect("read before rebuild");
         assert_eq!(result.result.records.len(), 1, "{query}");
@@ -1521,7 +1500,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         runtime
     };
     let assert_rows = |runtime: &RedDBRuntime, retried: bool| {
-        // Probe each index before an unindexed scan can warm stale postings.
         for predicate in [
             "id = 1",
             "org_id >= 'org-a' AND org_id < 'org-b'",
@@ -1552,8 +1530,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 );
             }
         }
-        // The second batch member is never retried. Check its unique key
-        // independently, including after the successful retry and reopen.
         let rejected = runtime
             .execute_query("SELECT payload FROM disk_full_rows WHERE id = 3")
             .expect("probe rejected batch member");
@@ -1578,7 +1554,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        // The confirmed update above has no checkpoint; it must survive WAL replay.
         let bytes = std::env::var(CHILD_BYTES)
             .expect("prefix")
             .parse()
@@ -1595,16 +1570,12 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
             .expect("disk full must reject INSERT");
         assert!(error.to_string().contains("disk full"), "{error}");
         assert_rows(&runtime, false);
-        // The one-shot fault is gone, but this writer cannot safely continue.
         assert!(runtime.execute_query(sql).is_err());
         assert!(runtime.checkpoint().is_err());
         assert_rows(&runtime, false);
         if std::env::var(CHILD_KILLED).expect("end") == "true" {
-            // As a kill does: no destructor runs.
             std::process::abort();
         }
-        // Exercise Drop as well: it must not flush the rejected batch. Exiting
-        // then ensures the parent validates a genuinely cold recovery.
         drop(runtime);
         std::process::exit(197);
     }
@@ -1613,7 +1584,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         ("strict", DurabilityMode::Strict),
         ("grouped", DurabilityMode::WalDurableGrouped),
     ] {
-        // The write stops before, inside of and behind the mark at its beginning.
         for (bytes, batch, killed, bounded) in [false, true].into_iter().flat_map(|bounded| {
             [
                 (0, false, false),
@@ -1649,7 +1619,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 .env(CHILD_BOUNDED, bounded.to_string())
                 .env(CHILD_KILLED, killed.to_string())
                 .output().expect("disk full child");
-            // 101 is a failed assertion in the child, 0 a child that ran no test.
             let ended = match output.status.code() {
                 Some(197) => !killed,
                 Some(0 | 101) => false,
@@ -1709,7 +1678,6 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         runtime
     };
     let assert_rows = |runtime: &RedDBRuntime| {
-        // Exercise both index methods before an authoritative scan can warm them.
         let by_id = runtime
             .execute_query("SELECT payload FROM checkpoint_full_rows WHERE id = 1")
             .expect("HASH read");
@@ -1722,7 +1690,6 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             "SELECT id FROM checkpoint_full_rows WHERE org_id >= 'org-a' AND org_id < 'org-d'",
         );
         if std::env::var(CHILD_TARGET).as_deref() == Ok("seal") {
-            // A failed generation proof fences this tree, including reads, until reopen.
             let error = by_org.expect_err("must not read through a failed proof seal");
             assert!(
                 error.to_string().contains("proof mutation failed"),
@@ -1755,11 +1722,8 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         let prefix = std::env::var(CHILD_PREFIX).expect("prefix");
         let faults = runtime.db().store().pager().expect("pager").faults.clone();
         match std::env::var(CHILD_TARGET).expect("target").as_str() {
-            // The catalog is published to a newly allocated root on each generation.
             "catalog" => std::env::set_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX", &prefix),
             "page" => {
-                // This single-leaf table is rewritten in place. Earlier I/O can belong
-                // to the proof seal, which has a different read fence.
                 let leaf = runtime
                     .db()
                     .store()
@@ -1846,10 +1810,6 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
     }
 }
 
-/// A published page a delta rewrites in place goes home without a
-/// double-write frame: its first image is in the WAL before the file is
-/// touched. Tear that home write and stop. Recovery must put the first image
-/// back, and replay the rows the checkpoint was writing.
 #[test]
 fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
     const CHILD_PATH: &str = "REDDB_TORN_REWRITE_PATH";
@@ -1929,7 +1889,6 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
             runtime.execute_query(sql).expect(sql);
         }
         runtime.checkpoint().expect("baseline checkpoint");
-        // A table this small is one leaf: the page the delta rewrites.
         runtime
             .db()
             .store()
@@ -1955,7 +1914,6 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    // The file holds 17 bytes of the new image over the old one.
     {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(&path).expect("database file");
@@ -2324,9 +2282,6 @@ fn install_indexed_cold(runtime: &RedDBRuntime, collection: &str, read_bytes_max
     let root = store
         .collection_root_page(collection)
         .expect("published root");
-    // The ordinary writer remains enabled in this fixture. Copy the published
-    // bytes into a private base so later ordinary writes cannot mutate a pinned
-    // experimental generation in place.
     let published = PagedCollection::new(Arc::new(BTree::with_root(pager, root)));
     let mut cursor = published.scan().expect("published cursor");
     while let Some(record) = cursor.next_record(usize::MAX).expect("published record") {
@@ -2387,8 +2342,6 @@ fn cold_indexed_config_history_skips_unrelated_base_and_dirty_payloads() {
     let expected = observe(&runtime, "HISTORY CONFIG settings wanted");
     assert_eq!(expected.len(), 2);
     runtime.db().store().persist().expect("publish config");
-    // Config's named columns/metadata require more than 4 KiB even for a
-    // small value. This remains well below either unrelated 32 KiB payload.
     install_indexed_cold(&runtime, "settings", 8192);
     insert_unrelated_overlay(&runtime, "settings");
     assert_eq!(
@@ -2454,8 +2407,6 @@ fn cold_indexed_vault_history_retains_metadata_and_tenant_scope() {
         )
         .expect("vault certificate"),
     ));
-    // Values are compressed before encryption. Use deterministic noise so the
-    // encrypted base payload itself exceeds the cursor's 4 KiB allowance.
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut state = 0x1234_5678_u32;
     let large: String = (0..32 * 1024)
@@ -2996,7 +2947,6 @@ fn cold_integrity_tombstones_filter_persisted_rows() {
         .expect("tombstones");
     store.persist().expect("publish tombstones");
     install_indexed_cold(&runtime, "red.config", 128 * 1024);
-    // The seed SELECT initialized the empty cache; simulate first load after boot.
     runtime
         .inner
         .integrity_tombstones_state
@@ -3508,9 +3458,8 @@ fn cold_chain_malformed_blocks_are_errors_instead_of_skipped_rows() {
                 .collect();
             fields.remove(field);
             *row = RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(fields)),
-                schema: None,
+                ..Default::default()
             };
         });
         assert!(
@@ -3560,8 +3509,6 @@ fn seed_expression_config(runtime: &RedDBRuntime) {
 }
 
 fn expression_probe_ids(runtime: &RedDBRuntime) -> Vec<Value> {
-    // Inspect DML effects while red.config is still unreadable. SQL ORDER BY
-    // must read its materialization ceiling, so sort only the test observation.
     let mut ids: Vec<_> = observe(runtime, "SELECT id FROM expression_probe")
         .into_iter()
         .map(|row| row.get("id").cloned().expect("candidate id"))
@@ -3850,16 +3797,12 @@ fn unreadable_config_blocks_materialization_even_with_unvisited_expression_branc
         .iter()
         .map(|query| observe(&runtime, query))
         .collect();
-    // Only a limit that is set has to be read: the key index alone proves
-    // that a setting is missing.
     runtime
         .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1000")
         .expect("set the limit");
     runtime.db().store().persist().expect("publish lazy config");
     install_indexed_cold(&runtime, "red.config", 1);
     assert!(runtime.db().store().try_get_config("fixture.flag").is_err());
-    // A streaming expression still skips its unvisited CONFIG branch. Sort
-    // and window admission must independently read the configured ceiling.
     let mut lazy_rows = observe(
         &runtime,
         "SELECT CASE WHEN id > 0 THEN id ELSE LENGTH(CONFIG('fixture.flag')) END AS id FROM expression_probe",
@@ -3952,8 +3895,6 @@ fn unreadable_config_dml_predicates_fail_before_publication_and_retry() {
             .find_target_ids()
             .expect("candidate traversal order");
             assert_eq!(candidates.len(), 3);
-            // Unordered SQL does not promise insertion order. Choose the actual
-            // first candidate so a later failed read follows an admitted match.
             let predicate = predicate.replace("{first}", &candidates[0].raw().to_string());
             runtime
                 .db()
@@ -4313,8 +4254,6 @@ fn cold_dml_delete_late_point_failure_preserves_preimages_and_writer_horizon() {
 fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
     for index in [None, Some("HASH"), Some("BTREE")] {
         let (directory, runtime) = cold_dml_fixture(index);
-        // The assertions below inspect the global snapshot horizon. A maintenance
-        // reader can legitimately retain a horizon after the tested DELETE aborts.
         runtime
             .background_tasks
             .as_ref()
@@ -4326,8 +4265,6 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
             .persist()
             .expect("publish captured delete");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
-        // Only the column of the answer. The ways to read a row differ in the
-        // internal fields that a record carries along.
         let visible = || -> Vec<_> {
             observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2")
                 .into_iter()
@@ -4359,7 +4296,6 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
         );
         let captured = UnifiedStore::take_deferred_store_wal_capture();
         assert!(!captured.is_empty());
-        // Exercise the same scope destruction as an outer WAL append error.
         drop(captured);
         drop(scope);
         assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
@@ -4698,8 +4634,6 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
     use reddb_engine::storage::collection_read::{CollectionRead, EncodedRecord};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // The preimage of each target row is a point read of its live version,
-    // so the late failure is injected there rather than on a cursor.
     struct FailingCursor {
         source: Arc<dyn CollectionRead + Send + Sync>,
         opened: AtomicUsize,
@@ -4727,8 +4661,6 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
         }
     }
     let (_directory, runtime) = cold_dml_fixture(None);
-    // The loop below asserts that no reader stays pinned; keep the ledger's
-    // background retention sweep, which takes its own snapshot, out of it.
     runtime
         .execute_query("SET CONFIG control_events.retention = 'off'")
         .expect("disable ledger retention");
@@ -4907,7 +4839,6 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let (release_first_tx, release_first_rx) = mpsc::channel();
             let first_runtime = Arc::clone(&runtime);
             let first = std::thread::spawn(move || {
-                // As a DELETE with events does.
                 let locks = first_runtime.locks_before_keys("cold_dml_probe");
                 let _locks = locks.lock();
                 first_runtime.with_deferred_store_wal_for_dml(true, || {
@@ -4954,9 +4885,6 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let early = second_ready_rx
                 .recv_timeout(Duration::from_millis(500))
                 .ok();
-            // Queue a DDL writer behind the topology readers of both. The
-            // first must not wait behind it for its final index maintenance:
-            // the second waits for the row of the first.
             let topology = runtime
                 .index_store_ref()
                 .collection_topology_lock("cold_dml_probe");
@@ -5078,9 +5006,6 @@ fn cold_dml_delete_events_abort_with_the_source() {
                 }
             };
             let runtime = RedDBRuntime::with_options(options()).expect("event runtime");
-            // This fixture owns the store-global WAL fault injector. Periodic
-            // workers must not consume the one-shot failure between arming it
-            // and publishing the DELETE under test.
             runtime.background_tasks.as_ref().unwrap().shutdown();
             if bounded {
                 runtime
@@ -5244,8 +5169,6 @@ fn cold_dml_delete_conflicting_explicit_update_preserves_serializability() {
                     Some(&Value::Integer(99))
                 );
             } else {
-                // A serialization failure before WAL is also a valid outcome.
-                // If DELETE succeeds, no pending writer may resurrect its row.
                 let acknowledged = match deletion {
                     Ok(result) => {
                         assert_eq!(result.affected_rows, 1);
@@ -5347,7 +5270,6 @@ fn cold_queue_position_reads_fail_before_enqueue_and_retry_preserves_order() {
         .persist()
         .expect("publish queue positions");
     install_indexed_cold(&runtime, "cold_position_probe", 4096);
-    // The positions are known from the pushes above: make the next push read them.
     runtime
         .queue_hot_index()
         .invalidate_messages("cold_position_probe");
@@ -5362,7 +5284,6 @@ fn cold_queue_position_reads_fail_before_enqueue_and_retry_preserves_order() {
         2,
         "failed position scan inserted a message"
     );
-    // The record envelope and decoded payload both consume the retry allowance.
     install_indexed_cold(&runtime, "cold_position_probe", 128 * 1024);
     let id = runtime
         .enqueue_event_payload("cold_position_probe", Value::text("retry"))

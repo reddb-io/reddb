@@ -1,5 +1,3 @@
-//! HMAC helpers used by RedDB storage encryption.
-
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 

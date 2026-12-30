@@ -1,11 +1,3 @@
-//! Shared keyed-version selection for KV-like runtime models.
-//!
-//! Config and Vault keep append-only rows keyed by `key`, where the
-//! highest `version` is the current state and older rows form history.
-//! This Module owns that common latest-version selection rule while
-//! model-specific parsing, encryption, capabilities, and watch payloads
-//! stay in their caller modules.
-
 use std::collections::BTreeMap;
 
 use super::execution_context::SnapshotContext;
@@ -62,7 +54,6 @@ pub(super) fn row_version(
     })
 }
 
-/// Consume a hydrated row without copying its value (including sealed bytes).
 pub(super) fn row_version_owned(
     id: EntityId,
     mut row: RowData,
@@ -82,7 +73,6 @@ pub(super) fn row_version_owned(
     Some(version)
 }
 
-/// Point reads preserve the last entry among equal highest versions.
 pub(super) fn select_latest_version<T: KeyedVersion>(latest: &mut Option<T>, version: T) {
     if latest
         .as_ref()
@@ -92,8 +82,6 @@ pub(super) fn select_latest_version<T: KeyedVersion>(latest: &mut Option<T>, ver
     }
 }
 
-/// Lists preserve the first entry among equal highest versions. Point reads
-/// use their existing last-equal selection rule independently.
 pub(super) fn retain_latest_version<T: KeyedVersion>(by_key: &mut BTreeMap<String, T>, version: T) {
     let key = version.key();
     if by_key
@@ -122,10 +110,6 @@ pub(super) fn value_i64(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// The caller fences publication for the cursor capture and iteration. A cold
-/// source yields one decoded physical record with its frozen metadata. Resident
-/// reads retain the existing segment scan; filter before cloning metadata.
-/// `None` requests physical history, not the current-visibility fallback.
 type KeyedRecordCursor<'manager> =
     Box<dyn Iterator<Item = RedDBResult<(UnifiedEntity, Option<Metadata>)>> + 'manager>;
 

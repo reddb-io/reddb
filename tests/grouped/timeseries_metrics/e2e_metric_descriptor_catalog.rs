@@ -1,25 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::RedDBRuntime;
-use reddb_types::Value;
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
-}
 
 #[test]
 fn create_metric_descriptor_persists_and_reads_from_catalog() {
@@ -40,7 +24,6 @@ fn create_metric_descriptor_persists_and_reads_from_catalog() {
     assert_eq!(text(row, "path"), "infra.database.cpu.usage");
     assert_eq!(text(row, "kind"), "gauge");
     assert_eq!(text(row, "role"), "operational");
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -77,13 +60,9 @@ fn alter_metric_descriptor_updates_role_and_persists() {
     );
     assert_eq!(updated.result.records.len(), 1);
     let row = &updated.result.records[0];
-    // Path and kind survive a role update unchanged.
     assert_eq!(text(row, "path"), "infra.api.latency");
     assert_eq!(text(row, "kind"), "histogram");
     assert_eq!(text(row, "role"), "sli");
-
-    // The update is durable through a checkpoint/reopen cycle —
-    // it landed in red.config like every other WAL-backed catalog write.
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -99,10 +78,8 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         &rt,
         "CREATE METRIC infra.db.qps TYPE counter ROLE operational",
     );
-
     let err = rt
-        .execute_query("ALTER METRIC infra.db.qps SET KIND gauge")
-        .expect_err("kind change should fail")
+        .exec_err("ALTER METRIC infra.db.qps SET KIND gauge")
         .to_string();
     assert!(
         err.contains("'kind' cannot be changed"),
@@ -112,19 +89,13 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         err.contains("gauge"),
         "expected error to surface the attempted value, got {err}"
     );
-
-    // TYPE is the alias the parser accepts on CREATE — make sure it is
-    // also rejected at ALTER time, not silently ignored.
     let err = rt
-        .execute_query("ALTER METRIC infra.db.qps SET TYPE gauge")
-        .expect_err("type change should fail")
+        .exec_err("ALTER METRIC infra.db.qps SET TYPE gauge")
         .to_string();
     assert!(
         err.contains("'kind' cannot be changed"),
         "expected SET TYPE to map onto the kind immutability rule, got {err}"
     );
-
-    // The descriptor still reads back unchanged.
     let row_count = exec(
         &rt,
         "SELECT kind FROM red.analytics.metrics WHERE path = 'infra.db.qps'",
@@ -139,10 +110,8 @@ fn alter_metric_descriptor_rejects_path_rename() {
         &rt,
         "CREATE METRIC infra.cache.hit_rate TYPE ratio ROLE kpi",
     );
-
     let err = rt
-        .execute_query("ALTER METRIC infra.cache.hit_rate SET PATH infra.cache.hits")
-        .expect_err("path rename should fail")
+        .exec_err("ALTER METRIC infra.cache.hit_rate SET PATH infra.cache.hits")
         .to_string();
     assert!(
         err.contains("'path' cannot be changed"),
@@ -154,8 +123,7 @@ fn alter_metric_descriptor_rejects_path_rename() {
 fn alter_metric_descriptor_rejects_unknown_descriptor() {
     let rt = runtime();
     let err = rt
-        .execute_query("ALTER METRIC infra.never.declared SET ROLE kpi")
-        .expect_err("unknown descriptor should fail")
+        .exec_err("ALTER METRIC infra.never.declared SET ROLE kpi")
         .to_string();
     assert!(
         err.contains("does not exist"),
@@ -171,8 +139,7 @@ fn alter_metric_descriptor_rejects_invalid_role() {
         "CREATE METRIC infra.queue.depth TYPE gauge ROLE operational",
     );
     let err = rt
-        .execute_query("ALTER METRIC infra.queue.depth SET ROLE bogus")
-        .expect_err("invalid role should fail")
+        .exec_err("ALTER METRIC infra.queue.depth SET ROLE bogus")
         .to_string();
     assert!(
         err.contains("invalid metric descriptor role"),

@@ -9,9 +9,6 @@ import 'package:reddb/src/redwire/frame.dart' as f;
 import 'package:reddb/src/redwire/value_codec.dart';
 import 'package:test/test.dart';
 
-/// Minimal fake server. Spawns a `ServerSocket` on `127.0.0.1:0` and
-/// runs a hand-written state machine that mimics the engine's
-/// handshake — enough to exercise the client end-to-end.
 class _FakeServer {
   _FakeServer._(this._sock);
 
@@ -40,8 +37,6 @@ class _FakeServer {
   Future<void> close() => _sock.close();
 }
 
-/// Server-side frame reader. Buffers raw bytes and exposes two await
-/// points: the 2-byte preamble, then frames one at a time.
 class _FrameReader {
   _FrameReader(Socket sock) {
     _sub = sock.listen((data) {
@@ -88,7 +83,6 @@ class _FrameReader {
         w.preambleCompleter!.complete(Uint8List.sublistView(bytes, 0, 2));
         continue;
       }
-      // frame
       if (_buf.length < f.FRAME_HEADER_SIZE) return;
       final bytes = _buf.toBytes();
       ({f.Frame frame, int consumed})? r;
@@ -153,10 +147,6 @@ class _Pending {
   final Completer<f.Frame>? frameCompleter;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 Future<void> _writeFrameOnSocket(
   Socket s,
   int kind,
@@ -168,24 +158,17 @@ Future<void> _writeFrameOnSocket(
   await s.flush();
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 void main() {
   group('RedwireConn handshake', () {
     test('anonymous handshake → query → ping → close', () async {
       final server = await _FakeServer.start((sock, reader) async {
-        // Magic preamble.
         final preamble = await reader.readPreamble();
         expect(preamble[0], MAGIC);
         expect(preamble[1], SUPPORTED_VERSION);
 
-        // Hello.
         final hello = await reader.readFrame();
         expect(hello.kind, MessageKind.hello);
 
-        // HelloAck → anonymous.
         await _writeFrameOnSocket(
           sock,
           MessageKind.helloAck,
@@ -193,11 +176,9 @@ void main() {
           Uint8List.fromList(utf8.encode(jsonEncode({'auth': 'anonymous'}))),
         );
 
-        // AuthResponse (empty body for anonymous).
         final authResp = await reader.readFrame();
         expect(authResp.kind, MessageKind.authResponse);
 
-        // AuthOk.
         await _writeFrameOnSocket(
           sock,
           MessageKind.authOk,
@@ -205,7 +186,6 @@ void main() {
           Uint8List.fromList(utf8.encode(jsonEncode({'session_id': 'sess-1'}))),
         );
 
-        // Loop on requests.
         try {
           while (true) {
             final req = await reader.readFrame();
@@ -232,7 +212,6 @@ void main() {
             }
           }
         } catch (_) {
-          // disconnected
         }
       });
 
@@ -297,7 +276,7 @@ void main() {
         expect(payload[offset], ValueCodec.tagInt);
         offset += 9;
         expect(payload[offset], ValueCodec.tagText);
-        offset += 5 + 5; // tag + u32 len + "alice"
+        offset += 5 + 5;
         expect(payload[offset], ValueCodec.tagNull);
         offset += 1;
         expect(payload[offset], ValueCodec.tagVector);
@@ -433,7 +412,6 @@ void main() {
           final bye = await reader.readFrame();
           expect(bye.kind, MessageKind.bye);
         } catch (_) {
-          // socket closed before bye landed — fine.
         }
       });
       try {

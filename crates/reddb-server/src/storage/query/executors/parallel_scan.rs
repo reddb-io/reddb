@@ -1,34 +1,11 @@
-//! Morsel-driven parallel scan coordinator (`M-14` Pillar 5 / Fase 4 P5).
-//!
-//! Zero-copy work-stealing helper for chunked collection scans and reductions:
-//!
-//! - Uses `std::thread::scope` + an `AtomicUsize` work-stealing morsel cursor
-//!   over borrowed `&[T]` L2-resident slices (`2,048–4,096` rows) — **zero
-//!   `input[idx..end].to_vec()` chunk cloning**!
-//! - Scales worker count cleanly from cgroup-aware `effective_vcpus` up to
-//!   `32` (`HTAP_MAX_PARALLEL_WORKERS`), and couples directly with
-//!   [`MorselExecutionPlan`] (`workers = 1` under `HardwareGreedMode::Yielding`
-//!   or `< 8,192` rows so OLTP tail latency is never disturbed).
-//! - Preserves exact input ordering on [`parallel_scan`] and
-//!   [`morsel_parallel_scan`], and supports zero-allocation thread-local
-//!   reductions via [`morsel_parallel_fold`].
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::utils::hardware_envelope::{
     MorselExecutionPlan, HTAP_DEFAULT_MORSEL_ROWS, HTAP_MAX_PARALLEL_WORKERS,
 };
 
-/// Minimum input length below which [`parallel_scan`] / [`parallel_count`]
-/// falls back to sequential execution.
 pub const MIN_PARALLEL_ROWS: usize = 4096;
 
-/// Execute `worker` across `input` in parallel using up to `chunk_count`
-/// scoped worker threads stealing zero-copy L2-resident morsels (`&[T]`).
-/// Preserves exact input order in the output.
-///
-/// Falls back to sequential inline execution when the input is smaller than
-/// `MIN_PARALLEL_ROWS`, when `chunk_count <= 1`, or on `wasm32`.
 pub fn parallel_scan<T, U, F>(input: &[T], chunk_count: usize, worker: F) -> Vec<U>
 where
     T: Send + Sync,
@@ -39,11 +16,6 @@ where
     morsel_parallel_scan(input, plan, worker)
 }
 
-/// Zero-copy morsel-driven parallel scan governed by [`MorselExecutionPlan`].
-///
-/// Splits `input` into `plan.morsel_rows`-sized borrowed slices (`&[T]`) with
-/// dynamic work stealing via an `AtomicUsize` cursor, placing each morsel's
-/// output into its exact original index slot before flattening in input order.
 pub fn morsel_parallel_scan<T, U, F>(input: &[T], plan: MorselExecutionPlan, worker: F) -> Vec<U>
 where
     T: Send + Sync,
@@ -110,8 +82,6 @@ where
     }
 }
 
-/// Zero-copy morsel-driven parallel fold with thread-local accumulators merged
-/// once at completion (ZERO shared lock contention during scan).
 pub fn morsel_parallel_fold<T, A, FInit, FFold, FReduce>(
     input: &[T],
     plan: MorselExecutionPlan,
@@ -191,8 +161,6 @@ where
     }
 }
 
-/// Count-only variant of `parallel_scan` that avoids materialising intermediate
-/// output vectors and copies zero input rows.
 pub fn parallel_count<T, F>(input: &[T], chunk_count: usize, counter: F) -> u64
 where
     T: Send + Sync,
@@ -208,17 +176,11 @@ where
     )
 }
 
-/// Number of worker threads to use by default — derived from cgroup-aware
-/// `effective_vcpus` clamped to `1..=32` (`HTAP_MAX_PARALLEL_WORKERS`),
-/// respecting container CPU quotas while scaling cleanly on multi-socket
-/// servers.
 pub fn default_parallelism() -> usize {
     let (vcpus, _, _) = crate::utils::cgroup_cpu::resolve_effective_vcpus();
     (vcpus.floor() as usize).clamp(1, HTAP_MAX_PARALLEL_WORKERS)
 }
 
-/// Phase 3.4 wiring entry point. Calls `parallel_scan` with
-/// `default_parallelism()` worker count.
 pub fn parallel_scan_default<T, U, F>(input: &[T], worker: F) -> Vec<U>
 where
     T: Send + Sync,
@@ -228,8 +190,6 @@ where
     parallel_scan(input, default_parallelism(), worker)
 }
 
-/// Phase 3.4 wiring entry point for COUNT(*) over a filtered
-/// scan. Same default parallelism as `parallel_scan_default`.
 pub fn parallel_count_default<T, F>(input: &[T], counter: F) -> u64
 where
     T: Send + Sync,
@@ -238,15 +198,8 @@ where
     parallel_count(input, default_parallelism(), counter)
 }
 
-// ──────── Issue #768 / S9 — pull-based scan iterator ────────
-
-/// Default number of rows processed per pulled batch. Sized so the
-/// per-batch working set stays well under one engine page worth of
-/// row payload for typical row widths, while amortising the
-/// per-batch closure-call overhead.
 pub const DEFAULT_SCAN_BATCH_ROWS: usize = 256;
 
-/// Lazily-evaluated, pull-based counterpart to [`parallel_scan`].
 pub struct ScanBatches<'a, T, U, F>
 where
     F: Fn(&[T]) -> Vec<U>,
@@ -275,10 +228,6 @@ where
     }
 }
 
-/// Construct a pull-based [`ScanBatches`] over `input`, applying
-/// `worker` to each `batch_rows`-sized slice on demand. A
-/// `batch_rows` of 0 is clamped to 1 so the iterator always makes
-/// progress.
 pub fn parallel_scan_stream<T, U, F>(
     input: &[T],
     batch_rows: usize,
@@ -296,10 +245,6 @@ where
     }
 }
 
-/// Per-row flattening helper over [`parallel_scan_stream`]. Yields
-/// one `U` at a time — the natural shape for a record-at-a-time
-/// streaming driver — while keeping the same lazy, bounded-memory
-/// pull semantics (at most one batch is materialised at a time).
 pub fn parallel_scan_rows<'a, T, U, F>(
     input: &'a [T],
     batch_rows: usize,
@@ -367,7 +312,6 @@ mod tests {
 
     #[test]
     fn morsel_parallel_scan_preserves_exact_order_and_zero_copy_on_large_input() {
-        // Non-Clone row struct proves zero-copy borrowed `&[T]` morsel slicing!
         struct NonCloneRow {
             id: u64,
             keep: bool,

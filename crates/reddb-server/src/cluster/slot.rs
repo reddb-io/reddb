@@ -1,14 +1,5 @@
-//! Hash-slot routing primitives for cluster shard keys.
-//!
-//! The ownership catalog is still expressed as `collection -> range`: ranges are
-//! the move/fencing unit. In hash mode, those range bounds are over stable hash
-//! slots instead of the raw user shard key. This module is the explicit
-//! `shard_key -> hash -> slot -> range-key` layer shared by routing code.
-
-/// Fixed production hash-slot count, matching the cluster slot-map ADR.
 pub const PRODUCTION_HASH_SLOT_COUNT: u16 = 16_384;
 
-/// One logical hash bucket in the cluster slot map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HashSlot(u16);
 
@@ -36,7 +27,6 @@ impl std::fmt::Display for HashSlotError {
 impl std::error::Error for HashSlotError {}
 
 impl HashSlot {
-    /// Construct a slot, rejecting values outside `0..PRODUCTION_HASH_SLOT_COUNT`.
     pub fn new(value: u16) -> Result<Self, HashSlotError> {
         if value >= PRODUCTION_HASH_SLOT_COUNT {
             return Err(HashSlotError { attempted: value });
@@ -48,19 +38,11 @@ impl HashSlot {
         self.0
     }
 
-    /// The lexicographically-sortable range key used in [`RangeBounds`].
-    ///
-    /// Big-endian encoding preserves numeric slot order under byte comparison,
-    /// so `[slot_a, slot_b)` ranges work with the catalog's existing bounds
-    /// predicate.
-    ///
-    /// [`RangeBounds`]: super::ownership::RangeBounds
     pub fn range_key(self) -> [u8; 2] {
         self.0.to_be_bytes()
     }
 }
 
-/// Hash a logical shard key into the fixed production slot map.
 pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> HashSlot {
     let digest = blake3::hash(shard_key);
     let mut prefix = [0u8; 8];
@@ -69,7 +51,6 @@ pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> HashSlot {
     HashSlot(slot)
 }
 
-/// Hash a logical shard key into the catalog range key used by hash-mode ranges.
 pub fn hash_shard_key_to_range_key(shard_key: &[u8]) -> [u8; 2] {
     hash_shard_key_to_slot(shard_key).range_key()
 }

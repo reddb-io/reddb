@@ -57,7 +57,6 @@ func TestNetBirdReadOnlySnapshot(t *testing.T) {
 	}
 	defer writer.Close(ctx)
 
-	// NetBird 0.84.1 network_map_db/pgsql/pg_store.go opens this snapshot.
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		t.Fatal(err)
@@ -134,8 +133,6 @@ func TestNetBirdNetworkMapGroups(t *testing.T) {
 		('z','other','Hidden group',NULL,$1)`, json.RawMessage("[]")); err != nil {
 		t.Fatal(err)
 	}
-	// NetBird 0.84.1 management/internals/network_map_db/pgsql/group.go
-	// reads this projection with pgx and collects peers directly as []string.
 	const groups = `SELECT id, name, public_id, resources,
 		(SELECT array_agg(nb_group_peers.peer_id) FROM nb_group_peers
 		 WHERE nb_group_peers.group_id = nb_groups.id) AS peers
@@ -216,7 +213,6 @@ func TestNetBirdNetworkMapRouters(t *testing.T) {
 		}
 	}
 
-	// NetBird 0.84.1 management/internals/network_map_db/pgsql/network_router.go.
 	const query = `SELECT public_id, peer, network_id, masquerade, metric, enabled, peer_groups, (
 		SELECT array_agg(gp.peer_id) FROM nb_router_group_peers gp
 		WHERE gp.account_id=$1 AND gp.group_id IN (SELECT json_array_elements_text(peer_groups::json))
@@ -354,7 +350,6 @@ func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
 		}
 	}
 
-	// NetBird 0.84.1 management/internals/network_map_db/pgsql/service.go.
 	const query = `
 	select t.target_id
 	from targets as t
@@ -383,7 +378,6 @@ func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
 		}
 	}
 	readTargets(query, []string{"false-target", "null-target"})
-	// If COALESCE itself returns NULL, its negation is still unknown.
 	readTargets(strings.Replace(query, "s.terminated, false", "s.terminated, NULL", 1), []string{"false-target"})
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -392,7 +386,6 @@ func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
 
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
-	// NetBird 0.84.1 UpsertPeerConnection, with fixture table names.
 	const upsert = `WITH incoming (peer_id, account_id, instance_id, session_started_at) AS
 		(VALUES (CAST($1 AS TEXT), CAST($2 AS TEXT), CAST($3 AS TEXT), CAST($4 AS BIGINT)))
 		INSERT INTO nb_peer_connections (peer_id, account_id, instance_id, session_started_at, last_seen)
@@ -427,8 +420,6 @@ func TestNetBirdPeerSession(t *testing.T) {
 		t.Fatalf("stored session: %s, %d, %s", instance, session, lastSeen)
 	}
 
-	// NetBird's re-registration permits an equal session and submits a
-	// batch. Exercise one conflict and one new row in the same statement.
 	batch := strings.Replace(upsert, "CAST($4 AS BIGINT)))", "CAST($4 AS BIGINT)), (CAST($5 AS TEXT), CAST($6 AS TEXT), CAST($7 AS TEXT), CAST($8 AS BIGINT)))", 1)
 	batch = strings.Replace(batch, "session_started_at < excluded", "session_started_at <= excluded", 1)
 	tag, err := conn.Exec(ctx, batch, "peer-1", "account", "reconnected", int64(200), "peer-2", "account", "second", int64(100))
@@ -538,8 +529,6 @@ func TestNetBirdPeerReadLocksOnlyPeer(t *testing.T) {
 	}
 	defer tx.Rollback(ctx)
 
-	// takePeerWithConnection re-reads the stored peer and locks only its
-	// row when Sync discovers a metadata change.
 	const q = `SELECT nb_peers.*, pc.session_started_at AS conn_session_started_at,
 		pc.last_seen AS conn_last_seen, mi.last_seen AS conn_instance_last_seen
 		FROM nb_peers LEFT JOIN nb_peer_connections pc ON pc.peer_id = nb_peers.id

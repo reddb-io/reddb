@@ -1,51 +1,14 @@
-//! What an MCP session is allowed to do.
-//!
-//! The MCP server runs every tool as an implicit admin: it is a stdio
-//! process the operator started, so there is no second principal to
-//! authenticate. That is defensible for the *transport*, but it makes the
-//! tool list the entire security boundary — and that list includes
-//! `reddb_query` (arbitrary SQL and DDL), `reddb_drop_collection`,
-//! `reddb_vault_unseal` (returns plaintext secrets) and
-//! `reddb_auth_bootstrap` (returns an admin API key plus the vault
-//! certificate).
-//!
-//! The model driving those tools reads rows, documents and error strings
-//! that other people wrote. Prompt injection in that content therefore
-//! reaches `DROP COLLECTION` and the vault with no confirmation step. The
-//! fix is not to authenticate the model — it is to stop handing every
-//! session the full set by default.
-//!
-//! A session now runs at one of three levels, lowest first:
-//!
-//!   * [`McpCapability::ReadOnly`] (the default) — reads, introspection and
-//!     planning. Nothing that mutates state and nothing that returns a
-//!     credential.
-//!   * [`McpCapability::Write`] (`--allow-write`) — adds inserts, updates,
-//!     deletes, KV and config writes, and DDL.
-//!   * [`McpCapability::Admin`] (`--allow-admin`) — adds the vault and the
-//!     auth tools.
-//!
-//! `reddb_query` takes arbitrary SQL, so its classification cannot come
-//! from the tool name alone; [`statement_capability`] classifies the
-//! statement itself and the query tool checks the result against the
-//! session's level.
-
 use std::fmt;
 
-/// What a session may do, ordered from least to most privileged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum McpCapability {
-    /// Reads and introspection only. The default for every session.
     #[default]
     ReadOnly,
-    /// Reads plus data and schema mutation.
     Write,
-    /// Everything, including the vault and principal management.
     Admin,
 }
 
 impl McpCapability {
-    /// Resolve the level from the two opt-in flags, highest wins.
     pub fn from_flags(allow_write: bool, allow_admin: bool) -> Self {
         if allow_admin {
             Self::Admin
@@ -56,7 +19,6 @@ impl McpCapability {
         }
     }
 
-    /// Whether this level satisfies `required`.
     pub fn permits(self, required: McpCapability) -> bool {
         self >= required
     }
@@ -69,7 +31,6 @@ impl McpCapability {
         }
     }
 
-    /// The flag an operator would add to reach this level.
     fn enabling_flag(self) -> &'static str {
         match self {
             Self::ReadOnly => "(no flag needed)",
@@ -85,12 +46,8 @@ impl fmt::Display for McpCapability {
     }
 }
 
-/// The level a tool requires. Unknown names are treated as `Admin` so a
-/// tool added later is refused by default rather than silently exposed to
-/// read-only sessions.
 pub fn tool_capability(tool_name: &str) -> McpCapability {
     match tool_name {
-        // Reads, introspection, planning.
         "reddb_query"
         | "reddb.ask"
         | "reddb_collections"
@@ -116,8 +73,6 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_explain_connection"
         | "reddb_vcs_status"
         | "reddb_vcs_branches" => McpCapability::ReadOnly,
-
-        // Data and schema mutation.
         "reddb_insert_row"
         | "reddb_insert_node"
         | "reddb_insert_edge"
@@ -134,9 +89,6 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_vcs_checkout"
         | "reddb_vcs_checkpoint"
         | "reddb_vcs_merge" => McpCapability::Write,
-
-        // Secrets and principals (`reddb_config_resolve` resolves vault secret
-        // references into plaintext, so it belongs to the admin surface).
         "reddb_config_resolve"
         | "reddb_vault_get"
         | "reddb_vault_put"
@@ -147,20 +99,10 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_auth_login"
         | "reddb_auth_create_api_key"
         | "reddb_auth_list_users" => McpCapability::Admin,
-
-        // Default-deny for anything not classified above.
         _ => McpCapability::Admin,
     }
 }
 
-/// The level a statement passed to `reddb_query` requires.
-///
-/// `reddb_query` is read-only *as a tool*, but takes arbitrary SQL, so the
-/// statement decides. Classification is deliberately conservative: only a
-/// recognised read verb is `ReadOnly`, anything touching the vault, secrets
-/// or principals is `Admin`, and anything unrecognised is `Write` — a
-/// statement this classifier does not know must not slip through a
-/// read-only session.
 pub fn statement_capability(sql: &str) -> McpCapability {
     let trimmed = strip_leading_noise(sql);
     if trimmed.is_empty() {
@@ -175,9 +117,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     let mut words = upper.split_whitespace();
     let first = words.next().unwrap_or("");
     let second = words.next().unwrap_or("");
-
-    // Vault, secrets, secret-resolving config reads, and principals are admin
-    // regardless of whether they parse through RQL or the command router.
     if matches!(first, "VAULT" | "GRANT" | "REVOKE")
         || matches!(second, "VAULT" | "SECRET" | "SECRETS" | "USER" | "POLICY")
         || (first == "SHOW" && matches!(second, "SECRET" | "SECRETS" | "POLICIES" | "USERS"))
@@ -186,13 +125,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     {
         return McpCapability::Admin;
     }
-
-    // Prefer exhaustive AST classification via the real RQL parser:
-    // - admits read-only multi-model queries (`MATCH`, `SEARCH`, `ASK`, `PATH`,
-    //   `GRAPH`, `VECTOR`, `HYBRID`, `EXPLAIN`, `RANK`, etc.) in ReadOnly mode;
-    // - rejects stacked statements (`SELECT 1; DROP TABLE t`) because `parse`
-    //   requires EOF after a single statement;
-    // - catches mutating CTEs (`WITH ... DELETE/UPDATE/INSERT`).
     let single_stmt = trimmed
         .trim_end()
         .strip_suffix(';')
@@ -201,10 +133,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     if let Ok(parsed) = reddb_rql::parser::parse(single_stmt) {
         return query_expr_capability(&parsed.query);
     }
-
-    // Gremlin and SPARQL front-ends only produce read-only graph/triple plans.
-    // Deliberately exclude `QueryMode::Natural` so arbitrary unknown commands
-    // fail closed as `Write`.
     match reddb_rql::modes::detect_mode(single_stmt) {
         reddb_rql::modes::QueryMode::Gremlin
             if reddb_rql::modes::GremlinParser::parse(single_stmt).is_ok() =>
@@ -218,10 +146,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
         }
         _ => {}
     }
-
-    // Non-RQL catalog / legacy read commands (e.g. `SHOW TABLES`, `DESCRIBE t`)
-    // that bypass the RQL parser. Require no embedded semicolon so stacked
-    // statements cannot sneak through.
     if !single_stmt.contains(';') {
         match first {
             "SHOW" | "DESCRIBE" | "DESC" | "LIST" | "GET" | "HISTORY" => {
@@ -237,7 +161,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     McpCapability::Write
 }
 
-/// Exhaustive capability classification for a parsed RQL [`QueryExpr`].
 fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
     use reddb_rql::ast::{
         ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, QueueCommand, StreamCommand,
@@ -247,7 +170,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
     use reddb_types::catalog::CollectionModel;
 
     match expr {
-        // Pure reads & planning
         QueryExpr::Table(_)
         | QueryExpr::Graph(_)
         | QueryExpr::Join(_)
@@ -266,8 +188,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         | QueryExpr::RankOf(_)
         | QueryExpr::ApproxRankOf(_)
         | QueryExpr::RankRange(_) => McpCapability::ReadOnly,
-
-        // `EXPLAIN` is plan-only, but keep admin statements gated to admin.
         QueryExpr::Explain(explain) => {
             if query_expr_capability(&explain.inner) == McpCapability::Admin {
                 McpCapability::Admin
@@ -275,8 +195,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
                 McpCapability::ReadOnly
             }
         }
-
-        // Stored functions: `SHOW` reads metadata; `CALL` may invoke WRITE functions.
         QueryExpr::Function(cmd) => match cmd.as_ref() {
             FunctionCommand::Show { .. } => McpCapability::ReadOnly,
             FunctionCommand::Create { .. }
@@ -391,8 +309,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | TreeCommand::Delete { .. }
             | TreeCommand::Rebalance { dry_run: false, .. } => McpCapability::Write,
         },
-
-        // Secrets, IAM, RBAC, and policies require Admin.
         QueryExpr::SetSecret { .. }
         | QueryExpr::DeleteSecret { .. }
         | QueryExpr::ShowSecrets { .. }
@@ -411,72 +327,10 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         | QueryExpr::SimulatePolicy { .. }
         | QueryExpr::LintPolicy { .. }
         | QueryExpr::MigratePolicyMode { .. } => McpCapability::Admin,
-
-        // All DML, DDL, VCS, maintenance, and session mutations require Write.
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::ForkStore(_)
-        | QueryExpr::PromoteFork(_)
-        | QueryExpr::DropFork(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::CreateStream(_)
-        | QueryExpr::AlterStream(_)
-        | QueryExpr::DropStream(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::Scrub { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::VcsCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_) => McpCapability::Write,
+        _ => McpCapability::Write,
     }
 }
 
-/// Drop leading whitespace, `--` line comments, and `/* ... */` block comments
-/// so `-- x\nDROP ...` or `/* SELECT */ DROP ...` is classified on the actual
-/// statement rather than on attacker-controlled comment text.
 fn strip_leading_noise(sql: &str) -> &str {
     let mut rest = sql.trim_start();
     loop {
@@ -491,7 +345,6 @@ fn strip_leading_noise(sql: &str) -> &str {
         if let Some(after) = rest.strip_prefix("/*") {
             rest = match after.find("*/") {
                 Some(end) => after[end + 2..].trim_start(),
-                // Unclosed block comment: fail closed by yielding empty input.
                 None => return "",
             };
             continue;
@@ -501,7 +354,6 @@ fn strip_leading_noise(sql: &str) -> &str {
     rest
 }
 
-/// The refusal handed back when a session lacks the level a call needs.
 pub fn refusal(subject: &str, granted: McpCapability, required: McpCapability) -> String {
     format!(
         "{subject} requires the `{required}` capability but this MCP session is `{granted}`. \
@@ -523,7 +375,6 @@ mod tests {
         );
         assert_eq!(McpCapability::from_flags(true, false), McpCapability::Write);
         assert_eq!(McpCapability::from_flags(false, true), McpCapability::Admin);
-        // The stronger flag wins rather than combining into something odd.
         assert_eq!(McpCapability::from_flags(true, true), McpCapability::Admin);
     }
 
@@ -570,8 +421,6 @@ mod tests {
 
     #[test]
     fn unknown_tools_default_to_admin() {
-        // A tool added later must be refused by a read-only session until
-        // someone classifies it, not exposed by omission.
         assert_eq!(tool_capability("reddb_future_tool"), McpCapability::Admin);
     }
 
@@ -605,8 +454,6 @@ mod tests {
 
     #[test]
     fn leading_comments_do_not_hide_the_verb() {
-        // `-- SELECT\nDROP TABLE t` must classify as the DROP, not the
-        // comment: the comment is exactly what an injected prompt controls.
         assert_eq!(
             statement_capability("-- SELECT harmless\nDROP TABLE t"),
             McpCapability::Write

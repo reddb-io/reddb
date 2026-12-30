@@ -1,31 +1,3 @@
-//! Issue #480 — Promote feature flags to tier defaults (per-phase go/no-go).
-//! PRD #467.
-//!
-//! This is a meta-issue tracking phased promotion of mature feature flags
-//! from "opt-in via env hatch / `LayoutOverrides`" to ON-by-default on a
-//! given tier. The promotion criteria (4 objective gates) and phase
-//! grouping (A cosmetic, B pager substrate, C catalog placement) are
-//! documented in ADR-0018 under the `gh-480` section.
-//!
-//! This test file anchors three contracts under issue #480:
-//!
-//!   1. The ADR-0018 promotion-criteria section is present and names the
-//!      four gates (release count, perf benchmark, no urgent/incident,
-//!      ADR addendum). A future edit that silently drops a gate would
-//!      fail this test at the right boundary.
-//!   2. The currently-promoted state matches the `apply_tier_defaults`
-//!      truth table — Phase A live for performance/max, `-shm` on
-//!      standard, `fold_dwb_into_wal` / meta.json / seq-N journal still
-//!      max-only pending their gates. (`fold_pager_meta` left the table:
-//!      ADR 0038 §4 phase 1 made folding unconditional on every tier.)
-//!   3. The override-stability commitment ("override surface for a
-//!      promoted flag remains available for at least 2 further releases")
-//!      is encoded by the continued presence of the env hatch +
-//!      `LayoutOverrides` entry for every promoted flag in the codebase.
-//!      A drop without a deprecation slice would surface here.
-//!
-//! Each test maps to one acceptance bullet on the issue.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -52,14 +24,9 @@ fn open_at_layout(prefix: &str, layout: StorageLayout) -> (support::TempDbFile, 
 }
 
 fn read_adr_0018() -> String {
-    // Tests run from the workspace root.
     let path = std::path::Path::new(".red/adr/0018-tiered-storage-layout.md");
     std::fs::read_to_string(path).expect("ADR-0018 readable")
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance bullet 1: promotion criteria documented in ADR-0018.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn adr_0018_documents_four_objective_promotion_gates() {
@@ -69,23 +36,18 @@ fn adr_0018_documents_four_objective_promotion_gates() {
         adr.contains(section_anchor),
         "ADR-0018 must carry the gh-480 promotion criteria section"
     );
-
-    // Gate 1: one full release with the flag as voluntary opt-in.
     assert!(
         adr.contains("One full release"),
         "gate 1 (release-count) must be documented"
     );
-    // Gate 2: no perf regression on the standard benchmark set.
     assert!(
         adr.contains("No perf regression on the standard benchmark set"),
         "gate 2 (perf benchmark) must be documented"
     );
-    // Gate 3: no open urgent/incident issue against the flag's surface.
     assert!(
         adr.contains("priority:urgent") && adr.contains("type:incident"),
         "gate 3 (no urgent/incident) must be documented"
     );
-    // Gate 4: ADR addendum entry for the promotion decision.
     assert!(
         adr.contains("An ADR addendum"),
         "gate 4 (ADR addendum) must be documented"
@@ -108,12 +70,6 @@ fn adr_0018_documents_phase_grouping_a_b_c() {
         "Phase C bucket must be named"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance bullet 2: Phase A live default for performance/max (logs
-// + cache routed into `<dbname>.rdb.red/` subdirs). Was promoted under
-// gh-471 — this is the worked example.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn phase_a_performance_routes_logs_into_red_subdir() {
@@ -172,16 +128,6 @@ fn phase_a_minimal_and_standard_keep_stderr() {
     assert_eq!(slow_std, LogDestination::Stderr);
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance bullet 3: Phase B partial promotion.
-//   - `-shm`: promoted to Standard (gh-475). Anchored under #480 here.
-//   - `fold_dwb_into_wal`: NOT yet promoted to Standard. ADR explicitly
-//     notes it remains Max-only pending gates 1 and 2.
-//   - `fold_pager_meta`: no longer a flag — ADR 0038 §4 phase 1 folded the
-//     pager manifest into the `.rdb` unconditionally on every tier.
-//   - `.meta.json` sidecar / seq-N journal: also Max-only.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn phase_b_shm_promoted_to_standard() {
     if crate::config_tier_shared::ran_in_clean_process() {
@@ -228,15 +174,6 @@ fn meta_json_and_seqn_journal_remain_max_only() {
     assert!(seqn_journal_enabled());
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance bullet 4: Phase C — `embed_catalog_in_datafile`. The ADR
-// explicitly states this flag has NOT been introduced yet ("named here
-// as a forward placeholder ... cannot be promoted until it exists"). We
-// pin that the ADR continues to flag this as pre-existence. The moment
-// the flag lands, this test fails and the regression points whoever
-// adds it back to the gates section.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn phase_c_embed_catalog_in_datafile_not_yet_introduced() {
     let adr = read_adr_0018();
@@ -250,22 +187,6 @@ fn phase_c_embed_catalog_in_datafile_not_yet_introduced() {
          placeholder until the flag is actually introduced"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance bullet 5: override-stability commitment. Every promoted
-// flag's `LayoutOverrides` surface must remain for at least two
-// releases after promotion. We exercise it by routing Phase A logs to
-// a non-default destination — the live promotion that ships an override
-// surface today.
-//
-// Note: `-shm` does not expose a post-promotion opt-out via env hatch
-// (the env var is read only as an opt-in when the policy hasn't been
-// set explicitly, so `apply_tier_defaults(Standard)` consumes the
-// switch). Today the rollback path for `-shm` is "select a lower
-// tier". Whether a dedicated override field should land in
-// `LayoutOverrides` is tracked under the next promotion-readiness
-// review per ADR-0018; this test does not assert that surface.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn promoted_phase_a_log_routing_override_remains_available() {

@@ -1,18 +1,3 @@
-/**
- * Transport-agnostic core of `@reddb-io/client`.
- *
- * Everything re-exported here is pure JS with **zero `node:` imports**: the
- * `RedDB` connection handle (and `Collection` / transaction handles), SQL
- * parameter serialization, the `login()` / auth-merge credential flow,
- * insert-id normalization, embedded-URI rejection, the `red://` URL parser,
- * and the NDJSON frame helpers.
- *
- * Streaming is injected, not imported: `RedDB` takes a streaming
- * implementation as a constructor argument (see `core/reddb.js`). The Node
- * entry (`../index.js`) supplies the `node:stream`-based one. A browser
- * entry (separate slice) builds on this same seam.
- */
-
 export { RedDBError } from './errors.js'
 export { RedDB, Collection } from './reddb.js'
 export {

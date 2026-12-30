@@ -1,33 +1,7 @@
-//! URN codec for ASK source references (issue #394).
-//!
-//! Deep module: pure bidirectional codec between a typed [`Urn`]
-//! value and its wire form.
-//!
-//! Wire grammar (per ADR 0013):
-//!
-//! ```text
-//! urn        = "reddb:" collection "/" id [ "#" suffix ]
-//! collection = pct-encoded utf-8
-//! id         = pct-encoded utf-8
-//! suffix     = pct-encoded utf-8           ; kind-specific:
-//!                                          ;   VectorHit  → score literal
-//!                                          ;   GraphEdge  → edge id
-//!                                          ;   Document   → fragment label
-//! ```
-//!
-//! Percent-encoding covers `/`, `#`, `%`, control bytes (`< 0x20`,
-//! `0x7F`), space, and all bytes ≥ `0x80` so the wire form stays
-//! ASCII and decoding can reconstruct UTF-8 byte-for-byte.
-//!
-//! No I/O. Round-tripping `decode(encode(u))` is the property the
-//! unit tests pin.
-
 use std::fmt;
 
 const SCHEME: &str = "reddb:";
 
-/// What kind of source the URN points at. Suffix payload (when
-/// present) lives inside the variant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UrnKind {
     Row,
@@ -158,7 +132,6 @@ pub fn encode(urn: &Urn) -> String {
     s
 }
 
-/// Hint passed to [`decode`] so the codec stays pure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KindHint {
     Row,
@@ -449,9 +422,6 @@ mod tests {
         );
     }
 
-    /// Pseudo-property test: deterministic byte-pattern matrix
-    /// covering separator / pct / space / control / UTF-8 chars
-    /// across every kind.
     #[test]
     fn property_round_trip_byte_matrix() {
         let collections = [

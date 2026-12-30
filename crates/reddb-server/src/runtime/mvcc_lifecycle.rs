@@ -1,23 +1,3 @@
-//! MVCC pending-action lifecycle & commit-time conflict detection.
-//!
-//! Extracted from `impl_core.rs` (impl_core slice 3/10, issue #1624). Houses
-//! the five MVCC families that PRD #1620 (TM v2) will extend:
-//!
-//! - **Pending write-set records** — deferred tombstones, versioned updates,
-//!   store-WAL actions, and event-emission gating for DML.
-//! - **First-committer-wins conflict checks** — snapshot conflict detection
-//!   and logical/table-row write-conflict guards.
-//! - **Commit/rollback finalization** — stamp restore, tombstone/versioned
-//!   update finalize/revive, and savepoint-scoped revival.
-//! - **Transactional side-effect queues** — queue wakes, claim-lock release,
-//!   and KV watch events flushed at commit / dropped at rollback.
-//! - **Snapshot / xid accessors** — the per-connection snapshot, xid, and
-//!   vacuum-cutoff surface used by transports and tests.
-//!
-//! Behaviour-preserving move: every item keeps its name, signature and
-//! visibility so `execute_query_inner` and sibling-file callers need no
-//! call-site edits.
-
 use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
 use super::tree_writer::TreeWriter;
@@ -35,16 +15,11 @@ thread_local! {
     static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Keys written by a transaction that is about to commit. See
-/// [`RedDBRuntime::lock_written_keys`].
 pub(super) struct WrittenKeys {
     keys: std::collections::BTreeMap<String, Vec<String>>,
     _locks: Vec<super::OwnedRmwRowLockGuard>,
 }
 
-// One synchronous SQL autocommit statement owns the projection. The
-// deferred entity WAL already contains each dense vector. A second,
-// per-vector WAL append would replay a prefix after a crash.
 struct TurboBatch {
     owner: (usize, u64),
     state: Arc<super::vector_turbo_kind::TurboCollectionState>,
@@ -73,8 +48,6 @@ impl RedDBRuntime {
         let Some(state) = db.turbo_state(collection) else {
             return Ok(None);
         };
-        // Lazy population scans the entity manager. Complete it before any
-        // provisional rows exist, even if a reader races the first insert.
         state.ensure_populated(&db.store(), collection)?;
         TURBO_BATCH.with(|slot| {
             if slot.borrow().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
@@ -110,8 +83,6 @@ impl RedDBRuntime {
         })
     }
 
-    // Run under the publication fence after WAL success and before the XID
-    // becomes visible. Failure before this point drops the private rows.
     fn publish_turbo_batch(&self, connection: u64) {
         let batch = TURBO_BATCH.with(|slot| {
             slot.borrow_mut()
@@ -200,13 +171,11 @@ impl Drop for DeferredUpdate {
     }
 }
 
-/// What a statement that deletes rows locks before it begins.
 enum LocksOfDelete {
     All(crate::runtime::lock_order::CollectionLocks),
     Rows(crate::runtime::lock_order::LocksBeforeKeys),
 }
 
-/// Held for the whole statement. One of the two is there.
 struct HeldLocksOfDelete<'a> {
     _all: Option<crate::runtime::lock_order::HeldCollectionLocks<'a>>,
     _rows: Option<(
@@ -228,8 +197,6 @@ impl LocksOfDelete {
     }
 }
 
-/// Until dropped, no group finishes the queue messages that this autocommit
-/// statement sends as events. They appear only when the statement is published.
 struct EventPushes<'a>(&'a RedDBRuntime);
 
 impl Drop for EventPushes<'_> {
@@ -243,16 +210,12 @@ impl Drop for EventPushes<'_> {
     }
 }
 
-/// A `PUSH … DEDUP` of an open transaction.
 #[derive(Clone)]
 pub(crate) struct PushedKey {
     queue: String,
-    /// With row policies, tenants don't share keys, see `find_queue_duplicate`.
     tenant: Option<String>,
     key: String,
-    /// The row that remembers the key.
     pub(super) row: crate::storage::EntityId,
-    /// The transaction, or its savepoint, that pushed it.
     writer: crate::storage::transaction::snapshot::Xid,
 }
 
@@ -264,23 +227,15 @@ impl PushedKey {
 
 struct DeferredUpdates;
 
-/// The row version that a statement of an open transaction replaced or closed,
-/// as the statement found it. A checkpoint can move the version to the disk
-/// before COMMIT looks for a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReplacedVersion {
     row: crate::storage::EntityId,
     made_by: crate::storage::transaction::snapshot::Xid,
-    /// It had itself replaced a version of the row. Then its maker is an
-    /// earlier writer of the row, and an INSERT is not.
     replaced_another: bool,
-    /// Whether it may be gone, or made by anybody. A queue hands out messages
-    /// that came after the snapshot, and removes old ones.
     is_state: bool,
 }
 
 impl ReplacedVersion {
-    /// `branch` is the writer epoch of the branch that the statement changes.
     pub(crate) fn of(version: &crate::storage::UnifiedEntity, branch: Option<u64>) -> Self {
         let row = version.logical_id();
         let of_other_branch = branch.is_some_and(|epoch| {
@@ -296,7 +251,6 @@ impl ReplacedVersion {
         }
     }
 
-    /// A message of a queue, or a row that the server keeps for itself.
     pub(crate) fn state(row: crate::storage::EntityId) -> Self {
         Self {
             row,
@@ -307,23 +261,17 @@ impl ReplacedVersion {
     }
 }
 
-/// A row that a transaction wrote, for the check of its COMMIT.
 struct WrittenRow {
     collection: String,
     replaced: ReplacedVersion,
-    /// The physical version it replaced or closed.
     old_id: crate::storage::EntityId,
-    /// The version it made, after an UPDATE.
     new_id: Option<crate::storage::EntityId>,
-    /// The mark that the statement found on the old version.
     previous_xmax: crate::storage::transaction::snapshot::Xid,
     branch: Option<u64>,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Collections this thread's commits walked for the other versions of
-    /// the rows they wrote.
     pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -336,8 +284,6 @@ impl DeferredUpdates {
         Self
     }
 
-    /// Their versions are in the log. The caller still holds the fence under
-    /// which they were logged.
     fn note_logged(&self, snapshots: &crate::storage::transaction::snapshot::SnapshotManager) {
         DEFERRED_UPDATES.with(|slot| {
             for pending in slot.borrow().as_ref().expect("update WAL scope") {
@@ -406,7 +352,6 @@ impl Drop for DeferredUpdates {
     }
 }
 
-/// The collections of the updates that this thread has captured.
 pub(super) fn captured_update_collections() -> std::collections::BTreeSet<String> {
     DEFERRED_UPDATES.with(|slot| {
         let pending = slot.borrow();
@@ -444,7 +389,6 @@ pub(crate) fn publish_autocommit_update(
     }
 }
 
-/// The replicas must not get the rows that a failed statement takes back.
 fn leave_out_records(records: &mut Vec<ChangeRecord>, refused: &[(String, Vec<EntityId>)]) {
     let refused: std::collections::HashSet<(&str, u64)> = refused
         .iter()
@@ -453,13 +397,10 @@ fn leave_out_records(records: &mut Vec<ChangeRecord>, refused: &[(String, Vec<En
     records.retain(|record| !refused.contains(&(record.collection.as_str(), record.entity_id)));
 }
 
-/// An unwinding DML callback must not leave a thread-local capture installed.
 struct DmlWalCapture(bool);
 
 struct CapturedDmlWal {
     actions: crate::storage::unified::DeferredStoreWalActions,
-    /// What the statement sends to the replicas. Logged together with
-    /// `actions`, so a crash keeps both or neither (B-452).
     records: Vec<ChangeRecord>,
     graph_writer: Option<GraphInsertWriter>,
 }
@@ -503,24 +444,16 @@ impl Drop for DmlWalCapture {
     }
 }
 
-/// An open transaction. Its number is not public as it is: whoever stamps rows
-/// with it has to name their collection, see [`RedDBRuntime::write_xid`].
-/// Readers of a collection rely on that to use its indexes while a transaction
-/// that changes other collections, or none, stays open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenXid(crate::storage::transaction::snapshot::Xid);
 
 impl OpenXid {
-    /// The number, for a record about the transaction and never for a row.
     pub(crate) fn for_bookkeeping(self) -> crate::storage::transaction::snapshot::Xid {
         self.0
     }
 }
 
 impl RedDBRuntime {
-    /// Keeps `records` until the rows of the running autocommit statement are
-    /// logged. Returns `false`, and leaves them alone, if no such statement
-    /// collects its writes on this connection.
     pub(super) fn keep_records_for_statement(&self, records: &mut Vec<ChangeRecord>) -> bool {
         let statement = (
             std::sync::Arc::as_ptr(&self.inner) as usize,
@@ -534,8 +467,6 @@ impl RedDBRuntime {
         true
     }
 
-    /// Refresh an autocommit state mutation after acquiring its publication
-    /// fence. Explicit transactions retain their original read snapshot.
     pub(super) fn vcs_state_write_snapshot(
         &self,
         collection: &str,
@@ -552,8 +483,6 @@ impl RedDBRuntime {
         Ok((context, retention))
     }
 
-    /// Append one native state version. The caller serializes its logical key
-    /// before taking the publication fence and owns the enclosing WAL capture.
     pub(crate) fn insert_vcs_state_version(
         &self,
         collection: &str,
@@ -621,7 +550,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Publish a versioned graph or vector insert after its WAL batch.
     pub(crate) fn with_versioned_graph_insert<T>(
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
@@ -629,8 +557,6 @@ impl RedDBRuntime {
         self.with_insert_writer(None, None, f)
     }
 
-    /// `document` is the statement of a document insert, `tree` a command that
-    /// changes a tree.
     pub(super) fn with_insert_writer<T>(
         &self,
         document: Option<&InsertQuery>,
@@ -676,7 +602,6 @@ impl RedDBRuntime {
         let mut last_lsn = 0;
         let result = {
             let _locks = locks.as_ref().map(LocksOfDelete::lock);
-            // The locks of a change let no other command in anyway.
             let _turn = match (tree, &locks) {
                 (Some(tree), Some(LocksOfDelete::Rows(_))) => Some(tree.wait_for_turn(self)),
                 _ => None,
@@ -693,8 +618,6 @@ impl RedDBRuntime {
         Ok(value)
     }
 
-    /// The part of [`Self::with_insert_writer`] that needs its locks. Sets
-    /// `last_lsn` to the last record for the replicas.
     fn write_as_inserts<T>(
         &self,
         document: Option<&InsertQuery>,
@@ -750,8 +673,6 @@ impl RedDBRuntime {
                 if simple_document
                     .is_some_and(|q| store.can_group_document_insert(&q.table, &actions))
                 {
-                    // The outer delete scope and the nested enqueue fence must
-                    // both be gone before waiting for other document writers.
                     pending = store
                         .enqueue_deferred_store_wal_actions(actions)
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -797,17 +718,13 @@ impl RedDBRuntime {
         result
     }
 
-    /// Take the rows of a statement out of memory whose log record was
-    /// refused.
     fn remove_refused_rows(&self, inserted: Vec<(String, Vec<EntityId>)>) {
         let store = self.db().store();
         for (collection, ids) in inserted {
-            // Another statement can use a new series as soon as it is listed.
             if collection == super::impl_timeseries::TIMESERIES_SERIES_COLLECTION {
                 continue;
             }
             let topology = self.index_store_ref().collection_topology_lock(&collection);
-            // The topology lock comes before the store lock.
             let _topology = (!store.vault_publication_lock.is_owned_by_current_thread())
                 .then(|| topology.read());
             let _publication = store.vault_publication_lock.lock();
@@ -835,10 +752,6 @@ impl RedDBRuntime {
         query: &InsertQuery,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        // Always wrap DOCUMENT autocommit inserts in `with_insert_writer`
-        // so single-row and multi-row inserts share ONE commit-boundary MVCC XID
-        // (`xmin > 0`, published atomically after WAL commit) instead of leaving
-        // `xmin = 0` (`XID_NONE`) visible to concurrent `REPEATABLE READ` snapshots.
         let is_document_insert = matches!(query.entity_type, InsertEntityType::Document)
             || (matches!(query.entity_type, InsertEntityType::Row)
                 && self
@@ -858,13 +771,8 @@ impl RedDBRuntime {
             ) && (self.vcs_is_versioned(&query.table)?
                 || self.has_graph_contract(&query.table)))
         {
-            // All rows need the same active xmin from their first save. WAL
-            // capture alone would leave a failed statement's prefix visible.
             self.with_versioned_graph_insert(f)
         } else {
-            // Batch multi-row autocommit INSERTs for TimeSeries models into a
-            // single atomic WAL commit instead of issuing one fsync per row
-            // (table rows already use `bulk_insert`).
             let batch_multi_row_wal = (query.values.len() > 1 || query.value_exprs.len() > 1)
                 && matches!(query.entity_type, InsertEntityType::Row)
                 && self
@@ -895,9 +803,6 @@ impl RedDBRuntime {
         &self,
         connection_id: u64,
     ) -> RedDBResult<Option<crate::storage::transaction::snapshot::TxnContext>> {
-        // Keep writer XIDs active until undo has consumed their row fields.
-        // Otherwise GC can reclaim an aborted version while undo waits for
-        // index backfill, leaving the version's secondary-index entries behind.
         let undo = self.revive_pending_versioned_updates(connection_id);
         self.revive_pending_tombstones(connection_id);
         let context = self.inner.transaction_state.rollback(connection_id);
@@ -911,11 +816,6 @@ impl RedDBRuntime {
         Ok(context)
     }
 
-    /// Record that the running transaction has marked `id` in `collection`
-    /// for deletion (Phase 2.3.2b MVCC tombstones). `stamper_xid` is the
-    /// xid that was written into `xmax` — either the parent txn xid or
-    /// the innermost savepoint sub-xid. Savepoint rollback filters by
-    /// this xid to revive only its own tombstones.
     pub(crate) fn record_pending_tombstone(
         &self,
         conn_id: u64,
@@ -1017,7 +917,6 @@ impl RedDBRuntime {
             graph_writer,
             ..
         } = capture.finish();
-        // A rollback hides these rows, so nothing has to remember them.
         drop(actions.take_inserted());
         if graph_writer.is_some() {
             return Err(RedDBError::InvalidOperation(
@@ -1042,8 +941,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The caller holds the publication fence. Keep individual WAL actions
-    /// bounded while appending the complete set before CDC or row visibility.
     pub(super) fn persist_delete_postimages(
         &self,
         collection: &str,
@@ -1086,8 +983,6 @@ impl RedDBRuntime {
         self.with_deferred_store_wal_and_records(capture_autocommit_events, None, f)
     }
 
-    /// A `DELETE` with events keeps its row locks until everything is written,
-    /// and that step needs the topology. So the topology comes first and stays.
     pub(crate) fn with_deferred_store_wal_for_delete<T>(
         &self,
         query: &DeleteQuery,
@@ -1100,7 +995,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// The same choice as in `execute_delete`.
     fn locks_to_delete_from(&self, table: &str) -> RedDBResult<LocksOfDelete> {
         Ok(
             if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
@@ -1111,7 +1005,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// A whole statement, and then its records for the replicas.
     fn with_deferred_store_wal_and_records<T>(
         &self,
         capture_autocommit_events: bool,
@@ -1132,13 +1025,6 @@ impl RedDBRuntime {
         Ok(value)
     }
 
-    /// One chunk of a statement that is already running. The statement took
-    /// its checkpoint by volume, if one was due, before it began; between its
-    /// chunks only memory can ask for another, unless the statement said the
-    /// collection is one a checkpoint should not be left to copy.
-    ///
-    /// Sets `last_lsn` to the last record that was logged with the chunk. The
-    /// statement sends the records after its indexes have the new rows.
     pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
         &self,
         last_lsn: &mut u64,
@@ -1152,8 +1038,6 @@ impl RedDBRuntime {
         self.with_deferred_store_wal(true, boundary, None, last_lsn, f)
     }
 
-    /// Decide, for the chunks a statement is about to write, whether a
-    /// checkpoint by volume may come between them. Holds until dropped.
     pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
         let allowed = self
             .inner
@@ -1197,8 +1081,6 @@ impl RedDBRuntime {
             mut graph_writer,
         } = capture.finish();
         let has_private_rows = deletions.has_pending() || graph_writer.is_some();
-        // A chunk that fails has not handed over its records. Take its rows
-        // back too, or the replicas would miss them.
         let chunk_without_records =
             boundary != CheckpointBoundary::Statement && self.primary_replication().is_some();
         if result.is_err() && (has_private_rows || chunk_without_records) {
@@ -1209,8 +1091,6 @@ impl RedDBRuntime {
         let inserted = if result.is_ok() {
             actions.take_inserted()
         } else {
-            // What else the statement changed stands in memory and needs its
-            // log record; its rows can go.
             let series = super::impl_timeseries::TIMESERIES_SERIES_COLLECTION;
             let refused = actions.leave_out_inserted(series);
             leave_out_records(&mut records, &refused);
@@ -1236,7 +1116,6 @@ impl RedDBRuntime {
                 Ok(())
             })
             .and_then(|()| {
-                // Without the fence, so that other writers share the disk write.
                 if let Some(logged) = waiting {
                     *last_lsn = self.finish_logged_records(logged)?;
                     #[cfg(test)]
@@ -1304,9 +1183,6 @@ impl RedDBRuntime {
             return;
         }
         let xid = self.current_xid().map(OpenXid::for_bookkeeping);
-        // The check covers every collection that has or can have an index. A
-        // system collection can't get one from `CREATE INDEX`, and some of
-        // its rows change at once, whatever the transaction does.
         let unindexed = |name: &str| {
             super::impl_ddl::is_system_schema_name(name)
                 && self.index_store_ref().list_indices(name).is_empty()
@@ -1397,13 +1273,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// The versions of the table `collection` that other writers closed since
-    /// `snapshot`, each with its writer. `None` if that is not known.
-    ///
-    /// Whoever makes a new version of a row closes the one before it, and the
-    /// snapshot manager lists what is closed in a table. There is no list for
-    /// documents, keys and everything else, nor on a server that has applied
-    /// changes of another one.
     fn closed_in_table_since(
         &self,
         collection: &str,
@@ -1426,8 +1295,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// What the open transactions found on the versions of `collection` that
-    /// they marked: by version and transaction, the mark before.
     fn marks_found_by_open_writers(
         &self,
         collection: &str,
@@ -1456,15 +1323,6 @@ impl RedDBRuntime {
         found
     }
 
-    /// Fails if somebody else has changed one of the `written` rows of
-    /// `collection` and committed since `snapshot`. The answer does not depend
-    /// on which versions a checkpoint has moved to the disk.
-    ///
-    /// Every version but the first closed the one before it, so the version
-    /// that the transaction replaced knows who came after it. If the last one to
-    /// mark it is still open, that one has noted which mark it found. The other
-    /// versions of a row are looked for only if such a note is missing, because
-    /// an undo is running, and on a branch.
     fn check_rows_written_by_others(
         &self,
         collection: &str,
@@ -1494,8 +1352,6 @@ impl RedDBRuntime {
         } else {
             self.closed_in_table_since(collection, snapshot, own_xids)
         };
-        // Rows of which a committed writer said that it closes a version. It
-        // can have failed before it did: the version itself decides.
         let mut touched = HashSet::new();
         if let Some(closed) = &closed {
             let mut rows = HashSet::with_capacity(written.len());
@@ -1537,7 +1393,6 @@ impl RedDBRuntime {
                     None if row.replaced.is_state || own_xids.contains(&row.replaced.made_by) => {
                         continue
                     }
-                    // A TRUNCATE or a DELETE that keeps no old versions.
                     None => {
                         return Err(RedDBError::Query(format!(
                             "serialization conflict: table row {collection}/{} was removed by another client",
@@ -1656,7 +1511,6 @@ impl RedDBRuntime {
             by_collection.entry(&row.collection).or_default().push(row);
         }
         for (collection, rows) in &mut by_collection {
-            // Neighbours are on the same page, if they have to be read.
             rows.sort_unstable_by_key(|row| row.old_id);
             self.check_rows_written_by_others(collection, rows, snapshot, own_xids)?;
         }
@@ -1685,7 +1539,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The running transaction stores rows for these keys.
     pub(super) fn record_pending_kv_keys<'k>(
         &self,
         collection: &str,
@@ -1702,9 +1555,6 @@ impl RedDBRuntime {
             .extend(keys.map(|key| (xid, collection.to_string(), key.to_string())));
     }
 
-    /// The keys that the transaction wrote, with their locks. COMMIT holds
-    /// them, as `KV PUT` does, from its look for rows of other writers until
-    /// its own rows are visible. Take them before the publication fence.
     pub(super) fn lock_written_keys(&self, conn_id: u64) -> WrittenKeys {
         let mut keys = std::collections::BTreeMap::<_, Vec<_>>::new();
         if let Some(pending) = self.inner.pending_kv_keys.read().get(&conn_id) {
@@ -1730,8 +1580,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse a COMMIT that would leave a key with two rows: another writer
-    /// stored one after this transaction began.
     pub(super) fn check_key_write_conflicts(
         &self,
         written: &WrittenKeys,
@@ -1797,8 +1645,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The transaction `xid` has stored its pushes with a key. Call it before
-    /// anybody can see them.
     pub(crate) fn note_pushed_keys(&self, conn_id: u64, xid: u64) {
         let pending = self.inner.pending_queue_dedup.read();
         if let Some(pushed) = pending.get(&conn_id).filter(|pushed| !pushed.is_empty()) {
@@ -1810,8 +1656,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Marks what the transaction replaced and closed as closed by it. Somebody
-    /// who was rolled back in the meantime can have marked it in between.
     pub(crate) fn restore_pending_write_stamps(&self, conn_id: u64) -> RedDBResult<()> {
         let versioned_updates = self
             .inner
@@ -1891,7 +1735,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The collections with updates of the open transaction, sorted by name.
     pub(crate) fn topologies_of_updates(
         &self,
         conn_id: u64,
@@ -1919,8 +1762,6 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-        // Undo newest versions first so repeated writes restore the original chain.
-        // The journal is gone: an error in one row must not leave out the rest.
         let mut failure = None;
         for (collection, old_id, new_id, xid, previous_xmax, _) in pending.into_iter().rev() {
             let topology_lock = self.index_store_ref().collection_topology_lock(&collection);
@@ -1943,8 +1784,6 @@ impl RedDBRuntime {
         failure.map_or(Ok(()), Err)
     }
 
-    /// The mark that the undo of a later writer puts back on a row: the one it
-    /// found there, unless the writer of that one is undone as well.
     pub(crate) fn mark_before(&self, previous_xmax: u64) -> u64 {
         if previous_xmax != 0 && self.snapshot_manager().is_undone(previous_xmax) {
             0
@@ -1953,9 +1792,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Undoes one versioned UPDATE. The old version and its index entries are
-    /// back before the new version and its entries go: at no moment does an
-    /// INSERT that checks a unique key find the key without a version.
     pub(crate) fn revive_versioned_update(
         &self,
         collection: &str,
@@ -1990,10 +1826,6 @@ impl RedDBRuntime {
                     store.context_index().index_entity(collection, &old);
                     super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
                 }
-                // Another writer may have marked the old version after this
-                // one did. Its undo takes back the mark and does not know that
-                // this UPDATE removed the entries: they are put back here
-                // unless that writer has committed.
                 if !self.xid_is_committed(closed_by) {
                     old_fields = Some(crate::application::ports::entity_row_fields_snapshot(&old));
                 }
@@ -2026,10 +1858,6 @@ impl RedDBRuntime {
         indexed
     }
 
-    /// Flush tombstones on COMMIT. The xmax stamp is already the durable
-    /// delete marker; commit only drops the rollback journal and emits
-    /// side effects. Physical reclamation is left for VACUUM so old
-    /// snapshots can still resolve the pre-delete row version.
     pub(crate) fn finalize_pending_tombstones(&self, conn_id: u64) {
         self.keep_queue_changes(conn_id);
         self.log_transaction_changes(conn_id);
@@ -2047,8 +1875,6 @@ impl RedDBRuntime {
             }
             store.context_index().remove_entity(id);
             self.invalidate_result_cache_for_table(&collection);
-            // Primary CDC identities are allocated before the durable outbox
-            // captures their restart frontier.
             if self.primary_replication().is_none() {
                 let delete = crate::replication::cdc::ChangeOperation::Delete;
                 self.note_deleted_tenants(delete, &collection, &[id]);
@@ -2057,12 +1883,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Revive tombstones on ROLLBACK — reset `xmax` to 0 so the tuples
-    /// become visible again to future snapshots. Best-effort: a row
-    /// already reclaimed by a concurrent VACUUM stays gone, but VACUUM
-    /// never reclaims tuples whose xmax is still referenced by any
-    /// active snapshot, so this case is only reachable via external
-    /// storage corruption.
     pub(crate) fn revive_pending_tombstones(&self, conn_id: u64) {
         self.undo_queue_changes(conn_id, 0);
         let Some(pending) = self.inner.pending_tombstones.write().remove(&conn_id) else {
@@ -2097,17 +1917,12 @@ impl RedDBRuntime {
         }
     }
 
-    /// Slice C of PRD #718 — accessor for the local wait registry.
     pub fn queue_wait_registry(
         &self,
     ) -> std::sync::Arc<crate::runtime::queue_wait_registry::QueueWaitRegistry> {
         self.inner.queue_wait_registry.clone()
     }
 
-    /// Buffer a `(scope, queue)` wake on the current connection so it
-    /// fires post-COMMIT, or notify immediately if no transaction is
-    /// open (autocommit path). The wait registry only ever observes
-    /// notifies for committed work — rollback drops the buffer.
     pub(crate) fn record_queue_wake(&self, scope: &str, queue: &str) {
         if self.current_xid().is_some() {
             let conn_id = current_connection_id();
@@ -2170,20 +1985,6 @@ impl RedDBRuntime {
         self.discard_transaction_changes(conn_id);
     }
 
-    /// Phase 1.1 MVCC universal: post-save hook that stamps `xmin` on a
-    /// freshly-inserted entity when the current connection holds an
-    /// open transaction. Used by graph / queue / timeseries
-    /// write paths that go through the DevX builder API (`db.node(...)
-    /// .save()` and friends) — those live in the storage crate and
-    /// can't reach `current_xid()` without crossing layers, so the
-    /// application layer calls this helper right after `save()` to
-    /// finalise the MVCC stamp.
-    ///
-    /// Autocommit (outside BEGIN) is a no-op — no extra lookup or
-    /// write, so the non-transactional hot path stays untouched.
-    ///
-    /// Best-effort: if the collection or entity disappears between
-    /// the save and the stamp (concurrent DROP), we silently skip.
     pub(crate) fn stamp_xmin_if_in_txn(
         &self,
         collection: &str,
@@ -2202,16 +2003,8 @@ impl RedDBRuntime {
         }
     }
 
-    /// Revive tombstones stamped by `stamper_xid` or any sub-xid
-    /// allocated after it (Phase 2.3.2e savepoint rollback). Any
-    /// pending entries with `xid < stamper_xid` stay queued because
-    /// they belong to the enclosing scope — they'll either flush on
-    /// COMMIT or revive on an outer ROLLBACK TO SAVEPOINT.
-    ///
-    /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
         self.undo_queue_changes(conn_id, stamper_xid);
-        // A VERSIONED queue keeps the row of the key. The key is free again.
         if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
             keys.retain(|key| key.writer < stamper_xid);
         }
@@ -2225,7 +2018,6 @@ impl RedDBRuntime {
         let mut revived = 0usize;
         pending.retain(|(collection, id, xid, previous_xmax, epoch, _)| {
             if *xid < stamper_xid {
-                // Stamped before the savepoint — keep in queue.
                 return true;
             }
             self.snapshot_manager().note_undoing(*xid);
@@ -2255,33 +2047,12 @@ impl RedDBRuntime {
         revived
     }
 
-    /// Return the snapshot the current connection should use for visibility
-    /// checks (Phase 2.3 PG parity).
-    ///
-    /// * If the connection is inside a READ COMMITTED transaction, capture
-    ///   a fresh statement snapshot while preserving the transaction's xid
-    ///   and write-set lifecycle.
-    /// * If the connection is inside a SNAPSHOT transaction, reuse the
-    ///   snapshot stored in its `TxnContext`.
-    /// * Otherwise (autocommit), capture a fresh snapshot tied to an
-    ///   implicit xid=0 — the read path treats pre-MVCC rows as always
-    ///   visible so this degrades to "see everything committed".
     pub fn current_snapshot(&self) -> crate::storage::transaction::snapshot::Snapshot {
         self.inner
             .transaction_state
             .current_snapshot(current_connection_id())
     }
 
-    /// The active transaction of the current connection, or `None` when
-    /// running outside a BEGIN/COMMIT block. A write path that stamps
-    /// `xmin`/`xmax` on tuples gets the number from
-    /// [`write_xid`](Self::write_xid) instead.
-    /// Phase 2.3.2e: when a savepoint is open, `writer_xid` returns the
-    /// sub-xid so new writes can be selectively rolled back. Otherwise
-    /// the parent txn's xid is returned, matching pre-savepoint
-    /// behaviour. Callers that need the enclosing *transaction* xid
-    /// (e.g. VACUUM min-active calculations) should read `ctx.xid`
-    /// directly.
     pub fn current_xid(&self) -> Option<OpenXid> {
         self.inner
             .transaction_state
@@ -2289,11 +2060,6 @@ impl RedDBRuntime {
             .map(OpenXid)
     }
 
-    /// The number with which the current connection's transaction changes rows
-    /// of `collection`, or `None` outside of one. From here on the
-    /// transaction counts as a writer of `collection`, so take the number
-    /// before the first row or index entry changes; see
-    /// [`SnapshotManager::will_change`](crate::storage::transaction::snapshot::SnapshotManager::will_change).
     pub(crate) fn write_xid(
         &self,
         collection: &str,
@@ -2306,9 +2072,6 @@ impl RedDBRuntime {
         Some(xid)
     }
 
-    /// [`write_xid`](Self::write_xid) for a change that closes the row
-    /// versions `closes` and no other, or none at all. A reader that still
-    /// needs one of them finds it although the indexes have lost it.
     pub(crate) fn write_xid_closing<I>(
         &self,
         collection: &str,
@@ -2328,8 +2091,6 @@ impl RedDBRuntime {
         Some(xid)
     }
 
-    /// Marks `collection` while one of its writers that lists what it closes
-    /// changes its index entries. Only the rows of a table are listed.
     pub(crate) fn begin_row_mutation(
         &self,
         collection: &str,
@@ -2348,8 +2109,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Marks the time between the commit of the first of `applied` and the
-    /// last of their index entries, for autocommit UPDATEs.
     pub(crate) fn begin_update_publication(
         &self,
         collection: &str,
@@ -2375,16 +2134,10 @@ impl RedDBRuntime {
         xids
     }
 
-    /// `true` when the given connection id has an open `BEGIN`. Issue
-    /// #760 — `OpenStream` consults this to refuse output streams that
-    /// would otherwise collide with an interactive transaction (see
-    /// ADR 0029 "Transaction interaction").
     pub fn connection_in_transaction(&self, conn_id: u64) -> bool {
         self.inner.transaction_state.in_transaction(conn_id)
     }
 
-    /// Access the shared `SnapshotManager` — useful for VACUUM to compute
-    /// the oldest-active xid when reclaiming dead tuples.
     pub fn snapshot_manager(&self) -> Arc<crate::storage::transaction::snapshot::SnapshotManager> {
         self.inner.transaction_state.snapshot_manager()
     }
@@ -2393,24 +2146,10 @@ impl RedDBRuntime {
         self.mvcc_cutoff_xid(true)
     }
 
-    /// Reclamation horizon for one collection (#2895). VCS commit pins are
-    /// permanent and rehydrated on every open, so honoring them everywhere
-    /// froze history reclamation for the whole store after the first commit
-    /// (every `APPLY MIGRATION` records one). Only versioned collections and
-    /// internal metadata serve `AS OF` reads, so only they keep those pins;
-    /// live transactions and captured statement snapshots still protect
-    /// every collection.
-    ///
-    /// Reclaimers decide under `vault_publication_lock`, which also fences
-    /// `vcs_set_versioned`, so the decision cannot race an opt-in.
     pub(crate) fn mvcc_vacuum_cutoff_xid_for(
         &self,
         collection: &str,
     ) -> RedDBResult<crate::storage::transaction::snapshot::Xid> {
-        // The control-event ledger is outside the VCS, and its reads hide an
-        // expired event by the clock whatever they are `AS OF`: no read can
-        // address an event that retention removed. Honouring commit pins there
-        // kept every removed event on disk for as long as any commit existed.
         let addressable_by_as_of = collection != super::control_events::CONTROL_EVENTS_COLLECTION
             && (collection.starts_with("red_")
                 || collection.starts_with("red.")
@@ -2440,10 +2179,6 @@ impl RedDBRuntime {
         cutoff
     }
 
-    /// Own-tx xids (parent + open/released savepoints) for the current
-    /// connection. Transports + tests that build a `SnapshotContext`
-    /// manually (outside the `execute_query` scope) need this set so
-    /// the writer's own uncommitted tuples stay visible to self.
     pub fn current_txn_own_xids(
         &self,
     ) -> std::collections::HashSet<crate::storage::transaction::snapshot::Xid> {
@@ -2453,7 +2188,6 @@ impl RedDBRuntime {
     }
 }
 
-/// The answer of [`RedDBRuntime::chunk_checkpoints_for`], in force while it lives.
 pub(crate) struct ChunkCheckpoints(bool);
 
 impl Drop for ChunkCheckpoints {
@@ -2522,8 +2256,7 @@ mod b109a_document_mvcc_tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
         )
         .unwrap();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     }
 
@@ -2540,8 +2273,6 @@ mod b109a_document_mvcc_tests {
         exec_conn(&rt, 1, "CREATE COLLECTION docs KIND document");
         let store = rt.db().store();
         let before = store.wal_fsync_count();
-        // Park each writer *after* enqueue. The first writer retaining either
-        // publication fence would prevent the other seven from arriving.
         std::thread::scope(|scope| {
             let (ready, arrivals) = mpsc::channel();
             let mut releases = Vec::new();
@@ -2613,8 +2344,6 @@ mod b109a_document_mvcc_tests {
                 arrived.recv_timeout(Duration::from_secs(30)).unwrap();
                 exec_conn(&rt, 3, "BEGIN ISOLATION LEVEL REPEATABLE READ");
                 assert!(doc_tuples(&exec_conn(&rt, 3, B138_READ)).is_empty());
-                // The writer must be able to finish and publish while the
-                // checkpoint thread owns the exclusive publication fence.
                 let _guard = store.vault_publication_lock.lock();
                 release.send(()).unwrap();
                 store.persist().unwrap();
@@ -2645,7 +2374,7 @@ mod b109a_document_mvcc_tests {
             store
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::Release);
-            let err = rt.execute_query(B138_INSERT).unwrap_err();
+            let err = rt.exec_err(B138_INSERT);
             assert!(
                 err.to_string()
                     .contains("injected deferred WAL append failure"),
@@ -2696,8 +2425,6 @@ mod b109a_document_mvcc_tests {
         let full_sql = "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC";
         let page_sql =
             "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC LIMIT 10 OFFSET 5";
-
-        // Reader on conn 20 opens a REPEATABLE READ snapshot and captures baseline reads.
         exec_conn(rt, 20, "BEGIN ISOLATION LEVEL REPEATABLE READ");
         let rr_full_before = doc_tuples(&exec_conn(rt, 20, full_sql));
         let rr_page_before = doc_tuples(&exec_conn(rt, 20, page_sql));
@@ -2717,9 +2444,6 @@ mod b109a_document_mvcc_tests {
             !rr_full_before.iter().any(|(d, _)| *d == insert_id),
             "new insert doc must not exist before concurrent insert"
         );
-
-        // Writer on conn 10 executes concurrent autocommit single-row INSERT,
-        // multi-row INSERT, direct EntityPort::create_document, UPDATE, and DELETE.
         exec_conn(
             rt,
             10,
@@ -2742,9 +2466,7 @@ mod b109a_document_mvcc_tests {
             rt.create_document(CreateDocumentInput {
                 collection: "b109_docs".to_string(),
                 body: crate::json!({"doc_id": api_id, "score": 9996}),
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
             .expect("direct create_document")
         };
@@ -2762,8 +2484,6 @@ mod b109a_document_mvcc_tests {
             10,
             &format!("DELETE FROM b109_docs WHERE doc_id = {delete_id}"),
         );
-
-        // Verify all rows of the multi-row autocommit INSERT share ONE non-zero xmin.
         {
             let mgr = rt
                 .db()
@@ -2797,8 +2517,6 @@ mod b109a_document_mvcc_tests {
                 "multi-row autocommit DOCUMENT insert must share one single commit-boundary xmin"
             );
         }
-
-        // Reader on conn 20 MUST still see bit-for-bit identical full & paginated tuples!
         let rr_full_after = doc_tuples(&exec_conn(rt, 20, full_sql));
         let rr_page_after = doc_tuples(&exec_conn(rt, 20, page_sql));
         assert_eq!(
@@ -2809,8 +2527,6 @@ mod b109a_document_mvcc_tests {
             rr_page_after, rr_page_before,
             "REPEATABLE READ paginated DOCUMENT scan must isolate concurrent INSERT/UPDATE/DELETE"
         );
-
-        // Autocommit control on conn 10 sees every mutation immediately.
         let auto_full = doc_tuples(&exec_conn(rt, 10, full_sql));
         assert!(auto_full.contains(&(insert_id, 9999)));
         assert!(auto_full.contains(&(batch_a, 9998)));
@@ -2819,8 +2535,6 @@ mod b109a_document_mvcc_tests {
         assert!(auto_full.contains(&(update_id, 8888)));
         assert!(!auto_full.iter().any(|(d, _)| *d == delete_id));
         assert!(auto_full.iter().any(|(d, _)| *d == 0));
-
-        // After COMMIT, conn 20 sees the exact same post-mutation state as autocommit.
         exec_conn(rt, 20, "COMMIT");
         let post_commit_full = doc_tuples(&exec_conn(rt, 20, full_sql));
         assert_eq!(
@@ -2838,12 +2552,8 @@ mod b109a_document_mvcc_tests {
         {
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
                 .expect("open persistent rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            rt.execute_query("CREATE COLLECTION b109_docs KIND document")
-                .expect("create document collection");
-
-            // Seed 40 baseline documents (1..=40) via multi-row autocommit INSERT.
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE COLLECTION b109_docs KIND document");
             let values = (1i64..=40)
                 .map(|i| {
                     let score = ((i * 37) % 100) + 10;
@@ -2856,9 +2566,6 @@ mod b109a_document_mvcc_tests {
                 10,
                 &format!("INSERT INTO b109_docs DOCUMENT VALUES {values}"),
             );
-
-            // Inject a legacy pre-MVCC `xmin = 0` document directly via RowBuilder::save()
-            // to guarantee legacy `.rdb` entities with `xmin = 0` stay 100% readable.
             let legacy_body = crate::document_body::serialize_document_body(
                 &crate::json!({"doc_id": 0, "score": 5}),
                 rt.binary_document_body_enabled(),
@@ -2875,21 +2582,14 @@ mod b109a_document_mvcc_tests {
                 .get("b109_docs", legacy_id)
                 .expect("legacy entity");
             assert_eq!(legacy_entity.xmin, 0, "legacy control must have xmin == 0");
-
-            // Phase 1: Resident DOCUMENT collection RR isolation (INSERT 41, UPDATE 35, DELETE 16).
             verify_rr_cycle(&rt, 41, 35, 16);
-
-            // Checkpoint & flush to persistent `.rdb` before cold reopen.
             rt.checkpoint().expect("checkpoint b109a");
             rt.graceful_shutdown(true).expect("shutdown");
         }
-
-        // Phase 2: Cold reopen persistent `.rdb` — verify backed/reopened RR isolation + legacy xmin=0!
         {
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
                 .expect("reopen persistent rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_rr_cycle(&rt, 51, 34, 15);
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }

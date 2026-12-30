@@ -1,7 +1,3 @@
-//! A Windows writer can reuse a checksum while its kernel handle continuously
-//! denies other write opens (including pre-existing writable file mappings).
-//! The proof belongs to the writer lifetime and one physical file, not a path.
-
 use super::*;
 use crate::vfs::windows_file_id;
 use std::os::windows::fs::OpenOptionsExt;
@@ -13,8 +9,6 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(super) fn read_fence(file: &File) -> Option<File> {
-    // SAFETY: ReOpenFile returns an independently owned synchronous handle
-    // to the same object. Only the successful handle is transferred to File.
     let handle = unsafe {
         ReOpenFile(
             file.as_raw_handle(),
@@ -61,26 +55,18 @@ impl Writer {
     }
 
     pub(super) fn open_append(&self, path: &Path) -> std::io::Result<Option<ProtectedAppend>> {
-        // Take before every fallible operation; an error closes the protected
-        // handle and cannot leave a proof for a partially published commit.
         let cached = self
             .validated
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(state) = cached {
-            // This handle only identifies the path. Data I/O uses the protected handle.
             let named = OpenOptions::new()
                 .access_mode(FILE_READ_ATTRIBUTES)
                 .open(path)?;
             self.check_identity(&named)?;
             return Ok(Some(ProtectedAppend::Cached(state)));
         }
-        // A writable handle or mapping already held by another caller makes
-        // this reservation fail. The ordinary append then verifies the bytes.
-        // Open with FILE_FLAG_WRITE_THROUGH so overwrites into the preallocated
-        // circular WAL region and alternate superblock slot reach non-volatile
-        // media via NVMe/SCSI FUA without a volume-wide FlushFileBuffers stall.
         let file = match OpenOptions::new()
             .read(true)
             .write(true)

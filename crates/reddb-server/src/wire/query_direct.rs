@@ -1,21 +1,3 @@
-//! Zero-copy scan path for MSG_QUERY_BINARY.
-//!
-//! Serves a narrow class of SELECT queries directly from segment
-//! entities to the wire response buffer, bypassing the allocation of
-//! intermediate `UnifiedRecord`s that `runtime.execute_query` →
-//! `encode_result` would otherwise build (~4200 records × 1k queries
-//! on the `select_range` bench, where each record clones a `Vec<Value>`
-//! and bumps an `Arc<Vec<String>>` schema).
-//!
-//! The fast path is a pure optimisation: callers fall back to the
-//! standard path whenever `try_handle_query_binary_direct` returns
-//! None. Shape constraints are deliberately tight — only eligible
-//! cases go direct; everything else returns None unchanged.
-//!
-//! This path knows nothing about logins, rights, row policies, tenants or
-//! masks. Every scan therefore gets its table from [`open_unchecked_table`],
-//! which gives it out only to a caller to whom none of those apply.
-
 use super::protocol::encode_value;
 use std::sync::Arc;
 
@@ -37,10 +19,6 @@ use reddb_wire::legacy::{
     set_result_payload_row_count,
 };
 
-/// The table for a direct scan, or `None` when the standard path must run the
-/// statement: it has the checks (login, table and column rights, row policies,
-/// tenancy, masks, audit rules, read limits) and this path has none of them.
-/// Take it before any index is asked: an empty answer needs the checks too.
 fn open_unchecked_table(runtime: &RedDBRuntime, table: &str) -> Option<Arc<SegmentManager>> {
     if !runtime.fast_point_lookup_context_eligible()
         || crate::runtime::rls_injection::rls_is_enabled(runtime, table)
@@ -54,17 +32,10 @@ fn open_unchecked_table(runtime: &RedDBRuntime, table: &str) -> Option<Arc<Segme
     db.store().get_collection(table)
 }
 
-/// Try to serve a binary SELECT via the zero-copy scan path.
-///
-/// Returns `Some(wire_response)` when the query matches the fast-path
-/// shape and was executed; returns `None` to signal the caller should
-/// fall back to the standard `execute_query` + `encode_result` path.
 pub(crate) fn try_handle_query_binary_direct(
     runtime: &RedDBRuntime,
     sql: &str,
 ) -> Option<BinaryQueryResponse> {
-    // Every scan below checks this again. Asked here, a caller who needs the
-    // standard path doesn't pay for a second parse.
     if !runtime.fast_point_lookup_context_eligible() {
         return None;
     }
@@ -73,9 +44,6 @@ pub(crate) fn try_handle_query_binary_direct(
     })
 }
 
-/// Serve an already parsed SELECT, such as a bound prepared statement, via the
-/// zero-copy scan path. `None` means the same as for
-/// [`try_handle_query_binary_direct`].
 pub(super) fn try_direct_scan(
     runtime: &RedDBRuntime,
     tq: &TableQuery,
@@ -86,9 +54,6 @@ pub(super) fn try_direct_scan(
     with_stable_indexes(runtime, || execute_direct_scan(runtime, tq))
 }
 
-/// Runs `scan`, but only while no transaction is open and no index changes.
-/// An index knows the newest version of a row alone, so a scan could miss a row
-/// that another client is changing.
 fn with_stable_indexes(
     runtime: &RedDBRuntime,
     scan: impl FnOnce() -> Option<BinaryQueryResponse>,
@@ -130,8 +95,6 @@ fn try_handle_query_binary_direct_inner(
     runtime: &RedDBRuntime,
     sql: &str,
 ) -> Option<BinaryQueryResponse> {
-    // Cheap prefix gate. Avoid parse for anything not a plain SELECT
-    // (WITHIN, EXPLAIN, SET, BEGIN, …).
     let trimmed = sql.trim_start();
     if trimmed.len() < 6 {
         return None;
@@ -139,11 +102,6 @@ fn try_handle_query_binary_direct_inner(
     if !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
         return None;
     }
-
-    // Micro-fast-path for the benchmark's point lookup shape:
-    // `SELECT id, ... FROM t WHERE id = N`. This avoids the full SQL
-    // parser on high-QPS indexed point reads. The recognizer is deliberately
-    // tiny; any alias/function/operator/extra clause falls back below.
     if let Some(parsed) = parse_simple_hash_eq_select(trimmed) {
         if let Some(resp) = execute_simple_hash_eq_select(runtime, &parsed) {
             return Some(resp);
@@ -164,9 +122,6 @@ fn try_handle_query_binary_direct_inner(
             return Some(resp);
         }
     }
-
-    // Full parse. Cost ~50µs; amortised by the record allocations
-    // skipped on hit. On miss the caller re-parses via `handle_query`.
     let expr = reddb_rql::modes::parse_multi(sql).ok()?;
     let tq = match &expr {
         QueryExpr::Table(tq) => tq,
@@ -180,11 +135,6 @@ fn try_handle_query_binary_direct_inner(
     execute_direct_scan(runtime, tq)
 }
 
-/// True when `filter` is a single leaf that `try_sorted_index_lookup`
-/// can resolve without needing post-filter evaluation. For leaves the
-/// index scan's LIMIT pushdown returns exactly the rows we want;
-/// for composite `And`/`Or`/`Not` we need every row the index returns
-/// to clear the full predicate before we can count it towards LIMIT.
 fn filter_is_single_indexable_leaf(filter: &Filter) -> bool {
     matches!(
         filter,
@@ -192,11 +142,6 @@ fn filter_is_single_indexable_leaf(filter: &Filter) -> bool {
     )
 }
 
-/// Detects the `And(leaf_a, leaf_b)` shape where **both** leaves resolve to
-/// an exact index result (sorted range or hash-eq). When this holds,
-/// `try_sorted_index_lookup` intersects the two id sets, and the intersection
-/// is a complete answer to the full filter — so the outer LIMIT can be pushed
-/// through to the intersector without losing rows.
 fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     if let Some(source) = &tq.source {
         if !matches!(source, TableSource::Name(_)) {
@@ -215,8 +160,6 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     if tq.offset.is_some() {
         return false;
     }
-    // This path runs without a statement, so it can't tell who asks for a
-    // secret, a stored value or an embedding.
     if tq
         .where_expr
         .as_ref()
@@ -245,10 +188,6 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
 fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<BinaryQueryResponse> {
     let manager = open_unchecked_table(runtime, &tq.table)?;
     let effective_filter = crate::runtime::query_exec::bound_table_filter(&runtime.db(), tq);
-
-    // Defer to execute_query's point-lookup path when WHERE reduces
-    // to `rid = N` — that path handles MVCC + error shapes
-    // we don't want to re-implement here.
     if extract_entity_id_from_filter(&effective_filter).is_some() {
         return None;
     }
@@ -266,19 +205,12 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
         .select_items
         .iter()
         .any(|item| matches!(item, SelectItem::Wildcard));
-    // `*` met a row with a field that the answer has no column for. Only the
-    // standard path can list the fields of every row.
     let mut unlisted_field = false;
 
-    // Inline row-emit macro — avoids a shared `FnMut` closure whose
-    // state captures force every call through an indirect dispatch,
-    // measurably slower on the select_filtered hot loop (AND filter
-    // with single-indexed leaf can iterate tens of thousands of ids).
     macro_rules! emit_one {
         ($entity:expr) => {{
             let entity: &UnifiedEntity = $entity;
             if !entity.data.is_row() || !entity_visible_under_current_snapshot(entity) {
-                // skip
             } else if let EntityData::Row(ref row) = entity.data {
                 if cols.is_none() {
                     _columns_charge =
@@ -310,15 +242,7 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
     }
 
     if let Some(filter) = effective_filter.as_ref() {
-        // ── Filtered / indexed path ───────────────────────────────
         let idx_store = runtime.index_store_ref();
-        // LIMIT pushdown is only safe when the filter is a single
-        // indexable leaf. For composite `And(_, _)` we can't push the
-        // outer LIMIT to `try_sorted_index_lookup`, because that
-        // propagates it to each leaf's index scan — truncating the
-        // candidate sets before the intersection and dropping matches.
-        // (See `fast_path_and_with_limit_returns_same_row_count_as_standard`
-        //  for the regression-guard.)
         let index_limit = if filter_is_single_indexable_leaf(filter) {
             limit
         } else {
@@ -329,7 +253,6 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
             Ok(None) => match try_hash_eq_lookup(filter, tq.table.as_str(), idx_store) {
                 Ok(ids) => {
                     let ids = ids?;
-                    // The key of `7` is not the key of a stored `7.0`.
                     if ids.is_empty() && !hash_miss_answers_filter(&db, &tq.table, filter) {
                         return None;
                     }
@@ -380,13 +303,9 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
             }
             !unlisted_field && !body.failed() && (row_count as usize) < hard_limit
         });
-        // A frame already contains any accepted prefix. Publish only an error
-        // on a rejected predicate/read, never that partial result or a retry.
         if let Some(error) = predicate_error.or_else(|| scan.err().map(crate::RedDBError::from)) {
             return Some(build_legacy_error_frame(error.to_string().as_bytes()).into());
         }
-        // Deleted rows can fill the LIMIT of the lookup. The standard path
-        // then looks up every candidate.
         if !body.failed()
             && index_limit
                 .is_some_and(|limit| lookup_stopped_too_early(ids.len(), limit, row_count as usize))
@@ -394,10 +313,6 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
             return None;
         }
     } else {
-        // ── Unfiltered LIMIT path ─────────────────────────────────
-        // Require explicit LIMIT — we don't want to materialise an
-        // unbounded scan here (the runtime's canonical path has the
-        // parallel-scan branch for that).
         limit?;
         let scan = manager.try_for_each_entity(usize::MAX, |entity| {
             if body.failed() || (row_count as usize) >= hard_limit {
@@ -749,8 +664,6 @@ fn execute_simple_hash_eq_select(
     let manager = open_unchecked_table(runtime, &parsed.table)?;
     let idx_store = runtime.index_store_ref();
     let idx = idx_store.find_hash_index_for_column(&parsed.table, &parsed.filter_column)?;
-    // Key and row check below are those of an INTEGER. A BIGINT or a FLOAT also
-    // holds the value, so the standard path answers for other types.
     if !stores_integers(runtime, &parsed.table, &parsed.filter_column) {
         return None;
     }
@@ -1045,10 +958,6 @@ fn execute_simple_ordered_complex_select(
     let mut encoded_rows: Vec<Option<GrowingQueryBuffer<'_>>> =
         Vec::with_capacity(candidate_ids.len());
     encoded_rows.resize_with(candidate_ids.len(), || None);
-    // Segment traversal need not match candidate order. Retain each admitted row
-    // in its input slot, then append in the sorted order, charging both owners.
-    // Keep the row owner inline: a shared Bytes owner would add one unaccounted
-    // heap allocation per row even though these rows never need to be cloned.
     let scan = manager.try_for_each_id(&candidate_ids, usize::MAX, |candidate_idx, entity| {
         if body.failed() {
             return false;
@@ -1181,8 +1090,6 @@ impl RowFieldAccessor {
 
     fn value<'a>(&self, row: &'a RowData) -> Option<&'a Value> {
         match self {
-            // A row can have its own order: after `ALTER TABLE`, or when an `INSERT`
-            // left a column out.
             Self::Index { index, name }
                 if row
                     .schema
@@ -1361,8 +1268,6 @@ enum WireColumnSource {
     RowName(Arc<str>),
 }
 
-/// Whether `columns` has every field of `row`. The column list of a table keeps
-/// its first form until a restart, so a row can have a field that came later.
 fn lists_every_field(
     columns: &[WireColumn],
     row: &RowData,
@@ -1680,8 +1585,7 @@ mod tests {
     }
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("runtime should open in-memory")
+        RedDBRuntime::in_memory().expect("runtime should open in-memory")
     }
 
     fn decode_wire_header(bytes: &[u8]) -> (Vec<String>, u32, usize) {
@@ -1701,20 +1605,15 @@ mod tests {
     }
 
     fn seed_users(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
-            .unwrap();
-        rt.execute_query(
+        rt.exec("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
+        rt.exec(
             "INSERT INTO users (id, name, city, age) VALUES \
              (1, 'a', 'NYC', 25), (2, 'b', 'LA', 30), (3, 'c', 'NYC', 35), \
              (4, 'd', 'NYC', 40), (5, 'e', 'LA', 45)",
-        )
-        .unwrap();
+        );
     }
 
-    /// Whether each scan serves the caller, asked directly: a new caller of a
-    /// scan can't forget the check.
     fn scans_serve(rt: &RedDBRuntime) -> [bool; 6] {
         const RANGE: &str = "SELECT id, note FROM scans WHERE age BETWEEN 20 AND 40";
         const TEXT: &str = "SELECT id, note FROM scans WHERE city = 'NYC' AND age > 20";
@@ -1768,11 +1667,10 @@ mod tests {
 
         let caller = |user: Option<&str>, tenant: Option<&str>, anonymous| SnapshotBundle {
             anonymous,
-            peer: Default::default(),
-            snapshot: None,
             auth: user.map(|user| (user.to_string(), crate::auth::Role::Admin)),
             auth_principal: user.map(crate::auth::UserId::platform),
             tenant: tenant.map(str::to_string),
+            ..Default::default()
         };
         for (who, bundle) in [
             ("a login", caller(Some("root"), None, false)),
@@ -1789,8 +1687,7 @@ mod tests {
             );
         }
 
-        rt.execute_query("ALTER TABLE scans ENABLE ROW LEVEL SECURITY")
-            .unwrap();
+        rt.exec("ALTER TABLE scans ENABLE ROW LEVEL SECURITY");
         assert_eq!(scans_serve(&rt), [false; 6], "a table with row policies");
     }
 
@@ -1827,9 +1724,7 @@ mod tests {
                 started_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("query started");
-                writer_rt
-                    .execute_query("UPDATE users SET age = 26 WHERE id = 1")
-                    .expect("publish indexed update");
+                writer_rt.exec("UPDATE users SET age = 26 WHERE id = 1");
                 published_tx.send(()).expect("release query");
             });
             let response = try_handle_query_binary_direct(&rt, sql);
@@ -1891,10 +1786,6 @@ mod tests {
 
     #[test]
     fn shape_miss_unbounded_unfiltered() {
-        // SELECT * FROM t with NO WHERE and NO LIMIT must fall back —
-        // we don't want the fast path to materialise an unbounded scan
-        // here, the runtime's canonical path has the parallel-scan
-        // branch for that.
         let rt = mk_runtime();
         seed_users(&rt);
         let sql = "SELECT * FROM users";
@@ -1907,8 +1798,6 @@ mod tests {
 
     #[test]
     fn fast_path_hits_on_unfiltered_with_limit() {
-        // SELECT * FROM t LIMIT N — no WHERE but bounded: fast path
-        // scans entities with early-stop at LIMIT.
         let rt = mk_runtime();
         seed_users(&rt);
         let sql = "SELECT * FROM users LIMIT 3";
@@ -1925,8 +1814,6 @@ mod tests {
         assert_eq!(nrows, 3, "fast path should emit exactly LIMIT rows");
     }
 
-    /// A secret, a stored value or an embedding depends on who asks for it, and
-    /// the fast path does not know that.
     #[test]
     fn a_value_that_depends_on_the_caller_misses_the_fast_path() {
         let rt = mk_runtime();
@@ -1945,7 +1832,6 @@ mod tests {
     fn shape_miss_without_index() {
         let rt = mk_runtime();
         seed_users(&rt);
-        // name is not indexed — try_sorted_index_lookup returns None.
         let sql = "SELECT * FROM users WHERE name = 'a'";
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none(), "unindexed filter should miss fast path");
@@ -2054,8 +1940,7 @@ mod tests {
 
         let rt = mk_runtime();
         seed_users(&rt);
-        rt.execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let sql = "SELECT id, name FROM users WHERE id = 3";
         let resp = try_handle_query_binary_direct(&rt, sql)
@@ -2073,8 +1958,7 @@ mod tests {
     fn fast_path_returns_empty_hash_result_without_fallback() {
         let rt = mk_runtime();
         seed_users(&rt);
-        rt.execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let sql = "SELECT id, name FROM users WHERE id = 999";
         let resp = try_handle_query_binary_direct(&rt, sql)
@@ -2085,11 +1969,10 @@ mod tests {
         assert_eq!(nrows, 0);
     }
 
-    /// The rows of the direct path, or of the standard path it leaves the query to.
     fn answered_rows(rt: &RedDBRuntime, sql: &str) -> u32 {
         match try_handle_query_binary_direct(rt, sql) {
             Some(response) => decode_wire_header(&response).1,
-            None => rt.execute_query(sql).unwrap().result.records.len() as u32,
+            None => rt.exec(sql).result.records.len() as u32,
         }
     }
 
@@ -2110,7 +1993,7 @@ mod tests {
                     format!("INSERT INTO {table} (id, c) VALUES (1, {seven}), (2, NULL)"),
                     format!("CREATE INDEX ix_{table} ON {table} (c) USING {index}"),
                 ] {
-                    rt.execute_query(&sql).unwrap();
+                    rt.exec(&sql);
                 }
                 for tail in ["", " LIMIT 5"] {
                     let sql = format!("SELECT id FROM {table} WHERE c = 7{tail}");
@@ -2123,17 +2006,14 @@ mod tests {
     #[test]
     fn b410_deleted_rows_do_not_count_towards_the_limit() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE jobs (id INT, n INT)")
-            .unwrap();
+        rt.exec("CREATE TABLE jobs (id INT, n INT)");
         let rows: Vec<String> = (0..100).map(|i| format!("({i}, {i})")).collect();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO jobs (id, n) VALUES {}",
             rows.join(", ")
-        ))
-        .unwrap();
-        rt.execute_query("CREATE INDEX ix_jobs_n ON jobs (n) USING BTREE")
-            .unwrap();
-        rt.execute_query("DELETE FROM jobs WHERE id < 50").unwrap();
+        ));
+        rt.exec("CREATE INDEX ix_jobs_n ON jobs (n) USING BTREE");
+        rt.exec("DELETE FROM jobs WHERE id < 50");
         for (condition, right) in [("n >= 0", 10), ("n BETWEEN 45 AND 52", 3)] {
             let sql = format!("SELECT id FROM jobs WHERE {condition} LIMIT 10");
             assert_eq!(answered_rows(&rt, &sql), right, "{sql}");
@@ -2183,8 +2063,7 @@ mod tests {
 
         let rt = mk_runtime();
         seed_users(&rt);
-        rt.execute_query("CREATE INDEX idx_city_age ON users (city, age) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
 
         let sql = "SELECT id, city, age FROM users WHERE city = 'NYC' AND age > 30";
         let resp = try_handle_query_binary_direct(&rt, sql)
@@ -2207,20 +2086,17 @@ mod tests {
         use crate::wire::protocol::decode_value;
 
         let rt = mk_runtime();
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE users (id INT, name TEXT, email TEXT, age INT, city TEXT, score FLOAT, created_txt TEXT)",
-        )
-        .unwrap();
-        rt.execute_query("CREATE INDEX idx_city_age ON users (city, age) USING BTREE")
-            .unwrap();
-        rt.execute_query(
+        );
+        rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
+        rt.exec(
             "INSERT INTO users (id, name, email, age, city, score, created_txt) VALUES \
              (1, 'a', 'a@example.com', 30, 'NYC', 80.0, 't1'), \
              (2, 'b', 'b@example.com', 35, 'NYC', 95.0, 't2'), \
              (3, 'c', 'c@example.com', 40, 'NYC', 60.0, 't3'), \
              (4, 'd', 'd@example.com', 30, 'LA', 99.0, 't4')",
-        )
-        .unwrap();
+        );
 
         let sql = "SELECT id, score FROM users WHERE city = 'NYC' AND age BETWEEN 20 AND 45 \
                    AND score > 70 ORDER BY score DESC LIMIT 2";
@@ -2241,7 +2117,6 @@ mod tests {
     fn shape_miss_on_entity_id_lookup() {
         let rt = mk_runtime();
         seed_users(&rt);
-        // `_entity_id = N` is routed via the runtime point lookup.
         let sql = "SELECT * FROM users WHERE _entity_id = 1";
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(
@@ -2261,28 +2136,18 @@ mod tests {
 
     #[test]
     fn fast_path_pure_between_with_limit_row_count_parity() {
-        // Correctness guard for the zero-copy LIMIT 100 win in
-        // select_range. A pure BETWEEN leaf pushes LIMIT down to the
-        // sorted index and emits exactly `limit` matching rows; we
-        // must return the same row count as the standard path.
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE t (id INT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON t (age) USING BTREE")
-            .unwrap();
-        // 500 rows, age cycles 18..67 — a BETWEEN 25 AND 45 matches
-        // ~21 ages × ~10 rows each = ~210 matches; LIMIT 100 caps.
+        rt.exec("CREATE TABLE t (id INT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON t (age) USING BTREE");
         for i in 0..500 {
             let age = 18 + (i % 50);
-            rt.execute_query(&format!("INSERT INTO t (id, age) VALUES ({i}, {age})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO t (id, age) VALUES ({i}, {age})"));
         }
         let sql = "SELECT * FROM t WHERE age BETWEEN 25 AND 45 LIMIT 100";
 
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard = rt.execute_query(sql).unwrap();
+        let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
-
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         let mut pos = 2usize;
@@ -2298,36 +2163,23 @@ mod tests {
 
     #[test]
     fn fast_path_and_with_limit_returns_same_row_count_as_standard() {
-        // Regression: the fast path used to push LIMIT down to the
-        // sorted-index lookup even when only one branch of an AND was
-        // indexed, which truncated the candidate pool before the
-        // post-filter re-evaluation. Result: fast path returned ~10
-        // rows while the standard path returned 100 for the same query.
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE u (id INT, city TEXT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON u (age) USING BTREE")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_city ON u (city) USING HASH")
-            .unwrap();
-
-        // Seed 500 rows; 10% match city='NYC'. age evenly spread 18..68.
+        rt.exec("CREATE TABLE u (id INT, city TEXT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON u (age) USING BTREE");
+        rt.exec("CREATE INDEX idx_city ON u (city) USING HASH");
         let cities = ["NYC", "LA", "CHI", "HOU", "PHX"];
         for i in 0..500 {
             let city = cities[i % cities.len()];
             let age = 18 + (i % 50);
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO u (id, city, age) VALUES ({i}, '{city}', {age})"
-            ))
-            .unwrap();
+            ));
         }
 
         let sql = "SELECT * FROM u WHERE city = 'NYC' AND age > 20 LIMIT 100";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard = rt.execute_query(sql).expect("standard path ok");
+        let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
-
-        // Decode fast-path nrows from wire body.
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         let mut pos = 2usize;
@@ -2346,47 +2198,37 @@ mod tests {
     #[test]
     fn fallback_predicate_is_applied_across_scan_strategies() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE fallback_rows (id INT, role TEXT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_fallback_age ON fallback_rows (age) USING BTREE")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_fallback_id ON fallback_rows (id) USING HASH")
-            .unwrap();
-        rt.execute_query(
+        rt.exec("CREATE TABLE fallback_rows (id INT, role TEXT, age INT)");
+        rt.exec("CREATE INDEX idx_fallback_age ON fallback_rows (age) USING BTREE");
+        rt.exec("CREATE INDEX idx_fallback_id ON fallback_rows (id) USING HASH");
+        rt.exec(
             "INSERT INTO fallback_rows (id, role, age) VALUES \
              (1, 'admin', 20), (2, 'guest', 30), (3, 'admin', 40)",
-        )
-        .unwrap();
+        );
 
         let predicate = "age BETWEEN 0 AND 100 AND role = CONFIG(app.missing.role, guest)";
         let select_sql = format!("SELECT id FROM fallback_rows WHERE {predicate}");
-        let standard = rt
-            .execute_query(&select_sql)
-            .expect("standard scan succeeds");
+        let standard = rt.exec(&select_sql);
         assert_eq!(standard.result.records.len(), 1);
         assert_eq!(
             standard.result.records[0].get("id"),
             Some(&Value::Integer(2))
         );
 
-        let full_scan = rt
-            .execute_query(
-                "SELECT id FROM fallback_rows \
+        let full_scan = rt.exec(
+            "SELECT id FROM fallback_rows \
                  WHERE role = CONFIG(app.missing.role, guest) ORDER BY id",
-            )
-            .expect("full scan succeeds");
+        );
         assert_eq!(full_scan.result.records.len(), 1);
         assert_eq!(
             full_scan.result.records[0].get("id"),
             Some(&Value::Integer(2))
         );
 
-        let hash_scan = rt
-            .execute_query(
-                "SELECT id FROM fallback_rows \
+        let hash_scan = rt.exec(
+            "SELECT id FROM fallback_rows \
                  WHERE id = 1 AND role = CONFIG(app.missing.role, guest)",
-            )
-            .expect("hash-index scan succeeds");
+        );
         assert!(
             hash_scan.result.records.is_empty(),
             "hash-index scan must reject a candidate that fails the fallback predicate"
@@ -2400,11 +2242,9 @@ mod tests {
             "direct indexed scan must apply the runtime fallback predicate"
         );
 
-        let aggregate = rt
-            .execute_query(&format!(
-                "SELECT role, COUNT(*) FROM fallback_rows WHERE {predicate} GROUP BY role"
-            ))
-            .expect("aggregate scan succeeds");
+        let aggregate = rt.exec(&format!(
+            "SELECT role, COUNT(*) FROM fallback_rows WHERE {predicate} GROUP BY role"
+        ));
         assert_eq!(
             aggregate.result.records.len(),
             1,
@@ -2418,11 +2258,6 @@ mod tests {
 
     #[test]
     fn shape_eligible_select_filtered_and() {
-        // Mirrors bench_definitive_dual.py select_filtered: compound
-        // AND where one leaf has a sorted index (age) and the other
-        // doesn't (city). `try_sorted_index_lookup` handles the AND
-        // case by returning ids from the indexed leaf; the compiled
-        // filter re-evaluates the full predicate per row.
         let rt = mk_runtime();
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE city = 'NYC' AND age > 30";
@@ -2442,19 +2277,12 @@ mod tests {
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-
-        // Compare row count + column count with the standard path.
-        let standard_result = rt.execute_query(sql).expect("standard path ok");
+        let standard_result = rt.exec(sql);
         let expected_rows = standard_result.result.records.len() as u32;
-
-        // Fast response layout: [frame_header 5][body].
-        // Body: [u16 ncols][cols..][u32 nrows][(tag+bytes)*]
         assert!(fast.len() > 5);
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         assert!(ncols > 0, "expected non-zero column count");
-
-        // Skip column names — just locate nrows position.
         let mut pos = 2usize;
         for _ in 0..ncols {
             let name_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
@@ -2463,11 +2291,6 @@ mod tests {
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         pos += 4;
         assert_eq!(nrows, expected_rows, "fast path row count mismatch");
-
-        // Decode each cell — not comparing against encode_result bytes
-        // because column ordering in standard path is schema-driven
-        // and may differ for the wildcard case, but value count and
-        // type sequence must be consistent per row.
         for _ in 0..nrows {
             for _ in 0..ncols {
                 let _ = decode_value(body, &mut pos);
@@ -2482,12 +2305,9 @@ mod tests {
         use reddb_types::Value;
 
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE t (id INT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON t (age) USING BTREE")
-            .unwrap();
-        rt.execute_query("INSERT INTO t (id, age) VALUES (1, 25), (2, 30), (3, 35)")
-            .unwrap();
+        rt.exec("CREATE TABLE t (id INT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON t (age) USING BTREE");
+        rt.exec("INSERT INTO t (id, age) VALUES (1, 25), (2, 30), (3, 35)");
 
         let sql = "SELECT age AS years, id AS ident FROM t WHERE age BETWEEN 30 AND 30";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
@@ -2503,26 +2323,22 @@ mod tests {
     #[test]
     fn fast_path_full_range_after_create_index_matches_standard_count() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE users (id INT, age INT)")
-            .unwrap();
+        rt.exec("CREATE TABLE users (id INT, age INT)");
         for i in 0..500 {
             let age = 18 + (i % 60);
-            rt.execute_query(&format!("INSERT INTO users (id, age) VALUES ({i}, {age})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO users (id, age) VALUES ({i}, {age})"));
         }
-        rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 0 AND 200";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard = rt.execute_query(sql).unwrap();
+        let standard = rt.exec(sql);
         let (_cols, nrows, _pos) = decode_wire_header(&fast);
 
         assert_eq!(nrows, 500);
         assert_eq!(nrows as usize, standard.result.records.len());
     }
 
-    /// The values of the direct answer, sorted unless the statement orders them.
     fn direct_values(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<Value>> {
         let response = try_handle_query_binary_direct(rt, sql).expect(sql);
         let (columns, count, mut position) = decode_wire_header(&response);
@@ -2550,7 +2366,6 @@ mod tests {
             "ALTER TABLE t DROP COLUMN spare",
             "ALTER TABLE t ADD COLUMN later INT",
             "ALTER TABLE t ADD COLUMN extra FLOAT",
-            // Position 5, once `score`, is `extra` in these rows.
             "INSERT INTO t (id, city, age, score, later, extra) VALUES (2, 'x', 20, 2.5, 7, 90.0), (3, 'x', 30, 3.5, 7, 80.0), (4, 'x', 40, 6.5, 7, 1.0)",
             "CREATE INDEX t_id ON t (id) USING HASH",
             "CREATE INDEX t_age ON t (age) USING HASH",
@@ -2608,13 +2423,11 @@ mod tests {
             rt.execute_query(sql).expect(sql);
         }
         for sql in whole {
-            // Without a direct answer the standard path gives it.
             assert!(
                 columns(sql).is_none_or(|names| has(&names, "later")),
                 "{sql}"
             );
         }
-        // The first row still has only the first columns.
         let first = "SELECT * FROM t WHERE id = 1";
         assert!(has(&columns(first).expect(first), "a"));
     }

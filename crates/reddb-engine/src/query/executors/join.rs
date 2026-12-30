@@ -1,30 +1,3 @@
-//! JOIN Executor Algorithms
-//!
-//! Provides multiple join strategies for different scenarios:
-//! - Hash Join: O(n+m) for equi-joins, best for large datasets
-//! - Nested Loop Join: O(n*m) fallback, works with any condition
-//! - Merge Join: O(n log n + m log m) for sorted inputs
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                    JoinExecutor                              │
-//! ├─────────────────────────────────────────────────────────────┤
-//! │  ┌───────────┐  ┌───────────────┐  ┌─────────────────────┐  │
-//! │  │ Hash Join │  │ Nested Loop   │  │   Merge Join        │  │
-//! │  │  (fast)   │  │  (fallback)   │  │   (sorted)          │  │
-//! │  └─────┬─────┘  └───────┬───────┘  └──────────┬──────────┘  │
-//! │        │                │                      │             │
-//! │        └────────────────┼──────────────────────┘             │
-//! │                         ▼                                    │
-//! │              ┌──────────────────────┐                        │
-//! │              │   JoinPlanner        │                        │
-//! │              │   (cost-based)       │                        │
-//! │              └──────────────────────┘                        │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -32,38 +5,23 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use super::super::engine::binding::{Binding, Value, Var};
 use super::value_compare::total_compare_values;
 
-// ============================================================================
-// Join Types
-// ============================================================================
-
-/// Type of JOIN operation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinType {
-    /// INNER JOIN - only matching rows
     Inner,
-    /// LEFT JOIN - all left rows, matching right
     Left,
-    /// RIGHT JOIN - all right rows, matching left
     Right,
-    /// CROSS JOIN - Cartesian product
     Cross,
-    /// FULL OUTER JOIN - all rows from both
     FullOuter,
 }
 
-/// Join condition for filtering matches
 #[derive(Debug, Clone)]
 pub enum JoinCondition {
-    /// Equality on columns: left.col = right.col
     Eq(Var, Var),
-    /// Multiple equality conditions (AND)
     And(Vec<JoinCondition>),
-    /// No condition (cross join)
     None,
 }
 
 impl JoinCondition {
-    /// Get all left-side variables
     pub fn left_vars(&self) -> Vec<Var> {
         match self {
             JoinCondition::Eq(left, _) => vec![left.clone()],
@@ -74,7 +32,6 @@ impl JoinCondition {
         }
     }
 
-    /// Get all right-side variables
     pub fn right_vars(&self) -> Vec<Var> {
         match self {
             JoinCondition::Eq(_, right) => vec![right.clone()],
@@ -86,22 +43,13 @@ impl JoinCondition {
     }
 }
 
-// ============================================================================
-// Join Algorithm Selection
-// ============================================================================
-
-/// Strategy to use for executing the join
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinStrategy {
-    /// Hash join - build hash table on smaller side
     Hash,
-    /// Nested loop - iterate all combinations
     NestedLoop,
-    /// Merge join - for pre-sorted inputs
     Merge,
 }
 
-/// Statistics for choosing join strategy
 #[derive(Debug, Clone)]
 pub struct JoinStats {
     pub left_cardinality: usize,
@@ -123,25 +71,17 @@ impl Default for JoinStats {
     }
 }
 
-/// Choose optimal join strategy based on statistics
 pub fn choose_strategy(stats: &JoinStats, condition: &JoinCondition) -> JoinStrategy {
-    // Cross join always uses nested loop (no condition to hash on)
     if matches!(condition, JoinCondition::None) {
         return JoinStrategy::NestedLoop;
     }
-
-    // If both sides are sorted on join keys, use merge join
     if stats.left_sorted && stats.right_sorted {
         return JoinStrategy::Merge;
     }
-
-    // For very small tables, nested loop is fine
     let total = stats.left_cardinality * stats.right_cardinality;
     if total < 1000 {
         return JoinStrategy::NestedLoop;
     }
-
-    // Default to hash join for equi-joins
     if matches!(condition, JoinCondition::Eq(_, _) | JoinCondition::And(_)) {
         return JoinStrategy::Hash;
     }
@@ -149,11 +89,6 @@ pub fn choose_strategy(stats: &JoinStats, condition: &JoinCondition) -> JoinStra
     JoinStrategy::NestedLoop
 }
 
-// ============================================================================
-// Hash Join Implementation
-// ============================================================================
-
-/// Hash key for join matching
 #[derive(Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct HashKey(Vec<Option<Value>>);
@@ -166,9 +101,6 @@ impl Hash for HashKey {
     }
 }
 
-/// Hash one join-key column. `NULL` and an absent binding hash alike (tag 0) —
-/// they are also equal-by-absence nowhere, so a null key still finds its bucket
-/// and is then rejected by the element-wise equality check.
 fn hash_key_value<H: Hasher>(value: Option<&Value>, state: &mut H) {
     match value {
         Some(Value::String(s)) => {
@@ -205,12 +137,6 @@ fn hash_key_value<H: Hasher>(value: Option<&Value>, state: &mut H) {
     }
 }
 
-/// Hash a row's join key *in place* — without materializing an owned `HashKey`.
-/// This is the probe-side hot path: one hash per probe row, zero allocations.
-///
-/// The caller supplies a `RandomState` (one per join) so bucket hashes stay
-/// randomly seeded like the `HashMap<HashKey, _>` this replaced — a fixed-key
-/// hasher would let precomputed collisions degrade the build to O(n²).
 #[doc(hidden)]
 pub fn key_hash(state: &RandomState, binding: &Binding, vars: &[Var]) -> u64 {
     let mut hasher = state.build_hasher();
@@ -220,9 +146,6 @@ pub fn key_hash(state: &RandomState, binding: &Binding, vars: &[Var]) -> u64 {
     hasher.finish()
 }
 
-/// Element-wise equality between a stored build key and a probe row's key,
-/// compared through references so the probe key is never cloned. Identical to
-/// `extract_key(binding, vars) == *key`, including `None`/`NULL` columns.
 #[doc(hidden)]
 pub fn key_matches(key: &HashKey, binding: &Binding, vars: &[Var]) -> bool {
     key.0.len() == vars.len()
@@ -233,7 +156,6 @@ pub fn key_matches(key: &HashKey, binding: &Binding, vars: &[Var]) -> bool {
             .all(|(stored, var)| stored.as_ref() == binding.get(var))
 }
 
-/// Execute a hash join
 pub fn hash_join(
     left: Vec<Binding>,
     right: Vec<Binding>,
@@ -244,23 +166,14 @@ pub fn hash_join(
     let right_keys = condition.right_vars();
 
     if left_keys.is_empty() {
-        // No keys means cross join behavior
         return nested_loop_join(left, right, condition, join_type);
     }
-
-    // Build phase: build hash table on the smaller side
     let (build_side, probe_side, build_keys, probe_keys, is_left_build) =
         if left.len() <= right.len() {
             (&left, &right, &left_keys, &right_keys, true)
         } else {
             (&right, &left, &right_keys, &left_keys, false)
         };
-
-    // Build hash table, bucketed by the key's precomputed hash. The build side
-    // owns its keys; collisions inside a bucket are resolved by element-wise
-    // equality, exactly as the `HashMap<HashKey, _>` it replaces did. Keeping
-    // the hash explicit is what lets the probe side look a row up *without*
-    // cloning its key values (see `key_hash` / `key_matches`).
     #[allow(clippy::type_complexity)]
     let mut hash_table: HashMap<u64, Vec<(HashKey, Vec<&Binding>)>> = HashMap::new();
     let hash_state = RandomState::new();
@@ -275,14 +188,10 @@ pub fn hash_join(
             None => bucket.push((extract_key(binding, build_keys), vec![binding])),
         }
     }
-
-    // Probe phase
     let mut results = Vec::new();
     let mut matched_build: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     for probe_binding in probe_side {
-        // Probe with a borrowed key: hash the row's join columns in place, then
-        // confirm the match element-wise. No `Value` is cloned per probe row.
         let matches = hash_table
             .get(&key_hash(&hash_state, probe_binding, probe_keys))
             .and_then(|bucket: &Vec<(HashKey, Vec<&Binding>)>| {
@@ -296,10 +205,7 @@ pub fn hash_join(
         if let Some(build_bindings) = matches {
             for &build_binding in build_bindings {
                 had_match = true;
-
-                // Remember which build rows were matched (for full outer)
                 if matches!(join_type, JoinType::FullOuter) {
-                    // We need to track by original index
                     let original_idx = build_side
                         .iter()
                         .position(|b| std::ptr::eq(b, build_binding));
@@ -307,8 +213,6 @@ pub fn hash_join(
                         matched_build.insert(idx);
                     }
                 }
-
-                // Merge bindings
                 let merged = if is_left_build {
                     merge_bindings(build_binding, probe_binding)
                 } else {
@@ -317,16 +221,12 @@ pub fn hash_join(
                 results.push(merged);
             }
         }
-
-        // Handle outer joins - add probe side with nulls if no match
         if !had_match {
             match join_type {
                 JoinType::Left if !is_left_build => {
-                    // probe_side is left, need to include unmatched left rows
                     results.push(probe_binding.clone());
                 }
                 JoinType::Right if is_left_build => {
-                    // probe_side is right, need to include unmatched right rows
                     results.push(probe_binding.clone());
                 }
                 JoinType::FullOuter => {
@@ -336,8 +236,6 @@ pub fn hash_join(
             }
         }
     }
-
-    // For full outer join, add unmatched build side rows
     if matches!(join_type, JoinType::FullOuter) {
         for (idx, binding) in build_side.iter().enumerate() {
             if !matched_build.contains(&idx) {
@@ -345,15 +243,11 @@ pub fn hash_join(
             }
         }
     }
-
-    // Handle LEFT/RIGHT join for the build side
     match (join_type, is_left_build) {
         (JoinType::Left, true) => {
-            // Build side is left, need to add unmatched left rows
             let mut all_left_matched: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
             for binding in &results {
-                // Check which left rows are in results
                 for (idx, left_binding) in left.iter().enumerate() {
                     if bindings_match(binding, left_binding, &left_keys) {
                         all_left_matched.insert(idx);
@@ -367,7 +261,6 @@ pub fn hash_join(
             }
         }
         (JoinType::Right, false) => {
-            // Build side is right, need to add unmatched right rows
             let mut all_right_matched: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
             for binding in &results {
@@ -401,11 +294,6 @@ fn bindings_match(a: &Binding, b: &Binding, keys: &[Var]) -> bool {
     })
 }
 
-// ============================================================================
-// Nested Loop Join Implementation
-// ============================================================================
-
-/// Execute a nested loop join (O(n*m) but works with any condition)
 pub fn nested_loop_join(
     left: Vec<Binding>,
     right: Vec<Binding>,
@@ -429,14 +317,10 @@ pub fn nested_loop_join(
                 results.push(merged);
             }
         }
-
-        // LEFT JOIN: include unmatched left rows
         if !found_match && matches!(join_type, JoinType::Left | JoinType::FullOuter) {
             results.push(left_binding.clone());
         }
     }
-
-    // RIGHT JOIN / FULL OUTER: include unmatched right rows
     if matches!(join_type, JoinType::Right | JoinType::FullOuter) {
         for (right_idx, right_binding) in right.iter().enumerate() {
             if !right_matched[right_idx] {
@@ -463,27 +347,18 @@ fn check_condition(left: &Binding, right: &Binding, condition: &JoinCondition) -
     }
 }
 
-// ============================================================================
-// Merge Join Implementation
-// ============================================================================
-
-/// Execute a merge join (for sorted inputs)
 pub fn merge_join(
     left: Vec<Binding>,
     right: Vec<Binding>,
     condition: &JoinCondition,
     join_type: JoinType,
 ) -> Vec<Binding> {
-    // For simplicity, fall back to hash join if not simple equality
-    // A full merge join would require sorted inputs and careful cursor management
     let left_keys = condition.left_vars();
     let right_keys = condition.right_vars();
 
     if left_keys.is_empty() || right_keys.is_empty() {
         return nested_loop_join(left, right, condition, join_type);
     }
-
-    // Sort both sides by join keys
     let mut left_sorted = left;
     let mut right_sorted = right;
 
@@ -502,7 +377,6 @@ pub fn merge_join(
 
         match compare_keys(&left_key, &right_key) {
             std::cmp::Ordering::Less => {
-                // Left row has no match
                 if matches!(join_type, JoinType::Left | JoinType::FullOuter)
                     && !left_matched[left_idx]
                 {
@@ -511,7 +385,6 @@ pub fn merge_join(
                 left_idx += 1;
             }
             std::cmp::Ordering::Greater => {
-                // Right row has no match
                 if matches!(join_type, JoinType::Right | JoinType::FullOuter)
                     && !right_matched[right_idx]
                 {
@@ -520,10 +393,7 @@ pub fn merge_join(
                 right_idx += 1;
             }
             std::cmp::Ordering::Equal => {
-                // Match found - need to handle duplicates
                 let match_start_right = right_idx;
-
-                // Find all matching right rows
                 while right_idx < right_sorted.len() {
                     let current_right_key = extract_key(&right_sorted[right_idx], &right_keys);
                     if compare_keys(&left_key, &current_right_key) != std::cmp::Ordering::Equal {
@@ -537,16 +407,12 @@ pub fn merge_join(
                     results.push(merged);
                     right_idx += 1;
                 }
-
-                // Check for more left rows with same key
                 left_idx += 1;
                 while left_idx < left_sorted.len() {
                     let current_left_key = extract_key(&left_sorted[left_idx], &left_keys);
                     if compare_keys(&current_left_key, &left_key) != std::cmp::Ordering::Equal {
                         break;
                     }
-
-                    // Match with all right rows in the group
                     for right_row in right_sorted.iter().take(right_idx).skip(match_start_right) {
                         left_matched[left_idx] = true;
                         let merged = merge_bindings(&left_sorted[left_idx], right_row);
@@ -554,8 +420,6 @@ pub fn merge_join(
                     }
                     left_idx += 1;
                 }
-
-                // Reset right index for next left group
                 right_idx = match_start_right;
                 if left_idx >= left_sorted.len() || {
                     let next_left_key = extract_key(
@@ -564,7 +428,6 @@ pub fn merge_join(
                     );
                     compare_keys(&next_left_key, &left_key) != std::cmp::Ordering::Equal
                 } {
-                    // Advance past the matching right rows
                     while right_idx < right_sorted.len() {
                         let current_right_key = extract_key(&right_sorted[right_idx], &right_keys);
                         if compare_keys(&left_key, &current_right_key) != std::cmp::Ordering::Equal
@@ -577,8 +440,6 @@ pub fn merge_join(
             }
         }
     }
-
-    // Handle remaining unmatched rows
     while left_idx < left_sorted.len() {
         if matches!(join_type, JoinType::Left | JoinType::FullOuter) && !left_matched[left_idx] {
             results.push(left_sorted[left_idx].clone());
@@ -630,27 +491,14 @@ fn compare_keys(a: &HashKey, b: &HashKey) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-// ============================================================================
-// Binding Merge
-// ============================================================================
-
-/// Merge two bindings, preferring values from left
 fn merge_bindings(left: &Binding, right: &Binding) -> Binding {
-    // Start with left binding, then try to merge right
-    // The Binding::merge method handles this properly
     if let Some(merged) = left.merge(right) {
         merged
     } else {
-        // If conflict, just return left (shouldn't happen in proper joins)
         left.clone()
     }
 }
 
-// ============================================================================
-// Unified Join Executor
-// ============================================================================
-
-/// Execute a join operation using the optimal strategy
 pub fn execute_join(
     left: Vec<Binding>,
     right: Vec<Binding>,
@@ -658,7 +506,6 @@ pub fn execute_join(
     join_type: JoinType,
     stats: Option<JoinStats>,
 ) -> Vec<Binding> {
-    // Determine strategy
     let actual_stats = stats.unwrap_or(JoinStats {
         left_cardinality: left.len(),
         right_cardinality: right.len(),
@@ -676,16 +523,11 @@ pub fn execute_join(
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn make_binding(pairs: &[(&str, &str)]) -> Binding {
-        // Build the binding using Binding::one and then merge
         if pairs.is_empty() {
             return Binding::empty();
         }
@@ -739,7 +581,7 @@ mod tests {
         let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
         let results = execute_join(left, right, condition, JoinType::Left, None);
 
-        assert_eq!(results.len(), 3); // All left rows
+        assert_eq!(results.len(), 3);
         assert!(results
             .iter()
             .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Charlie".to_string()))));
@@ -758,7 +600,7 @@ mod tests {
         let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
         let results = execute_join(left, right, condition, JoinType::Right, None);
 
-        assert_eq!(results.len(), 3); // All right rows
+        assert_eq!(results.len(), 3);
     }
 
     #[test]
@@ -773,7 +615,7 @@ mod tests {
 
         let results = execute_join(left, right, JoinCondition::None, JoinType::Cross, None);
 
-        assert_eq!(results.len(), 6); // 2 * 3 = 6
+        assert_eq!(results.len(), 6);
     }
 
     #[test]
@@ -803,7 +645,6 @@ mod tests {
 
     #[test]
     fn test_strategy_selection() {
-        // Small tables -> nested loop
         let stats = JoinStats {
             left_cardinality: 10,
             right_cardinality: 10,
@@ -815,8 +656,6 @@ mod tests {
             choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
             JoinStrategy::NestedLoop
         );
-
-        // Large tables -> hash join
         let stats = JoinStats {
             left_cardinality: 10000,
             right_cardinality: 10000,
@@ -828,8 +667,6 @@ mod tests {
             choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
             JoinStrategy::Hash
         );
-
-        // Sorted tables -> merge join
         let stats = JoinStats {
             left_cardinality: 1000,
             right_cardinality: 1000,
@@ -843,10 +680,6 @@ mod tests {
         );
     }
 
-    // ===================== borrowed probe-key equivalence (#2013) ============
-
-    /// Bind `k` to the given value (or leave `k` unbound when `None`), plus a
-    /// side-local tag var so merged rows stay distinguishable and never conflict.
     fn key_row(k: Option<Value>, tag_var: &str, tag: &str) -> Binding {
         let row = Binding::one(Var::new(tag_var), Value::String(tag.to_string()));
         match k {
@@ -865,8 +698,6 @@ mod tests {
         key_row(k, "rt", tag)
     }
 
-    /// Order-independent fingerprint of a joined row (`Binding` is backed by a
-    /// `HashMap`, so its `Debug` order is not stable).
     fn fingerprint(binding: &Binding) -> String {
         let field = |name: &str| match binding.get(&Var::new(name)) {
             Some(value) => format!("{value:?}"),
@@ -875,9 +706,6 @@ mod tests {
         format!("lt={} rt={} k={}", field("lt"), field("rt"), field("k"))
     }
 
-    /// Reference semantics for an inner equi-join: every (left, right) pair
-    /// whose *owned* join keys compare equal. This is deliberately independent
-    /// of the hash table under test.
     fn reference_inner_matches(left: &[Binding], right: &[Binding], keys: &[Var]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for l in left {
@@ -891,9 +719,6 @@ mod tests {
         out
     }
 
-    /// An absent column and an explicit `NULL` hash to the same bucket, so the
-    /// probe path *must* resolve the collision by element-wise equality — which
-    /// keeps them distinct, exactly as the old owned-`HashKey` map did.
     #[test]
     fn null_and_absent_keys_collide_in_hash_but_stay_distinct_in_equality() {
         let keys = [Var::new("k")];
@@ -923,9 +748,6 @@ mod tests {
         ));
     }
 
-    /// The borrowed probe key produces exactly the matches the owned key does —
-    /// over string keys, explicit `NULL`s, absent columns, and rows that share a
-    /// hash bucket while holding different values.
     #[test]
     fn hash_join_matches_are_identical_to_the_owned_key_reference() {
         let left = vec![
@@ -945,10 +767,6 @@ mod tests {
         ];
         let keys = [Var::new("k")];
         let condition = JoinCondition::Eq(Var::new("k"), Var::new("k"));
-
-        // Cover both build-side choices: `left` is the smaller side (built), the
-        // swapped call builds on the right input, and equal-size inputs exercise
-        // the `<=` tie rule.
         for (l, r) in [
             (left.clone(), right.clone()),
             (right.clone(), left.clone()),

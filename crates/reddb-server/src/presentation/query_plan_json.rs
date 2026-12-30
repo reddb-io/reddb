@@ -2,7 +2,6 @@ use crate::json::{Map, Value as JsonValue};
 use crate::runtime::RuntimeQueryExplain;
 use crate::storage::query::planner::CanonicalLogicalNode;
 
-/// An estimate, or `null` when it was left out for the caller.
 fn estimate_json(estimate: f64) -> JsonValue {
     if estimate.is_nan() {
         return JsonValue::Null;

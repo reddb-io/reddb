@@ -1,8 +1,3 @@
-//! MCP Server for RedDB.
-//!
-//! Runs an embedded RedDB runtime and exposes it to AI agents via the
-//! Model Context Protocol JSON-RPC transport over stdio.
-
 use crate::application::{
     CreateDocumentInput, CreateEdgeInput, CreateNodeInput, CreateRowInput, CreateVectorInput,
     DeleteEntityInput, EntityUseCases, ExecuteQueryInput, GraphCentralityInput,
@@ -40,26 +35,16 @@ use reddb_types::Value;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-/// MCP server wrapping an embedded RedDB runtime.
 pub struct McpServer {
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
-    /// Who the account tools act for.
     caller: AccountCaller,
     initialized: bool,
-    /// What this session may do. Read-only unless the operator opted in —
-    /// see [`crate::mcp::capability`] for why the tool list, not the
-    /// transport, is the boundary that matters here.
     capability: McpCapability,
-    /// Session-default wire encoding for query/discovery tool results
-    /// (`json` by default; `toon` / `toonl` when negotiated via MCP
-    /// `initialize` `capabilities.experimental.toon` or HTTP `Accept` /
-    /// `X-RedDB-Format`).
     default_format: QueryResponseFormat,
 }
 
 impl McpServer {
-    /// Create a new MCP server with the given runtime.
     pub fn new(runtime: RedDBRuntime) -> Self {
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -77,10 +62,6 @@ impl McpServer {
         }
     }
 
-    /// Create an MCP server bound to an already-configured runtime and auth
-    /// store (used by Streamable HTTP `/mcp` so it inherits the HTTP server's
-    /// live auth/RBAC state without mutating `runtime.set_auth_store`).
-    /// `caller` decides what the account tools may reach.
     pub(crate) fn from_shared(
         runtime: RedDBRuntime,
         auth_store: Arc<AuthStore>,
@@ -97,36 +78,28 @@ impl McpServer {
         }
     }
 
-    /// Override the session's default output format (`json`, `toon`, `toonl`).
     pub fn with_default_format(mut self, format: QueryResponseFormat) -> Self {
         self.default_format = format;
         self
     }
 
-    /// Current session default output format.
     pub fn default_format(&self) -> QueryResponseFormat {
         self.default_format
     }
 
-    /// Dispatch one decoded JSON-RPC 2.0 request object and return the compact
-    /// JSON response string (or `None` for notifications).
     pub fn handle_json_rpc(&mut self, msg: &JsonValue) -> Option<String> {
         self.handle_message(msg)
     }
 
-    /// Set the session's capability level. The default is read-only; the
-    /// CLI raises it from `--allow-write` / `--allow-admin`.
     pub fn with_capability(mut self, capability: McpCapability) -> Self {
         self.capability = capability;
         self
     }
 
-    /// The session's capability level.
     pub fn capability(&self) -> McpCapability {
         self.capability
     }
 
-    /// Refuse `tool_name` when the session is below the level it needs.
     fn check_tool_capability(&self, tool_name: &str) -> Result<(), String> {
         let required = crate::mcp::capability::tool_capability(tool_name);
         if self.capability.permits(required) {
@@ -140,10 +113,6 @@ impl McpServer {
         }
     }
 
-    /// Run the MCP server reading from stdin and writing to stdout.
-    ///
-    /// This blocks until stdin is closed (EOF). Diagnostic messages are
-    /// written to stderr so they do not interfere with the protocol.
     pub fn run_stdio(&mut self) {
         let stdin = io::stdin();
         let stdout = io::stdout();
@@ -185,17 +154,13 @@ impl McpServer {
         }
     }
 
-    /// Route a JSON-RPC message to the appropriate handler.
     fn handle_message(&mut self, msg: &JsonValue) -> Option<String> {
         let method = msg.get("method").and_then(|v| v.as_str())?;
         let id = msg.get("id");
 
         match method {
             "initialize" => Some(self.handle_initialize(id, msg.get("params"))),
-            "initialized" | "notifications/initialized" => {
-                // Notification -- no response required.
-                None
-            }
+            "initialized" | "notifications/initialized" => None,
             "tools/list" => Some(self.handle_tools_list(id)),
             "tools/call" => Some(self.handle_tools_call(id, msg.get("params"))),
             "resources/list" => Some(self.handle_resources_list(id)),
@@ -216,10 +181,6 @@ impl McpServer {
         }
     }
 
-    // ------------------------------------------------------------------
-    // MCP lifecycle
-    // ------------------------------------------------------------------
-
     fn handle_initialize(&mut self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         self.initialized = true;
 
@@ -230,9 +191,6 @@ impl McpServer {
             Some("2025-03-26") => "2025-03-26",
             _ => "2024-11-05",
         };
-
-        // Optional TOON-RPC session negotiation (`capabilities.experimental.toon`):
-        // accepts `true`, `"toon"` / `"toonl"`, or `{"format": "toon" | "toonl"}`.
         if let Some(toon_cap) = params
             .and_then(|p| p.get("capabilities"))
             .and_then(|c| c.get("experimental"))
@@ -268,8 +226,6 @@ impl McpServer {
             capabilities.insert("tools".to_string(), JsonValue::Object(tools_cap));
         }
         {
-            // Read-only knowledge resources (ADR 0061). No subscriptions and
-            // the set is static, so both change-notification flags are false.
             let mut resources_cap = Map::new();
             resources_cap.insert("subscribe".to_string(), JsonValue::Bool(false));
             resources_cap.insert("listChanged".to_string(), JsonValue::Bool(false));
@@ -314,10 +270,6 @@ impl McpServer {
         protocol::build_result_message(id, JsonValue::Object(result))
     }
 
-    // ------------------------------------------------------------------
-    // tools/list
-    // ------------------------------------------------------------------
-
     fn handle_tools_list(&self, id: Option<&JsonValue>) -> String {
         let defs = tools::all_tools();
         let mut tools_json: Vec<JsonValue> = defs
@@ -351,10 +303,6 @@ impl McpServer {
         result.insert("tools".to_string(), JsonValue::Array(tools_json));
         protocol::build_result_message(id, JsonValue::Object(result))
     }
-
-    // ------------------------------------------------------------------
-    // resources/list + resources/read (knowledge surface, ADR 0061)
-    // ------------------------------------------------------------------
 
     fn handle_resources_list(&self, id: Option<&JsonValue>) -> String {
         let resources: Vec<JsonValue> = tools::knowledge_resources()
@@ -417,10 +365,6 @@ impl McpServer {
         );
         protocol::build_result_message(id, JsonValue::Object(result))
     }
-
-    // ------------------------------------------------------------------
-    // tools/call dispatcher
-    // ------------------------------------------------------------------
 
     fn handle_tools_call(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str());
@@ -519,20 +463,11 @@ impl McpServer {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Tool implementations
-    // ------------------------------------------------------------------
-
     fn tool_query(&self, args: &JsonValue) -> Result<String, String> {
         let sql = args
             .get("sql")
             .and_then(|v| v.as_str())
             .ok_or("missing required field 'sql'")?;
-
-        // `reddb_query` is a read-only *tool* that accepts arbitrary SQL, so
-        // the statement decides what it needs. Without this a read-only
-        // session could send `DROP COLLECTION` through the one tool it was
-        // allowed to call.
         let required = crate::mcp::capability::statement_capability(sql);
         if !self.capability.permits(required) {
             return Err(crate::mcp::capability::refusal(
@@ -549,20 +484,15 @@ impl McpServer {
         let invocation =
             crate::runtime::ai::mcp_ask_tool::parse(args).map_err(format_mcp_ask_parse_error)?;
         let ask = reddb_rql::ast::AskQuery {
-            explain: false,
             question: invocation.question,
-            question_param: None,
-            thread: None,
             provider: invocation.using,
             model: invocation.model,
             depth: invocation.depth.map(|v| v as usize),
             limit: invocation.limit.map(|v| v as usize),
             min_score: invocation.min_score.map(|v| v as f32),
-            collection: None,
             temperature: invocation.temperature.map(|v| v as f32),
             seed: invocation.seed,
             strict: invocation.strict.unwrap_or(true),
-            stream: false,
             cache: if matches!(invocation.nocache, Some(true)) {
                 reddb_rql::ast::AskCacheClause::NoCache
             } else if let Some(ttl) = invocation.cache_ttl {
@@ -570,9 +500,7 @@ impl McpServer {
             } else {
                 reddb_rql::ast::AskCacheClause::Default
             },
-            plan_only: false,
-            steps: None,
-            budget_microusd: None,
+            ..Default::default()
         };
         let result = self
             .runtime
@@ -666,8 +594,7 @@ impl McpServer {
                 collection: collection.to_string(),
                 fields,
                 metadata,
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -708,9 +635,7 @@ impl McpServer {
                 node_type,
                 properties,
                 metadata,
-                embeddings: vec![],
-                table_links: vec![],
-                node_links: vec![],
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -802,8 +727,7 @@ impl McpServer {
                 dense,
                 content,
                 metadata,
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -826,8 +750,7 @@ impl McpServer {
                 collection: collection.to_string(),
                 body: body.clone(),
                 metadata,
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -1310,11 +1233,6 @@ impl McpServer {
             .get("where_filter")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-
-        // Build UPDATE SQL and execute via runtime. The collection and the
-        // column names are spliced as identifiers, so they must be bare
-        // identifiers; the values go through the SQL literal renderer, which
-        // escapes quotes and backslashes the way the lexer reads them.
         use crate::server::handlers_query::is_safe_sql_identifier;
         if !is_safe_sql_identifier(collection) {
             return Err(format!(
@@ -1574,11 +1492,6 @@ impl McpServer {
         json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {}", e))
     }
 
-    /// `reddb_type_of`: resolve a type name or a literal value to its canonical
-    /// type plus applicable casts/operators, answered entirely from the
-    /// generated `reddb-io-types` catalog (ADR 0061). This handler owns no type
-    /// knowledge — it only marshals arguments into and JSON out of
-    /// [`reddb_types::knowledge::type_of_json`].
     fn tool_type_of(&self, args: &JsonValue) -> Result<String, String> {
         let type_name = args.get("type").and_then(|v| v.as_str());
         let value = args.get("value");
@@ -1604,10 +1517,6 @@ impl McpServer {
         json_to_string(&json).map_err(|e| format!("serialization error: {}", e))
     }
 }
-
-// ------------------------------------------------------------------
-// Helpers
-// ------------------------------------------------------------------
 
 fn format_mcp_ask_parse_error(err: crate::runtime::ai::mcp_ask_tool::ParseError) -> String {
     use crate::runtime::ai::mcp_ask_tool::ParseError;
@@ -1786,8 +1695,6 @@ fn cluster_transport_label(scheme: &str) -> &'static str {
     }
 }
 
-/// Render an RQL parse verdict (ADR 0061, #1317) as the JSON the
-/// `reddb_rql_validate` / `reddb_rql_explain` tools return.
 fn rql_validation_json(verdict: &reddb_rql::knowledge::RqlValidation) -> JsonValue {
     let mut obj = Map::new();
     obj.insert("valid".to_string(), JsonValue::Bool(verdict.valid));
@@ -1807,7 +1714,6 @@ fn rql_validation_json(verdict: &reddb_rql::knowledge::RqlValidation) -> JsonVal
     JsonValue::Object(obj)
 }
 
-/// Render a structured RQL parse diagnostic as JSON.
 fn rql_diagnostic_json(diag: &reddb_rql::knowledge::RqlDiagnostic) -> JsonValue {
     let mut obj = Map::new();
     obj.insert(
@@ -1839,7 +1745,6 @@ fn parse_direction(s: Option<&str>) -> RuntimeGraphDirection {
     }
 }
 
-/// Parse optional metadata from an `args` JSON object.
 fn parse_metadata_arg(
     args: &JsonValue,
 ) -> Result<Vec<(String, crate::storage::unified::MetadataValue)>, String> {
@@ -1929,18 +1834,14 @@ fn reject_mcp_volatile_options(args: &JsonValue, domain: &str) -> Result<(), Str
     Ok(())
 }
 
-// Convert a storage Value to JSON (local helper to avoid visibility issues).
 fn get_str_field<'a>(args: &'a JsonValue, field: &str) -> Result<&'a str, String> {
     args.get(field)
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("missing '{field}'"))
 }
 
-// Auth tool implementations
 impl McpServer {
     fn tool_auth_bootstrap(&self, args: &JsonValue) -> Result<String, String> {
-        // Over the network the first admin is created only where the bootstrap
-        // token or a loopback connection is checked.
         if matches!(self.caller, AccountCaller::Request(_)) {
             return Err("use POST /auth/bootstrap to create the first admin user".to_string());
         }
@@ -2010,8 +1911,6 @@ impl McpServer {
     fn tool_auth_login(&self, args: &JsonValue) -> Result<String, String> {
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
-
-        // The account tools stay in the caller's tenant.
         let tenant = match &self.caller {
             AccountCaller::Request(Some(caller)) => caller.id.tenant.as_deref(),
             AccountCaller::Request(None) | AccountCaller::Operator => None,
@@ -2085,10 +1984,6 @@ impl McpServer {
             .collect();
         json_to_string(&JsonValue::Array(arr))
     }
-
-    // ------------------------------------------------------------------
-    // VCS sandbox tools (branching, checkpoints, checkout, merge)
-    // ------------------------------------------------------------------
 
     fn tool_vcs_status(&self) -> Result<String, String> {
         let conn_id = crate::runtime::request_connection::lasting_connection_id();
@@ -2231,9 +2126,8 @@ impl McpServer {
                     name: author_name.to_string(),
                     email: format!("{author_name}@reddb.local"),
                 },
-                committer: None,
-                amend: false,
                 allow_empty,
+                ..Default::default()
             })
             .map_err(|e| e.to_string())?;
         let mut obj = Map::new();
@@ -2305,15 +2199,11 @@ mod tests {
 
     static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    /// The existing suite exercises the whole tool surface (DDL, inserts,
-    /// vault, auth), so it runs at the level an operator would opt into with
-    /// `--allow-admin`. `read_only_session_*` below cover the default.
     fn make_server() -> McpServer {
         let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
         McpServer::new(rt).with_capability(McpCapability::Admin)
     }
 
-    /// A session at the shipped default: no flags.
     fn make_read_only_server() -> McpServer {
         let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
         McpServer::new(rt)
@@ -2343,8 +2233,6 @@ mod tests {
             r#"{"sql":"INSERT INTO mcp_upd (id, name) VALUES (1, 'a')"}"#,
         ))
         .expect("seed");
-        // A quote inside the value used to close the literal and run the
-        // remainder as SQL.
         srv.tool_update(&parse_json(
             r#"{"collection":"mcp_upd","set":{"name":"o'brien"},"where_filter":"id = 1"}"#,
         ))
@@ -2365,17 +2253,12 @@ mod tests {
                 .expect_err("crafted identifier must be refused");
             assert!(err.contains("invalid"), "{err}");
         }
-
-        // Omitting where_filter without allow_all must be refused to prevent
-        // accidental full-collection overwrites by agents.
         let err = srv
             .tool_update(&parse_json(
                 r#"{"collection":"mcp_upd","set":{"name":"oops"}}"#,
             ))
             .expect_err("unfiltered update without allow_all must be refused");
         assert!(err.contains("allow_all"), "{err}");
-
-        // Explicit allow_all=true still allows intentional bulk updates.
         srv.tool_update(&parse_json(
             r#"{"collection":"mcp_upd","set":{"name":"all_updated"},"allow_all":true}"#,
         ))
@@ -2457,9 +2340,6 @@ mod tests {
 
     #[test]
     fn read_only_session_refuses_mutating_tools() {
-        // The MCP transport has no second principal to authenticate, so the
-        // tool list is the boundary: a model steered by injected content
-        // must not reach `drop_collection` or the vault by default.
         let srv = make_read_only_server();
         assert_eq!(srv.capability(), McpCapability::ReadOnly);
         for tool in [
@@ -2474,7 +2354,6 @@ mod tests {
                 .expect_err("mutating tool must be refused by default");
             assert!(err.contains("read-only"), "{tool}: {err}");
         }
-        // Reads still work, otherwise the default is useless.
         srv.check_tool_capability("reddb_query")
             .expect("reads stay available");
         srv.check_tool_capability("reddb_collections")
@@ -2532,9 +2411,6 @@ mod tests {
 
     #[test]
     fn read_only_session_refuses_mutating_sql_through_the_query_tool() {
-        // `reddb_query` is a read tool that takes arbitrary SQL, so the
-        // statement has to be classified too — otherwise the one tool a
-        // read-only session may call is a full write channel.
         let srv = make_read_only_server();
         let err = srv
             .tool_query(&parse_json(r#"{"sql":"DROP TABLE users"}"#))
@@ -2552,8 +2428,6 @@ mod tests {
 
     #[test]
     fn allow_write_does_not_unlock_vault_or_auth_tools() {
-        // `--allow-write` is for data and schema. Credentials need the
-        // separate, louder opt-in.
         let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
         let srv = McpServer::new(rt).with_capability(McpCapability::Write);
         srv.check_tool_capability("reddb_insert_row")
@@ -2649,12 +2523,7 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
             .expect("resource text");
-
-        // The body is exactly what the RQL authority generates — same source as
-        // docs/llms.txt.
         assert_eq!(text, reddb_rql::knowledge::rql_reference_markdown());
-        // And it is genuinely generated from the engine: a sampled keyword and
-        // function from the authorities are present.
         assert!(text.contains("`SELECT`"), "keyword missing: {text:.120}");
         assert!(text.contains("`COUNT`"), "function missing");
     }
@@ -2675,12 +2544,7 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
             .expect("resource text");
-
-        // The body is exactly what the type authority generates — same source as
-        // docs/llms.txt.
         assert_eq!(text, reddb_types::knowledge::type_reference_markdown());
-        // And it is genuinely generated from the engine: a sampled value type and
-        // a multi-model paradigm are present.
         assert!(
             text.contains("`INTEGER`"),
             "value type missing: {text:.120}"
@@ -2704,9 +2568,6 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
             .expect("resource text");
-
-        // The body is exactly what the wire authority generates — same source as
-        // docs/llms.txt.
         assert_eq!(text, reddb_wire::knowledge::connection_reference_markdown());
         assert!(text.contains("`red://`"), "red scheme missing: {text:.120}");
         assert!(text.contains("`reds://`"), "reds scheme missing");
@@ -2854,9 +2715,6 @@ mod tests {
         assert!(text.contains("options.tempurature"), "text: {text}");
     }
 
-    /// Helper: drive a `reddb_type_of` `tools/call` over the JSON-RPC seam and
-    /// return the parsed result object (`content`/`isError`), exercising the
-    /// real dispatcher.
     fn call_type_of(srv: &mut McpServer, arguments: &str) -> JsonValue {
         let request = parse_json(&format!(
             r#"{{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{{"name":"reddb_type_of","arguments":{arguments}}}}}"#
@@ -2868,7 +2726,6 @@ mod tests {
             .expect("result object")
     }
 
-    /// Extract the text payload of a (non-error) tool result and parse it as JSON.
     fn type_of_result_json(result: &JsonValue) -> JsonValue {
         assert_ne!(
             result.get("isError").and_then(JsonValue::as_bool),
@@ -2908,8 +2765,6 @@ mod tests {
         let mut srv = make_server();
         let result = call_type_of(&mut srv, r#"{"type":"int"}"#);
         let facts = type_of_result_json(&result);
-
-        // Canonical type + category come from the catalog authority.
         assert_eq!(
             facts.get("canonical_type").and_then(JsonValue::as_str),
             Some("INTEGER")
@@ -2918,7 +2773,6 @@ mod tests {
             facts.get("category").and_then(JsonValue::as_str),
             Some("Numeric")
         );
-        // Applicable casts include the implicit INTEGER → FLOAT widening.
         let casts = facts.get("casts").and_then(JsonValue::as_array).unwrap();
         assert!(
             casts.iter().any(|c| {
@@ -2927,7 +2781,6 @@ mod tests {
             }),
             "casts: {casts:?}"
         );
-        // Applicable operators include arithmetic +.
         let operators = facts
             .get("operators")
             .and_then(JsonValue::as_array)
@@ -3137,9 +2990,6 @@ mod tests {
         let out = srv.tool_query(&parse_json(
             r#"{"sql":"SEARCH SIMILAR $1 COLLECTION mcpv LIMIT 5","params":[[0.1,0.2,0.3]]}"#,
         ));
-        // The collection doesn't exist; we only need to confirm the
-        // param-bind path runs (i.e. the error reflects runtime semantics,
-        // not a `$N` placeholder being unresolved).
         if let Err(e) = out {
             assert!(
                 !e.contains("placeholder") && !e.contains("Parameter"),
@@ -3147,11 +2997,6 @@ mod tests {
             );
         }
     }
-
-    // ------------------------------------------------------------------
-    // RQL validate / explain tools (ADR 0061, #1317), exercised at the
-    // JSON-RPC tools/call seam.
-    // ------------------------------------------------------------------
 
     fn call_tool(srv: &McpServer, name: &str, rql: &str) -> JsonValue {
         let params = parse_json(
@@ -3445,15 +3290,9 @@ mod tests {
     fn mcp_toon_rpc_supports_per_call_format_and_initialize_negotiation() {
         let mut srv = make_server();
         srv.runtime
-            .execute_query("CREATE TABLE agents (id BIGINT PRIMARY KEY, name TEXT, score BIGINT)")
-            .expect("create table");
+            .exec("CREATE TABLE agents (id BIGINT PRIMARY KEY, name TEXT, score BIGINT)");
         srv.runtime
-            .execute_query(
-                "INSERT INTO agents (id, name, score) VALUES (1, 'Ada', 99), (2, 'Linus', 100)",
-            )
-            .expect("seed");
-
-        // 1. Per-call `format: "toon"` returns compact columnar TOON without affecting default JSON.
+            .exec("INSERT INTO agents (id, name, score) VALUES (1, 'Ada', 99), (2, 'Linus', 100)");
         let toon_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(1.0)),
             Some(&parse_json(
@@ -3465,8 +3304,6 @@ mod tests {
             toon_text,
             "[2]{id,name,score}:\n  1,Ada,99\n  2,Linus,100\n"
         );
-
-        // 2. Per-call `format: "toonl"` emits streaming unbounded header `[]{...}:\n`.
         let toonl_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(2.0)),
             Some(&parse_json(
@@ -3475,8 +3312,6 @@ mod tests {
         );
         let toonl_text = tool_result_text(&parse_json(&toonl_resp));
         assert_eq!(toonl_text, "[]{id,name}:\n  1,Ada\n  2,Linus\n");
-
-        // 3. Invalid format returns clean tool error.
         let bad_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(3.0)),
             Some(&parse_json(
@@ -3490,8 +3325,6 @@ mod tests {
                 .and_then(JsonValue::as_bool),
             Some(true)
         );
-
-        // 4. `initialize` with `capabilities.experimental.toon` switches session default to TOON.
         let init = srv.handle_initialize(
             Some(&JsonValue::Number(4.0)),
             Some(&parse_json(
@@ -3504,8 +3337,6 @@ mod tests {
             Some("toon")
         );
         assert_eq!(srv.default_format(), QueryResponseFormat::Toon);
-
-        // Subsequent calls without explicit `format` now emit TOON automatically.
         let auto_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(5.0)),
             Some(&parse_json(

@@ -1,12 +1,6 @@
-//! Payload estimates shared by segment accounting and mutation admission.
-//! Shared values are charged per resident owner: an Arc count changing must
-//! not change the amount released when a segment is reclaimed.
-
 use super::entity::{EntityData, UnifiedEntity};
 use reddb_types::Value;
 
-/// Amortized hash bucket growth plus the initial four-ID version bucket.
-/// Fingerprints retain no key payload; the complete key stays in the entity.
 pub fn key_lookup_growth_bytes(value: Option<&Value>) -> usize {
     if matches!(value, Some(Value::Text(_))) {
         std::mem::size_of::<super::segment_key_lookup::SegmentKeyLookup>()
@@ -17,8 +11,6 @@ pub fn key_lookup_growth_bytes(value: Option<&Value>) -> usize {
     }
 }
 
-/// A producer key adds a hash posting and an expiry-tree entry. Include an
-/// initially sparse tree node as well as the amortized hash growth allowance.
 pub fn queue_dedup_growth_bytes(
     kind: Option<&Value>,
     queue: Option<&Value>,
@@ -47,7 +39,6 @@ pub fn canonical_heap_bytes(key: &reddb_types::CanonicalKey) -> usize {
     }
 }
 
-/// Two bounds and their canonical keys may retain the replacement payload.
 pub fn zone_growth_bytes(value: &Value) -> usize {
     value_heap_bytes(value).saturating_mul(4)
 }
@@ -78,7 +69,6 @@ pub fn value_heap_bytes(value: &Value) -> usize {
 
 #[inline(never)]
 fn array_heap_bytes(value: &Value) -> usize {
-    // One iterator per permitted parser level, never recursion or heap scratch.
     const LEVELS: usize = reddb_rql::limits::JSON_LITERAL_MAX_DEPTH as usize + 1;
     let mut stack: [std::slice::Iter<'_, Value>; LEVELS] = std::array::from_fn(|_| [].iter());
     let mut depth = 0;
@@ -88,8 +78,6 @@ fn array_heap_bytes(value: &Value) -> usize {
         if let Some(value) = current.take() {
             if let Value::Array(values) = value {
                 if depth == LEVELS {
-                    // Values supplied directly by an API can exceed parser
-                    // limits. An unrepresentable estimate cannot be admitted.
                     return usize::MAX;
                 }
                 bytes = bytes.saturating_add(std::mem::size_of_val(values.as_slice()));

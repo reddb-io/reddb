@@ -1,7 +1,3 @@
-// Repro do wedge de execução órfã (incidente stg 2026-11-17, platform-db-0).
-// Padrão do svc-api: conexões RedWire persistentes emitindo KV PUT em loop,
-// com clientes que desconectam abruptamente no meio de execuções.
-// Uso: node repro.mjs <host> <wirePort> [durSecs]
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
 
 const host = process.argv[2] ?? '127.0.0.1'

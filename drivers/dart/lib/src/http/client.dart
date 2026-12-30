@@ -12,9 +12,6 @@ import '../options.dart' show TlsOptions;
 import '../redwire/value_codec.dart';
 import '../routing.dart' show TopologySource;
 
-/// HTTP transport. Stateless: every request carries an `Authorization:
-/// Bearer <token>` header (when a token is set). `setToken()` swaps it
-/// in-place — used by the auto-login flow.
 class HttpConn implements Conn, TopologySource {
   HttpConn({
     required this.baseUrl,
@@ -49,9 +46,6 @@ class HttpConn implements Conn, TopologySource {
     _token = token;
   }
 
-  /// Trade `username` / `password` for a bearer token via
-  /// `POST /auth/login`. Stores the token on the client when
-  /// successful.
   Future<void> login(String username, String password) async {
     final body = await _request(
       'POST',
@@ -69,10 +63,6 @@ class HttpConn implements Conn, TopologySource {
       throw AuthRefused('login response missing token');
     }
   }
-
-  // ---------------------------------------------------------------------
-  // Conn surface
-  // ---------------------------------------------------------------------
 
   @override
   Future<Uint8List> query(String sql, {List<Object?>? params}) async {
@@ -133,10 +123,6 @@ class HttpConn implements Conn, TopologySource {
     _closed = true;
     _client.close();
   }
-
-  // ---------------------------------------------------------------------
-  // Internals
-  // ---------------------------------------------------------------------
 
   Future<Uint8List> _request(
     String method,

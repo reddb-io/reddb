@@ -1,35 +1,3 @@
-//! Index-only (covering) scans over published paged B-tree indexes.
-//!
-//! Serves narrow `OrderedEnd` top-K queries and range/prefix-equality scans
-//! directly from decoded canonical ordered B-tree index leaf keys with zero
-//! primary-table heap lookups for clean published base rows, while verifying
-//! MVCC visibility against the live segment ONLY for dirty `overlay.touched`
-//! `EntityId`s.
-//!
-//! ## Safety Contract (Fail-Closed)
-//!
-//! Falls back to the regular `ordered_end` / table scan executor whenever any
-//! of the following holds:
-//! - Active concurrent transactions, `AS OF` time travel, branch view, or
-//!   serializable isolation (`SSI`).
-//! - Dynamic column masking active for this caller on the table.
-//! - RLS policy referencing an unindexed column or non-plain `CompareExpr`.
-//! - Collection is not a standard `TABLE`, or has retention/TTL/moderation/
-//!   hypertable/cluster-scatter/auto-timestamps constraints.
-//! - Any projected, filtered, or `ORDER BY` column is unindexed, a reserved
-//!   envelope column (`rid`, `rtenant`, ...), a dotted path, or has a
-//!   non-lossless declared type (`Float`, `Uuid`, `AssetCode`, `Decimal`, ...).
-//! - Any oversized/unrepresentable key (`SCAN_REQUIRED`) or mixed non-NULL
-//!   type family exists in the index.
-//!
-//! ## Extension Point: Non-Key `INCLUDE (...)` Columns
-//!
-//! When `CREATE INDEX ... ON tbl (k1, k2) INCLUDE (c1, c2)` is wired into DDL
-//! and `BtreeProjection`, `CoveringScanOutput::index_columns` simply appends
-//! the decoded `INCLUDE` leaf-value columns after the key columns. Projection
-//! mapping and residual evaluation in this module require zero structural
-//! changes.
-
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
 use crate::runtime::authz::policy_columns::collect_filter_columns;
@@ -52,22 +20,15 @@ use reddb_types::DataType;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Explicit recursion depth cap for untrusted AST filter inspection.
 const COVERING_FILTER_MAX_DEPTH: usize = 64;
 
 #[cfg(test)]
 std::thread_local! {
-    /// Statements answered via the index-only covering scan path on this thread.
     pub(super) static COVERING_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Rows decoded directly from B-tree index keys on this thread.
     pub(super) static COVERING_ROWS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Dirty overlay EntityIds reconciled against the heap on this thread.
     pub(super) static COVERING_DIRTY_RECONCILED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Attempt to execute `query` via a lossless index-only scan over a published
-/// paged B-tree index. Returns `Ok(None)` to fall back cleanly to the regular
-/// heap-backed executor.
 pub(super) fn try_read(
     db: &RedDB,
     query: &TableQuery,
@@ -298,8 +259,6 @@ fn contract_eligible(contract: &CollectionContract) -> bool {
     {
         return false;
     }
-    // A `body JSON` column triggers document-body field shadowing in
-    // `index_field_value_from`; fail closed so plain tables keep exact semantics.
     let has_json_body_column = contract.declared_columns.iter().any(|col| {
         col.name == "body" && matches!(resolve_type_name(&col.data_type), Some(DataType::Json))
     });
@@ -377,7 +336,6 @@ fn extract_covering_order_by<'a>(
         {
             return None;
         }
-        // `SELECT a AS b ... ORDER BY b` sorts by the output alias `b`.
         let shadowed_by_alias = projections
             .iter()
             .any(|(src, out_name)| out_name == column && src != column);
@@ -453,8 +411,6 @@ fn all_required_columns_lossless(
             if is_reserved_envelope_column(col) {
                 return false;
             }
-            // Auto-managed timestamp columns fall back to entity headers when
-            // omitted from row storage; fail closed when `timestamps_enabled`.
             if contract.timestamps_enabled && matches!(col.as_str(), "created_at" | "updated_at") {
                 return false;
             }
@@ -677,9 +633,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_path, runtime) = build_large_payload_threads_fixture(&dir, 16);
         let sql = "SELECT id FROM threads WHERE updated_at >= 1700000000";
-
-        // A covering scan buffers results. When the ceiling drops below the
-        // range size, fall back to the ordinary scan without losing rows.
         for (limit, expected_hits) in [(16, 1), (1, 0)] {
             run(
                 &runtime,
@@ -707,42 +660,34 @@ mod tests {
         install_zero_heap_guard(&runtime, "threads");
 
         let cases: &[(&str, &[&str])] = &[
-            // Composite OrderedEnd DESC LIMIT 50 (zero heap reads)
             (
                 "SELECT id, updated_at FROM threads ORDER BY updated_at DESC LIMIT 50",
                 &["id", "updated_at"],
             ),
-            // Composite OrderedEnd ASC with OFFSET + LIMIT
             (
                 "SELECT id, updated_at FROM threads ORDER BY updated_at ASC LIMIT 25 OFFSET 15",
                 &["id", "updated_at"],
             ),
-            // T3 Code `listActiveThreadPage` composite prefix + boolean + DESC LIMIT 50
             (
                 "SELECT id, title, updated_at FROM threads WHERE project_id = 'proj-a' AND archived = false ORDER BY updated_at DESC LIMIT 50",
                 &["id", "title", "updated_at"],
             ),
-            // Keyset cursor pagination on composite index
             (
                 "SELECT id, updated_at FROM threads WHERE updated_at < 1700005000 ORDER BY updated_at DESC LIMIT 30",
                 &["id", "updated_at"],
             ),
-            // Single-column covering OrderedEnd
             (
                 "SELECT updated_at FROM threads ORDER BY updated_at DESC LIMIT 50",
                 &["updated_at"],
             ),
-            // Range covering scan without ORDER BY
             (
                 "SELECT id, updated_at FROM threads WHERE updated_at >= 1700002000 AND updated_at <= 1700004000",
                 &["id", "updated_at"],
             ),
-            // Range covering scan with covered residual filter and column aliases
             (
                 "SELECT id AS thread_id, updated_at AS ts FROM threads WHERE updated_at >= 1700001000 AND updated_at <= 1700006000 AND id <> 42 ORDER BY updated_at DESC LIMIT 20",
                 &["thread_id", "ts"],
             ),
-            // Prefix equality covering scan with non-aligned ORDER BY on covered column
             (
                 "SELECT id, title, updated_at FROM threads WHERE project_id = 'proj-a' AND archived = false ORDER BY id DESC LIMIT 15",
                 &["id", "title", "updated_at"],
@@ -801,10 +746,6 @@ mod tests {
                 assert_eq!(actual, expected, "{label}: {sql}");
             }
         };
-
-        // 1. Committed post-checkpoint INSERT, UPDATE, and DELETE:
-        //    only the dirty overlay IDs are reconciled; clean base entries
-        //    still incur zero cold heap fetches.
         install_zero_heap_guard(&runtime, "threads");
         HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
         run(
@@ -846,9 +787,6 @@ mod tests {
         );
         HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
         assert_exact("committed post-checkpoint DML");
-
-        // 2. Uncommitted INSERT & uncommitted DELETE across two connections:
-        //    covering scan must fail closed while any tx is active.
         let _conn_guard = ConnGuard;
         set_current_connection_id(101);
         run(&runtime, "BEGIN");
@@ -869,8 +807,6 @@ mod tests {
         assert_eq!(own_view[0][0], Some(Value::Integer(9002)));
         assert!(!own_view.iter().any(|r| r[0] == Some(Value::Integer(9001))));
         assert_exact("own uncommitted tx view");
-
-        // Other connection must NOT see uncommitted insert or uncommitted delete.
         set_current_connection_id(202);
         let other_view = query_tuples(&runtime, sql_top, &["id", "updated_at"]);
         assert!(!other_view
@@ -880,14 +816,10 @@ mod tests {
             .iter()
             .any(|r| r[0] == Some(Value::Integer(9001))));
         assert_exact("other connection during active tx");
-
-        // Rollback tx 101: uncommitted insert disappears and uncommitted delete revives.
         set_current_connection_id(101);
         run(&runtime, "ROLLBACK");
         clear_current_connection_id();
         assert_exact("after rollback of insert + delete");
-
-        // 3. Rolled-back UPDATE: old value must remain visible, aborted new value hidden.
         set_current_connection_id(103);
         run(&runtime, "BEGIN");
         run(
@@ -920,7 +852,6 @@ mod tests {
             "SELECT id, updated_at FROM threads ORDER BY updated_at DESC LIMIT 10",
             &["id", "updated_at"],
         );
-
         run(
             &runtime,
             "UPDATE threads SET updated_at = 1700099999 WHERE id = 1",
@@ -953,7 +884,6 @@ mod tests {
         runtime.set_auth_store(Arc::clone(&auth));
 
         as_user("admin", Role::Admin, || {
-            // Table A: RLS policy on unindexed `owner` column (no masking).
             run(
                 &runtime,
                 "CREATE TABLE rls_unindexed (
@@ -967,8 +897,6 @@ mod tests {
                 &runtime,
                 "CREATE INDEX idx_rls_u_updated_id ON rls_unindexed (updated_at, id) USING BTREE",
             );
-
-            // Table B: RLS policy on indexed `owner` column (no masking).
             run(
                 &runtime,
                 "CREATE TABLE rls_indexed (
@@ -982,8 +910,6 @@ mod tests {
                 &runtime,
                 "CREATE INDEX idx_rls_i_owner_updated_id ON rls_indexed (owner, updated_at, id) USING BTREE",
             );
-
-            // Table C: dynamic PII column masking (no RLS).
             run(
                 &runtime,
                 "CREATE TABLE masked_tbl (
@@ -1050,7 +976,6 @@ mod tests {
         install_zero_heap_guard(&runtime, "rls_indexed");
 
         as_user("reader", Role::Read, || {
-            // 1. Unindexed RLS column -> must fail closed to heap and hide Bob's rows.
             let unindexed_sql =
                 "SELECT id, updated_at FROM rls_unindexed ORDER BY updated_at DESC LIMIT 10";
             let hits_before = COVERING_READS.with(Cell::get);
@@ -1070,9 +995,6 @@ mod tests {
                 };
                 assert_eq!(id % 2, 0, "RLS must hide bob's rows: id={id}");
             }
-
-            // 2. Indexed RLS column -> serves ONLY Alice's rows directly from index
-            //    with zero primary-table heap lookups.
             let indexed_sql =
                 "SELECT id, updated_at FROM rls_indexed ORDER BY updated_at DESC LIMIT 10";
             HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
@@ -1099,8 +1021,6 @@ mod tests {
                 };
                 assert_eq!(id % 2, 0, "indexed RLS must hide bob's rows: id={id}");
             }
-
-            // 3. Masked column -> must fail closed for non-admin and mask emails.
             let masked_sql = "SELECT id, email FROM masked_tbl ORDER BY email ASC LIMIT 5";
             let hits_before = COVERING_READS.with(Cell::get);
             let masked_rows = query_tuples(&runtime, masked_sql, &["id", "email"]);
@@ -1125,8 +1045,6 @@ mod tests {
 
     #[test]
     fn adversarial_oversized_text_nulls_duplicates_and_floats() {
-        // 1. Oversized text (> 1016 bytes -> SCAN_REQUIRED marker): must fail closed
-        //    and return the full untruncated 2,000-byte string.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let runtime = open_persistent(dir.path().join("oversized.rdb"));
@@ -1161,9 +1079,6 @@ mod tests {
             assert_eq!(rows[0][0], Some(Value::Integer(999)));
             assert_eq!(rows[0][1], Some(Value::text(huge)));
         }
-
-        // 2. NULLs (NULLS FIRST / NULLS LAST / IS NULL / IS NOT NULL) and
-        //    duplicate keys splitting LIMIT + OFFSET boundaries.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("nulls_dups.rdb");
@@ -1176,7 +1091,6 @@ mod tests {
                 &runtime,
                 "CREATE INDEX idx_items_rank_id ON items (rank, id) USING BTREE",
             );
-            // Insert ties where user IDs decrease while physical EntityIds increase.
             run(
                 &runtime,
                 "INSERT INTO items (id, rank, payload) VALUES
@@ -1224,8 +1138,6 @@ mod tests {
                 assert_eq!(actual_cmp, expected, "exact parity failed for: {sql}");
             }
         }
-
-        // 3. Float column (-0.0, 0.0, 1.5): must fail closed cleanly and return exact SQL.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let runtime = open_persistent(dir.path().join("floats.rdb"));

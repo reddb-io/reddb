@@ -1,27 +1,5 @@
-//! Content-Length framed JSON-RPC 2.0 codec.
-//!
-//! This is the message framing used by JSON-RPC over stdio transports such as
-//! the Model Context Protocol (MCP): each message is prefixed with a
-//! `Content-Length: N\r\n\r\n` header followed by exactly `N` bytes of UTF-8
-//! JSON body.
-//!
-//! The framing codec ([`read_payload`], [`write_message`]) is serializer
-//! agnostic — it operates on raw strings. The JSON-RPC 2.0 envelope builders
-//! ([`build_result_message`], [`build_error_message`], [`build_notification`])
-//! are parameterized over a [`JsonRpcSerializer`] so this crate does not depend
-//! on any concrete JSON value type; the caller binds its own serializer.
-
 use std::io::{BufRead, Write};
 
-/// Read a JSON-RPC payload from a buffered reader.
-///
-/// Reads headers until it finds `Content-Length: N`, then reads exactly N
-/// bytes of body. Returns `None` on EOF and `Err` on malformed input.
-///
-/// Behavioral contract (must be preserved by any caller relying on it):
-/// the `Content-Length` header match is case-insensitive, the body is read
-/// with `read_exact` for exactly N bytes, and a single optional trailing
-/// `\r\n` (or bare `\n`) between messages is consumed.
 pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     let mut content_length: Option<usize> = None;
     let mut header = String::new();
@@ -37,8 +15,6 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
         }
 
         let trimmed = header.trim_end_matches(['\n', '\r']);
-        // Consume the optional separator when the next request starts.
-        // Peeking past a complete body blocks a client waiting for its reply.
         if first_line {
             first_line = false;
             if trimmed.is_empty() {
@@ -70,21 +46,12 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
         .map_err(|_| "payload is not UTF-8".to_string())
 }
 
-/// Wire framing detected/used on a stdio JSON-RPC 2.0 stream.
-///
-/// Modern MCP 2024-11-05+ stdio clients (Claude Desktop/Code, Cursor, VS Code,
-/// MCP Inspector, `@modelcontextprotocol/sdk`) speak newline-delimited JSON
-/// (`NewlineDelimited`), while legacy LSP-style callers use `Content-Length`
-/// headers (`ContentLength`). Auto-detecting on input lets the server reply in
-/// the exact framing spoken by the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonRpcFraming {
     ContentLength,
     NewlineDelimited,
 }
 
-/// Read one JSON-RPC payload, auto-detecting newline-delimited JSON (MCP
-/// standard) vs. `Content-Length: N\r\n\r\n` headers (LSP style).
 pub fn read_payload_auto<R: BufRead>(
     reader: &mut R,
 ) -> Result<Option<(String, JsonRpcFraming)>, String> {
@@ -108,8 +75,6 @@ pub fn read_payload_auto<R: BufRead>(
                 JsonRpcFraming::NewlineDelimited,
             )));
         }
-
-        // Fall through to Content-Length header loop with the first header line already read.
         let mut content_length: Option<usize> = None;
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("content-length:") {
@@ -150,7 +115,6 @@ pub fn read_payload_auto<R: BufRead>(
     }
 }
 
-/// Write a JSON-RPC message using the specified wire framing.
 pub fn write_message_with_framing<W: Write>(
     writer: &mut W,
     body: &str,
@@ -167,7 +131,6 @@ pub fn write_message_with_framing<W: Write>(
     }
 }
 
-/// Write a Content-Length framed JSON-RPC message to a writer.
 pub fn write_message<W: Write>(writer: &mut W, body: &str) -> Result<(), String> {
     write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)
         .map_err(|e| format!("failed to write response: {}", e))?;
@@ -176,37 +139,20 @@ pub fn write_message<W: Write>(writer: &mut W, body: &str) -> Result<(), String>
         .map_err(|e| format!("failed to flush: {}", e))
 }
 
-/// Abstraction over a JSON serializer so the JSON-RPC envelope builders do not
-/// depend on a concrete JSON value type.
-///
-/// The caller binds this to its own JSON value type. The envelope builders only
-/// require constructing nulls, strings, integer numbers, and objects, plus
-/// compact serialization. Object key ordering in the emitted bytes is entirely
-/// determined by the implementor's [`object`](JsonRpcSerializer::object) and
-/// [`to_compact_string`](JsonRpcSerializer::to_compact_string).
 pub trait JsonRpcSerializer {
-    /// The JSON value type produced by this serializer.
     type Value: Clone;
 
-    /// A JSON `null`.
     fn null() -> Self::Value;
 
-    /// A JSON string.
     fn string(value: &str) -> Self::Value;
 
-    /// A JSON number from a signed integer.
     fn number(value: i64) -> Self::Value;
 
-    /// A JSON object built from the given key/value entries, in order.
     fn object(entries: Vec<(&'static str, Self::Value)>) -> Self::Value;
 
-    /// Serialize a value to a compact (whitespace-free) JSON string.
     fn to_compact_string(value: &Self::Value) -> String;
 }
 
-/// Build a JSON-RPC 2.0 result message.
-///
-/// A `None` id is encoded as JSON `null`, matching the original transport.
 pub fn build_result_message<S: JsonRpcSerializer>(
     id: Option<&S::Value>,
     result: S::Value,
@@ -223,9 +169,6 @@ pub fn build_result_message<S: JsonRpcSerializer>(
     S::to_compact_string(&object)
 }
 
-/// Build a JSON-RPC 2.0 error message.
-///
-/// A `None` id is encoded as JSON `null`, matching the original transport.
 pub fn build_error_message<S: JsonRpcSerializer>(
     id: Option<&S::Value>,
     code: i64,
@@ -247,7 +190,6 @@ pub fn build_error_message<S: JsonRpcSerializer>(
     S::to_compact_string(&object)
 }
 
-/// Build a JSON-RPC 2.0 notification (no id, no response expected).
 pub fn build_notification<S: JsonRpcSerializer>(method: &str, params: S::Value) -> String {
     let object = S::object(vec![
         ("jsonrpc", S::string("2.0")),
@@ -261,12 +203,6 @@ pub fn build_notification<S: JsonRpcSerializer>(method: &str, params: S::Value) 
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-
-    /// Minimal self-contained JSON value + serializer for the framing tests.
-    ///
-    /// `Object` is backed by a `BTreeMap`, so it sorts keys on serialization —
-    /// mirroring `reddb-server`'s production serializer, which is what pins the
-    /// emitted field order.
     #[derive(Clone)]
     enum TestJson {
         Null,
@@ -357,9 +293,6 @@ mod tests {
 
     #[test]
     fn test_read_payload_consumes_trailing_newline_and_reads_next() {
-        // Two back-to-back messages separated by a bare "\n": the trailing
-        // newline after the first body must be consumed so the second frame
-        // parses cleanly.
         let first = r#"{"n":1}"#;
         let second = r#"{"n":2}"#;
         let msg = format!(
@@ -400,8 +333,6 @@ mod tests {
             written,
             format!("Content-Length: {}\r\n\r\n{}", body.len(), body)
         );
-
-        // Frame survives a read_payload round-trip.
         let mut reader = std::io::BufReader::new(written.as_bytes());
         assert_eq!(read_payload(&mut reader).unwrap(), Some(body.to_string()));
     }
@@ -411,7 +342,6 @@ mod tests {
         let id = TestJson::Number(1);
         let msg =
             build_result_message::<TestSerializer>(Some(&id), TestJson::Str("ok".to_string()));
-        // BTreeMap sorts keys: id, jsonrpc, result.
         assert_eq!(msg, r#"{"id":1,"jsonrpc":"2.0","result":"ok"}"#);
     }
 

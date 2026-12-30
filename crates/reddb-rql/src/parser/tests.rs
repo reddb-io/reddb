@@ -1,5 +1,3 @@
-//! Parser tests
-
 use super::*;
 use crate::ast::{
     CompareOp, ConfigCommand, ConfigValueType, DistanceMetric, EdgeDirection, Expr, FieldRef,
@@ -9,24 +7,27 @@ use crate::ast::{
 use reddb_types::catalog::SubscriptionOperation;
 use reddb_types::vector_metadata::MetadataValue;
 
-/// Test helper that returns the legacy `QueryExpr` shape. The
-/// top-level `parser::parse` returns `QueryWithCte` since #40; these
-/// tests pre-date that change and don't exercise CTEs, so unwrap the
-/// inner query for assertion ergonomics. CTE-specific tests should
-/// call [`super::parse`] directly and inspect `with_clause`.
 fn parse(input: &str) -> Result<QueryExpr, error::ParseError> {
     super::parse(input).map(|q| q.query)
 }
 
+macro_rules! parse_as {
+    ($sql:expr, $variant:ident) => {
+        match parse($sql).unwrap() {
+            QueryExpr::$variant(v) => v,
+            other => panic!(
+                concat!("expected ", stringify!($variant), ", got {:?}"),
+                other
+            ),
+        }
+    };
+}
+
 #[test]
 fn test_parse_simple_select() {
-    let query = parse("SELECT ip, hostname FROM hosts").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "hosts");
-        assert_eq!(tq.columns.len(), 2);
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT ip, hostname FROM hosts", Table);
+    assert_eq!(tq.table, "hosts");
+    assert_eq!(tq.columns.len(), 2);
 }
 
 fn assert_unsupported_token(input: &str, token: &str) {
@@ -56,46 +57,33 @@ fn test_parse_create_unsupported_recognized_tokens_use_clear_error() {
 
 #[test]
 fn test_parse_create_graph_document_and_collection_forms() {
-    let graph = parse("CREATE GRAPH g").unwrap();
-    let QueryExpr::CreateTable(graph) = graph else {
-        panic!("Expected CreateTableQuery");
-    };
+    let graph = parse_as!("CREATE GRAPH g", CreateTable);
     assert_eq!(graph.name, "g");
     assert_eq!(
         graph.collection_model,
         reddb_types::catalog::CollectionModel::GRAPH
     );
 
-    let document = parse("CREATE DOCUMENT docs").unwrap();
-    let QueryExpr::CreateTable(document) = document else {
-        panic!("Expected CreateTableQuery");
-    };
+    let document = parse_as!("CREATE DOCUMENT docs", CreateTable);
     assert_eq!(document.name, "docs");
     assert_eq!(
         document.collection_model,
         reddb_types::catalog::CollectionModel::Document
     );
 
-    let collection = parse("CREATE COLLECTION c KIND graph").unwrap();
-    let QueryExpr::CreateCollection(collection) = collection else {
-        panic!("Expected CreateCollectionQuery");
-    };
+    let collection = parse_as!("CREATE COLLECTION c KIND graph", CreateCollection);
     assert_eq!(collection.name, "c");
     assert_eq!(collection.kind, "graph");
     assert!(!collection.if_not_exists);
     assert!(collection.allowed_signers.is_empty());
 
-    let unknown = parse("CREATE COLLECTION c KIND mystery").unwrap();
-    let QueryExpr::CreateCollection(unknown) = unknown else {
-        panic!("Expected CreateCollectionQuery");
-    };
+    let unknown = parse_as!("CREATE COLLECTION c KIND mystery", CreateCollection);
     assert_eq!(unknown.kind, "mystery");
 
-    let turbo =
-        parse("CREATE COLLECTION turbo_embeddings KIND vector.turbo DIM 1536 METRIC IP").unwrap();
-    let QueryExpr::CreateCollection(turbo) = turbo else {
-        panic!("Expected CreateCollectionQuery");
-    };
+    let turbo = parse_as!(
+        "CREATE COLLECTION turbo_embeddings KIND vector.turbo DIM 1536 METRIC IP",
+        CreateCollection
+    );
     assert_eq!(turbo.name, "turbo_embeddings");
     assert_eq!(turbo.kind, "vector.turbo");
     assert_eq!(turbo.vector_dimension, Some(1536));
@@ -103,41 +91,26 @@ fn test_parse_create_graph_document_and_collection_forms() {
         turbo.vector_metric,
         Some(reddb_types::distance::DistanceMetric::InnerProduct)
     );
-
-    // Signed Writes (issue #520): CREATE COLLECTION ... SIGNED_BY (...)
     let pk_a = "11".repeat(32);
     let pk_b = "22".repeat(32);
     let sql = format!("CREATE COLLECTION sc KIND graph SIGNED_BY ('{pk_a}', '{pk_b}')");
-    let signed = parse(&sql).unwrap();
-    let QueryExpr::CreateCollection(signed) = signed else {
-        panic!("Expected CreateCollectionQuery");
-    };
+    let signed = parse_as!(&sql, CreateCollection);
     assert_eq!(signed.name, "sc");
     assert_eq!(signed.allowed_signers.len(), 2);
     assert_eq!(signed.allowed_signers[0], [0x11u8; 32]);
     assert_eq!(signed.allowed_signers[1], [0x22u8; 32]);
-
-    // Empty SIGNED_BY list is rejected
     assert!(parse("CREATE COLLECTION sc KIND graph SIGNED_BY ()").is_err());
-
-    // Bad hex (wrong length) is rejected at parse-time
     assert!(parse("CREATE COLLECTION sc KIND graph SIGNED_BY ('deadbeef')").is_err());
-
-    // Non-hex char is rejected at parse-time
     let bad = format!(
         "CREATE COLLECTION sc KIND graph SIGNED_BY ('{}')",
         "g".repeat(64)
     );
     assert!(parse(&bad).is_err());
-
-    // Issue #522: ALTER COLLECTION ... ADD|REVOKE SIGNER '<hex>' rides
-    // the AlterTable AST. Both spellings (TABLE and COLLECTION) are
-    // accepted by the alter-statement entry point.
     let pk_add = "44".repeat(32);
-    let add = parse(&format!("ALTER COLLECTION sc ADD SIGNER '{pk_add}'")).unwrap();
-    let QueryExpr::AlterTable(alter) = add else {
-        panic!("Expected AlterTable for ALTER COLLECTION ADD SIGNER");
-    };
+    let alter = parse_as!(
+        &format!("ALTER COLLECTION sc ADD SIGNER '{pk_add}'"),
+        AlterTable
+    );
     assert_eq!(alter.name, "sc");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
@@ -147,36 +120,28 @@ fn test_parse_create_graph_document_and_collection_forms() {
         other => panic!("expected AddSigner, got {other:?}"),
     }
     let pk_rev = "55".repeat(32);
-    let rev = parse(&format!("ALTER COLLECTION sc REVOKE SIGNER '{pk_rev}'")).unwrap();
-    let QueryExpr::AlterTable(alter) = rev else {
-        panic!("Expected AlterTable for ALTER COLLECTION REVOKE SIGNER");
-    };
+    let alter = parse_as!(
+        &format!("ALTER COLLECTION sc REVOKE SIGNER '{pk_rev}'"),
+        AlterTable
+    );
     match &alter.operations[0] {
         crate::ast::AlterOperation::RevokeSigner { pubkey } => {
             assert_eq!(*pubkey, [0x55u8; 32]);
         }
         other => panic!("expected RevokeSigner, got {other:?}"),
     }
-    // Bad hex on ALTER is rejected at parse-time too.
     assert!(parse("ALTER COLLECTION sc ADD SIGNER 'deadbeef'").is_err());
-
-    // Blockchain collection kind (issue #521) — parser accepts the kind
-    // verbatim; runtime semantics ship in a later iteration. The DDL must
-    // compose with SIGNED_BY from #520.
-    let chain = parse("CREATE COLLECTION audit_log KIND blockchain").unwrap();
-    let QueryExpr::CreateCollection(chain) = chain else {
-        panic!("Expected CreateCollectionQuery");
-    };
+    let chain = parse_as!(
+        "CREATE COLLECTION audit_log KIND blockchain",
+        CreateCollection
+    );
     assert_eq!(chain.name, "audit_log");
     assert_eq!(chain.kind, "blockchain");
     assert!(chain.allowed_signers.is_empty());
 
     let pk = "33".repeat(32);
     let sql = format!("CREATE COLLECTION audit_log KIND blockchain SIGNED_BY ('{pk}')");
-    let chain_signed = parse(&sql).unwrap();
-    let QueryExpr::CreateCollection(chain_signed) = chain_signed else {
-        panic!("Expected CreateCollectionQuery");
-    };
+    let chain_signed = parse_as!(&sql, CreateCollection);
     assert_eq!(chain_signed.kind, "blockchain");
     assert_eq!(chain_signed.allowed_signers.len(), 1);
     assert_eq!(chain_signed.allowed_signers[0], [0x33u8; 32]);
@@ -196,14 +161,7 @@ fn test_parse_create_graph_document_and_collection_forms() {
 
 #[test]
 fn test_parse_alter_collection_set_unset_retention() {
-    // Issue #580 — DeclarativeRetention slice 1. `SET RETENTION
-    // <duration>` and `UNSET RETENTION` ride the shared AlterTable
-    // AST. The duration grammar mirrors `CREATE TIMESERIES
-    // RETENTION`: `<float> <unit>` with unit ∈ {ms, s, m, h, d}.
-    let q = parse("ALTER COLLECTION events SET RETENTION 7 DAYS").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for SET RETENTION");
-    };
+    let alter = parse_as!("ALTER COLLECTION events SET RETENTION 7 DAYS", AlterTable);
     assert_eq!(alter.name, "events");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
@@ -216,10 +174,7 @@ fn test_parse_alter_collection_set_unset_retention() {
         other => panic!("expected SetRetention, got {other:?}"),
     }
 
-    let q = parse("ALTER COLLECTION events SET RETENTION 30 m").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for SET RETENTION minutes");
-    };
+    let alter = parse_as!("ALTER COLLECTION events SET RETENTION 30 m", AlterTable);
     match &alter.operations[0] {
         crate::ast::AlterOperation::SetRetention {
             duration_ms,
@@ -230,30 +185,21 @@ fn test_parse_alter_collection_set_unset_retention() {
         other => panic!("expected SetRetention, got {other:?}"),
     }
 
-    let q = parse("ALTER COLLECTION events UNSET RETENTION").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for UNSET RETENTION");
-    };
+    let alter = parse_as!("ALTER COLLECTION events UNSET RETENTION", AlterTable);
     assert!(matches!(
         alter.operations[0],
         crate::ast::AlterOperation::UnsetRetention
     ));
-
-    // `ALTER TABLE` spelling also accepted on the same AST.
-    let q = parse("ALTER TABLE events SET RETENTION 1 h").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for ALTER TABLE SET RETENTION");
-    };
+    let alter = parse_as!("ALTER TABLE events SET RETENTION 1 h", AlterTable);
     assert!(matches!(
         alter.operations[0],
         crate::ast::AlterOperation::SetRetention { duration_ms, column: None } if duration_ms == 3_600_000
     ));
 
-    let QueryExpr::AlterTable(alter) =
-        parse(r#"ALTER TABLE events SET RETENTION 7 DAYS ON "Event Time""#).unwrap()
-    else {
-        panic!("expected ALTER TABLE with explicit retention");
-    };
+    let alter = parse_as!(
+        r#"ALTER TABLE events SET RETENTION 7 DAYS ON "Event Time""#,
+        AlterTable
+    );
     assert!(matches!(
         &alter.operations[0],
         crate::ast::AlterOperation::SetRetention {
@@ -261,27 +207,18 @@ fn test_parse_alter_collection_set_unset_retention() {
         } if column == "Event Time"
     ));
     assert!(parse("ALTER TABLE events SET RETENTION 7 DAYS ON").is_err());
-
-    // SET RETENTION without a duration is a parse error.
     assert!(parse("ALTER COLLECTION events SET RETENTION").is_err());
-    // UNSET requires the RETENTION keyword.
     assert!(parse("ALTER COLLECTION events UNSET").is_err());
 }
 
 #[test]
 fn test_parse_create_vector_forms() {
-    let vector = parse("CREATE VECTOR embeddings DIM 4").unwrap();
-    let QueryExpr::CreateVector(vector) = vector else {
-        panic!("Expected CreateVectorQuery");
-    };
+    let vector = parse_as!("CREATE VECTOR embeddings DIM 4", CreateVector);
     assert_eq!(vector.name, "embeddings");
     assert_eq!(vector.dimension, 4);
     assert_eq!(vector.metric, reddb_types::distance::DistanceMetric::Cosine);
 
-    let vector = parse("CREATE VECTOR embeddings DIM 4 METRIC cosine").unwrap();
-    let QueryExpr::CreateVector(vector) = vector else {
-        panic!("Expected CreateVectorQuery");
-    };
+    let vector = parse_as!("CREATE VECTOR embeddings DIM 4 METRIC cosine", CreateVector);
     assert_eq!(vector.metric, reddb_types::distance::DistanceMetric::Cosine);
 
     let err = parse("CREATE VECTOR embeddings DIM 4 METRIC unknown").unwrap_err();
@@ -300,11 +237,10 @@ fn test_parse_unsupported_recognized_tokens_in_other_statement_positions() {
 
 #[test]
 fn qualified_keyword_columns_preserve_quoted_case() {
-    let query = parse(r#"SELECT p.KEY, p."KEY" FROM peers p WHERE p.key = 'peer'"#)
-        .expect("qualified keyword columns parse");
-    let QueryExpr::Table(table) = query else {
-        panic!("expected a table query");
-    };
+    let table = parse_as!(
+        r#"SELECT p.KEY, p."KEY" FROM peers p WHERE p.key = 'peer'"#,
+        Table
+    );
     assert!(matches!(
         table.columns.as_slice(),
         [
@@ -321,10 +257,7 @@ fn qualified_keyword_columns_preserve_quoted_case() {
 
 #[test]
 fn test_parse_aggregate_keywords_as_column_identifiers() {
-    let create = parse("CREATE TABLE tw (word TEXT, count INTEGER, sum INTEGER, avg INTEGER, min INTEGER, max INTEGER)").unwrap();
-    let QueryExpr::CreateTable(table) = create else {
-        panic!("Expected CreateTableQuery");
-    };
+    let table = parse_as!("CREATE TABLE tw (word TEXT, count INTEGER, sum INTEGER, avg INTEGER, min INTEGER, max INTEGER)", CreateTable);
     let column_names = table
         .columns
         .iter()
@@ -335,23 +268,19 @@ fn test_parse_aggregate_keywords_as_column_identifiers() {
         vec!["word", "count", "sum", "avg", "min", "max"]
     );
 
-    let insert =
-        parse("INSERT INTO tw (word, count, sum, avg, min, max) VALUES ('wolf', 5, 6, 7, 8, 9)")
-            .unwrap();
-    let QueryExpr::Insert(insert) = insert else {
-        panic!("Expected InsertQuery");
-    };
+    let insert = parse_as!(
+        "INSERT INTO tw (word, count, sum, avg, min, max) VALUES ('wolf', 5, 6, 7, 8, 9)",
+        Insert
+    );
     assert_eq!(
         insert.columns,
         vec!["word", "count", "sum", "avg", "min", "max"]
     );
 
-    let select =
-        parse("SELECT count, sum, avg, min, max, SUM(count), AVG(avg), MIN(min), MAX(max) FROM tw")
-            .unwrap();
-    let QueryExpr::Table(table) = select else {
-        panic!("Expected TableQuery");
-    };
+    let table = parse_as!(
+        "SELECT count, sum, avg, min, max, SUM(count), AVG(avg), MIN(min), MAX(max) FROM tw",
+        Table
+    );
     assert!(matches!(
         &table.columns[0],
         Projection::Field(FieldRef::TableColumn { column, .. }, _) if column == "count"
@@ -407,11 +336,10 @@ fn insert_on_conflict_do_select_requires_target_returning_and_single_row() {
 
 #[test]
 fn insert_on_conflict_do_nothing_is_preserved_in_the_ast() {
-    let query = parse("INSERT INTO users (email) VALUES ('a@example.com') ON CONFLICT DO NOTHING")
-        .expect("ON CONFLICT DO NOTHING should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+    let insert = parse_as!(
+        "INSERT INTO users (email) VALUES ('a@example.com') ON CONFLICT DO NOTHING",
+        Insert
+    );
 
     assert!(matches!(
         insert.on_conflict,
@@ -424,14 +352,11 @@ fn insert_on_conflict_do_nothing_is_preserved_in_the_ast() {
 
 #[test]
 fn insert_on_conflict_column_target_is_preserved_in_the_ast() {
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO users (tenant_id, email) VALUES (7, 'a@example.com') \
          ON CONFLICT (tenant_id, email) DO NOTHING",
-    )
-    .expect("ON CONFLICT column target should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+        Insert
+    );
 
     assert!(matches!(
         insert.on_conflict,
@@ -444,14 +369,11 @@ fn insert_on_conflict_column_target_is_preserved_in_the_ast() {
 
 #[test]
 fn insert_on_conflict_do_update_preserves_excluded_assignments() {
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO users (email, name) VALUES ('a@example.com', 'Ada') \
          ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name",
-    )
-    .expect("ON CONFLICT DO UPDATE should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+        Insert
+    );
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
@@ -472,18 +394,11 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
 
 #[test]
 fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
-    // A client that generates SQL binds the new value rather than naming
-    // EXCLUDED: `... DO UPDATE SET payload = ?`. The assignment is a general
-    // expression, so the placeholder has to survive into the AST for the
-    // executor to fill from the statement's parameters.
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO messages (id, payload) VALUES (?, ?) \
          ON CONFLICT (id) DO UPDATE SET payload = ?",
-    )
-    .expect("ON CONFLICT DO UPDATE with a bound parameter should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+        Insert
+    );
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
@@ -510,14 +425,7 @@ fn insert_on_conflict_do_update_requires_a_conflict_target() {
 
 #[test]
 fn test_parse_arithmetic_projection_sub() {
-    // Regression: Fase 1.3 projection Pratt referenced Token::Minus
-    // but the lexer emits Token::Dash. Subtraction silently fell
-    // through to parse_field_ref and errored. Ensure `a - b` parses
-    // into the nested Function("SUB", [col(a), col(b)]) form.
-    let query = parse("SELECT a - b FROM t").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT a - b FROM t", Table);
     assert_eq!(tq.columns.len(), 1);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("expected arithmetic Function, got {:?}", tq.columns[0]);
@@ -528,25 +436,17 @@ fn test_parse_arithmetic_projection_sub() {
 
 #[test]
 fn test_parse_arithmetic_projection_chain() {
-    // `a - b - c` is left-associative → SUB(SUB(a,b), c).
-    let query = parse("SELECT a - b - c FROM t").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT a - b - c FROM t", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("expected Function");
     };
     assert_eq!(name, "SUB");
-    // lhs should itself be a SUB
     assert!(matches!(&args[0], Projection::Function(n, _) if n == "SUB"));
 }
 
 #[test]
 fn test_parse_cast_column_to_text() {
-    let query = parse("SELECT CAST(age AS TEXT) FROM users").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT CAST(age AS TEXT) FROM users", Table);
     assert_eq!(tq.columns.len(), 1);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("Expected Function, got {:?}", tq.columns[0]);
@@ -565,15 +465,11 @@ fn test_parse_cast_column_to_text() {
 
 #[test]
 fn test_parse_cast_with_alias() {
-    let query = parse("SELECT CAST(score AS INT) AS score_int FROM matches").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT CAST(score AS INT) AS score_int FROM matches", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("Expected Function");
     };
     assert_eq!(name, "CAST:score_int");
-    // Pratt path emits TYPE:INTEGER (DataType display); legacy path emits TYPE:INT (raw SQL name)
     assert!(
         matches!(&args[1], Projection::Column(c) if c == "TYPE:INT" || c == "TYPE:INTEGER"),
         "unexpected type arg: {:?}",
@@ -583,10 +479,7 @@ fn test_parse_cast_with_alias() {
 
 #[test]
 fn test_parse_cast_literal_integer() {
-    let query = parse("SELECT CAST(42 AS TEXT) FROM users").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT CAST(42 AS TEXT) FROM users", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("Expected Function");
     };
@@ -597,10 +490,7 @@ fn test_parse_cast_literal_integer() {
 
 #[test]
 fn test_parse_money_scalar_function() {
-    let query = parse("SELECT MONEY('BTC 0.125') FROM wallets").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT MONEY('BTC 0.125') FROM wallets", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("Expected Function");
     };
@@ -610,12 +500,10 @@ fn test_parse_money_scalar_function() {
 
 #[test]
 fn test_parse_between_with_column_bounds() {
-    // BETWEEN where both bounds are columns decomposes into
-    // AND(CompareFields(target, >=, low), CompareFields(target, <=, high)).
-    let query = parse("SELECT * FROM sensors WHERE temp BETWEEN min_temp AND max_temp").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!(
+        "SELECT * FROM sensors WHERE temp BETWEEN min_temp AND max_temp",
+        Table
+    );
     let Some(Filter::And(left, right)) = tq.filter else {
         panic!("Expected AND of CompareFields, got {:?}", tq.filter);
     };
@@ -649,12 +537,7 @@ fn test_parse_between_with_column_bounds() {
 
 #[test]
 fn test_parse_between_literal_bounds_preserved() {
-    // Literal bounds still emit the classic Filter::Between form so
-    // existing planner / executor paths are untouched.
-    let query = parse("SELECT * FROM sensors WHERE temp BETWEEN 10 AND 20").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT * FROM sensors WHERE temp BETWEEN 10 AND 20", Table);
     assert!(
         matches!(tq.filter, Some(Filter::Between { .. })),
         "literal BETWEEN must stay on the classic variant"
@@ -663,12 +546,10 @@ fn test_parse_between_literal_bounds_preserved() {
 
 #[test]
 fn test_parse_between_mixed_bounds() {
-    // Mixed: literal low + column high. Decomposes to
-    // AND(Compare(field >= lit), CompareFields(field <= col)).
-    let query = parse("SELECT * FROM sensors WHERE temp BETWEEN 0 AND max_temp").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!(
+        "SELECT * FROM sensors WHERE temp BETWEEN 0 AND max_temp",
+        Table
+    );
     let Some(Filter::And(left, right)) = tq.filter else {
         panic!("Expected AND for mixed bounds");
     };
@@ -690,10 +571,7 @@ fn test_parse_between_mixed_bounds() {
 
 #[test]
 fn test_parse_compare_rhs_bare_identifier_uses_compare_fields() {
-    let query = parse("SELECT * FROM sensors WHERE temp = max_temp").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT * FROM sensors WHERE temp = max_temp", Table);
     let Some(Filter::CompareFields { op, right, .. }) = tq.filter else {
         panic!("Expected CompareFields, got {:?}", tq.filter);
     };
@@ -707,10 +585,7 @@ fn test_parse_compare_rhs_bare_identifier_uses_compare_fields() {
 
 #[test]
 fn test_parse_compare_rhs_column_expression_stays_compare_expr() {
-    let query = parse("SELECT * FROM sensors WHERE temp = max_temp + 1").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT * FROM sensors WHERE temp = max_temp + 1", Table);
     assert!(
         matches!(tq.filter, Some(Filter::CompareExpr { .. })),
         "column arithmetic rhs must stay on CompareExpr"
@@ -719,11 +594,10 @@ fn test_parse_compare_rhs_column_expression_stays_compare_expr() {
 
 #[test]
 fn test_parse_compare_rhs_current_timestamp_expression_stays_compare_expr() {
-    let query =
-        parse("SELECT * FROM sensors WHERE created_at >= CURRENT_TIMESTAMP - 86400000").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!(
+        "SELECT * FROM sensors WHERE created_at >= CURRENT_TIMESTAMP - 86400000",
+        Table
+    );
     let Some(Filter::CompareExpr { rhs, .. }) = tq.filter else {
         panic!("Expected CompareExpr, got {:?}", tq.filter);
     };
@@ -739,11 +613,7 @@ fn test_parse_compare_rhs_current_timestamp_expression_stays_compare_expr() {
 
 #[test]
 fn test_parse_cast_lowercase_keyword() {
-    // keyword should be case-insensitive
-    let query = parse("SELECT cast(age as float) FROM users").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT cast(age as float) FROM users", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
         panic!("Expected Function");
     };
@@ -753,24 +623,15 @@ fn test_parse_cast_lowercase_keyword() {
 
 #[test]
 fn test_parse_select_star() {
-    let query = parse("SELECT * FROM hosts").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "hosts");
-        assert!(tq.columns.is_empty()); // * means all
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM hosts", Table);
+    assert_eq!(tq.table, "hosts");
+    assert!(tq.columns.is_empty());
 }
-
-// --- Issue #795: table-valued function (TVF) parsing ---
 
 #[test]
 fn test_parse_table_function_single_arg() {
     use crate::ast::TableSource;
-    let query = parse("SELECT * FROM components(g)").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT * FROM components(g)", Table);
     assert_eq!(tq.table, "components");
     match tq.source {
         Some(TableSource::Function {
@@ -789,10 +650,7 @@ fn test_parse_table_function_single_arg() {
 #[test]
 fn test_parse_table_function_multiple_args() {
     use crate::ast::TableSource;
-    let query = parse("SELECT * FROM components(g, h)").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT * FROM components(g, h)", Table);
     match tq.source {
         Some(TableSource::Function {
             name,
@@ -810,10 +668,7 @@ fn test_parse_table_function_multiple_args() {
 #[test]
 fn test_parse_red_diff_tvf_with_string_commitish_args() {
     use crate::ast::TableSource;
-    let query = parse("SELECT * FROM red.diff('a', 'b')").unwrap();
-    let QueryExpr::Table(tq) = query else {
-        panic!("Expected TableQuery");
-    };
+    let tq = parse_as!("SELECT * FROM red.diff('a', 'b')", Table);
     assert_eq!(tq.table, "red.diff");
     match tq.source {
         Some(TableSource::Function { name, args, .. }) => {
@@ -842,42 +697,30 @@ fn test_parse_table_function_rejects_unclosed_paren() {
 
 #[test]
 fn test_parse_select_star_from_asterisk_defaults_to_any() {
-    let query = parse("SELECT * FROM *").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "*");
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM *", Table);
+    assert_eq!(tq.table, "*");
 }
 
 #[test]
 fn test_parse_select_without_from_defaults_to_any() {
-    let query = parse("SELECT *").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "any");
-        assert_eq!(tq.columns.len(), 0);
-        assert!(tq.alias.is_none());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT *", Table);
+    assert_eq!(tq.table, "any");
+    assert_eq!(tq.columns.len(), 0);
+    assert!(tq.alias.is_none());
 }
 
 #[test]
 fn test_parse_select_without_from_with_where_defaults_to_any() {
-    let query = parse("SELECT * WHERE passport = 'ABC123123'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "any");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                ..
-            }) if column == "passport"
-        ));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * WHERE passport = 'ABC123123'", Table);
+    assert_eq!(tq.table, "any");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            ..
+        }) if column == "passport"
+    ));
 }
 
 #[test]
@@ -888,141 +731,97 @@ fn test_parse_select_without_from_with_trailing_identifier_errors() {
 
 #[test]
 fn test_parse_select_with_alias() {
-    let query = parse("SELECT h.ip FROM hosts h").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "hosts");
-        assert_eq!(tq.alias, Some("h".to_string()));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT h.ip FROM hosts h", Table);
+    assert_eq!(tq.table, "hosts");
+    assert_eq!(tq.alias, Some("h".to_string()));
 }
 
 #[test]
 fn test_parse_select_any_with_alias() {
-    let query = parse("SELECT * FROM ANY u").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "ANY");
-        assert_eq!(tq.alias, Some("u".to_string()));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM ANY u", Table);
+    assert_eq!(tq.table, "ANY");
+    assert_eq!(tq.alias, Some("u".to_string()));
 }
 
 #[test]
 fn test_parse_select_entity_with_alias() {
-    let query = parse("SELECT * FROM entity e").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "entity");
-        assert_eq!(tq.alias, Some("e".to_string()));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM entity e", Table);
+    assert_eq!(tq.table, "entity");
+    assert_eq!(tq.alias, Some("e".to_string()));
 }
 
 #[test]
 fn test_parse_select_with_where() {
-    let query = parse("SELECT ip FROM hosts WHERE os = 'Linux'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT ip FROM hosts WHERE os = 'Linux'", Table);
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_any_with_where() {
-    let query = parse("SELECT * FROM ANY WHERE _entity_type = 'graph_node'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "ANY");
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM ANY WHERE _entity_type = 'graph_node'", Table);
+    assert_eq!(tq.table, "ANY");
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_any_with_alias_where_order_limit() {
-    let query = parse("SELECT u._entity_type FROM ANY u WHERE u._entity_type = 'vector' ORDER BY u._score DESC LIMIT 10").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "ANY");
-        assert_eq!(tq.alias.as_deref(), Some("u"));
-        assert!(tq.filter.is_some());
-        assert_eq!(tq.order_by.len(), 1);
-        assert!(!tq.order_by[0].ascending);
-        assert_eq!(tq.limit, Some(10));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT u._entity_type FROM ANY u WHERE u._entity_type = 'vector' ORDER BY u._score DESC LIMIT 10", Table);
+    assert_eq!(tq.table, "ANY");
+    assert_eq!(tq.alias.as_deref(), Some("u"));
+    assert!(tq.filter.is_some());
+    assert_eq!(tq.order_by.len(), 1);
+    assert!(!tq.order_by[0].ascending);
+    assert_eq!(tq.limit, Some(10));
 }
 
 #[test]
 fn test_parse_select_any_document_path_projection() {
-    let query = parse("SELECT payload.name FROM ANY").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "ANY");
-        match &tq.columns[0] {
-            Projection::Field(FieldRef::TableColumn { table, column }, _) => {
-                assert_eq!(table, "payload");
-                assert_eq!(column, "name");
-            }
-            other => panic!("Expected field projection, got {other:?}"),
+    let tq = parse_as!("SELECT payload.name FROM ANY", Table);
+    assert_eq!(tq.table, "ANY");
+    match &tq.columns[0] {
+        Projection::Field(FieldRef::TableColumn { table, column }, _) => {
+            assert_eq!(table, "payload");
+            assert_eq!(column, "name");
         }
-    } else {
-        panic!("Expected TableQuery");
+        other => panic!("Expected field projection, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_select_any_nested_document_path_projection() {
-    let query = parse("SELECT payload.owner.name FROM ANY").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "ANY");
-        match &tq.columns[0] {
-            Projection::Field(FieldRef::TableColumn { table, column }, _) => {
-                assert_eq!(table, "payload");
-                assert_eq!(column, "owner.name");
-            }
-            other => panic!("Expected field projection, got {other:?}"),
+    let tq = parse_as!("SELECT payload.owner.name FROM ANY", Table);
+    assert_eq!(tq.table, "ANY");
+    match &tq.columns[0] {
+        Projection::Field(FieldRef::TableColumn { table, column }, _) => {
+            assert_eq!(table, "payload");
+            assert_eq!(column, "owner.name");
         }
-    } else {
-        panic!("Expected TableQuery");
+        other => panic!("Expected field projection, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_select_alt_any_with_where() {
-    let query = parse("SELECT * FROM _any WHERE _entity_type = 'vector'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "_any");
-        assert!(tq.alias.is_none());
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM _any WHERE _entity_type = 'vector'", Table);
+    assert_eq!(tq.table, "_any");
+    assert!(tq.alias.is_none());
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_all_with_where() {
-    let query = parse("SELECT * FROM all WHERE _entity_type = 'vector'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "all");
-        assert!(tq.alias.is_none());
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM all WHERE _entity_type = 'vector'", Table);
+    assert_eq!(tq.table, "all");
+    assert!(tq.alias.is_none());
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_all_keyword_with_where() {
-    let query = parse("SELECT * FROM ALL WHERE _entity_type = 'vector'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "all");
-        assert!(tq.alias.is_none());
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM ALL WHERE _entity_type = 'vector'", Table);
+    assert_eq!(tq.table, "all");
+    assert!(tq.alias.is_none());
+    assert!(tq.filter.is_some());
 }
 
 #[test]
@@ -1042,162 +841,129 @@ fn test_parse_select_any_with_capabilities_in() {
 
 #[test]
 fn test_parse_select_universal_with_where() {
-    let query = parse("SELECT * FROM UNIVERSAL WHERE _entity_type = 'vector'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "UNIVERSAL");
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!(
+        "SELECT * FROM UNIVERSAL WHERE _entity_type = 'vector'",
+        Table
+    );
+    assert_eq!(tq.table, "UNIVERSAL");
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_mixed_with_where() {
-    let query = parse("SELECT * FROM mixed WHERE _entity_type = 'document'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "mixed");
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM mixed WHERE _entity_type = 'document'", Table);
+    assert_eq!(tq.table, "mixed");
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_entity_with_where() {
-    let query = parse("SELECT * FROM ENTITY WHERE _entity_type = 'document'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "ENTITY");
-        assert!(tq.alias.is_none());
-        assert!(tq.filter.is_some());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!(
+        "SELECT * FROM ENTITY WHERE _entity_type = 'document'",
+        Table
+    );
+    assert_eq!(tq.table, "ENTITY");
+    assert!(tq.alias.is_none());
+    assert!(tq.filter.is_some());
 }
 
 #[test]
 fn test_parse_select_entity_lowercase_without_from_alias() {
-    let query = parse("SELECT * FROM entity e").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "entity");
-        assert_eq!(tq.alias.as_deref(), Some("e"));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM entity e", Table);
+    assert_eq!(tq.table, "entity");
+    assert_eq!(tq.alias.as_deref(), Some("e"));
 }
 
 #[test]
 fn test_parse_select_table_alias_nested_document_path_projection() {
-    let query = parse("SELECT d.payload.owner.name FROM docs AS d").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "docs");
-        assert_eq!(tq.alias.as_deref(), Some("d"));
-        match &tq.columns[0] {
-            Projection::Field(FieldRef::TableColumn { table, column }, _) => {
-                assert_eq!(table, "d");
-                assert_eq!(column, "payload.owner.name");
-            }
-            other => panic!("Expected field projection, got {other:?}"),
+    let tq = parse_as!("SELECT d.payload.owner.name FROM docs AS d", Table);
+    assert_eq!(tq.table, "docs");
+    assert_eq!(tq.alias.as_deref(), Some("d"));
+    match &tq.columns[0] {
+        Projection::Field(FieldRef::TableColumn { table, column }, _) => {
+            assert_eq!(table, "d");
+            assert_eq!(column, "payload.owner.name");
         }
-    } else {
-        panic!("Expected TableQuery");
+        other => panic!("Expected field projection, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_select_with_order_limit() {
-    let query = parse("SELECT ip FROM hosts ORDER BY created_at DESC LIMIT 10").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.order_by.len(), 1);
-        assert!(!tq.order_by[0].ascending);
-        assert_eq!(tq.limit, Some(10));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!(
+        "SELECT ip FROM hosts ORDER BY created_at DESC LIMIT 10",
+        Table
+    );
+    assert_eq!(tq.order_by.len(), 1);
+    assert!(!tq.order_by[0].ascending);
+    assert_eq!(tq.limit, Some(10));
 }
 
 #[test]
 fn test_parse_where_and_or() {
-    let query = parse("SELECT * FROM hosts WHERE os = 'Linux' AND status = 'active'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match tq.filter {
-            Some(Filter::And(_, _)) => {}
-            _ => panic!("Expected AND filter"),
-        }
-    } else {
-        panic!("Expected TableQuery");
+    let tq = parse_as!(
+        "SELECT * FROM hosts WHERE os = 'Linux' AND status = 'active'",
+        Table
+    );
+    match tq.filter {
+        Some(Filter::And(_, _)) => {}
+        _ => panic!("Expected AND filter"),
     }
 }
 
 #[test]
 fn test_parse_where_between() {
-    let query = parse("SELECT * FROM hosts WHERE port BETWEEN 80 AND 443").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match tq.filter {
-            Some(Filter::Between { .. }) => {}
-            _ => panic!("Expected BETWEEN filter"),
-        }
-    } else {
-        panic!("Expected TableQuery");
+    let tq = parse_as!("SELECT * FROM hosts WHERE port BETWEEN 80 AND 443", Table);
+    match tq.filter {
+        Some(Filter::Between { .. }) => {}
+        _ => panic!("Expected BETWEEN filter"),
     }
 }
 
 #[test]
 fn test_parse_where_in() {
-    let query = parse("SELECT * FROM hosts WHERE os IN ('Linux', 'Windows')").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match tq.filter {
-            Some(Filter::In { values, .. }) => {
-                assert_eq!(values.len(), 2);
-            }
-            _ => panic!("Expected IN filter"),
+    let tq = parse_as!(
+        "SELECT * FROM hosts WHERE os IN ('Linux', 'Windows')",
+        Table
+    );
+    match tq.filter {
+        Some(Filter::In { values, .. }) => {
+            assert_eq!(values.len(), 2);
         }
-    } else {
-        panic!("Expected TableQuery");
+        _ => panic!("Expected IN filter"),
     }
 }
 
 #[test]
 fn test_parse_where_like() {
-    let query = parse("SELECT * FROM hosts WHERE hostname LIKE '%server%'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match tq.filter {
-            Some(Filter::Like { .. }) => {}
-            _ => panic!("Expected LIKE filter"),
-        }
-    } else {
-        panic!("Expected TableQuery");
+    let tq = parse_as!("SELECT * FROM hosts WHERE hostname LIKE '%server%'", Table);
+    match tq.filter {
+        Some(Filter::Like { .. }) => {}
+        _ => panic!("Expected LIKE filter"),
     }
 }
 
 #[test]
 fn test_parse_where_not_like() {
-    let query = parse("SELECT * FROM hosts WHERE hostname NOT LIKE 'a%'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match tq.filter {
-            Some(Filter::Not(inner)) => match *inner {
-                Filter::Like { .. } => {}
-                other => panic!("Expected NOT(LIKE), got NOT({other:?})"),
-            },
-            other => panic!("Expected NOT(LIKE) filter, got {other:?}"),
-        }
-    } else {
-        panic!("Expected TableQuery");
+    let tq = parse_as!("SELECT * FROM hosts WHERE hostname NOT LIKE 'a%'", Table);
+    match tq.filter {
+        Some(Filter::Not(inner)) => match *inner {
+            Filter::Like { .. } => {}
+            other => panic!("Expected NOT(LIKE), got NOT({other:?})"),
+        },
+        other => panic!("Expected NOT(LIKE) filter, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_where_not_in() {
-    let query = parse("SELECT * FROM t1 WHERE a NOT IN (1, 3)").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match tq.filter {
-            Some(Filter::Not(inner)) => match *inner {
-                Filter::In { .. } => {}
-                other => panic!("Expected NOT(IN), got NOT({other:?})"),
-            },
-            other => panic!("Expected NOT(IN) filter, got {other:?}"),
-        }
-    } else {
-        panic!("Expected TableQuery");
+    let tq = parse_as!("SELECT * FROM t1 WHERE a NOT IN (1, 3)", Table);
+    match tq.filter {
+        Some(Filter::Not(inner)) => match *inner {
+            Filter::In { .. } => {}
+            other => panic!("Expected NOT(IN), got NOT({other:?})"),
+        },
+        other => panic!("Expected NOT(IN) filter, got {other:?}"),
     }
 }
 
@@ -1225,85 +991,60 @@ fn not_between_is_the_negation_of_between() {
 
 #[test]
 fn test_parse_simple_match() {
-    let query = parse("MATCH (h:Host) RETURN h").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.pattern.nodes.len(), 1);
-        assert_eq!(gq.pattern.nodes[0].alias, "h");
-        assert_eq!(gq.pattern.nodes[0].node_label.as_deref(), Some("host"));
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!("MATCH (h:Host) RETURN h", Graph);
+    assert_eq!(gq.pattern.nodes.len(), 1);
+    assert_eq!(gq.pattern.nodes[0].alias, "h");
+    assert_eq!(gq.pattern.nodes[0].node_label.as_deref(), Some("host"));
 }
 
 #[test]
 fn test_parse_match_with_edge() {
-    let query = parse("MATCH (h:Host)-[:HAS_SERVICE]->(s:Service) RETURN h, s").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.pattern.nodes.len(), 2);
-        assert_eq!(gq.pattern.edges.len(), 1);
-        assert_eq!(
-            gq.pattern.edges[0].edge_label.as_deref(),
-            Some("has_service")
-        );
-        assert_eq!(gq.pattern.edges[0].direction, EdgeDirection::Outgoing);
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!(
+        "MATCH (h:Host)-[:HAS_SERVICE]->(s:Service) RETURN h, s",
+        Graph
+    );
+    assert_eq!(gq.pattern.nodes.len(), 2);
+    assert_eq!(gq.pattern.edges.len(), 1);
+    assert_eq!(
+        gq.pattern.edges[0].edge_label.as_deref(),
+        Some("has_service")
+    );
+    assert_eq!(gq.pattern.edges[0].direction, EdgeDirection::Outgoing);
 }
 
 #[test]
 fn test_parse_match_canonicalizes_edge_label_aliases() {
-    let query = parse("MATCH (a)-[:CONNECTS]->(b) RETURN a, b").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.pattern.edges.len(), 1);
-        assert_eq!(
-            gq.pattern.edges[0].edge_label.as_deref(),
-            Some("connects_to")
-        );
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!("MATCH (a)-[:CONNECTS]->(b) RETURN a, b", Graph);
+    assert_eq!(gq.pattern.edges.len(), 1);
+    assert_eq!(
+        gq.pattern.edges[0].edge_label.as_deref(),
+        Some("connects_to")
+    );
 }
 
 #[test]
 fn test_parse_match_variable_length() {
-    let query = parse("MATCH (a)-[*1..5]->(b) RETURN a, b").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.pattern.edges[0].min_hops, 1);
-        assert_eq!(gq.pattern.edges[0].max_hops, 5);
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!("MATCH (a)-[*1..5]->(b) RETURN a, b", Graph);
+    assert_eq!(gq.pattern.edges[0].min_hops, 1);
+    assert_eq!(gq.pattern.edges[0].max_hops, 5);
 }
 
 #[test]
 fn test_parse_match_incoming_edge() {
-    let query = parse("MATCH (a)<-[:CONTAINS]-(b) RETURN a, b").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.pattern.edges[0].direction, EdgeDirection::Incoming);
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!("MATCH (a)<-[:CONTAINS]-(b) RETURN a, b", Graph);
+    assert_eq!(gq.pattern.edges[0].direction, EdgeDirection::Incoming);
 }
 
 #[test]
 fn test_parse_match_limit() {
-    let query = parse("MATCH (n) RETURN n LIMIT 1").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.limit, Some(1));
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!("MATCH (n) RETURN n LIMIT 1", Graph);
+    assert_eq!(gq.limit, Some(1));
 }
 
 #[test]
 fn test_parse_match_limit_zero() {
-    let query = parse("MATCH (n) RETURN n LIMIT 0").unwrap();
-    if let QueryExpr::Graph(gq) = query {
-        assert_eq!(gq.limit, Some(0));
-    } else {
-        panic!("Expected GraphQuery");
-    }
+    let gq = parse_as!("MATCH (n) RETURN n LIMIT 0", Graph);
+    assert_eq!(gq.limit, Some(0));
 }
 
 #[test]
@@ -1402,54 +1143,38 @@ fn test_parse_join_with_all_keyword() {
 
 #[test]
 fn test_parse_left_join() {
-    let query = parse("FROM hosts h LEFT JOIN GRAPH (n:Host) ON h.ip = n.id").unwrap();
-    if let QueryExpr::Join(jq) = query {
-        assert_eq!(jq.join_type, JoinType::LeftOuter);
-    } else {
-        panic!("Expected JoinQuery");
-    }
+    let jq = parse_as!("FROM hosts h LEFT JOIN GRAPH (n:Host) ON h.ip = n.id", Join);
+    assert_eq!(jq.join_type, JoinType::LeftOuter);
 }
 
 #[test]
 fn test_parse_table_join_variants_and_from_subquery() {
-    let query =
-        parse("FROM users u RIGHT OUTER JOIN orders o ON u.id = o.user_id RETURN u.id, o.id")
-            .unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("Expected JoinQuery");
-    };
+    let join = parse_as!(
+        "FROM users u RIGHT OUTER JOIN orders o ON u.id = o.user_id RETURN u.id, o.id",
+        Join
+    );
     assert_eq!(join.join_type, JoinType::RightOuter);
     assert_eq!(join.return_.len(), 2);
 
-    let query =
-        parse("FROM users u FULL OUTER JOIN profiles p ON u.id = p.user_id WHERE p.id IS NOT NULL")
-            .unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("Expected JoinQuery");
-    };
+    let join = parse_as!(
+        "FROM users u FULL OUTER JOIN profiles p ON u.id = p.user_id WHERE p.id IS NOT NULL",
+        Join
+    );
     assert_eq!(join.join_type, JoinType::FullOuter);
     assert!(join.filter.is_some());
-
-    // B-626: a query that begins with FROM refused parameters here.
-    let query = parse("FROM ANY LIMIT $1 OFFSET $2").unwrap();
-    let QueryExpr::Table(table) = query else {
-        panic!("Expected TableQuery");
-    };
+    let table = parse_as!("FROM ANY LIMIT $1 OFFSET $2", Table);
     assert_eq!((table.limit, table.limit_param), (None, Some(0)));
     assert_eq!((table.offset, table.offset_param), (None, Some(1)));
 
-    let query = parse("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2").unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("Expected JoinQuery");
-    };
+    let join = parse_as!("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2", Join);
     assert_eq!(join.join_type, JoinType::Cross);
     assert_eq!(join.limit, Some(5));
     assert_eq!(join.offset, Some(2));
 
-    let query = parse("FROM (SELECT id FROM users WHERE active = true) AS u RETURN u.id").unwrap();
-    let QueryExpr::Table(table) = query else {
-        panic!("Expected TableQuery");
-    };
+    let table = parse_as!(
+        "FROM (SELECT id FROM users WHERE active = true) AS u RETURN u.id",
+        Table
+    );
     assert_eq!(table.table, "__subq_u");
     assert_eq!(table.alias.as_deref(), Some("u"));
     assert_eq!(table.columns.len(), 1);
@@ -1505,15 +1230,12 @@ fn test_parse_select_led_table_join_variants() {
 
 #[test]
 fn test_parse_select_led_multiple_table_joins() {
-    let query = parse(
+    let join = parse_as!(
         "SELECT u.name, o.total, r.name \
          FROM users u JOIN orders o ON u.id = o.user_id \
          JOIN regions r ON o.region_id = r.id",
-    )
-    .unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("expected SELECT-led JOIN");
-    };
+        Join
+    );
     assert_eq!(join.return_items.len(), 3);
     assert!(matches!(join.left.as_ref(), QueryExpr::Join(_)));
 }
@@ -1557,8 +1279,6 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         assert_eq!(join(on).filter, total, "{on}");
     }
     assert_eq!(join("u.id = o.user_id").filter, None);
-
-    // Two columns of one input are a condition, not the join key.
     let on = "u.id = u.boss AND o.user_id = u.id";
     assert_eq!(key(on), "o.user_id=u.id");
     assert_eq!(
@@ -1569,10 +1289,7 @@ fn test_parse_inner_join_on_keeps_every_condition() {
             right: FieldRef::column("u", "boss"),
         })
     );
-    // An unqualified column can still be the key.
     assert_eq!(key("id = user_id AND o.total = 50"), ".id=.user_id");
-
-    // Without a key, the conditions are tested on every combination.
     for on in [
         "o.total = 50",
         "u.id = u.boss",
@@ -1583,8 +1300,6 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         assert_eq!(join(on).join_type, JoinType::Cross, "{on}");
         assert!(join(on).filter.is_some(), "{on}");
     }
-
-    // WHERE comes after the conditions of ON.
     let sql = "u.id = o.user_id AND o.total = 50 WHERE u.id = 1";
     let Some(Filter::And(first, _)) = join(sql).filter else {
         panic!("expected both conditions");
@@ -1629,14 +1344,11 @@ fn test_parse_join_vector_query() {
 
 #[test]
 fn test_parse_vector_search_join_graph() {
-    let query = parse(
+    let join = parse_as!(
         "FROM (VECTOR SEARCH embeddings SIMILAR TO [1, 0] LIMIT 5) AS sim \
          JOIN GRAPH (n:Person) ON sim.content = n.id RETURN sim.score, n.name",
-    )
-    .expect("vector-to-graph join");
-    let QueryExpr::Join(join) = query else {
-        panic!("expected join");
-    };
+        Join
+    );
     let QueryExpr::Vector(vector) = join.left.as_ref() else {
         panic!("expected vector source");
     };
@@ -1741,25 +1453,20 @@ fn test_parse_join_hybrid_query_with_implicit_alias() {
     }
 }
 
-// ========================================================================
-// Vector Query Tests
-// ========================================================================
-
 #[test]
 fn test_parse_simple_vector_query() {
-    let query = parse("VECTOR SEARCH embeddings SIMILAR TO [0.1, 0.2, 0.3] LIMIT 10").unwrap();
-    if let QueryExpr::Vector(vq) = query {
-        assert_eq!(vq.collection, "embeddings");
-        assert_eq!(vq.k, 10);
-        match vq.query_vector {
-            VectorSource::Literal(v) => {
-                assert_eq!(v.len(), 3);
-                assert!((v[0] - 0.1).abs() < 0.001);
-            }
-            _ => panic!("Expected literal vector"),
+    let vq = parse_as!(
+        "VECTOR SEARCH embeddings SIMILAR TO [0.1, 0.2, 0.3] LIMIT 10",
+        Vector
+    );
+    assert_eq!(vq.collection, "embeddings");
+    assert_eq!(vq.k, 10);
+    match vq.query_vector {
+        VectorSource::Literal(v) => {
+            assert_eq!(v.len(), 3);
+            assert!((v[0] - 0.1).abs() < 0.001);
         }
-    } else {
-        panic!("Expected VectorQuery");
+        _ => panic!("Expected literal vector"),
     }
 }
 
@@ -1831,7 +1538,6 @@ fn test_parse_vector_query_with_filter() {
 
 #[test]
 fn test_parse_vector_query_with_metric() {
-    // Use "embeddings" instead of "vectors" since "VECTORS" is a reserved keyword
     let query =
         parse("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] METRIC COSINE LIMIT 5").unwrap();
     if let QueryExpr::Vector(vq) = query {
@@ -1903,29 +1609,22 @@ fn test_parse_hybrid_with_graph() {
 
 #[test]
 fn test_parse_fusion_strategies() {
-    // RERANK
     let query =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION RERANK LIMIT 10").unwrap();
     if let QueryExpr::Hybrid(hq) = query {
         assert!(matches!(hq.fusion, FusionStrategy::Rerank { .. }));
     }
-
-    // RRF
     let query = parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION RRF(30) LIMIT 10")
         .unwrap();
     if let QueryExpr::Hybrid(hq) = query {
         assert!(matches!(hq.fusion, FusionStrategy::RRF { k: 30 }));
     }
-
-    // INTERSECTION
     let query =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION INTERSECTION LIMIT 10")
             .unwrap();
     if let QueryExpr::Hybrid(hq) = query {
         assert!(matches!(hq.fusion, FusionStrategy::Intersection));
     }
-
-    // UNION
     let query =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION UNION(0.3, 0.7) LIMIT 10")
             .unwrap();
@@ -1945,9 +1644,6 @@ fn test_parse_fusion_strategies() {
 
 #[test]
 fn test_parse_fusion_strategy_identifier_forms() {
-    // The keyword tokens (RERANK/RRF/...) are covered above. These spellings
-    // arrive as bare identifiers and route through the ident arm of
-    // `parse_fusion_strategy`.
     let filter_then = parse(
         "HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION FILTER_THEN_SEARCH LIMIT 10",
     )
@@ -1965,8 +1661,6 @@ fn test_parse_fusion_strategy_identifier_forms() {
         search_then,
         QueryExpr::Hybrid(hq) if matches!(hq.fusion, FusionStrategy::SearchThenFilter)
     ));
-
-    // Identifier-spelled RERANK with an explicit weight.
     let rerank =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION RERANK(0.25) LIMIT 10")
             .unwrap();
@@ -1975,29 +1669,22 @@ fn test_parse_fusion_strategy_identifier_forms() {
         QueryExpr::Hybrid(hq)
             if matches!(hq.fusion, FusionStrategy::Rerank { weight } if (weight - 0.25).abs() < 0.01)
     ));
-
-    // Unknown identifier strategy is rejected.
     assert!(
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION NOPE LIMIT 10").is_err()
     );
 }
 
-// ========================================================================
-// DML Tests: INSERT, UPDATE, DELETE
-// ========================================================================
-
 #[test]
 fn test_parse_insert_single_row() {
-    let query = parse("INSERT INTO hosts (ip, hostname) VALUES ('10.0.0.1', 'web01')").unwrap();
-    if let QueryExpr::Insert(iq) = query {
-        assert_eq!(iq.table, "hosts");
-        assert_eq!(iq.columns, vec!["ip", "hostname"]);
-        assert_eq!(iq.values.len(), 1);
-        assert_eq!(iq.values[0].len(), 2);
-        assert!(iq.returning.is_none());
-    } else {
-        panic!("Expected InsertQuery");
-    }
+    let iq = parse_as!(
+        "INSERT INTO hosts (ip, hostname) VALUES ('10.0.0.1', 'web01')",
+        Insert
+    );
+    assert_eq!(iq.table, "hosts");
+    assert_eq!(iq.columns, vec!["ip", "hostname"]);
+    assert_eq!(iq.values.len(), 1);
+    assert_eq!(iq.values[0].len(), 2);
+    assert!(iq.returning.is_none());
 }
 
 #[test]
@@ -2076,14 +1763,13 @@ fn test_parse_returning_expression_reports_not_yet_supported() {
 
 #[test]
 fn test_parse_update_returning_star() {
-    let query = parse("UPDATE hosts SET hostname = 'x' WHERE ip = '10.0.0.1' RETURNING *").unwrap();
-    if let QueryExpr::Update(uq) = query {
-        let items = uq.returning.as_ref().expect("RETURNING parsed");
-        assert_eq!(items.len(), 1);
-        assert!(matches!(items[0], crate::ast::ReturningItem::All));
-    } else {
-        panic!("Expected UpdateQuery");
-    }
+    let uq = parse_as!(
+        "UPDATE hosts SET hostname = 'x' WHERE ip = '10.0.0.1' RETURNING *",
+        Update
+    );
+    let items = uq.returning.as_ref().expect("RETURNING parsed");
+    assert_eq!(items.len(), 1);
+    assert!(matches!(items[0], crate::ast::ReturningItem::All));
 }
 
 #[test]
@@ -2100,25 +1786,20 @@ fn test_parse_update_returning_columns() {
 
 #[test]
 fn test_parse_delete_returning_star() {
-    let query = parse("DELETE FROM hosts WHERE id = 1 RETURNING *").unwrap();
-    if let QueryExpr::Delete(dq) = query {
-        let items = dq.returning.as_ref().expect("RETURNING parsed");
-        assert_eq!(items.len(), 1);
-        assert!(matches!(items[0], crate::ast::ReturningItem::All));
-    } else {
-        panic!("Expected DeleteQuery");
-    }
+    let dq = parse_as!("DELETE FROM hosts WHERE id = 1 RETURNING *", Delete);
+    let items = dq.returning.as_ref().expect("RETURNING parsed");
+    assert_eq!(items.len(), 1);
+    assert!(matches!(items[0], crate::ast::ReturningItem::All));
 }
 
 #[test]
 fn test_parse_delete_returning_columns() {
-    let query = parse("DELETE FROM hosts WHERE id = 1 RETURNING id, hostname").unwrap();
-    if let QueryExpr::Delete(dq) = query {
-        let items = dq.returning.as_ref().expect("RETURNING parsed");
-        assert_eq!(items.len(), 2);
-    } else {
-        panic!("Expected DeleteQuery");
-    }
+    let dq = parse_as!(
+        "DELETE FROM hosts WHERE id = 1 RETURNING id, hostname",
+        Delete
+    );
+    let items = dq.returning.as_ref().expect("RETURNING parsed");
+    assert_eq!(items.len(), 2);
 }
 
 #[test]
@@ -2175,9 +1856,9 @@ fn test_parse_insert_with_secret_literal_constructor() {
 
 #[test]
 fn quoted_gateway_providers_preserve_identity_in_ai_clauses() {
-    let QueryExpr::Insert(insert) = parse(
+    let insert = parse_as!(
         "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Provider/Embedding'",
-    ).expect("insert") else { panic!("expected insert") };
+        Insert);
     let auto_embed = insert.auto_embed.expect("auto embed");
     assert_eq!(auto_embed.provider, "red-router");
     assert_eq!(auto_embed.model.as_deref(), Some("Provider/Embedding"));
@@ -2194,69 +1875,48 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     use crate::ast::{Expr, ReturningItem};
     use reddb_types::types::Value;
 
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING ollama MODEL 'nomic-embed-text'",
-    )
-    .unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+        Insert);
     let auto_embed = insert.auto_embed.expect("auto embed config");
     assert_eq!(auto_embed.fields, vec!["body"]);
     assert_eq!(auto_embed.provider, "ollama");
     assert_eq!(auto_embed.model.as_deref(), Some("nomic-embed-text"));
 
-    let query = parse("INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body)").unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    let insert = parse_as!(
+        "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body)",
+        Insert
+    );
     let auto_embed = insert.auto_embed.expect("auto embed config");
-    // No `USING` → empty provider; runtime resolves via the embeddings task
-    // pointer (ADR-0068 §5) rather than a hardcoded default.
     assert_eq!(auto_embed.provider, "");
     assert_eq!(auto_embed.model, None);
 
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO payloads (tags, body) VALUES (['a', true, null], {'kind' = 'event', count: 2})",
-    )
-    .unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
-    // Array literals parse losslessly into `Value::Array` (issue #1708); object
-    // literals `{...}` remain `Value::Json`.
+        Insert);
     assert!(matches!(insert.values[0][0], Value::Array(_)));
     assert!(matches!(insert.values[0][1], Value::Json(_)));
 
-    let query =
-        parse("INSERT INTO cache (key) VALUES ('k') WITH EXPIRES AT '1735689600000'").unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    let insert = parse_as!(
+        "INSERT INTO cache (key) VALUES ('k') WITH EXPIRES AT '1735689600000'",
+        Insert
+    );
     assert_eq!(insert.expires_at_ms, Some(1_735_689_600_000));
 
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO events (name) VALUES ('login') WITH TTL 42 WITH METADATA (empty = [], mixed = ['a', true, null, 3, 1.5], nested = {kind: 'event', attrs: {ok: true}}, raw = {\"x\":1})",
-    )
-    .unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+        Insert);
     assert_eq!(insert.ttl_ms, Some(42_000));
     assert_eq!(insert.with_metadata.len(), 4);
-    // Array-valued metadata (`empty`, `mixed`) parses losslessly into
-    // `Value::Array` (issue #1708); object-valued metadata (`nested`, `raw`)
-    // stays `Value::Json`.
     assert!(insert
         .with_metadata
         .iter()
         .all(|(_, value)| matches!(value, Value::Json(_) | Value::Array(_))));
 
-    let query =
-        parse("UPDATE counters SET value = value + 1 WHERE id = 7 LIMIT 50 RETURNING id").unwrap();
-    let QueryExpr::Update(update) = query else {
-        panic!("Expected UpdateQuery");
-    };
+    let update = parse_as!(
+        "UPDATE counters SET value = value + 1 WHERE id = 7 LIMIT 50 RETURNING id",
+        Update
+    );
     assert_eq!(update.limit, Some(50));
     assert_eq!(update.assignment_exprs.len(), 1);
     assert!(update.assignments.is_empty());
@@ -2268,7 +1928,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         update.assignment_exprs[0].1,
         Expr::BinaryOp { .. } | Expr::FunctionCall { .. }
     ));
-
     let query =
         parse("ASK 'why did login fail?' USING openai MODEL 'gpt-4.1-mini' DEPTH 3 LIMIT 25 MIN_SCORE 0.7 COLLECTION events")
             .unwrap();
@@ -2285,80 +1944,38 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
                 && ask.temperature.is_none()
                 && ask.seed.is_none()
     ));
-
-    // Issue #400: TEMPERATURE / SEED per-query overrides.
-    let query = parse("ASK 'q' TEMPERATURE 0.7 SEED 42").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' TEMPERATURE 0.7 SEED 42", Ask);
     assert_eq!(ask.temperature, Some(0.7_f32));
     assert_eq!(ask.seed, Some(42_u64));
-
-    // Order-independent with the other clauses.
-    let query = parse("ASK 'q' SEED 7 USING openai TEMPERATURE 0").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' SEED 7 USING openai TEMPERATURE 0", Ask);
     assert_eq!(ask.provider.as_deref(), Some("openai"));
     assert_eq!(ask.temperature, Some(0.0_f32));
     assert_eq!(ask.seed, Some(7_u64));
 
-    let query = parse("ASK 'q' USING 'groq,openai'").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' USING 'groq,openai'", Ask);
     assert_eq!(ask.provider.as_deref(), Some("groq,openai"));
-
-    let query = parse("ASK $1 USING openai LIMIT 1").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK $1 USING openai LIMIT 1", Ask);
     assert_eq!(ask.question_param, Some(0));
     assert!(ask.question.is_empty());
     assert_eq!(ask.provider.as_deref(), Some("openai"));
-
-    // Issue #395: strict citation validation is on by default and can
-    // be disabled per ASK.
-    let query = parse("ASK 'q' STRICT OFF").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' STRICT OFF", Ask);
     assert!(!ask.strict);
 
-    let query = parse("ASK 'q' STRICT ON").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' STRICT ON", Ask);
     assert!(ask.strict);
 
-    let query = parse("ASK 'q' STREAM").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' STREAM", Ask);
     assert!(ask.stream);
     assert!(!ask.explain);
 
-    let query = parse("ASK 'q' CACHE TTL '5m'").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' CACHE TTL '5m'", Ask);
     assert!(matches!(
         ask.cache,
         crate::ast::AskCacheClause::CacheTtl(ref ttl) if ttl == "5m"
     ));
-
-    let query = parse("ASK 'q' NOCACHE").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' NOCACHE", Ask);
     assert!(matches!(ask.cache, crate::ast::AskCacheClause::NoCache));
-
-    // Clean break (ADR 0068, #1751): `PLAN` returns the typed plan without
-    // executing; `AS RQL` and `EXECUTE` were removed with didactic errors.
-    let query = parse("ASK 'who owns passport FDD-12313?' PLAN").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'who owns passport FDD-12313?' PLAN", Ask);
     assert!(ask.plan_only);
     assert!(!ask.explain);
 
@@ -2373,10 +1990,10 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         "EXECUTE must reject with a didactic error naming PLAN, got: {err}"
     );
 
-    let query = parse("EXPLAIN ASK 'q' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!(
+        "EXPLAIN ASK 'q' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2",
+        Ask
+    );
     assert!(ask.explain);
     assert_eq!(ask.provider.as_deref(), Some("openai"));
     assert_eq!(ask.limit, Some(3));
@@ -2412,10 +2029,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
 #[test]
 fn test_parse_dml_literal_value_array_and_object_branches() {
     use reddb_types::types::Value;
-
-    // Array literals parse losslessly into `Value::Array` (issue #1708): the
-    // parser preserves element identity instead of guessing a vector-vs-JSON
-    // shape, so `[1, 2.5]` keeps its `Integer`/`Float` mix.
     let mut parser = Parser::new("[1, 2.5]").unwrap();
     let value = parser.parse_literal_value().unwrap();
     assert!(
@@ -2425,9 +2038,6 @@ fn test_parse_dml_literal_value_array_and_object_branches() {
     let mut parser = Parser::new("[]").unwrap();
     let value = parser.parse_literal_value().unwrap();
     assert!(matches!(value, Value::Array(items) if items.is_empty()));
-
-    // Non-JSON-encodable elements (e.g. a `PASSWORD(...)` constructor) are
-    // preserved verbatim rather than being flattened to JSON `null`.
     let mut parser = Parser::new("[PASSWORD('pw')]").unwrap();
     let value = parser.parse_literal_value().unwrap();
     assert!(
@@ -2465,22 +2075,19 @@ fn test_parse_dml_literal_value_array_and_object_branches() {
 
 #[test]
 fn test_parse_update_with_where() {
-    let query = parse("UPDATE hosts SET hostname = 'new-name' WHERE ip = '10.0.0.1'").unwrap();
-    if let QueryExpr::Update(uq) = query {
-        assert_eq!(uq.table, "hosts");
-        assert_eq!(uq.target, crate::ast::UpdateTarget::Rows);
-        assert_eq!(uq.assignments.len(), 1);
-        assert_eq!(uq.assignments[0].0, "hostname");
-        assert!(uq.filter.is_some());
-    } else {
-        panic!("Expected UpdateQuery");
-    }
+    let uq = parse_as!(
+        "UPDATE hosts SET hostname = 'new-name' WHERE ip = '10.0.0.1'",
+        Update
+    );
+    assert_eq!(uq.table, "hosts");
+    assert_eq!(uq.target, crate::ast::UpdateTarget::Rows);
+    assert_eq!(uq.assignments.len(), 1);
+    assert_eq!(uq.assignments[0].0, "hostname");
+    assert!(uq.filter.is_some());
 }
 
 #[test]
 fn test_parse_update_graph_markers_stay_others_removed() {
-    // NODES/EDGES survive as parse-time markers; the document/row/KV markers
-    // were removed (ADR 0067, #1711) and reject with a didactic error.
     for (sql, expected) in [
         (
             "UPDATE social NODES SET status = 'seen'",
@@ -2495,10 +2102,7 @@ fn test_parse_update_graph_markers_stay_others_removed() {
             crate::ast::UpdateTarget::Rows,
         ),
     ] {
-        let query = parse(sql).unwrap();
-        let QueryExpr::Update(update) = query else {
-            panic!("Expected UpdateQuery");
-        };
+        let update = parse_as!(sql, Update);
         assert_eq!(update.target, expected, "{sql}");
     }
 
@@ -2513,8 +2117,6 @@ fn test_parse_update_graph_markers_stay_others_removed() {
 
 #[test]
 fn test_parse_update_dotted_path_target_round_trips_unmarked() {
-    // Dotted SET targets parse for the unmarked form and render back unmarked
-    // (ADR 0067, #1711); the analyzer, not the parser, gates them by model.
     let sql = "UPDATE docs SET profile.address.city = 'Lisbon' WHERE name = 'ada'";
     let query = parse(sql).unwrap();
     let QueryExpr::Update(update) = &query else {
@@ -2568,14 +2170,10 @@ fn test_parse_update_from_any_remains_rejected() {
 
 #[test]
 fn test_parse_update_no_where() {
-    let query = parse("UPDATE hosts SET status = 'inactive'").unwrap();
-    if let QueryExpr::Update(uq) = query {
-        assert_eq!(uq.table, "hosts");
-        assert_eq!(uq.assignments.len(), 1);
-        assert!(uq.filter.is_none());
-    } else {
-        panic!("Expected UpdateQuery");
-    }
+    let uq = parse_as!("UPDATE hosts SET status = 'inactive'", Update);
+    assert_eq!(uq.table, "hosts");
+    assert_eq!(uq.assignments.len(), 1);
+    assert!(uq.filter.is_none());
 }
 
 #[test]
@@ -2596,24 +2194,16 @@ fn test_parse_update_multiple_assignments() {
 
 #[test]
 fn test_parse_delete_with_where() {
-    let query = parse("DELETE FROM hosts WHERE status = 'inactive'").unwrap();
-    if let QueryExpr::Delete(dq) = query {
-        assert_eq!(dq.table, "hosts");
-        assert!(dq.filter.is_some());
-    } else {
-        panic!("Expected DeleteQuery");
-    }
+    let dq = parse_as!("DELETE FROM hosts WHERE status = 'inactive'", Delete);
+    assert_eq!(dq.table, "hosts");
+    assert!(dq.filter.is_some());
 }
 
 #[test]
 fn test_parse_delete_no_where() {
-    let query = parse("DELETE FROM hosts").unwrap();
-    if let QueryExpr::Delete(dq) = query {
-        assert_eq!(dq.table, "hosts");
-        assert!(dq.filter.is_none());
-    } else {
-        panic!("Expected DeleteQuery");
-    }
+    let dq = parse_as!("DELETE FROM hosts", Delete);
+    assert_eq!(dq.table, "hosts");
+    assert!(dq.filter.is_none());
 }
 
 #[test]
@@ -2659,64 +2249,52 @@ fn test_parse_show_secrets_all() {
 
 #[test]
 fn test_parse_show_collections_desugars_to_red_collections_select() {
-    let query = parse("SHOW COLLECTIONS").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.collections");
-        assert!(tq.columns.is_empty());
-        assert!(tq.select_items.is_empty());
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Boolean(false),
-            }) if column == "internal"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW COLLECTIONS", Table);
+    assert_eq!(tq.table, "red.collections");
+    assert!(tq.columns.is_empty());
+    assert!(tq.select_items.is_empty());
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Boolean(false),
+        }) if column == "internal"
+    ));
 }
 
 #[test]
 fn test_parse_show_collections_including_internal_desugars_without_filter() {
-    let query = parse("SHOW COLLECTIONS INCLUDING INTERNAL").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.collections");
-        assert!(tq.columns.is_empty());
-        assert!(tq.select_items.is_empty());
-        assert!(tq.filter.is_none());
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW COLLECTIONS INCLUDING INTERNAL", Table);
+    assert_eq!(tq.table, "red.collections");
+    assert!(tq.columns.is_empty());
+    assert!(tq.select_items.is_empty());
+    assert!(tq.filter.is_none());
 }
 
 #[test]
 fn test_parse_show_collections_where_desugars_with_filter() {
-    let query = parse("SHOW COLLECTIONS WHERE model = 'table'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.collections");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::And(ref left, ref right))
-                if matches!(
-                    left.as_ref(),
-                    Filter::Compare {
-                        field: FieldRef::TableColumn { column, .. },
-                        op: CompareOp::Eq,
-                        value: reddb_types::types::Value::Text(value),
-                    } if column == "model" && value.as_ref() == "table"
-                ) && matches!(
-                    right.as_ref(),
-                    Filter::Compare {
-                        field: FieldRef::TableColumn { column, .. },
-                        op: CompareOp::Eq,
-                        value: reddb_types::types::Value::Boolean(false),
-                    } if column == "internal"
-                )
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW COLLECTIONS WHERE model = 'table'", Table);
+    assert_eq!(tq.table, "red.collections");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::And(ref left, ref right))
+            if matches!(
+                left.as_ref(),
+                Filter::Compare {
+                    field: FieldRef::TableColumn { column, .. },
+                    op: CompareOp::Eq,
+                    value: reddb_types::types::Value::Text(value),
+                } if column == "model" && value.as_ref() == "table"
+            ) && matches!(
+                right.as_ref(),
+                Filter::Compare {
+                    field: FieldRef::TableColumn { column, .. },
+                    op: CompareOp::Eq,
+                    value: reddb_types::types::Value::Boolean(false),
+                } if column == "internal"
+            )
+    ));
 }
 
 #[test]
@@ -2781,43 +2359,27 @@ fn test_parse_typed_show_desugars_to_red_collections_model_filter() {
 
 #[test]
 fn test_parse_show_queues_desugars_to_red_queues_select() {
-    // Issue #535 — `SHOW QUEUES` repoints from filtered
-    // `red.collections` to the queue-shaped `red.queues` virtual
-    // table. By default, internal queues (DLQ targets, auto-event
-    // queues) are hidden via the `internal = false` filter.
-    let query = parse("SHOW QUEUES").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.queues");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Boolean(false),
-            }) if column == "internal"
-        ));
-    } else {
-        panic!("Expected Table for SHOW QUEUES");
-    }
+    let tq = parse_as!("SHOW QUEUES", Table);
+    assert_eq!(tq.table, "red.queues");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Boolean(false),
+        }) if column == "internal"
+    ));
 }
 
 #[test]
 fn test_parse_show_queues_including_internal_omits_internal_filter() {
-    // Issue #535 — `INCLUDING INTERNAL` opt-in surfaces internal
-    // queues (e.g. DLQ targets declared via `WITH DLQ`) in the
-    // result set, mirroring the `SHOW COLLECTIONS INCLUDING
-    // INTERNAL` contract.
-    let query = parse("SHOW QUEUES INCLUDING INTERNAL").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.queues");
-        assert!(
-            tq.filter.is_none(),
-            "INCLUDING INTERNAL must not add an internal filter, got: {:?}",
-            tq.filter
-        );
-    } else {
-        panic!("Expected Table for SHOW QUEUES INCLUDING INTERNAL");
-    }
+    let tq = parse_as!("SHOW QUEUES INCLUDING INTERNAL", Table);
+    assert_eq!(tq.table, "red.queues");
+    assert!(
+        tq.filter.is_none(),
+        "INCLUDING INTERNAL must not add an internal filter, got: {:?}",
+        tq.filter
+    );
 }
 
 #[test]
@@ -2839,20 +2401,16 @@ fn test_parse_show_branches_and_tags_desugar_to_vcs_virtual_tables() {
 
 #[test]
 fn test_parse_show_schema_desugars_to_red_columns_select() {
-    let query = parse("SHOW SCHEMA users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.columns");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Text(ref value),
-            }) if column == "collection" && value.as_ref() == "users"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW SCHEMA users", Table);
+    assert_eq!(tq.table, "red.columns");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Text(ref value),
+        }) if column == "collection" && value.as_ref() == "users"
+    ));
 }
 
 #[test]
@@ -2877,20 +2435,16 @@ fn test_parse_describe_desugars_to_red_describe_select() {
 
 #[test]
 fn test_parse_show_create_table_desugars_to_red_show_create_select() {
-    let query = parse("SHOW CREATE TABLE users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.show_create");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Text(ref value),
-            }) if column == "collection" && value.as_ref() == "users"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW CREATE TABLE users", Table);
+    assert_eq!(tq.table, "red.show_create");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Text(ref value),
+        }) if column == "collection" && value.as_ref() == "users"
+    ));
 }
 
 #[test]
@@ -2930,139 +2484,103 @@ fn test_parse_show_indices_on_desugars_with_collection_filter() {
 
 #[test]
 fn test_parse_show_policies_desugars_to_red_policies_select() {
-    let query = parse("SHOW POLICIES").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.policies");
-        assert!(tq.columns.is_empty());
-        assert!(tq.select_items.is_empty());
-        assert!(tq.filter.is_none());
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW POLICIES", Table);
+    assert_eq!(tq.table, "red.policies");
+    assert!(tq.columns.is_empty());
+    assert!(tq.select_items.is_empty());
+    assert!(tq.filter.is_none());
 }
 
 #[test]
 fn test_parse_show_policies_on_desugars_with_collection_filter() {
-    let query = parse("SHOW POLICIES ON users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.policies");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Text(ref value),
-            }) if column == "collection" && value.as_ref() == "users"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW POLICIES ON users", Table);
+    assert_eq!(tq.table, "red.policies");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Text(ref value),
+        }) if column == "collection" && value.as_ref() == "users"
+    ));
 }
 
 #[test]
 fn test_parse_show_stats_desugars_to_red_stats_select() {
-    let query = parse("SHOW STATS").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.stats");
-        assert!(tq.columns.is_empty());
-        assert!(tq.select_items.is_empty());
-        assert!(tq.filter.is_none());
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW STATS", Table);
+    assert_eq!(tq.table, "red.stats");
+    assert!(tq.columns.is_empty());
+    assert!(tq.select_items.is_empty());
+    assert!(tq.filter.is_none());
 }
 
 #[test]
 fn test_parse_show_stats_name_desugars_with_collection_filter() {
-    let query = parse("SHOW STATS users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.stats");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Text(ref value),
-            }) if column == "collection" && value.as_ref() == "users"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW STATS users", Table);
+    assert_eq!(tq.table, "red.stats");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Text(ref value),
+        }) if column == "collection" && value.as_ref() == "users"
+    ));
 }
 
 #[test]
 fn test_parse_show_stats_for_name_desugars_with_collection_filter() {
-    let query = parse("SHOW STATS FOR users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.stats");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Text(ref value),
-            }) if column == "collection" && value.as_ref() == "users"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW STATS FOR users", Table);
+    assert_eq!(tq.table, "red.stats");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Text(ref value),
+        }) if column == "collection" && value.as_ref() == "users"
+    ));
 }
 
 #[test]
 fn test_parse_events_status_desugars_to_red_subscriptions_select() {
-    let query = parse("EVENTS STATUS").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.subscriptions");
-        assert!(tq.columns.is_empty());
-        assert!(tq.select_items.is_empty());
-        assert!(tq.filter.is_none());
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("EVENTS STATUS", Table);
+    assert_eq!(tq.table, "red.subscriptions");
+    assert!(tq.columns.is_empty());
+    assert!(tq.select_items.is_empty());
+    assert!(tq.filter.is_none());
 }
 
 #[test]
 fn test_parse_events_status_name_desugars_with_collection_filter() {
-    let query = parse("EVENTS STATUS users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "red.subscriptions");
-        assert!(matches!(
-            tq.filter,
-            Some(Filter::Compare {
-                field: FieldRef::TableColumn { ref column, .. },
-                op: CompareOp::Eq,
-                value: reddb_types::types::Value::Text(ref value),
-            }) if column == "collection" && value.as_ref() == "users"
-        ));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("EVENTS STATUS users", Table);
+    assert_eq!(tq.table, "red.subscriptions");
+    assert!(matches!(
+        tq.filter,
+        Some(Filter::Compare {
+            field: FieldRef::TableColumn { ref column, .. },
+            op: CompareOp::Eq,
+            value: reddb_types::types::Value::Text(ref value),
+        }) if column == "collection" && value.as_ref() == "users"
+    ));
 }
 
 #[test]
 fn test_parse_show_sample_desugars_to_limited_select() {
-    let query = parse("SHOW SAMPLE users").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "users");
-        assert!(tq.columns.is_empty());
-        assert!(tq.select_items.is_empty());
-        assert_eq!(tq.limit, Some(10));
-        assert!(tq.filter.is_none());
-        assert!(tq.order_by.is_empty());
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW SAMPLE users", Table);
+    assert_eq!(tq.table, "users");
+    assert!(tq.columns.is_empty());
+    assert!(tq.select_items.is_empty());
+    assert_eq!(tq.limit, Some(10));
+    assert!(tq.filter.is_none());
+    assert!(tq.order_by.is_empty());
 }
 
 #[test]
 fn test_parse_show_sample_accepts_explicit_limit() {
-    let query = parse("SHOW SAMPLE users LIMIT 5").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "users");
-        assert_eq!(tq.limit, Some(5));
-    } else {
-        panic!("Expected Table");
-    }
+    let tq = parse_as!("SHOW SAMPLE users LIMIT 5", Table);
+    assert_eq!(tq.table, "users");
+    assert_eq!(tq.limit, Some(5));
 }
 
 #[test]
@@ -3098,95 +2616,79 @@ fn test_parse_zrange_withscores_desugars_to_rank_range() {
 
 #[test]
 fn test_parse_canonical_rank_reads() {
-    match parse("RANK OF 7 IN top_players").unwrap() {
-        QueryExpr::RankOf(rank) => {
-            assert_eq!(rank.ranking, "top_players");
-            assert_eq!(rank.entity_id, 7);
-        }
-        other => panic!("Expected RankOf, got {other:?}"),
-    }
-    match parse("RANK RANGE 2 TO 4 IN top_players").unwrap() {
-        QueryExpr::RankRange(range) => {
-            assert_eq!(range.ranking, "top_players");
-            assert_eq!(range.lo, 2);
-            assert_eq!(range.hi, 4);
-        }
-        other => panic!("Expected RankRange, got {other:?}"),
-    }
+    let rank = parse_as!("RANK OF 7 IN top_players", RankOf);
+    assert_eq!(rank.ranking, "top_players");
+    assert_eq!(rank.entity_id, 7);
+    let range = parse_as!("RANK RANGE 2 TO 4 IN top_players", RankRange);
+    assert_eq!(range.ranking, "top_players");
+    assert_eq!(range.lo, 2);
+    assert_eq!(range.hi, 4);
 }
 
 #[test]
 fn test_parse_dollar_secret_reference_projection() {
-    let query = parse("SELECT $secret.mycompany.stripe.key AS secret_value FROM tokens").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "tokens");
-        assert_eq!(tq.columns.len(), 1);
-        match &tq.columns[0] {
-            Projection::Function(name, args) => {
-                assert_eq!(name, "__SECRET_REF:secret_value");
-                assert_eq!(args.len(), 1);
-            }
-            other => panic!("Expected secret projection function, got {other:?}"),
+    let tq = parse_as!(
+        "SELECT $secret.mycompany.stripe.key AS secret_value FROM tokens",
+        Table
+    );
+    assert_eq!(tq.table, "tokens");
+    assert_eq!(tq.columns.len(), 1);
+    match &tq.columns[0] {
+        Projection::Function(name, args) => {
+            assert_eq!(name, "__SECRET_REF:secret_value");
+            assert_eq!(args.len(), 1);
         }
-    } else {
-        panic!("Expected TableQuery");
+        other => panic!("Expected secret projection function, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_dollar_secret_reference_filter() {
-    let query = parse("SELECT id FROM tokens WHERE token = $red.secret.tokens.active").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "tokens");
-        assert!(
-            matches!(tq.filter, Some(Filter::CompareExpr { .. })),
-            "secret reference RHS must parse as CompareExpr"
-        );
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!(
+        "SELECT id FROM tokens WHERE token = $red.secret.tokens.active",
+        Table
+    );
+    assert_eq!(tq.table, "tokens");
+    assert!(
+        matches!(tq.filter, Some(Filter::CompareExpr { .. })),
+        "secret reference RHS must parse as CompareExpr"
+    );
 }
 
 #[test]
 fn test_parse_dollar_config_reference_projection() {
-    let query = parse("SELECT $red.config.ai.provider AS provider FROM tokens").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        match &tq.columns[0] {
-            Projection::Function(name, args) => {
-                assert_eq!(name, "CONFIG:provider");
-                assert_eq!(args.len(), 1);
-            }
-            other => panic!("Expected config projection function, got {other:?}"),
+    let tq = parse_as!(
+        "SELECT $red.config.ai.provider AS provider FROM tokens",
+        Table
+    );
+    match &tq.columns[0] {
+        Projection::Function(name, args) => {
+            assert_eq!(name, "CONFIG:provider");
+            assert_eq!(args.len(), 1);
         }
-    } else {
-        panic!("Expected TableQuery");
+        other => panic!("Expected config projection function, got {other:?}"),
     }
 }
 
-// ========================================================================
-// DDL Tests: CREATE TABLE, DROP TABLE, ALTER TABLE
-// ========================================================================
-
 #[test]
 fn test_parse_create_table_simple() {
-    let query = parse("CREATE TABLE hosts (ip TEXT, hostname TEXT, port INTEGER)").unwrap();
-    if let QueryExpr::CreateTable(ct) = query {
-        assert_eq!(
-            ct.collection_model,
-            reddb_types::catalog::CollectionModel::TABLE
-        );
-        assert_eq!(ct.name, "hosts");
-        assert_eq!(ct.columns.len(), 3);
-        assert!(!ct.if_not_exists);
-        assert_eq!(ct.default_ttl_ms, None);
-        assert_eq!(ct.columns[0].name, "ip");
-        assert_eq!(ct.columns[0].data_type, "TEXT");
-        assert_eq!(ct.columns[1].name, "hostname");
-        assert_eq!(ct.columns[2].name, "port");
-        assert_eq!(ct.columns[2].data_type, "INTEGER");
-    } else {
-        panic!("Expected CreateTableQuery");
-    }
+    let ct = parse_as!(
+        "CREATE TABLE hosts (ip TEXT, hostname TEXT, port INTEGER)",
+        CreateTable
+    );
+    assert_eq!(
+        ct.collection_model,
+        reddb_types::catalog::CollectionModel::TABLE
+    );
+    assert_eq!(ct.name, "hosts");
+    assert_eq!(ct.columns.len(), 3);
+    assert!(!ct.if_not_exists);
+    assert_eq!(ct.default_ttl_ms, None);
+    assert_eq!(ct.columns[0].name, "ip");
+    assert_eq!(ct.columns[0].data_type, "TEXT");
+    assert_eq!(ct.columns[1].name, "hostname");
+    assert_eq!(ct.columns[2].name, "port");
+    assert_eq!(ct.columns[2].data_type, "INTEGER");
 }
 
 #[test]
@@ -3208,31 +2710,23 @@ fn test_parse_create_keyed_models() {
             false,
         ),
     ] {
-        match parse(sql).unwrap() {
-            QueryExpr::CreateTable(query) => {
-                assert_eq!(query.name, name);
-                assert_eq!(query.collection_model, model);
-                assert_eq!(query.if_not_exists, if_not_exists);
-                assert!(query.columns.is_empty());
-            }
-            other => panic!("unexpected parse result for {sql}: {other:?}"),
-        }
+        let query = parse_as!(sql, CreateTable);
+        assert_eq!(query.name, name);
+        assert_eq!(query.collection_model, model);
+        assert_eq!(query.if_not_exists, if_not_exists);
+        assert!(query.columns.is_empty());
     }
 }
 
 #[test]
 fn test_parse_create_vault_with_own_master_key() {
-    match parse("CREATE VAULT secrets WITH OWN MASTER KEY").unwrap() {
-        QueryExpr::CreateTable(query) => {
-            assert_eq!(query.name, "secrets");
-            assert_eq!(
-                query.collection_model,
-                reddb_types::catalog::CollectionModel::VAULT
-            );
-            assert!(query.vault_own_master_key);
-        }
-        other => panic!("unexpected parse result: {other:?}"),
-    }
+    let query = parse_as!("CREATE VAULT secrets WITH OWN MASTER KEY", CreateTable);
+    assert_eq!(query.name, "secrets");
+    assert_eq!(
+        query.collection_model,
+        reddb_types::catalog::CollectionModel::VAULT
+    );
+    assert!(query.vault_own_master_key);
 }
 
 #[test]
@@ -3251,23 +2745,15 @@ fn test_parse_create_table_full() {
         assert!(ct.if_not_exists);
         assert_eq!(ct.default_ttl_ms, None);
         assert_eq!(ct.columns.len(), 4);
-
-        // id column
         assert_eq!(ct.columns[0].name, "id");
         assert_eq!(ct.columns[0].data_type, "INTEGER");
         assert!(ct.columns[0].primary_key);
-
-        // email column
         assert_eq!(ct.columns[1].name, "email");
         assert_eq!(ct.columns[1].data_type, "TEXT");
         assert!(ct.columns[1].not_null);
         assert!(ct.columns[1].unique);
-
-        // name column
         assert_eq!(ct.columns[2].name, "name");
         assert_eq!(ct.columns[2].default, Some("unknown".to_string()));
-
-        // bio column
         assert_eq!(ct.columns[3].name, "bio");
         assert_eq!(ct.columns[3].compress, Some(3));
     } else {
@@ -3292,22 +2778,18 @@ fn test_parse_create_table_with_enum() {
 
 #[test]
 fn test_parse_create_table_with_ttl_clause() {
-    let query = parse("CREATE TABLE sessions (token TEXT, user_id TEXT) WITH TTL 60s").unwrap();
-    if let QueryExpr::CreateTable(ct) = query {
-        assert_eq!(ct.name, "sessions");
-        assert_eq!(ct.default_ttl_ms, Some(60_000));
-        assert_eq!(ct.columns.len(), 2);
-    } else {
-        panic!("Expected CreateTableQuery");
-    }
+    let ct = parse_as!(
+        "CREATE TABLE sessions (token TEXT, user_id TEXT) WITH TTL 60s",
+        CreateTable
+    );
+    assert_eq!(ct.name, "sessions");
+    assert_eq!(ct.default_ttl_ms, Some(60_000));
+    assert_eq!(ct.columns.len(), 2);
 }
 
 #[test]
 fn test_parse_create_table_with_events_default_queue() {
-    let query = parse("CREATE TABLE users (id INT) WITH EVENTS").unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    let ct = parse_as!("CREATE TABLE users (id INT) WITH EVENTS", CreateTable);
     assert_eq!(ct.subscriptions.len(), 1);
     let subscription = &ct.subscriptions[0];
     assert_eq!(subscription.source, "users");
@@ -3320,13 +2802,9 @@ fn test_parse_create_table_with_events_default_queue() {
 
 #[test]
 fn test_parse_create_table_with_events_options() {
-    let query = parse(
+    let ct = parse_as!(
         "CREATE TABLE users (id INT, email TEXT, phone TEXT, status TEXT) WITH EVENTS (INSERT, UPDATE) TO audit_log REDACT (email, phone) WHERE status = 'active'",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+        CreateTable);
     let subscription = &ct.subscriptions[0];
     assert_eq!(subscription.target_queue, "audit_log");
     assert_eq!(
@@ -3340,7 +2818,6 @@ fn test_parse_create_table_with_events_options() {
     );
 }
 
-/// The text of a condition is stored as it was written, up to the next clause.
 #[test]
 fn an_event_filter_keeps_its_text() {
     for (clauses, filter) in [
@@ -3380,11 +2857,10 @@ fn an_event_filter_keeps_its_text() {
             crate::parser::parse_event_filter(filter).expect(filter);
         }
     }
-    let QueryExpr::EventsBackfill(backfill) =
-        parse("EVENTS BACKFILL t WHERE a = 'it''s' AND b IN (1, 2) TO q").unwrap()
-    else {
-        panic!("not a backfill")
-    };
+    let backfill = parse_as!(
+        "EVENTS BACKFILL t WHERE a = 'it''s' AND b IN (1, 2) TO q",
+        EventsBackfill
+    );
     assert_eq!(
         backfill.where_filter.as_deref(),
         Some("a = 'it''s' AND b IN (1, 2)")
@@ -3393,10 +2869,10 @@ fn an_event_filter_keeps_its_text() {
 
 #[test]
 fn test_parse_events_backfill() {
-    let query = parse("EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10").unwrap();
-    let QueryExpr::EventsBackfill(backfill) = query else {
-        panic!("Expected EventsBackfill");
-    };
+    let backfill = parse_as!(
+        "EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10",
+        EventsBackfill
+    );
     assert_eq!(backfill.collection, "users");
     assert_eq!(backfill.where_filter.as_deref(), Some("status = 'active'"));
     assert_eq!(backfill.target_queue, "audit");
@@ -3416,13 +2892,9 @@ fn test_parse_events_backfill_status_stub() {
 fn test_parse_create_graph_with_analytics_full_grammar() {
     use reddb_types::catalog::{AnalyticsOutput, CollectionModel};
 
-    let query = parse(
+    let ct = parse_as!(
         "CREATE GRAPH g WITH ANALYTICS (communities (using = louvain, resolution = 1.5), components, centrality (using = pagerank, max_iterations = 100))",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery for CREATE GRAPH");
-    };
+        CreateTable);
     assert_eq!(ct.collection_model, CollectionModel::GRAPH);
     assert_eq!(ct.analytics_config.len(), 3);
 
@@ -3444,13 +2916,10 @@ fn test_parse_create_graph_with_analytics_full_grammar() {
 
 #[test]
 fn test_parse_create_graph_with_analytics_centrality_tolerance() {
-    let query = parse(
+    let ct = parse_as!(
         "CREATE GRAPH g WITH ANALYTICS (centrality (using = eigenvector, tolerance = 0.0001))",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+        CreateTable
+    );
     assert_eq!(ct.analytics_config.len(), 1);
     let centrality = &ct.analytics_config[0];
     assert_eq!(centrality.algorithm.as_deref(), Some("eigenvector"));
@@ -3459,10 +2928,7 @@ fn test_parse_create_graph_with_analytics_centrality_tolerance() {
 
 #[test]
 fn test_parse_create_graph_without_analytics_has_empty_config() {
-    let query = parse("CREATE GRAPH g").unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    let ct = parse_as!("CREATE GRAPH g", CreateTable);
     assert!(ct.analytics_config.is_empty());
 }
 
@@ -3498,13 +2964,10 @@ fn test_parse_alter_graph_add_analytics() {
     use crate::ast::AlterOperation;
     use reddb_types::catalog::AnalyticsOutput;
 
-    let query = parse(
+    let alter = parse_as!(
         "ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5), centrality)",
-    )
-    .unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery for ALTER GRAPH");
-    };
+        AlterTable
+    );
     assert_eq!(alter.name, "g");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
@@ -3524,11 +2987,7 @@ fn test_parse_alter_graph_add_analytics() {
 fn test_parse_alter_graph_drop_analytics() {
     use crate::ast::AlterOperation;
     use reddb_types::catalog::AnalyticsOutput;
-
-    let query = parse("ALTER GRAPH g DROP ANALYTICS communities").unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery for ALTER GRAPH");
-    };
+    let alter = parse_as!("ALTER GRAPH g DROP ANALYTICS communities", AlterTable);
     assert_eq!(alter.name, "g");
     assert_eq!(alter.operations.len(), 1);
     assert!(matches!(
@@ -3541,13 +3000,7 @@ fn test_parse_alter_graph_drop_analytics() {
 fn test_parse_alter_graph_drop_analytics_keyword_output() {
     use crate::ast::AlterOperation;
     use reddb_types::catalog::AnalyticsOutput;
-
-    // `components` / `centrality` lex as keyword tokens, not idents — the
-    // DROP grammar normalises them the same way the CREATE clause does.
-    let query = parse("ALTER GRAPH g DROP ANALYTICS components").unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery");
-    };
+    let alter = parse_as!("ALTER GRAPH g DROP ANALYTICS components", AlterTable);
     assert!(matches!(
         alter.operations[0],
         AlterOperation::DropAnalytics(AnalyticsOutput::Components)
@@ -3565,41 +3018,28 @@ fn test_parse_alter_graph_drop_analytics_rejects_unknown_output() {
 
 #[test]
 fn test_parse_select_from_dotted_analytics_view() {
-    // `<graph>.<output>` keeps its dotted name verbatim in `table`, including
-    // the keyword-lexed outputs `components` / `centrality`.
     for (sql, expected) in [
         ("SELECT * FROM g.communities", "g.communities"),
         ("SELECT * FROM g.components", "g.components"),
         ("SELECT * FROM g.centrality", "g.centrality"),
     ] {
-        let query = parse(sql).unwrap();
-        let QueryExpr::Table(table) = query else {
-            panic!("Expected Table query for {sql}");
-        };
+        let table = parse_as!(sql, Table);
         assert_eq!(table.table, expected);
     }
 }
 
 #[test]
 fn test_parse_drop_table() {
-    let query = parse("DROP TABLE hosts").unwrap();
-    if let QueryExpr::DropTable(dt) = query {
-        assert_eq!(dt.name, "hosts");
-        assert!(!dt.if_exists);
-    } else {
-        panic!("Expected DropTableQuery");
-    }
+    let dt = parse_as!("DROP TABLE hosts", DropTable);
+    assert_eq!(dt.name, "hosts");
+    assert!(!dt.if_exists);
 }
 
 #[test]
 fn test_parse_drop_table_if_exists() {
-    let query = parse("DROP TABLE IF EXISTS hosts").unwrap();
-    if let QueryExpr::DropTable(dt) = query {
-        assert_eq!(dt.name, "hosts");
-        assert!(dt.if_exists);
-    } else {
-        panic!("Expected DropTableQuery");
-    }
+    let dt = parse_as!("DROP TABLE IF EXISTS hosts", DropTable);
+    assert_eq!(dt.name, "hosts");
+    assert!(dt.if_exists);
 }
 
 #[test]
@@ -3708,68 +3148,58 @@ fn test_parse_polymorphic_truncate_models() {
     ];
 
     for (sql, name, if_exists, model) in cases {
-        match parse(sql).unwrap() {
-            QueryExpr::Truncate(query) => {
-                assert_eq!(query.name, name);
-                assert_eq!(query.if_exists, if_exists);
-                assert_eq!(query.model, model);
-            }
-            other => panic!("unexpected parse result for {sql}: {other:?}"),
-        }
+        let query = parse_as!(sql, Truncate);
+        assert_eq!(query.name, name);
+        assert_eq!(query.if_exists, if_exists);
+        assert_eq!(query.model, model);
     }
 }
 
 #[test]
 fn test_parse_alter_table_add_column() {
-    let query = parse("ALTER TABLE hosts ADD COLUMN status TEXT NOT NULL").unwrap();
-    if let QueryExpr::AlterTable(at) = query {
-        assert_eq!(at.name, "hosts");
-        assert_eq!(at.operations.len(), 1);
-        match &at.operations[0] {
-            crate::ast::AlterOperation::AddColumn(col) => {
-                assert_eq!(col.name, "status");
-                assert_eq!(col.data_type, "TEXT");
-                assert!(col.not_null);
-            }
-            _ => panic!("Expected AddColumn"),
+    let at = parse_as!(
+        "ALTER TABLE hosts ADD COLUMN status TEXT NOT NULL",
+        AlterTable
+    );
+    assert_eq!(at.name, "hosts");
+    assert_eq!(at.operations.len(), 1);
+    match &at.operations[0] {
+        crate::ast::AlterOperation::AddColumn(col) => {
+            assert_eq!(col.name, "status");
+            assert_eq!(col.data_type, "TEXT");
+            assert!(col.not_null);
         }
-    } else {
-        panic!("Expected AlterTableQuery");
+        _ => panic!("Expected AddColumn"),
     }
 }
 
 #[test]
 fn test_parse_alter_table_drop_column() {
-    let query = parse("ALTER TABLE hosts DROP COLUMN old_field").unwrap();
-    if let QueryExpr::AlterTable(at) = query {
-        assert_eq!(at.name, "hosts");
-        assert_eq!(at.operations.len(), 1);
-        match &at.operations[0] {
-            crate::ast::AlterOperation::DropColumn(name) => {
-                assert_eq!(name, "old_field");
-            }
-            _ => panic!("Expected DropColumn"),
+    let at = parse_as!("ALTER TABLE hosts DROP COLUMN old_field", AlterTable);
+    assert_eq!(at.name, "hosts");
+    assert_eq!(at.operations.len(), 1);
+    match &at.operations[0] {
+        crate::ast::AlterOperation::DropColumn(name) => {
+            assert_eq!(name, "old_field");
         }
-    } else {
-        panic!("Expected AlterTableQuery");
+        _ => panic!("Expected DropColumn"),
     }
 }
 
 #[test]
 fn test_parse_alter_table_rename_column() {
-    let query = parse("ALTER TABLE hosts RENAME COLUMN old_name TO new_name").unwrap();
-    if let QueryExpr::AlterTable(at) = query {
-        assert_eq!(at.name, "hosts");
-        assert_eq!(at.operations.len(), 1);
-        match &at.operations[0] {
-            crate::ast::AlterOperation::RenameColumn { from, to } => {
-                assert_eq!(from, "old_name");
-                assert_eq!(to, "new_name");
-            }
-            _ => panic!("Expected RenameColumn"),
+    let at = parse_as!(
+        "ALTER TABLE hosts RENAME COLUMN old_name TO new_name",
+        AlterTable
+    );
+    assert_eq!(at.name, "hosts");
+    assert_eq!(at.operations.len(), 1);
+    match &at.operations[0] {
+        crate::ast::AlterOperation::RenameColumn { from, to } => {
+            assert_eq!(from, "old_name");
+            assert_eq!(to, "new_name");
         }
-    } else {
-        panic!("Expected AlterTableQuery");
+        _ => panic!("Expected RenameColumn"),
     }
 }
 
@@ -3798,7 +3228,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         QueryExpr::DropTable(drop) if drop.name == "legacy" && drop.if_exists
     ));
 
-    let query = parse(
+    let table = parse_as!(
         "CREATE TABLE IF NOT EXISTS audit (\
          id DECIMAL(10) PRIMARY KEY, \
          tags ARRAY(TEXT), \
@@ -3806,11 +3236,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
          score FLOAT DEFAULT = 1.5, \
          deleted_at TEXT DEFAULT = null\
          ) WITH (tenant_by = 'tenant_id', append_only = true, timestamps = true, context_index = false)",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(table) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+        CreateTable);
     assert_eq!(table.name, "audit");
     assert!(table.if_not_exists);
     assert_eq!(table.tenant_by.as_deref(), Some("tenant_id"));
@@ -3823,12 +3249,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
     assert_eq!(table.columns[3].default.as_deref(), Some("1.5"));
     assert_eq!(table.columns[4].default.as_deref(), Some("null"));
 
-    let query =
-        parse("CREATE TABLE events (id INT) PARTITION BY HASH (id) APPEND ONLY TENANT BY (metadata.tenant)")
-            .unwrap();
-    let QueryExpr::CreateTable(table) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    let table = parse_as!("CREATE TABLE events (id INT) PARTITION BY HASH (id) APPEND ONLY TENANT BY (metadata.tenant)", CreateTable);
     assert_eq!(
         table.partition_by.expect("partition").kind,
         PartitionKind::Hash
@@ -3845,13 +3266,9 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
             && explain.target.name == "users"
     ));
 
-    let query = parse(
+    let alter = parse_as!(
         "ALTER TABLE users ADD nickname TEXT DEFAULT = 'n/a', DROP old_name, RENAME nickname TO display_name",
-    )
-    .unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery");
-    };
+        AlterTable);
     assert_eq!(alter.operations.len(), 3);
     assert!(matches!(alter.operations[0], AlterOperation::AddColumn(_)));
     assert!(matches!(alter.operations[1], AlterOperation::DropColumn(_)));
@@ -3859,25 +3276,22 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         alter.operations[2],
         AlterOperation::RenameColumn { .. }
     ));
-
     let query = parse("ALTER TABLE users ENABLE TENANCY ON (metadata.tenant)").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterTable(alter)
             if matches!(&alter.operations[0], AlterOperation::EnableTenancy { column } if column == "METADATA.tenant")
     ));
-
     let query = parse("ALTER TABLE users DISABLE TENANCY").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::DisableTenancy)
     ));
-
-    let query = parse("ALTER TABLE users ENABLE EVENTS (DELETE) TO audit_log").unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery");
-    };
+    let alter = parse_as!(
+        "ALTER TABLE users ENABLE EVENTS (DELETE) TO audit_log",
+        AlterTable
+    );
     match &alter.operations[0] {
         AlterOperation::EnableEvents(subscription) => {
             assert_eq!(subscription.source, "users");
@@ -3893,14 +3307,12 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::DisableEvents)
     ));
-
     let query = parse("ALTER TABLE users SET APPEND_ONLY = false").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::SetAppendOnly(false))
     ));
-
     let query = parse("ALTER TABLE users SET VERSIONED = true").unwrap();
     assert!(matches!(
         query,
@@ -3929,21 +3341,16 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
     }
 }
 
-// ========================================================================
-// INSERT with entity types: NODE, EDGE, VECTOR, DOCUMENT, KV
-// ========================================================================
-
 #[test]
 fn test_parse_insert_row_default() {
-    let query = parse("INSERT INTO hosts (ip, port) VALUES ('10.0.0.1', 22)").unwrap();
-    if let QueryExpr::Insert(ins) = query {
-        assert_eq!(ins.table, "hosts");
-        assert_eq!(ins.entity_type, crate::ast::InsertEntityType::Row);
-        assert_eq!(ins.columns, vec!["ip", "port"]);
-        assert_eq!(ins.values.len(), 1);
-    } else {
-        panic!("Expected InsertQuery");
-    }
+    let ins = parse_as!(
+        "INSERT INTO hosts (ip, port) VALUES ('10.0.0.1', 22)",
+        Insert
+    );
+    assert_eq!(ins.table, "hosts");
+    assert_eq!(ins.entity_type, crate::ast::InsertEntityType::Row);
+    assert_eq!(ins.columns, vec!["ip", "port"]);
+    assert_eq!(ins.values.len(), 1);
 }
 
 #[test]
@@ -3971,7 +3378,6 @@ fn test_parse_insert_edge() {
     if let QueryExpr::Insert(ins) = query {
         assert_eq!(ins.table, "network");
         assert_eq!(ins.entity_type, crate::ast::InsertEntityType::Edge);
-        // Keywords as column names are returned uppercase
         assert_eq!(ins.columns.len(), 4);
         assert!(ins.columns[0].eq_ignore_ascii_case("label"));
         assert!(ins.columns[1].eq_ignore_ascii_case("from"));
@@ -3993,9 +3399,6 @@ fn test_parse_insert_vector() {
         assert_eq!(ins.entity_type, crate::ast::InsertEntityType::Vector);
         assert_eq!(ins.columns, vec!["dense", "content"]);
         assert_eq!(ins.values.len(), 1);
-        // The array literal parses losslessly into `Value::Array` (issue
-        // #1708); the runtime coerces it to a `Value::Vector` at the
-        // vector-typed column position.
         match &ins.values[0][0] {
             reddb_types::types::Value::Array(items) => {
                 assert_eq!(
@@ -4016,14 +3419,13 @@ fn test_parse_insert_vector() {
 
 #[test]
 fn test_parse_insert_document() {
-    let query = parse(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"test","value":42})"#).unwrap();
-    if let QueryExpr::Insert(ins) = query {
-        assert_eq!(ins.table, "docs");
-        assert_eq!(ins.entity_type, crate::ast::InsertEntityType::Document);
-        assert_eq!(ins.columns, vec!["body"]);
-    } else {
-        panic!("Expected InsertQuery with Document entity type");
-    }
+    let ins = parse_as!(
+        r#"INSERT INTO docs DOCUMENT VALUES ({"name":"test","value":42})"#,
+        Insert
+    );
+    assert_eq!(ins.table, "docs");
+    assert_eq!(ins.entity_type, crate::ast::InsertEntityType::Document);
+    assert_eq!(ins.columns, vec!["body"]);
 }
 
 #[test]
@@ -4043,32 +3445,21 @@ fn test_parse_insert_kv() {
 
 #[test]
 fn test_parse_insert_vector_array_literal() {
-    // Integer array literals also parse losslessly into `Value::Array`; the
-    // integer identity of each element is preserved (issue #1708) and the
-    // runtime coerces to `Vec<f32>` only at the vector column.
-    let query = parse("INSERT INTO emb VECTOR (dense) VALUES ([1, 2, 3])").unwrap();
-    if let QueryExpr::Insert(ins) = query {
-        match &ins.values[0][0] {
-            reddb_types::types::Value::Array(items) => {
-                assert_eq!(
-                    items,
-                    &vec![
-                        reddb_types::types::Value::Integer(1),
-                        reddb_types::types::Value::Integer(2),
-                        reddb_types::types::Value::Integer(3),
-                    ]
-                );
-            }
-            other => panic!("Expected Array value, got {other:?}"),
+    let ins = parse_as!("INSERT INTO emb VECTOR (dense) VALUES ([1, 2, 3])", Insert);
+    match &ins.values[0][0] {
+        reddb_types::types::Value::Array(items) => {
+            assert_eq!(
+                items,
+                &vec![
+                    reddb_types::types::Value::Integer(1),
+                    reddb_types::types::Value::Integer(2),
+                    reddb_types::types::Value::Integer(3),
+                ]
+            );
         }
-    } else {
-        panic!("Expected InsertQuery");
+        other => panic!("Expected Array value, got {other:?}"),
     }
 }
-
-// ========================================================================
-// GRAPH Command Tests
-// ========================================================================
 
 #[test]
 fn test_parse_graph_neighborhood_defaults() {
@@ -4195,8 +3586,6 @@ fn test_parse_graph_traverse() {
 
 #[test]
 fn test_parse_graph_traverse_docs_form() {
-    // Pin the docs syntax: `GRAPH TRAVERSE FROM '...' STRATEGY ... DIRECTION ... MAX_DEPTH n`
-    // (see docs/query/graph-commands.md). Regression for #417.
     let query =
         parse("GRAPH TRAVERSE FROM 'alice' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 3").unwrap();
     if let QueryExpr::GraphCommand(crate::ast::GraphCommand::Traverse {
@@ -4241,7 +3630,6 @@ fn test_parse_graph_traverse_edges_in() {
 
 #[test]
 fn test_parse_graph_shortest_path_docs_form() {
-    // Pin `GRAPH SHORTEST_PATH FROM '...' TO '...' ALGORITHM ...` (docs). Regression for #417.
     let query = parse("GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ALGORITHM dijkstra").unwrap();
     if let QueryExpr::GraphCommand(crate::ast::GraphCommand::ShortestPath {
         source,
@@ -4313,10 +3701,6 @@ fn test_parse_graph_centrality_with_limit() {
 
 #[test]
 fn test_parse_graph_centrality_negative_limit_errors() {
-    // Negative literals never reach the guard — the lexer rejects `-` at the
-    // integer slot. Pin both: a literal `-1` errors at parse time, and a
-    // syntactically-valid `LIMIT 0` is accepted (zero-row semantics handled
-    // in the runtime, not the parser).
     let err = parse("GRAPH CENTRALITY LIMIT -1").unwrap_err();
     let msg = format!("{}", err);
     assert!(msg.contains("expected: integer"), "unexpected error: {msg}");
@@ -4396,7 +3780,6 @@ fn test_parse_graph_properties() {
 
 #[test]
 fn test_parse_graph_properties_with_source() {
-    // #423: GRAPH PROPERTIES '<id-or-label>' resolves per-node property bag.
     let query = parse("GRAPH PROPERTIES 'cinderella'").unwrap();
     match query {
         QueryExpr::GraphCommand(crate::ast::GraphCommand::Properties { source: Some(s) }) => {
@@ -4413,10 +3796,6 @@ fn test_parse_graph_properties_with_source() {
         other => panic!("expected numeric source, got {other:?}"),
     }
 }
-
-// ========================================================================
-// SEARCH Command Tests
-// ========================================================================
 
 #[test]
 fn test_parse_search_similar() {
@@ -4547,7 +3926,6 @@ fn test_parse_search_hybrid_vector_only() {
 
 #[test]
 fn test_parse_search_hybrid_requires_input() {
-    // Must have at least SIMILAR or TEXT
     let result = parse("SEARCH HYBRID COLLECTION data");
     assert!(result.is_err());
 }
@@ -4682,25 +4060,20 @@ fn test_parse_search_context_with_field_collection_limit_depth() {
 
 #[test]
 fn test_parse_group_by() {
-    let query = parse("SELECT status FROM users GROUP BY status").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "users");
-        assert_eq!(tq.group_by, vec!["status".to_string()]);
-        assert!(tq.having.is_none());
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT status FROM users GROUP BY status", Table);
+    assert_eq!(tq.table, "users");
+    assert_eq!(tq.group_by, vec!["status".to_string()]);
+    assert!(tq.having.is_none());
 }
 
 #[test]
 fn test_parse_group_by_multiple_fields() {
-    let query = parse("SELECT dept, role FROM employees GROUP BY dept, role").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "employees");
-        assert_eq!(tq.group_by, vec!["dept".to_string(), "role".to_string()]);
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!(
+        "SELECT dept, role FROM employees GROUP BY dept, role",
+        Table
+    );
+    assert_eq!(tq.table, "employees");
+    assert_eq!(tq.group_by, vec!["dept".to_string(), "role".to_string()]);
 }
 
 #[test]
@@ -4719,14 +4092,10 @@ fn test_parse_group_by_with_having() {
 
 #[test]
 fn test_parse_group_by_with_limit() {
-    let query = parse("SELECT * FROM logs GROUP BY level LIMIT 10").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "logs");
-        assert_eq!(tq.group_by, vec!["level".to_string()]);
-        assert_eq!(tq.limit, Some(10));
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM logs GROUP BY level LIMIT 10", Table);
+    assert_eq!(tq.table, "logs");
+    assert_eq!(tq.group_by, vec!["level".to_string()]);
+    assert_eq!(tq.limit, Some(10));
 }
 
 #[test]
@@ -4746,7 +4115,6 @@ fn test_parse_group_by_time_bucket() {
                 vec![Projection::Column("LIT:5m".to_string())]
             )
         );
-        // Parser may emit Column("value") or Field({ column: "value" }) depending on version.
         let avg_col = match &tq.columns[1] {
             Projection::Function(name, args) if name == "AVG:avg_value" && args.len() == 1 => {
                 &args[0]
@@ -4766,44 +4134,41 @@ fn test_parse_group_by_time_bucket() {
 
 #[test]
 fn test_parse_keyword_field_reference_in_where() {
-    let query = parse("SELECT metric FROM cpu_metrics WHERE metric = 'cpu.usage'").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        assert_eq!(tq.table, "cpu_metrics");
-        match tq.filter {
-            Some(Filter::Compare { field, .. }) => match field {
-                FieldRef::TableColumn { table, column } => {
-                    assert!(table.is_empty());
-                    assert_eq!(column, "metric");
-                }
-                other => panic!("expected table-column field ref, got {other:?}"),
-            },
-            other => panic!("expected compare filter, got {other:?}"),
-        }
-    } else {
-        panic!("Expected TableQuery");
+    let tq = parse_as!(
+        "SELECT metric FROM cpu_metrics WHERE metric = 'cpu.usage'",
+        Table
+    );
+    assert_eq!(tq.table, "cpu_metrics");
+    match tq.filter {
+        Some(Filter::Compare { field, .. }) => match field {
+            FieldRef::TableColumn { table, column } => {
+                assert!(table.is_empty());
+                assert_eq!(column, "metric");
+            }
+            other => panic!("expected table-column field ref, got {other:?}"),
+        },
+        other => panic!("expected compare filter, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_insert_with_ttl() {
-    let query = parse("INSERT INTO sessions (token) VALUES ('abc') WITH TTL 60 s").unwrap();
-    if let QueryExpr::Insert(iq) = query {
-        assert_eq!(iq.table, "sessions");
-        assert_eq!(iq.ttl_ms, Some(60_000));
-        assert!(iq.with_metadata.is_empty());
-    } else {
-        panic!("Expected InsertQuery");
-    }
+    let iq = parse_as!(
+        "INSERT INTO sessions (token) VALUES ('abc') WITH TTL 60 s",
+        Insert
+    );
+    assert_eq!(iq.table, "sessions");
+    assert_eq!(iq.ttl_ms, Some(60_000));
+    assert!(iq.with_metadata.is_empty());
 }
 
 #[test]
 fn test_parse_insert_with_ttl_hours() {
-    let query = parse("INSERT INTO cache (key, value) VALUES ('k', 'v') WITH TTL 24 h").unwrap();
-    if let QueryExpr::Insert(iq) = query {
-        assert_eq!(iq.ttl_ms, Some(24 * 3_600_000));
-    } else {
-        panic!("Expected InsertQuery");
-    }
+    let iq = parse_as!(
+        "INSERT INTO cache (key, value) VALUES ('k', 'v') WITH TTL 24 h",
+        Insert
+    );
+    assert_eq!(iq.ttl_ms, Some(24 * 3_600_000));
 }
 
 #[test]
@@ -4851,14 +4216,13 @@ fn test_parse_insert_with_expires_at() {
 
 #[test]
 fn test_parse_update_with_ttl() {
-    let query = parse("UPDATE sessions SET active = true WHERE id = 1 WITH TTL 2 h").unwrap();
-    if let QueryExpr::Update(uq) = query {
-        assert_eq!(uq.table, "sessions");
-        assert_eq!(uq.ttl_ms, Some(7_200_000));
-        assert!(uq.filter.is_some());
-    } else {
-        panic!("Expected UpdateQuery");
-    }
+    let uq = parse_as!(
+        "UPDATE sessions SET active = true WHERE id = 1 WITH TTL 2 h",
+        Update
+    );
+    assert_eq!(uq.table, "sessions");
+    assert_eq!(uq.ttl_ms, Some(7_200_000));
+    assert!(uq.filter.is_some());
 }
 
 #[test]
@@ -4901,26 +4265,21 @@ fn test_parse_select_with_expand_graph() {
 
 #[test]
 fn test_parse_select_with_expand_cross_refs() {
-    let query = parse("SELECT * FROM ANY WHERE name = 'Alice' WITH EXPAND CROSS_REFS").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        let expand = tq.expand.unwrap();
-        assert!(expand.cross_refs);
-        assert!(!expand.graph);
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!(
+        "SELECT * FROM ANY WHERE name = 'Alice' WITH EXPAND CROSS_REFS",
+        Table
+    );
+    let expand = tq.expand.unwrap();
+    assert!(expand.cross_refs);
+    assert!(!expand.graph);
 }
 
 #[test]
 fn test_parse_select_with_expand_all() {
-    let query = parse("SELECT * FROM hosts WITH EXPAND ALL").unwrap();
-    if let QueryExpr::Table(tq) = query {
-        let expand = tq.expand.unwrap();
-        assert!(expand.graph);
-        assert!(expand.cross_refs);
-    } else {
-        panic!("Expected TableQuery");
-    }
+    let tq = parse_as!("SELECT * FROM hosts WITH EXPAND ALL", Table);
+    let expand = tq.expand.unwrap();
+    assert!(expand.graph);
+    assert!(expand.cross_refs);
 }
 
 #[test]
@@ -4953,28 +4312,21 @@ fn test_parse_create_table_with_ttl_and_context_index() {
     }
 }
 
-// ========================================================================
-// JSON inline literal tests
-// ========================================================================
-
 #[test]
 fn test_parse_insert_with_inline_json_object() {
-    let query = parse("INSERT INTO logs (data) VALUES ({level: 'info', msg: 'hello'})").unwrap();
-    if let QueryExpr::Insert(iq) = query {
-        assert_eq!(iq.table, "logs");
-        assert_eq!(iq.values.len(), 1);
-        // The JSON value should be Value::Json(...)
-        match &iq.values[0][0] {
-            reddb_types::types::Value::Json(bytes) => {
-                let parsed: reddb_types::json::Value =
-                    reddb_types::json::from_slice(bytes).unwrap();
-                assert_eq!(parsed.get("level").and_then(|v| v.as_str()), Some("info"));
-                assert_eq!(parsed.get("msg").and_then(|v| v.as_str()), Some("hello"));
-            }
-            other => panic!("Expected Value::Json, got {:?}", other),
+    let iq = parse_as!(
+        "INSERT INTO logs (data) VALUES ({level: 'info', msg: 'hello'})",
+        Insert
+    );
+    assert_eq!(iq.table, "logs");
+    assert_eq!(iq.values.len(), 1);
+    match &iq.values[0][0] {
+        reddb_types::types::Value::Json(bytes) => {
+            let parsed: reddb_types::json::Value = reddb_types::json::from_slice(bytes).unwrap();
+            assert_eq!(parsed.get("level").and_then(|v| v.as_str()), Some("info"));
+            assert_eq!(parsed.get("msg").and_then(|v| v.as_str()), Some("hello"));
         }
-    } else {
-        panic!("Expected InsertQuery");
+        other => panic!("Expected Value::Json, got {:?}", other),
     }
 }
 
@@ -5002,7 +4354,6 @@ fn test_parse_insert_with_nested_json() {
 
 #[test]
 fn test_parse_insert_json_with_colon_separator() {
-    // JSON-style with colons (standard JSON syntax)
     let query =
         parse(r#"INSERT INTO logs (data) VALUES ({"host": "srv1", "port": 8080})"#).unwrap();
     if let QueryExpr::Insert(iq) = query {
@@ -5022,14 +4373,13 @@ fn test_parse_insert_json_with_colon_separator() {
 
 #[test]
 fn test_parse_create_timeseries() {
-    let query = parse("CREATE TIMESERIES cpu_metrics RETENTION 90 d").unwrap();
-    if let QueryExpr::CreateTimeSeries(ts) = query {
-        assert_eq!(ts.name, "cpu_metrics");
-        assert_eq!(ts.retention_ms, Some(90 * 86_400_000));
-        assert!(ts.downsample_policies.is_empty());
-    } else {
-        panic!("Expected CreateTimeSeriesQuery");
-    }
+    let ts = parse_as!(
+        "CREATE TIMESERIES cpu_metrics RETENTION 90 d",
+        CreateTimeSeries
+    );
+    assert_eq!(ts.name, "cpu_metrics");
+    assert_eq!(ts.retention_ms, Some(90 * 86_400_000));
+    assert!(ts.downsample_policies.is_empty());
 }
 
 #[test]
@@ -5049,38 +4399,33 @@ fn test_parse_create_timeseries_with_downsample() {
 
 #[test]
 fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
-    let query =
-        parse("CREATE TIMESERIES IF NOT EXISTS metrics CHUNK_SIZE 2048 RETENTION 5 min").unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES IF NOT EXISTS metrics CHUNK_SIZE 2048 RETENTION 5 min",
+        CreateTimeSeries
+    );
     assert_eq!(ts.name, "metrics");
     assert!(ts.if_not_exists);
     assert_eq!(ts.chunk_size, Some(2048));
     assert_eq!(ts.retention_ms, Some(5 * 60_000));
 
-    let query = parse("CREATE TIMESERIES metrics DOWNSAMPLE 1.5h:raw, 10m:1m:sum").unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES metrics DOWNSAMPLE 1.5h:raw, 10m:1m:sum",
+        CreateTimeSeries
+    );
     assert_eq!(
         ts.downsample_policies,
         vec!["1.5h:raw:avg".to_string(), "10m:1m:sum".to_string()]
     );
 
-    let query = parse(
+    let ts = parse_as!(
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '2h' RETENTION 7 day",
-    )
-    .unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+        CreateTimeSeries
+    );
     let hypertable = ts.hypertable.expect("hypertable ddl");
     assert_eq!(hypertable.time_column, "ts");
     assert_eq!(hypertable.chunk_interval_ns, 86_400_000_000_000);
     assert_eq!(hypertable.default_ttl_ns, Some(7_200_000_000_000));
     assert_eq!(ts.retention_ms, Some(7 * 86_400_000));
-
     let query = parse("DROP HYPERTABLE IF EXISTS metrics").unwrap();
     assert!(matches!(
         query,
@@ -5103,58 +4448,31 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
 
 #[test]
 fn test_parse_create_timeseries_with_session_clause() {
-    // Positive: WITH SESSION_KEY <col> SESSION_GAP <duration> parses
-    // and lands both fields on the AST. Combines with RETENTION to
-    // exercise the in-loop ordering against the other clauses.
-    let query =
-        parse("CREATE TIMESERIES events RETENTION 7 d WITH SESSION_KEY user_id SESSION_GAP 30 m")
-            .unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES events RETENTION 7 d WITH SESSION_KEY user_id SESSION_GAP 30 m",
+        CreateTimeSeries
+    );
     assert_eq!(ts.session_key.as_deref(), Some("user_id"));
     assert_eq!(ts.session_gap_ms, Some(30 * 60_000));
     assert_eq!(ts.retention_ms, Some(7 * 86_400_000));
-
-    // Default (no WITH clause) leaves both fields None — confirms the
-    // descriptor distinguishes "absent" from "zero".
-    let query = parse("CREATE TIMESERIES events RETENTION 7 d").unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!("CREATE TIMESERIES events RETENTION 7 d", CreateTimeSeries);
     assert_eq!(ts.session_key, None);
     assert_eq!(ts.session_gap_ms, None);
-
-    // Order-independence: WITH may appear before RETENTION.
-    let query =
-        parse("CREATE TIMESERIES events WITH SESSION_KEY uid SESSION_GAP 15 s RETENTION 1 d")
-            .unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES events WITH SESSION_KEY uid SESSION_GAP 15 s RETENTION 1 d",
+        CreateTimeSeries
+    );
     assert_eq!(ts.session_key.as_deref(), Some("uid"));
     assert_eq!(ts.session_gap_ms, Some(15_000));
     assert_eq!(ts.retention_ms, Some(86_400_000));
-
-    // Negative parses — each malformed variant must error rather than
-    // silently land a half-populated descriptor.
     for sql in [
-        // Missing column ident after SESSION_KEY (i.e. "missing column").
         "CREATE TIMESERIES events WITH SESSION_KEY SESSION_GAP 30 m",
-        // Missing SESSION_GAP duration (i.e. "missing duration").
         "CREATE TIMESERIES events WITH SESSION_KEY user_id",
-        // SESSION_KEY without a SESSION_GAP follow-up is rejected even
-        // if the user supplies something else afterwards.
         "CREATE TIMESERIES events WITH SESSION_KEY user_id RETENTION 1 d",
-        // Bare WITH with no SESSION_KEY is rejected (no fallthrough).
         "CREATE TIMESERIES events WITH RETENTION 1 d",
     ] {
         assert!(parse(sql).is_err(), "{sql} should not parse");
     }
-
-    // Non-timeseries kinds must reject the clause at parse time. The
-    // CREATE TABLE / CREATE QUEUE / CREATE COLLECTION grammars do not
-    // know SESSION_KEY, so the parser errors before construction.
     for sql in [
         "CREATE TABLE events (id INTEGER) WITH SESSION_KEY user_id SESSION_GAP 30 m",
         "CREATE QUEUE jobs WITH SESSION_KEY user_id SESSION_GAP 30 m",
@@ -5169,17 +4487,13 @@ fn test_parse_create_timeseries_with_session_clause() {
 
 #[test]
 fn test_parse_create_queue() {
-    let query = parse("CREATE QUEUE tasks MAX_SIZE 1000 PRIORITY").unwrap();
-    if let QueryExpr::CreateQueue(q) = query {
-        assert_eq!(q.name, "tasks");
-        assert_eq!(q.mode, reddb_types::queue_mode::QueueMode::Work);
-        assert_eq!(q.max_size, Some(1000));
-        assert!(q.priority);
-        assert_eq!(q.max_attempts, 3);
-        assert_eq!(q.dlq, None);
-    } else {
-        panic!("Expected CreateQueueQuery");
-    }
+    let q = parse_as!("CREATE QUEUE tasks MAX_SIZE 1000 PRIORITY", CreateQueue);
+    assert_eq!(q.name, "tasks");
+    assert_eq!(q.mode, reddb_types::queue_mode::QueueMode::Work);
+    assert_eq!(q.max_size, Some(1000));
+    assert!(q.priority);
+    assert_eq!(q.max_attempts, 3);
+    assert_eq!(q.dlq, None);
 }
 
 #[test]
@@ -5191,37 +4505,31 @@ fn test_parse_queue_mode_ddl() {
         query,
         QueryExpr::CreateQueue(q) if q.name == "fanout_tasks" && q.mode == QueueMode::Fanout
     ));
-
     let query = parse("CREATE QUEUE work_tasks WORK").unwrap();
     assert!(matches!(
         query,
         QueryExpr::CreateQueue(q) if q.name == "work_tasks" && q.mode == QueueMode::Work
     ));
-
     let query = parse("CREATE QUEUE standard_tasks STANDARD").unwrap();
     assert!(matches!(
         query,
         QueryExpr::CreateQueue(q) if q.name == "standard_tasks" && q.mode == QueueMode::Work
     ));
-
     let query = parse("CREATE QUEUE fifo_tasks FIFO").unwrap();
     assert!(matches!(
         query,
         QueryExpr::CreateQueue(q) if q.name == "fifo_tasks" && q.mode == QueueMode::Work
     ));
-
     let query = parse("ALTER QUEUE fanout_tasks SET MODE FANOUT").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterQueue(q) if q.name == "fanout_tasks" && q.mode == Some(QueueMode::Fanout)
     ));
-
     let query = parse("ALTER QUEUE standard_tasks SET MODE STANDARD").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterQueue(q) if q.name == "standard_tasks" && q.mode == Some(QueueMode::Work)
     ));
-
     let query = parse("ALTER QUEUE fifo_tasks SET MODE FIFO").unwrap();
     assert!(matches!(
         query,
@@ -5231,14 +4539,13 @@ fn test_parse_queue_mode_ddl() {
 
 #[test]
 fn test_parse_create_queue_with_dlq_and_attempts() {
-    let query = parse("CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 5").unwrap();
-    if let QueryExpr::CreateQueue(q) = query {
-        assert_eq!(q.name, "tasks");
-        assert_eq!(q.dlq.as_deref(), Some("failed_tasks"));
-        assert_eq!(q.max_attempts, 5);
-    } else {
-        panic!("Expected CreateQueueQuery");
-    }
+    let q = parse_as!(
+        "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 5",
+        CreateQueue
+    );
+    assert_eq!(q.name, "tasks");
+    assert_eq!(q.dlq.as_deref(), Some("failed_tasks"));
+    assert_eq!(q.max_attempts, 5);
 }
 
 #[test]
@@ -5282,40 +4589,34 @@ fn test_parse_queue_control_and_group_command_forms() {
         QueryExpr::CreateQueue(q)
             if q.max_attempts == 1 && q.max_size == Some(10)
     ));
-
     let query = parse("QUEUE PEEK tasks 5").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Peek { queue, count })
             if queue == "tasks" && count == 5
     ));
-
     let query = parse("QUEUE PEEK tasks COUNT 5").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Peek { queue, count })
             if queue == "tasks" && count == 5
     ));
-
     let query = parse("QUEUE PEEK tasks").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Peek { queue, count })
             if queue == "tasks" && count == 1
     ));
-
     let query = parse("QUEUE LEN tasks").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Len { queue }) if queue == "tasks"
     ));
-
     let query = parse("QUEUE PURGE tasks").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Purge { queue }) if queue == "tasks"
     ));
-
     let query = parse("QUEUE MOVE FROM failed_jobs TO jobs WHERE attempts >= 3 LIMIT 100").unwrap();
     assert!(matches!(
         query,
@@ -5326,7 +4627,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             filter: Some(_),
         }) if source == "failed_jobs" && destination == "jobs" && limit == 100
     ));
-
     let query = parse("QUEUE MOVE FROM failed_jobs TO jobs").unwrap();
     assert!(matches!(
         query,
@@ -5354,14 +4654,12 @@ fn test_parse_queue_control_and_group_command_forms() {
                 && q.filter.is_some()
                 && q.limit == Some(50)
     ));
-
     let query = parse("QUEUE GROUP CREATE tasks workers").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::GroupCreate { queue, group })
             if queue == "tasks" && group == "workers"
     ));
-
     let query = parse("QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 10").unwrap();
     assert!(matches!(
         query,
@@ -5373,7 +4671,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             wait_ms: None,
         }) if queue == "tasks" && group == "workers" && consumer == "worker1" && count == 10
     ));
-
     let query = parse("QUEUE READ tasks CONSUMER worker1 COUNT 10").unwrap();
     assert!(matches!(
         query,
@@ -5385,7 +4682,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             wait_ms: None,
         }) if queue == "tasks" && consumer == "worker1" && count == 10
     ));
-
     let query = parse("QUEUE ACK tasks GROUP workers 'msg-1'").unwrap();
     assert!(matches!(
         query,
@@ -5396,7 +4692,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             delivery_id: None,
         }) if queue == "tasks" && group == "workers" && message_id == "msg-1"
     ));
-
     let query = parse("QUEUE NACK tasks GROUP workers 'msg-2'").unwrap();
     assert!(matches!(
         query,
@@ -5408,7 +4703,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             delay_ms: None,
         }) if queue == "tasks" && group == "workers" && message_id == "msg-2"
     ));
-
     let query = parse("QUEUE RPUSH tasks 'right' PRIORITY 9").unwrap();
     assert!(matches!(
         query,
@@ -5419,7 +4713,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             ..
         }) if queue == "tasks"
     ));
-
     let query = parse("QUEUE POP tasks COUNT 3").unwrap();
     assert!(matches!(
         query,
@@ -5429,7 +4722,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             count: 3,
         }) if queue == "tasks"
     ));
-
     let query = parse("DROP QUEUE tasks").unwrap();
     assert!(matches!(
         query,
@@ -5450,9 +4742,6 @@ fn test_parse_queue_control_and_group_command_forms() {
 
 #[test]
 fn test_parse_queue_read_wait_clause() {
-    // PRD #718 slice A: `QUEUE READ … WAIT <duration>` parses with the
-    // duration normalized to milliseconds; absence of WAIT keeps the
-    // classic non-blocking semantics (`wait_ms = None`).
     let query = parse("QUEUE READ tasks GROUP workers CONSUMER worker1 WAIT 5s").unwrap();
     assert!(matches!(
         query,
@@ -5464,7 +4753,6 @@ fn test_parse_queue_read_wait_clause() {
             wait_ms: Some(5000),
         }) if queue == "tasks" && group == "workers" && consumer == "worker1"
     ));
-
     let query = parse("QUEUE READ tasks GROUP workers CONSUMER worker1").unwrap();
     assert!(matches!(
         query,
@@ -5476,8 +4764,6 @@ fn test_parse_queue_read_wait_clause() {
             wait_ms: None,
         }) if queue == "tasks" && group == "workers" && consumer == "worker1"
     ));
-
-    // COUNT and WAIT compose without ambiguity.
     let query =
         parse("QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 3 WAIT 250ms").unwrap();
     assert!(matches!(
@@ -5490,9 +4776,7 @@ fn test_parse_queue_read_wait_clause() {
     ));
 
     for sql in [
-        // WAIT with no duration is rejected (PRD #718 slice A acceptance).
         "QUEUE READ tasks GROUP workers CONSUMER worker1 WAIT",
-        // WAIT after POP / PEEK is meaningless and must be rejected.
         "QUEUE POP tasks WAIT 5s",
         "QUEUE PEEK tasks WAIT 5s",
         "QUEUE POP tasks COUNT 2 WAIT 5s",
@@ -5504,10 +4788,7 @@ fn test_parse_queue_read_wait_clause() {
 
 #[test]
 fn test_parse_queue_ack_nack_delivery_id_forms() {
-    // ADR 0026: ACK/NACK accept the legacy tuple, the new `delivery_id`
-    // handle, both (delivery_id wins downstream), and refuse neither.
     let cases: &[(&str, Option<&str>, Option<&str>, Option<&str>)] = &[
-        // (rql, expected_group, expected_message_id, expected_delivery_id)
         (
             "QUEUE ACK tasks GROUP workers 'msg-1'",
             Some("workers"),
@@ -5552,8 +4833,6 @@ fn test_parse_queue_ack_nack_delivery_id_forms() {
             other => panic!("expected QueueCommand::Ack for {rql:?}, got {other:?}"),
         }
     }
-
-    // NACK mirrors ACK — sanity-check one shape so the grammar stays in sync.
     let parsed = parse("QUEUE NACK tasks WITH delivery_id = 'xyz'").unwrap();
     assert!(matches!(
         parsed,
@@ -5565,11 +4844,8 @@ fn test_parse_queue_ack_nack_delivery_id_forms() {
             delay_ms: None,
         }) if queue == "tasks" && group.is_empty() && message_id.is_empty() && did == "xyz",
     ));
-
-    // Neither handle — parse error.
     assert!(parse("QUEUE ACK tasks").is_err());
     assert!(parse("QUEUE NACK tasks").is_err());
-    // Misspelled key inside WITH — parse error.
     assert!(parse("QUEUE ACK tasks WITH wrong = 'x'").is_err());
 }
 
@@ -5751,27 +5027,25 @@ fn test_parse_tree_rebalance_dry_run() {
 
 #[test]
 fn test_parse_create_index_hash() {
-    let query = parse("CREATE INDEX idx_email ON users (email) USING HASH").unwrap();
-    if let QueryExpr::CreateIndex(ci) = query {
-        assert_eq!(ci.name, "idx_email");
-        assert_eq!(ci.table, "users");
-        assert_eq!(ci.columns, vec!["email"]);
-        assert_eq!(ci.method, crate::ast::IndexMethod::Hash);
-        assert!(!ci.unique);
-    } else {
-        panic!("Expected CreateIndexQuery");
-    }
+    let ci = parse_as!(
+        "CREATE INDEX idx_email ON users (email) USING HASH",
+        CreateIndex
+    );
+    assert_eq!(ci.name, "idx_email");
+    assert_eq!(ci.table, "users");
+    assert_eq!(ci.columns, vec!["email"]);
+    assert_eq!(ci.method, crate::ast::IndexMethod::Hash);
+    assert!(!ci.unique);
 }
 
 #[test]
 fn test_parse_create_unique_index() {
-    let query = parse("CREATE UNIQUE INDEX idx_pk ON orders (id) USING HASH").unwrap();
-    if let QueryExpr::CreateIndex(ci) = query {
-        assert!(ci.unique);
-        assert_eq!(ci.method, crate::ast::IndexMethod::Hash);
-    } else {
-        panic!("Expected CreateIndexQuery");
-    }
+    let ci = parse_as!(
+        "CREATE UNIQUE INDEX idx_pk ON orders (id) USING HASH",
+        CreateIndex
+    );
+    assert!(ci.unique);
+    assert_eq!(ci.method, crate::ast::IndexMethod::Hash);
 }
 
 #[test]
@@ -5806,7 +5080,6 @@ fn test_parse_hll_commands() {
         query,
         QueryExpr::ProbabilisticCommand(crate::ast::ProbabilisticCommand::CreateHll { .. })
     ));
-
     let query = parse("HLL ADD visitors 'user1' 'user2'").unwrap();
     if let QueryExpr::ProbabilisticCommand(crate::ast::ProbabilisticCommand::HllAdd {
         name,
@@ -5830,20 +5103,19 @@ fn test_parse_hll_commands() {
 fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     use crate::ast::{AlterUserAttribute, GrantObjectKind, GrantPrincipalRef};
 
-    let query = parse("CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write").unwrap();
-    let QueryExpr::CreateUser(stmt) = query else {
-        panic!("Expected CreateUser");
-    };
+    let stmt = parse_as!(
+        "CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write",
+        CreateUser
+    );
     assert_eq!(stmt.tenant.as_deref(), Some("tenant1"));
     assert_eq!(stmt.username, "alice");
     assert_eq!(stmt.password, "pw");
     assert_eq!(stmt.role, "write");
 
-    let query =
-        parse("GRANT ALL PRIVILEGES ON DATABASE maindb TO PUBLIC WITH GRANT OPTION").unwrap();
-    let QueryExpr::Grant(grant) = query else {
-        panic!("Expected Grant");
-    };
+    let grant = parse_as!(
+        "GRANT ALL PRIVILEGES ON DATABASE maindb TO PUBLIC WITH GRANT OPTION",
+        Grant
+    );
     assert!(grant.all);
     assert_eq!(grant.actions, vec!["ALL"]);
     assert_eq!(grant.object_kind, GrantObjectKind::Database);
@@ -5851,11 +5123,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     assert!(matches!(grant.principals[0], GrantPrincipalRef::Public));
     assert!(grant.with_grant_option);
 
-    let query =
-        parse("GRANT SELECT, UPDATE (name, email) ON TABLE public.users TO tenant1.alice").unwrap();
-    let QueryExpr::Grant(grant) = query else {
-        panic!("Expected Grant");
-    };
+    let grant = parse_as!(
+        "GRANT SELECT, UPDATE (name, email) ON TABLE public.users TO tenant1.alice",
+        Grant
+    );
     assert_eq!(grant.actions, vec!["SELECT", "UPDATE"]);
     assert_eq!(
         grant.columns.as_deref(),
@@ -5868,11 +5139,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &grant.principals[0],
         GrantPrincipalRef::User { tenant: Some(t), name } if t == "tenant1" && name == "alice"
     ));
-
-    let query = parse("REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM analysts").unwrap();
-    let QueryExpr::Revoke(revoke) = query else {
-        panic!("Expected Revoke");
-    };
+    let revoke = parse_as!(
+        "REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM analysts",
+        Revoke
+    );
     assert!(revoke.grant_option_for);
     assert_eq!(revoke.actions, vec!["USAGE"]);
     assert_eq!(revoke.object_kind, GrantObjectKind::Schema);
@@ -5881,13 +5151,9 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         GrantPrincipalRef::User { tenant: None, name } if name == "analysts"
     ));
 
-    let query = parse(
+    let stmt = parse_as!(
         "ALTER USER tenant1.alice VALID UNTIL '2030-01-01' CONNECTION LIMIT 5 DISABLE SET search_path = 'public,analytics' ADD GROUP analysts DROP GROUP temp PASSWORD 'newpw'",
-    )
-    .unwrap();
-    let QueryExpr::AlterUser(stmt) = query else {
-        panic!("Expected AlterUser");
-    };
+        AlterUser);
     assert_eq!(stmt.tenant.as_deref(), Some("tenant1"));
     assert_eq!(stmt.username, "alice");
     assert!(
@@ -5905,13 +5171,9 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     assert!(matches!(stmt.attributes[5], AlterUserAttribute::DropGroup(ref g) if g == "temp"));
     assert!(matches!(stmt.attributes[6], AlterUserAttribute::Password(ref p) if p == "newpw"));
 
-    let query = parse(
+    let grant = parse_as!(
         "GRANT INSERT, DELETE, TRUNCATE, REFERENCES, EXECUTE ON FUNCTION public.recalc TO GROUP analysts, bob",
-    )
-    .unwrap();
-    let QueryExpr::Grant(grant) = query else {
-        panic!("Expected Grant");
-    };
+        Grant);
     assert_eq!(
         grant.actions,
         vec!["INSERT", "DELETE", "TRUNCATE", "REFERENCES", "EXECUTE"]
@@ -5926,11 +5188,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &grant.principals[1],
         GrantPrincipalRef::User { tenant: None, name } if name == "bob"
     ));
-
-    let query = parse("REVOKE ALL ON public.users, audit.events FROM GROUP analysts").unwrap();
-    let QueryExpr::Revoke(revoke) = query else {
-        panic!("Expected Revoke");
-    };
+    let revoke = parse_as!(
+        "REVOKE ALL ON public.users, audit.events FROM GROUP analysts",
+        Revoke
+    );
     assert!(revoke.all);
     assert_eq!(revoke.object_kind, GrantObjectKind::Table);
     assert_eq!(revoke.objects.len(), 2);
@@ -5938,11 +5199,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &revoke.principals[0],
         GrantPrincipalRef::Group(group) if group == "analysts"
     ));
-
-    let query = parse("ALTER USER bob ENABLE SET search_path TO 'public'").unwrap();
-    let QueryExpr::AlterUser(stmt) = query else {
-        panic!("Expected AlterUser");
-    };
+    let stmt = parse_as!(
+        "ALTER USER bob ENABLE SET search_path TO 'public'",
+        AlterUser
+    );
     assert_eq!(stmt.tenant, None);
     assert_eq!(stmt.username, "bob");
     assert!(matches!(stmt.attributes[0], AlterUserAttribute::Enable));
@@ -5961,7 +5221,6 @@ fn test_parse_iam_policy_forms() {
         QueryExpr::CreateIamPolicy { ref id, ref json }
             if id == "readonly" && json == "{\"Statement\":[]}"
     ));
-
     let query = parse("DROP POLICY 'readonly'").unwrap();
     assert!(matches!(query, QueryExpr::DropIamPolicy { ref id } if id == "readonly"));
 
@@ -5975,7 +5234,6 @@ fn test_parse_iam_policy_forms() {
             && user.tenant.as_deref() == Some("tenant1")
             && user.username == "alice"
     ));
-
     let query = parse("DETACH POLICY 'readonly' FROM GROUP analysts").unwrap();
     assert!(matches!(
         query,
@@ -5984,7 +5242,6 @@ fn test_parse_iam_policy_forms() {
             principal: PolicyPrincipalRef::Group(ref group),
         } if policy_id == "readonly" && group == "analysts"
     ));
-
     let query = parse("SHOW POLICIES FOR GROUP analysts").unwrap();
     assert!(matches!(
         query,
@@ -5992,7 +5249,6 @@ fn test_parse_iam_policy_forms() {
             filter: Some(PolicyPrincipalRef::Group(ref group)),
         } if group == "analysts"
     ));
-
     let query =
         parse("SHOW EFFECTIVE PERMISSIONS FOR tenant1.alice ON table:public.orders").unwrap();
     assert!(matches!(
@@ -6005,7 +5261,6 @@ fn test_parse_iam_policy_forms() {
             && resource.kind == "table"
             && resource.name == "public.orders"
     ));
-
     let query = parse("SIMULATE tenant1.alice ACTION SELECT ON 'table:public.orders'").unwrap();
     assert!(matches!(
         query,
@@ -6019,7 +5274,6 @@ fn test_parse_iam_policy_forms() {
             && resource.kind == "table"
             && resource.name == "public.orders"
     ));
-
     let query = parse("SHOW POLICIES").unwrap();
     assert!(matches!(query, QueryExpr::Table(ref tq) if tq.table == "red.policies"));
 
@@ -6030,7 +5284,6 @@ fn test_parse_iam_policy_forms() {
             filter: Some(PolicyPrincipalRef::User(ref user)),
         } if user.tenant.is_none() && user.username == "alice"
     ));
-
     let query = parse("SHOW EFFECTIVE PERMISSIONS FOR alice").unwrap();
     assert!(matches!(
         query,
@@ -6039,7 +5292,6 @@ fn test_parse_iam_policy_forms() {
             resource: None,
         } if user.tenant.is_none() && user.username == "alice"
     ));
-
     let query = parse("SIMULATE alice ACTION 'iam:PassRole' ON TABLE:public.orders").unwrap();
     assert!(matches!(
         query,
@@ -6094,13 +5346,9 @@ fn test_parse_auth_error_forms() {
 fn test_parse_migration_forms() {
     use crate::ast::ApplyMigrationTarget;
 
-    let query = parse(
+    let migration = parse_as!(
         "CREATE MIGRATION m2 DEPENDS ON m0, m1 BATCH 500 ROWS NO ROLLBACK AS CREATE TABLE accounts (id INTEGER)",
-    )
-    .unwrap();
-    let QueryExpr::CreateMigration(migration) = query else {
-        panic!("Expected CreateMigration");
-    };
+        CreateMigration);
     assert_eq!(migration.name, "m2");
     assert_eq!(migration.depends_on, vec!["m0", "m1"]);
     assert_eq!(migration.batch_size, Some(500));
@@ -6114,7 +5362,6 @@ fn test_parse_migration_forms() {
         QueryExpr::CreateMigration(migration)
             if migration.body == "UPDATE t SET a = 'it''s; b', n = 2.0"
     ));
-
     let query = parse("APPLY MIGRATION * FOR TENANT tenant1").unwrap();
     assert!(matches!(
         query,
@@ -6122,7 +5369,6 @@ fn test_parse_migration_forms() {
             if matches!(apply.target, ApplyMigrationTarget::All)
                 && apply.for_tenant.as_deref() == Some("tenant1")
     ));
-
     let query = parse("ROLLBACK MIGRATION m2").unwrap();
     assert!(matches!(query, QueryExpr::RollbackMigration(r) if r.name == "m2"));
 
@@ -6139,7 +5385,6 @@ fn test_parse_migration_forms() {
             if matches!(apply.target, ApplyMigrationTarget::Named(ref name) if name == "m2")
                 && apply.for_tenant.as_deref() == Some("tenant-string")
     ));
-
     let query = parse("CREATE MIGRATION m3 CREATE INDEX idx ON accounts (id)").unwrap();
     assert!(matches!(
         query,
@@ -6181,14 +5426,12 @@ fn test_parse_probabilistic_command_matrix() {
             ..
         }) if name == "visitors"
     ));
-
     let query = parse("HLL COUNT visitors signups").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllCount { ref names })
             if names == &vec!["visitors".to_string(), "signups".to_string()]
     ));
-
     let query = parse("HLL MERGE all_visitors visitors signups").unwrap();
     assert!(matches!(
         query,
@@ -6198,14 +5441,12 @@ fn test_parse_probabilistic_command_matrix() {
         }) if dest == "all_visitors"
             && sources == &vec!["visitors".to_string(), "signups".to_string()]
     ));
-
     let query = parse("HLL INFO visitors").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllInfo { ref name })
             if name == "visitors"
     ));
-
     let query = parse("DROP HLL IF EXISTS visitors").unwrap();
     assert!(matches!(
         query,
@@ -6214,7 +5455,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_exists: true,
         }) if name == "visitors"
     ));
-
     let query = parse("CREATE SKETCH IF NOT EXISTS freqs WIDTH 2048 DEPTH 7").unwrap();
     assert!(matches!(
         query,
@@ -6225,7 +5465,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: true,
         }) if name == "freqs"
     ));
-
     let query = parse("SKETCH ADD freqs 'red' 3").unwrap();
     assert!(matches!(
         query,
@@ -6235,7 +5474,6 @@ fn test_parse_probabilistic_command_matrix() {
             count: 3,
         }) if name == "freqs" && element == "red"
     ));
-
     let query = parse("SKETCH ADD freqs 'blue'").unwrap();
     assert!(matches!(
         query,
@@ -6245,7 +5483,6 @@ fn test_parse_probabilistic_command_matrix() {
             count: 1,
         }) if name == "freqs" && element == "blue"
     ));
-
     let query = parse("SKETCH COUNT freqs 'red'").unwrap();
     assert!(matches!(
         query,
@@ -6254,7 +5491,6 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "freqs" && element == "red"
     ));
-
     let query = parse("SKETCH MERGE total freqs other_freqs").unwrap();
     assert!(matches!(
         query,
@@ -6263,14 +5499,12 @@ fn test_parse_probabilistic_command_matrix() {
             ref sources,
         }) if dest == "total" && sources == &vec!["freqs".to_string(), "other_freqs".to_string()]
     ));
-
     let query = parse("SKETCH INFO freqs").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::SketchInfo { ref name })
             if name == "freqs"
     ));
-
     let query = parse("DROP SKETCH IF EXISTS freqs").unwrap();
     assert!(matches!(
         query,
@@ -6279,7 +5513,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_exists: true,
         }) if name == "freqs"
     ));
-
     let query = parse("CREATE FILTER IF NOT EXISTS seen CAPACITY 4096").unwrap();
     assert!(matches!(
         query,
@@ -6289,7 +5522,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: true,
         }) if name == "seen"
     ));
-
     let query = parse("FILTER ADD seen 'a'").unwrap();
     assert!(matches!(
         query,
@@ -6298,7 +5530,6 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "seen" && element == "a"
     ));
-
     let query = parse("FILTER CHECK seen 'a'").unwrap();
     assert!(matches!(
         query,
@@ -6307,7 +5538,6 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "seen" && element == "a"
     ));
-
     let query = parse("FILTER DELETE seen 'a'").unwrap();
     assert!(matches!(
         query,
@@ -6316,21 +5546,18 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "seen" && element == "a"
     ));
-
     let query = parse("FILTER COUNT seen").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterCount { ref name })
             if name == "seen"
     ));
-
     let query = parse("FILTER INFO seen").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterInfo { ref name })
             if name == "seen"
     ));
-
     let query = parse("DROP FILTER IF EXISTS seen").unwrap();
     assert!(matches!(
         query,
@@ -6339,7 +5566,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_exists: true,
         }) if name == "seen"
     ));
-
     let query = parse("CREATE HLL visitors2").unwrap();
     assert!(matches!(
         query,
@@ -6349,7 +5575,6 @@ fn test_parse_probabilistic_command_matrix() {
             ..
         }) if name == "visitors2"
     ));
-
     let query = parse("CREATE SKETCH freqs2 DEPTH 3 WIDTH 512").unwrap();
     assert!(matches!(
         query,
@@ -6360,7 +5585,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: false,
         }) if name == "freqs2"
     ));
-
     let query = parse("CREATE FILTER seen2").unwrap();
     assert!(matches!(
         query,
@@ -6370,7 +5594,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: false,
         }) if name == "seen2"
     ));
-
     let query = parse("DROP FILTER seen2").unwrap();
     assert!(matches!(
         query,
@@ -6394,29 +5617,22 @@ fn test_parse_probabilistic_command_matrix() {
 #[test]
 fn test_parse_transaction_control() {
     use crate::ast::TxnControl;
-
-    // BEGIN (bare)
     assert!(matches!(
         parse("BEGIN").unwrap(),
         QueryExpr::TransactionControl(TxnControl::Begin(None))
     ));
-    // BEGIN WORK
     assert!(matches!(
         parse("BEGIN WORK").unwrap(),
         QueryExpr::TransactionControl(TxnControl::Begin(None))
     ));
-    // BEGIN TRANSACTION
     assert!(matches!(
         parse("BEGIN TRANSACTION").unwrap(),
         QueryExpr::TransactionControl(TxnControl::Begin(None))
     ));
-    // START TRANSACTION
     assert!(matches!(
         parse("START TRANSACTION").unwrap(),
         QueryExpr::TransactionControl(TxnControl::Begin(None))
     ));
-
-    // COMMIT + COMMIT WORK + COMMIT TRANSACTION
     for s in ["COMMIT", "COMMIT WORK", "COMMIT TRANSACTION"] {
         assert!(
             matches!(
@@ -6426,8 +5642,6 @@ fn test_parse_transaction_control() {
             "failed for {s}"
         );
     }
-
-    // ROLLBACK + ROLLBACK WORK + ROLLBACK TRANSACTION
     for s in ["ROLLBACK", "ROLLBACK WORK", "ROLLBACK TRANSACTION"] {
         assert!(
             matches!(
@@ -6437,8 +5651,6 @@ fn test_parse_transaction_control() {
             "failed for {s}"
         );
     }
-
-    // SAVEPOINT name
     if let QueryExpr::TransactionControl(TxnControl::Savepoint(name)) =
         parse("SAVEPOINT sp1").unwrap()
     {
@@ -6446,8 +5658,6 @@ fn test_parse_transaction_control() {
     } else {
         panic!("Expected Savepoint");
     }
-
-    // RELEASE SAVEPOINT name
     if let QueryExpr::TransactionControl(TxnControl::ReleaseSavepoint(name)) =
         parse("RELEASE SAVEPOINT sp1").unwrap()
     {
@@ -6455,7 +5665,6 @@ fn test_parse_transaction_control() {
     } else {
         panic!("Expected ReleaseSavepoint");
     }
-    // RELEASE name (without SAVEPOINT keyword — PG accepts both)
     if let QueryExpr::TransactionControl(TxnControl::ReleaseSavepoint(name)) =
         parse("RELEASE sp2").unwrap()
     {
@@ -6463,8 +5672,6 @@ fn test_parse_transaction_control() {
     } else {
         panic!("Expected ReleaseSavepoint");
     }
-
-    // ROLLBACK TO SAVEPOINT name
     if let QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(name)) =
         parse("ROLLBACK TO SAVEPOINT sp1").unwrap()
     {
@@ -6472,7 +5679,6 @@ fn test_parse_transaction_control() {
     } else {
         panic!("Expected RollbackToSavepoint");
     }
-    // ROLLBACK TO name (without SAVEPOINT keyword)
     if let QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(name)) =
         parse("ROLLBACK TO sp3").unwrap()
     {
@@ -6485,16 +5691,12 @@ fn test_parse_transaction_control() {
 #[test]
 fn test_parse_maintenance_commands() {
     use crate::ast::MaintenanceCommand as Mc;
-
-    // VACUUM (no target)
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) = parse("VACUUM").unwrap() {
         assert_eq!(target, None);
         assert!(!full);
     } else {
         panic!("Expected Vacuum");
     }
-
-    // VACUUM users (table target)
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM users").unwrap()
     {
@@ -6503,8 +5705,6 @@ fn test_parse_maintenance_commands() {
     } else {
         panic!("Expected Vacuum");
     }
-
-    // VACUUM FULL
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM FULL").unwrap()
     {
@@ -6513,8 +5713,6 @@ fn test_parse_maintenance_commands() {
     } else {
         panic!("Expected Vacuum FULL");
     }
-
-    // VACUUM FULL users
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM FULL users").unwrap()
     {
@@ -6523,15 +5721,11 @@ fn test_parse_maintenance_commands() {
     } else {
         panic!("Expected Vacuum FULL users");
     }
-
-    // ANALYZE (no target)
     if let QueryExpr::MaintenanceCommand(Mc::Analyze { target }) = parse("ANALYZE").unwrap() {
         assert_eq!(target, None);
     } else {
         panic!("Expected Analyze");
     }
-
-    // ANALYZE users
     if let QueryExpr::MaintenanceCommand(Mc::Analyze { target }) = parse("ANALYZE users").unwrap() {
         assert_eq!(target, Some("users".to_string()));
     } else {
@@ -6541,7 +5735,6 @@ fn test_parse_maintenance_commands() {
 
 #[test]
 fn test_parse_schema_and_sequence_ddl() {
-    // CREATE SCHEMA
     if let QueryExpr::CreateSchema(q) = parse("CREATE SCHEMA app").unwrap() {
         assert_eq!(q.name, "app");
         assert!(!q.if_not_exists);
@@ -6554,8 +5747,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSchema IF NOT EXISTS");
     }
-
-    // DROP SCHEMA
     if let QueryExpr::DropSchema(q) = parse("DROP SCHEMA app").unwrap() {
         assert_eq!(q.name, "app");
         assert!(!q.if_exists);
@@ -6570,8 +5761,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected DropSchema IF EXISTS CASCADE");
     }
-
-    // CREATE SEQUENCE — bare
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE s1").unwrap() {
         assert_eq!(q.name, "s1");
         assert_eq!(q.start, 1);
@@ -6580,8 +5769,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSequence");
     }
-
-    // CREATE SEQUENCE with START and INCREMENT
     if let QueryExpr::CreateSequence(q) =
         parse("CREATE SEQUENCE s1 START WITH 100 INCREMENT BY 5").unwrap()
     {
@@ -6591,8 +5778,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSequence with START/INCREMENT");
     }
-
-    // Order agnostic (INCREMENT before START)
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE s1 INCREMENT 3 START 10").unwrap()
     {
         assert_eq!(q.start, 10);
@@ -6600,31 +5785,23 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSequence reversed order");
     }
-
-    // IF NOT EXISTS
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE IF NOT EXISTS s1").unwrap() {
         assert!(q.if_not_exists);
     } else {
         panic!("Expected CreateSequence IF NOT EXISTS");
     }
-
-    // DROP SEQUENCE
     if let QueryExpr::DropSequence(q) = parse("DROP SEQUENCE s1").unwrap() {
         assert_eq!(q.name, "s1");
         assert!(!q.if_exists);
     } else {
         panic!("Expected DropSequence");
     }
-    if let QueryExpr::DropSequence(q) = parse("DROP SEQUENCE IF EXISTS s1").unwrap() {
-        assert!(q.if_exists);
-    } else {
-        panic!("Expected DropSequence IF EXISTS");
-    }
+    let q = parse_as!("DROP SEQUENCE IF EXISTS s1", DropSequence);
+    assert!(q.if_exists);
 }
 
 #[test]
 fn test_parse_copy_from_csv() {
-    // Basic COPY: no options.
     if let QueryExpr::CopyFrom(q) = parse("COPY users FROM '/tmp/u.csv'").unwrap() {
         assert_eq!(q.table, "users");
         assert_eq!(q.path, "/tmp/u.csv");
@@ -6633,8 +5810,6 @@ fn test_parse_copy_from_csv() {
     } else {
         panic!("Expected CopyFrom");
     }
-
-    // Short form with HEADER + DELIMITER outside WITH.
     if let QueryExpr::CopyFrom(q) =
         parse("COPY users FROM '/tmp/u.csv' DELIMITER ';' HEADER").unwrap()
     {
@@ -6644,8 +5819,6 @@ fn test_parse_copy_from_csv() {
     } else {
         panic!("Expected CopyFrom with short options");
     }
-
-    // PG-style WITH block.
     if let QueryExpr::CopyFrom(q) =
         parse("COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ',')")
             .unwrap()
@@ -6659,7 +5832,6 @@ fn test_parse_copy_from_csv() {
 
 #[test]
 fn test_parse_view_ddl() {
-    // CREATE VIEW
     if let QueryExpr::CreateView(q) =
         parse("CREATE VIEW active_users AS SELECT * FROM users").unwrap()
     {
@@ -6667,7 +5839,6 @@ fn test_parse_view_ddl() {
         assert!(!q.materialized);
         assert!(!q.if_not_exists);
         assert!(!q.or_replace);
-        // Body must be a Table query pointing at `users`.
         if let QueryExpr::Table(tq) = *q.query {
             assert_eq!(tq.table, "users");
         } else {
@@ -6676,8 +5847,6 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected CreateView");
     }
-
-    // CREATE OR REPLACE VIEW
     if let QueryExpr::CreateView(q) = parse("CREATE OR REPLACE VIEW v AS SELECT id FROM t").unwrap()
     {
         assert!(q.or_replace);
@@ -6685,8 +5854,6 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected CreateView OR REPLACE");
     }
-
-    // CREATE MATERIALIZED VIEW IF NOT EXISTS
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t").unwrap()
     {
@@ -6695,8 +5862,6 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected CreateView MATERIALIZED IF NOT EXISTS");
     }
-
-    // DROP VIEW
     if let QueryExpr::DropView(q) = parse("DROP VIEW v").unwrap() {
         assert_eq!(q.name, "v");
         assert!(!q.materialized);
@@ -6704,27 +5869,18 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected DropView");
     }
-
-    // DROP MATERIALIZED VIEW IF EXISTS
     if let QueryExpr::DropView(q) = parse("DROP MATERIALIZED VIEW IF EXISTS mv").unwrap() {
         assert!(q.materialized);
         assert!(q.if_exists);
     } else {
         panic!("Expected DropView MATERIALIZED IF EXISTS");
     }
-
-    // REFRESH MATERIALIZED VIEW
-    if let QueryExpr::RefreshMaterializedView(q) = parse("REFRESH MATERIALIZED VIEW mv").unwrap() {
-        assert_eq!(q.name, "mv");
-    } else {
-        panic!("Expected RefreshMaterializedView");
-    }
+    let q = parse_as!("REFRESH MATERIALIZED VIEW mv", RefreshMaterializedView);
+    assert_eq!(q.name, "mv");
 }
 
-/// Issue #583 slice 10 — `CREATE MATERIALIZED VIEW ... REFRESH EVERY <duration>`.
 #[test]
 fn test_parse_create_materialized_view_refresh_every() {
-    // Seconds
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW daily AS SELECT id FROM t REFRESH EVERY 5 s").unwrap()
     {
@@ -6733,8 +5889,6 @@ fn test_parse_create_materialized_view_refresh_every() {
     } else {
         panic!("Expected CreateView with REFRESH EVERY 5 s");
     }
-
-    // Milliseconds
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 250 ms").unwrap()
     {
@@ -6742,8 +5896,6 @@ fn test_parse_create_materialized_view_refresh_every() {
     } else {
         panic!("Expected CreateView with REFRESH EVERY 250 ms");
     }
-
-    // Minutes
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 2 m").unwrap()
     {
@@ -6751,23 +5903,15 @@ fn test_parse_create_materialized_view_refresh_every() {
     } else {
         panic!("Expected CreateView with REFRESH EVERY 2 m");
     }
-
-    // REFRESH EVERY on a non-materialized view must error.
     let err = parse("CREATE VIEW v AS SELECT id FROM t REFRESH EVERY 5 s");
     assert!(
         err.is_err(),
         "REFRESH EVERY on non-materialized view should error: {err:?}"
     );
-
-    // Missing duration must error.
     let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY");
     assert!(err.is_err(), "missing duration should error: {err:?}");
-
-    // Bare REFRESH without EVERY must error.
     let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH 5 s");
     assert!(err.is_err(), "REFRESH without EVERY should error: {err:?}");
-
-    // Omitting REFRESH EVERY keeps refresh-on-demand semantics.
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t").unwrap()
     {
@@ -6781,8 +5925,6 @@ fn test_parse_create_materialized_view_refresh_every() {
 #[test]
 fn test_parse_partitioning_ddl() {
     use crate::ast::{AlterOperation, PartitionKind};
-
-    // CREATE TABLE with PARTITION BY RANGE
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE events (id INT, ts INT) PARTITION BY RANGE (ts)").unwrap()
     {
@@ -6793,8 +5935,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected CreateTable with PARTITION BY RANGE");
     }
-
-    // CREATE TABLE with PARTITION BY LIST
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE logs (region TEXT) PARTITION BY LIST (region)").unwrap()
     {
@@ -6804,8 +5944,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected LIST partition");
     }
-
-    // CREATE TABLE with PARTITION BY HASH
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE shards (uid INT) PARTITION BY HASH (uid)").unwrap()
     {
@@ -6814,8 +5952,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected HASH partition");
     }
-
-    // ALTER TABLE ... ATTACH PARTITION
     if let QueryExpr::AlterTable(q) =
         parse("ALTER TABLE events ATTACH PARTITION events_2024 FOR VALUES FROM (2024) TO (2025)")
             .unwrap()
@@ -6832,8 +5968,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected AlterTable");
     }
-
-    // ALTER TABLE ... DETACH PARTITION
     if let QueryExpr::AlterTable(q) =
         parse("ALTER TABLE events DETACH PARTITION events_2024").unwrap()
     {
@@ -6851,8 +5985,6 @@ fn test_parse_partitioning_ddl() {
 #[test]
 fn test_parse_row_level_security_ddl() {
     use crate::ast::{AlterOperation, PolicyAction};
-
-    // CREATE POLICY
     if let QueryExpr::CreatePolicy(q) =
         parse("CREATE POLICY owner_only ON users USING (owner_id = 1)").unwrap()
     {
@@ -6863,8 +5995,6 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected CreatePolicy");
     }
-
-    // CREATE POLICY with action + role
     if let QueryExpr::CreatePolicy(q) =
         parse("CREATE POLICY readonly ON t FOR SELECT TO analytics USING (public = 1)").unwrap()
     {
@@ -6873,8 +6003,6 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected CreatePolicy with action + role");
     }
-
-    // DROP POLICY
     if let QueryExpr::DropPolicy(q) = parse("DROP POLICY owner_only ON users").unwrap() {
         assert_eq!(q.name, "owner_only");
         assert_eq!(q.table, "users");
@@ -6882,15 +6010,11 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected DropPolicy");
     }
-
-    // DROP POLICY IF EXISTS
     if let QueryExpr::DropPolicy(q) = parse("DROP POLICY IF EXISTS p ON t").unwrap() {
         assert!(q.if_exists);
     } else {
         panic!("Expected DropPolicy IF EXISTS");
     }
-
-    // ALTER TABLE ENABLE ROW LEVEL SECURITY
     if let QueryExpr::AlterTable(q) = parse("ALTER TABLE users ENABLE ROW LEVEL SECURITY").unwrap()
     {
         assert!(matches!(
@@ -6900,8 +6024,6 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected ENABLE ROW LEVEL SECURITY");
     }
-
-    // ALTER TABLE DISABLE ROW LEVEL SECURITY
     if let QueryExpr::AlterTable(q) = parse("ALTER TABLE users DISABLE ROW LEVEL SECURITY").unwrap()
     {
         assert!(matches!(
@@ -6915,7 +6037,6 @@ fn test_parse_row_level_security_ddl() {
 
 #[test]
 fn test_parse_fdw_ddl() {
-    // CREATE SERVER
     if let QueryExpr::CreateServer(q) =
         parse("CREATE SERVER mycsv FOREIGN DATA WRAPPER csv OPTIONS (base_path '/data')").unwrap()
     {
@@ -6927,8 +6048,6 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected CreateServer");
     }
-
-    // CREATE SERVER with IF NOT EXISTS + multiple options
     if let QueryExpr::CreateServer(q) =
         parse("CREATE SERVER IF NOT EXISTS s2 FOREIGN DATA WRAPPER csv OPTIONS (a 'x', b 'y')")
             .unwrap()
@@ -6938,8 +6057,6 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected CreateServer IF NOT EXISTS");
     }
-
-    // DROP SERVER
     if let QueryExpr::DropServer(q) = parse("DROP SERVER mycsv").unwrap() {
         assert_eq!(q.name, "mycsv");
         assert!(!q.if_exists);
@@ -6947,16 +6064,12 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected DropServer");
     }
-
-    // DROP SERVER IF EXISTS ... CASCADE
     if let QueryExpr::DropServer(q) = parse("DROP SERVER IF EXISTS mycsv CASCADE").unwrap() {
         assert!(q.if_exists);
         assert!(q.cascade);
     } else {
         panic!("Expected DropServer IF EXISTS CASCADE");
     }
-
-    // CREATE FOREIGN TABLE
     if let QueryExpr::CreateForeignTable(q) = parse(
         "CREATE FOREIGN TABLE users (id INT, name TEXT) SERVER mycsv OPTIONS (path 'users.csv')",
     )
@@ -6972,25 +6085,10 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected CreateForeignTable");
     }
-
-    // DROP FOREIGN TABLE
-    if let QueryExpr::DropForeignTable(q) = parse("DROP FOREIGN TABLE IF EXISTS users").unwrap() {
-        assert_eq!(q.name, "users");
-        assert!(q.if_exists);
-    } else {
-        panic!("Expected DropForeignTable");
-    }
+    let q = parse_as!("DROP FOREIGN TABLE IF EXISTS users", DropForeignTable);
+    assert_eq!(q.name, "users");
+    assert!(q.if_exists);
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// CTE / WITH clause parsing — issue #40.
-//
-// Top-level `parser::parse` now returns `QueryWithCte`. A leading
-// `WITH` is consumed as a CTE prelude; everything else returns the
-// `simple` shape with `with_clause: None`. Execution-side wiring is
-// out of scope here (#41) — these tests only assert that the parser
-// produces the right AST.
-// ─────────────────────────────────────────────────────────────────────
 
 #[test]
 fn cte_no_with_clause_produces_simple_shape() {
@@ -7047,8 +6145,6 @@ fn cte_recursive_marker_propagates() {
     assert!(with.ctes[0].recursive);
 }
 
-// --- Issue #87: hardening / DoS-limit tests --------------------
-
 #[test]
 fn dos_limit_input_too_large_is_structured() {
     use super::limits::ParserLimits;
@@ -7056,7 +6152,6 @@ fn dos_limit_input_too_large_is_structured() {
         max_input_bytes: 16,
         ..ParserLimits::default()
     };
-    // The input is well over 16 bytes — must refuse before tokenizing.
     let err = super::Parser::with_limits("SELECT * FROM users WHERE x = 1", limits)
         .err()
         .expect("oversized input must error");
@@ -7076,8 +6171,6 @@ fn dos_limit_identifier_too_long_is_structured() {
         max_identifier_chars: 8,
         ..ParserLimits::default()
     };
-    // `userstable_long_identifier_name` is well over 8 chars; SELECT/FROM
-    // are 6 and 4 chars respectively, both ≤ 8.
     let err = super::Parser::with_limits("SELECT * FROM userstable_long_identifier_name", limits)
         .and_then(|mut p| p.parse())
         .err()
@@ -7102,7 +6195,6 @@ fn dos_limit_recursion_depth_is_structured() {
         max_depth: 8,
         ..ParserLimits::default()
     };
-    // 50 nested parens = recursion depth 50, well past the cap of 8.
     let nested = format!("SELECT {}1{} FROM t", "(".repeat(50), ")".repeat(50));
     let mut parser = super::Parser::with_limits(&nested, limits).expect("ctor ok");
     let err = parser.parse().err().expect("deep nesting must error");
@@ -7134,8 +6226,6 @@ fn dos_limit_token_budget_is_structured() {
     ));
 }
 
-/// Rows and list items count one at a time, wherever they stand. What follows
-/// them, and everything else, still counts from the start of the statement.
 #[test]
 fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
     use super::limits::ParserLimits;
@@ -7210,9 +6300,6 @@ fn repeated_values_and_in_lists_share_statement_limits() {
             })
         );
     }
-
-    // The final item stays in the ordinary token budget. Every earlier
-    // expression costs three tokens plus the comma.
     let items = "1+1,".repeat(MAX_EXTRA_IN_TOKENS / 4);
     let predicate = format!("a IN ({items}0)");
     assert_eq!(parse(&format!("SELECT * FROM t WHERE {predicate}")), Ok(()));
@@ -7334,9 +6421,6 @@ fn fuzz_regression_issue_2099_migration_seeds_terminate() {
             prefixes[usize::from(*prefix_byte) % prefixes.len()],
             std::str::from_utf8(tail).expect("reported seed tail is UTF-8")
         );
-        // Mirror both calls made by the migration_parser fuzz target. These
-        // malformed inputs must terminate with an error, without cloning an
-        // exponentially growing expression tree (the fix landed in #2105).
         for input in [prefixed.as_str(), raw] {
             assert!(super::parse(input).is_err(), "malformed issue #2099 seed");
         }
@@ -7417,16 +6501,15 @@ fn fuzz_regression_nested_select_kv_shape_hits_default_depth_limit() {
 
 #[test]
 fn dos_limit_no_panic_on_pathological_input() {
-    // Adversarial inputs return Err but never panic / OOM.
     let mut adversarial = "(".repeat(2_000);
     adversarial.push_str("SELECT 1");
     adversarial.push_str(&")".repeat(2_000));
-    let _ = super::parse(&adversarial); // must return Err, not panic.
+    let _ = super::parse(&adversarial);
 
-    let big = "x".repeat(10_000); // exceeds default 256 ident cap
+    let big = "x".repeat(10_000);
     let _ = super::parse(&format!("SELECT {} FROM t", big));
 
-    let huge = "a".repeat(2 * 1024 * 1024); // 2 MiB, exceeds 1 MiB cap
+    let huge = "a".repeat(2 * 1024 * 1024);
     let err = super::parse(&huge).err().expect("must reject");
     assert!(matches!(
         err.kind,
@@ -7434,7 +6517,6 @@ fn dos_limit_no_panic_on_pathological_input() {
     ));
 }
 
-/// Parse on a thread that also holds the frames of a debug build.
 fn parse_on_large_stack(sql: String) -> Result<(), String> {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
@@ -7521,8 +6603,6 @@ fn joins_are_limited_along_one_way_through_the_query() {
         let error = parse_on_large_stack(refused).expect_err(name);
         assert!(error.contains("at most 256 joins"), "{name}: {error}");
     }
-
-    // Parts that stand next to each other don't add up.
     let wide = select(200);
     for sql in [
         format!("{wide} UNION ALL {wide} UNION ALL {wide}"),
@@ -7534,17 +6614,6 @@ fn joins_are_limited_along_one_way_through_the_query() {
 
 #[test]
 fn dos_limit_chained_not_in_where_does_not_overflow_stack() {
-    // Regression test for issue #91. Before the fix,
-    // `parse_not_expr` recursed into itself for `NOT NOT NOT … x`
-    // without entering the depth counter — only the leaf reached
-    // `parse_expr_prec`'s `enter_depth()`, so a 10k-NOT payload
-    // overflowed the Rust stack before the default depth guard could fire.
-    //
-    // We run on a generous-stack thread so that, in the unfixed
-    // build, the test reliably reports the overflow as a panic
-    // rather than aborting the whole test runner. With the fix,
-    // the depth guard fires structurally and the inner thread
-    // returns a `DepthLimit` error.
     let handle = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
@@ -7570,15 +6639,8 @@ fn dos_limit_chained_not_in_where_does_not_overflow_stack() {
     handle.join().expect("deep-NOT thread must not panic");
 }
 
-// ---------------------------------------------------------------------------
-// Documented raw JSON literal forms (audit: cover every example we ship in
-// docs and landing page so the docs cannot lie). Each test parses the exact
-// string a user would copy from the doc and asserts the resulting AST.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn doc_form_queue_push_raw_json_literal() {
-    // docs/data-models/queues.md:38, README.md:68
     let q = parse(r#"QUEUE PUSH tasks {"job":"process","id":123}"#).unwrap();
     let QueryExpr::QueueCommand(QueueCommand::Push { queue, value, .. }) = q else {
         panic!("expected Push");
@@ -7594,7 +6656,6 @@ fn doc_form_queue_push_raw_json_literal() {
 
 #[test]
 fn doc_form_queue_rpush_raw_json_literal() {
-    // docs/data-models/queues.md:39
     let q = parse(r#"QUEUE RPUSH tasks {"job":"process","id":456}"#).unwrap();
     assert!(matches!(
         q,
@@ -7604,7 +6665,6 @@ fn doc_form_queue_rpush_raw_json_literal() {
 
 #[test]
 fn doc_form_queue_lpush_raw_json_literal() {
-    // docs/data-models/queues.md:42
     let q = parse(r#"QUEUE LPUSH tasks {"urgent":true}"#).unwrap();
     assert!(matches!(
         q,
@@ -7614,7 +6674,6 @@ fn doc_form_queue_lpush_raw_json_literal() {
 
 #[test]
 fn doc_form_queue_push_raw_json_with_priority_suffix() {
-    // docs/data-models/queues.md:45
     let q = parse(r#"QUEUE PUSH urgent_tasks {"job":"deploy"} PRIORITY 10"#).unwrap();
     let QueryExpr::QueueCommand(QueueCommand::Push {
         priority, value, ..
@@ -7643,16 +6702,10 @@ fn queue_push_accepts_dedup_suffix_and_queue_window_ddl() {
     };
     assert_eq!(dedup_key.as_deref(), Some("retry-42"));
 
-    let create = parse("CREATE QUEUE tasks DEDUP_WINDOW 5 min").unwrap();
-    let QueryExpr::CreateQueue(create) = create else {
-        panic!("expected CreateQueue");
-    };
+    let create = parse_as!("CREATE QUEUE tasks DEDUP_WINDOW 5 min", CreateQueue);
     assert_eq!(create.dedup_window_ms, Some(300_000));
 
-    let alter = parse("ALTER QUEUE tasks SET DEDUP_WINDOW 30 s").unwrap();
-    let QueryExpr::AlterQueue(alter) = alter else {
-        panic!("expected AlterQueue");
-    };
+    let alter = parse_as!("ALTER QUEUE tasks SET DEDUP_WINDOW 30 s", AlterQueue);
     assert_eq!(alter.dedup_window_ms, Some(30_000));
 }
 
@@ -7673,10 +6726,8 @@ fn queue_push_rejects_key_with_delayed_availability() {
 
 #[test]
 fn doc_form_insert_document_with_raw_json_literal_in_values() {
-    // README.md:44, landing +page.svelte:54/150/492
     let q =
         parse(r#"INSERT INTO logs DOCUMENT VALUES ({"level":"warn","ip":"10.0.0.1"})"#).unwrap();
-    // We don't pin the exact AST shape — just prove it parses to *some* insert.
     match q {
         QueryExpr::Insert(_) => {}
         other => panic!(
@@ -7688,7 +6739,6 @@ fn doc_form_insert_document_with_raw_json_literal_in_values() {
 
 #[test]
 fn doc_form_timeseries_insert_with_raw_json_tags_3_tuple() {
-    // landing +page.svelte:59/497, data-types.ts:604, README.md:57
     let q = parse(
         r#"INSERT INTO cpu_metrics (metric, value, tags) VALUES ('cpu.idle', 95.2, {"host":"srv1"})"#,
     )
@@ -7698,7 +6748,6 @@ fn doc_form_timeseries_insert_with_raw_json_tags_3_tuple() {
 
 #[test]
 fn doc_form_timeseries_insert_with_raw_json_tags_4_tuple() {
-    // docs/data-models/timeseries.md:62
     let q = parse(
         r#"INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 94.8, {"host":"srv1"}, 1704067200000000000)"#,
     )
@@ -7708,17 +6757,12 @@ fn doc_form_timeseries_insert_with_raw_json_tags_4_tuple() {
 
 #[test]
 fn doc_form_timeseries_multi_row_insert_with_raw_json_tags() {
-    // docs/data-models/timeseries.md:69 — multi-row VALUES with raw JSON
     let q = parse(
         r#"INSERT INTO cpu_metrics (metric, value, tags) VALUES ('cpu.idle', 95.2, {"host":"srv1"}), ('cpu.busy', 4.8, {"host":"srv1"})"#,
     )
     .unwrap();
     assert!(matches!(q, QueryExpr::Insert(_)));
 }
-
-// ============================================================================
-// KV DSL parser tests
-// ============================================================================
 
 #[test]
 fn test_parse_kv_put_bare_key() {
@@ -8367,20 +7411,8 @@ fn test_parse_vault_list_and_watch() {
     ));
 }
 
-// ============================================================================
-// Depth-cap conformance — issue #1255
-//
-// Expression and subquery nesting paths are depth-bounded through the
-// shared `Parser::enter_depth` / `Parser::exit_depth` mechanism and
-// `ParserLimits::max_depth` (default 16).  Feeding input nested past
-// that cap must return a bounded `ParseError` mentioning "max_depth" —
-// never a panic or stack overflow.  Mirrors the `json_literal_table`
-// DoS tests as prior art.
-// ============================================================================
-
 #[test]
 fn dos_expr_paren_nesting_depth_exceeded() {
-    // 200 layers of parentheses — exceeds the default max_depth (16).
     let open: String = "(".repeat(200);
     let close: String = ")".repeat(200);
     let sql = format!("SELECT * FROM t WHERE x = {}1{}", open, close);
@@ -8394,7 +7426,6 @@ fn dos_expr_paren_nesting_depth_exceeded() {
 
 #[test]
 fn dos_expr_paren_nesting_at_cap_passes() {
-    // 10 layers — well under the default max_depth cap of 16.
     let open: String = "(".repeat(10);
     let close: String = ")".repeat(10);
     let sql = format!("SELECT * FROM t WHERE x = {}1{}", open, close);
@@ -8403,8 +7434,6 @@ fn dos_expr_paren_nesting_at_cap_passes() {
 
 #[test]
 fn dos_filter_not_nesting_depth_exceeded() {
-    // 200 chained NOTs — each recurse through `parse_not_expr` which
-    // calls `enter_depth`, so this hits the default max_depth (16) cap.
     let nots: String = "NOT ".repeat(200);
     let sql = format!("SELECT * FROM t WHERE {}x = 1", nots);
     let err = parse(&sql).expect_err("expected depth-limit error for NOT nesting");
@@ -8417,7 +7446,6 @@ fn dos_filter_not_nesting_depth_exceeded() {
 
 #[test]
 fn dos_filter_not_nesting_at_cap_passes() {
-    // 5 levels of NOT — well under the default max_depth cap of 16.
     let nots: String = "NOT ".repeat(5);
     let sql = format!("SELECT * FROM t WHERE {}x = 1", nots);
     parse(&sql).expect("5 levels of NOT nesting must parse");
@@ -8425,10 +7453,6 @@ fn dos_filter_not_nesting_at_cap_passes() {
 
 #[test]
 fn dos_subquery_nesting_depth_exceeded() {
-    // Build `SELECT (SELECT (SELECT … FROM t) FROM t) FROM t` × 200.
-    // Each SELECT level enters `parse_select_query` (→ enter_depth)
-    // and the wrapping expression enters `parse_expr_prec`
-    // (→ enter_depth again), so depth accumulates quickly.
     let mut inner = "SELECT 1 FROM t".to_string();
     for _ in 0..200 {
         inner = format!("SELECT ({}) FROM t", inner);
@@ -8444,7 +7468,6 @@ fn dos_subquery_nesting_depth_exceeded() {
 
 #[test]
 fn dos_subquery_nesting_at_cap_passes() {
-    // 3 levels — well under the default max_depth cap.
     let sql = "SELECT (SELECT (SELECT 1 FROM t) FROM t) FROM t";
     parse(sql).expect("3 levels of subquery nesting must parse");
 }
@@ -8466,11 +7489,7 @@ fn test_parse_canonical_vault_reveal_and_secret_namespaces() {
         ("$secrets.platform.app.api.token", "platform/app.api.token"),
         ("$secret.api.token", "red.vault/api.token"),
     ] {
-        let QueryExpr::Table(query) =
-            parse(&format!("SELECT {reference} AS value")).expect("reference")
-        else {
-            panic!("table query");
-        };
+        let query = parse_as!(&format!("SELECT {reference} AS value"), Table);
         let Projection::Function(name, args) = &query.columns[0] else {
             panic!("secret reference function");
         };
@@ -8533,7 +7552,6 @@ fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
     let vals = vec!["'x'"; 256].join(",");
     assert!(parse(&format!("QUEUE PUSH tasks BATCH ({vals})")).is_ok());
     assert!(parse(&format!("QUEUE PUSH tasks BATCH ({vals}, 'extra')")).is_err());
-    // Single literal string 'BATCH' still parses as regular single Push.
     assert!(matches!(
         parse("QUEUE PUSH tasks 'BATCH'").expect("single literal BATCH"),
         QueryExpr::QueueCommand(QueueCommand::Push { value, .. }) if value == Value::text("BATCH")
@@ -8628,28 +7646,21 @@ fn queue_group_seek_ddl_parses_all_targets() {
 
 #[test]
 fn hash_is_a_column_in_dex_migrations_and_queries() {
-    let QueryExpr::CreateTable(table) = parse(
+    let table = parse_as!(
         "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \
          hash BYTEA NOT NULL, username TEXT NOT NULL, user_id TEXT NOT NULL)",
-    )
-    .unwrap() else {
-        panic!("expected password table");
-    };
+        CreateTable
+    );
     assert_eq!(table.columns[1].name, "hash");
     assert!(table.columns[1].not_null);
 
-    let QueryExpr::Insert(row) =
-        parse("INSERT INTO password (email, hash) VALUES ('a', 'b')").unwrap()
-    else {
-        panic!("expected insert");
-    };
+    let row = parse_as!(
+        "INSERT INTO password (email, hash) VALUES ('a', 'b')",
+        Insert
+    );
     assert_eq!(row.columns, ["email", "hash"]);
 
-    let QueryExpr::Table(query) =
-        parse("SELECT hash FROM password WHERE hash IS NOT NULL").unwrap()
-    else {
-        panic!("expected select");
-    };
+    let query = parse_as!("SELECT hash FROM password WHERE hash IS NOT NULL", Table);
     assert!(
         matches!(
             &query.columns[0],
@@ -8672,11 +7683,10 @@ fn hash_is_a_column_in_dex_migrations_and_queries() {
 
 #[test]
 fn dex_migration_insert_defers_now_to_transaction_time() {
-    let QueryExpr::Insert(query) =
-        parse("INSERT INTO migrations (num, at) VALUES ($1, now())").unwrap()
-    else {
-        panic!("expected migration insert");
-    };
+    let query = parse_as!(
+        "INSERT INTO migrations (num, at) VALUES ($1, now())",
+        Insert
+    );
     assert_eq!(query.values, [vec![Value::Null, Value::Null]]);
     let clock = &query.value_exprs[0][1];
     assert!(crate::sql_lowering::is_insert_current_timestamp(clock));
@@ -8697,13 +7707,10 @@ fn dex_refresh_column_and_statement_do_not_conflict() {
 
 #[test]
 fn dex_utf8_bytea_default_is_a_literal() {
-    let converted = parse(
+    let alter = parse_as!(
         "ALTER TABLE password ADD COLUMN groups BYTEA NOT NULL DEFAULT convert_to('[]','UTF8')",
-    )
-    .unwrap();
-    let QueryExpr::AlterTable(alter) = converted else {
-        panic!("expected alter")
-    };
+        AlterTable
+    );
     let [crate::ast::AlterOperation::AddColumn(column)] = alter.operations.as_slice() else {
         panic!("expected column")
     };

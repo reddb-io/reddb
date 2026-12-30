@@ -1,4 +1,3 @@
-//! Independent checkpoint forks. Only database/WAL files own durable state.
 use super::*;
 use crate::storage::unified::UnifiedStore;
 use reddb_file::{Vfs, VfsFile};
@@ -236,7 +235,6 @@ impl RedDBRuntime {
         options
     }
 
-    /// Each returned fork is a complete independent database, never an external manifest.
     pub fn list_store_forks(&self) -> RedDBResult<Vec<reddb_file::ForkInfo>> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -245,7 +243,6 @@ impl RedDBRuntime {
             .filter(|record| record.state == ForkState::Ready)
             .map(|record| record.info())
             .collect();
-        // Legacy listings are read-only compatibility; never publish a manifest.
         if let Some(path) = self.inner.db.snapshot().path() {
             forks.extend(
                 store
@@ -258,7 +255,6 @@ impl RedDBRuntime {
         Ok(forks)
     }
 
-    /// Also resolves detached/promoted destinations retained in the parent catalog.
     pub fn fork_store_path(&self, name: &str) -> RedDBResult<Option<PathBuf>> {
         let parent = self.fork_parent_path()?;
         Ok(read_record(&self.inner.db.snapshot().store(), &key(name)?)?
@@ -368,7 +364,6 @@ impl RedDBRuntime {
         for inherited in records(&fork.store())? {
             write_record(&fork.store(), &self::key(&inherited.name)?, None)?;
         }
-        // A clone owns its data, not the parent's replication slots or exported files.
         let fork_store = fork.store();
         if let Some(metadata) = fork_store.get_collection("red.storage.metadata") {
             let mut inherited = Vec::new();
@@ -408,8 +403,6 @@ impl RedDBRuntime {
             .map(|path| path.is_some())
     }
 
-    /// Returns the independent database to open as the replacement primary.
-    /// The serving parent remains intact; switching a server requires reopening this path.
     pub fn promote_fork_store(&self, name: &str) -> RedDBResult<PathBuf> {
         self.release_fork(name, ForkState::Promoted)?
             .ok_or_else(|| RedDBError::NotFound(format!("store fork '{name}'")))
@@ -442,8 +435,6 @@ impl RedDBRuntime {
         if origin.identity != record.identity {
             return Err(failure("fork identity differs from its catalog"));
         }
-        // The parent publishes release first. On interruption the owned file remains
-        // a valid database; the restartable second phase clears its origin.
         record.state = if state == ForkState::Promoted {
             ForkState::Promoting
         } else {

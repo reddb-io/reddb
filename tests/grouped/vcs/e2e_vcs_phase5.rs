@@ -1,53 +1,23 @@
-//! Phase 5 e2e: cherry-pick + revert commit bookkeeping, non-FF
-//! merge conflict materialisation in `red.vcs.conflicts`.
-//!
-//! These tests cover the commit-graph + merge-state layer. Data
-//! body reconciliation lands in Phase 6; here we validate that the
-//! runtime writes the right commits, refs, and merge-state rows and
-//! surfaces a well-shaped MergeOutcome.
-
+use crate::runtime_ext::{author, commit};
 use std::sync::Arc;
 
 use reddb::application::{
-    Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, MergeInput,
-    MergeOpts, VcsUseCases,
+    CheckoutInput, CheckoutTarget, CreateBranchInput, MergeInput, MergeOpts, VcsUseCases,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
-}
-
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
     VcsUseCases::new(rt)
 }
 
-fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
-    vcs(rt)
-        .commit(CreateCommitInput {
-            connection_id: conn,
-            message: msg.to_string(),
-            author: author(),
-            committer: None,
-            amend: false,
-            allow_empty: true,
-        })
-        .expect("commit")
-        .hash
-}
-
 #[test]
 fn cherry_pick_creates_new_commit_on_head() {
     let rt = rt();
     let c1 = commit(&rt, 1, "root");
-    // Branch off and make a commit we want to cherry-pick.
     vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "feature".to_string(),
@@ -63,8 +33,6 @@ fn cherry_pick_creates_new_commit_on_head() {
         })
         .unwrap();
     let feature_commit = commit(&rt, 1, "feat payload");
-
-    // Back to main.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -140,7 +108,6 @@ fn revert_creates_new_commit_with_prefixed_message() {
     let rt = rt();
     commit(&rt, 1, "root");
     let target = commit(&rt, 1, "feature: thing");
-    // Advance so HEAD is beyond the reverted commit.
     commit(&rt, 1, "unrelated");
 
     let r = vcs(&rt).revert(1, &target, author()).expect("revert");
@@ -195,9 +162,6 @@ fn non_ff_merge_records_conflicts_count() {
         })
         .expect("non-ff merge");
     assert!(!outcome.fast_forward);
-    // With only empty commits (no user data changes) the conflict
-    // count must be zero — commit-graph divergence alone is not a
-    // conflict.
     assert_eq!(outcome.conflicts.len(), 0);
     assert!(outcome.merge_state_id.is_none());
 }
@@ -208,8 +172,6 @@ fn log_includes_merge_and_cherry_pick_commits() {
     commit(&rt, 1, "c1");
     commit(&rt, 1, "c2");
     let c3 = commit(&rt, 1, "c3");
-    // cherry-pick c3 back onto itself — HEAD advances with a new
-    // commit whose message has the cherry-pick prefix.
     vcs(&rt).cherry_pick(1, &c3, author()).expect("cherry-pick");
 
     let log = vcs(&rt)

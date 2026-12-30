@@ -1,4 +1,3 @@
-//! PG slots use database-scoped cursors and share the native logical WAL retention floor.
 use super::PrimaryReplication;
 use crate::replication::metadata;
 use crate::storage::unified::UnifiedStore;
@@ -67,7 +66,6 @@ impl PrimaryReplication {
         let result = edit(&mut next, &state.active)?;
         let bytes = ::serde_json::to_vec(&next)?;
         if let Err(error) = metadata::write(store, KEY, &bytes) {
-            // The WAL write may have succeeded before the control metadata sync failed.
             state.needs_sync = true;
             return Err(error);
         }

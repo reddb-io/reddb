@@ -1,16 +1,3 @@
-//! Durable Streams Benchmark Suite (ADR 0090 / Issue #2344).
-//!
-//! Measures end-to-end throughput (events/s, MiB/s), latency percentiles (p50/p95/p99),
-//! and exact on-disk WAL byte overhead across:
-//!   - SQL `STREAM APPEND` (single & batched), SQL `INSERT INTO <stream>`, SQL `VECTOR(...)`
-//!   - RedWire Express Binary TCP (`StreamAppend`, `StreamFetch`, firehose `StreamSubscribe` push)
-//!   - Live producer -> subscriber end-to-end TCP push wakeup latency
-//!   - Cross-collection `TABLE LEFT JOIN STREAM` anti-join latency
-//!   - Persistent WAL + paged storage durability (including measured WAL bytes/event)
-//!
-//! Run:
-//!   cargo bench --profile release-fast -p reddb-io-server --bench durable_streams_bench
-
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -156,8 +143,6 @@ fn bench_sql_append_single(persistent: bool, count: usize) -> BenchRow {
     let payload = json_payload_256(0);
     let payload_bytes = payload.len();
     let sql = format!("STREAM APPEND s_sql_1 KEY 'k-1' {payload}");
-
-    // Warmup
     for _ in 0..20 {
         exec(&rt, &sql);
     }
@@ -213,8 +198,6 @@ fn bench_sql_append_batch(persistent: bool, batches: usize, batch_size: usize) -
     let payload_bytes = one.len();
     let items: Vec<String> = (0..batch_size).map(|_| one.clone()).collect();
     let sql = format!("STREAM APPEND BATCH s_sql_b ({})", items.join(", "));
-
-    // Warmup
     exec(&rt, &sql);
 
     let before_bytes = dir_path.as_deref().map(dir_disk_bytes);
@@ -318,8 +301,6 @@ fn bench_table_left_join_stream(customers: usize, matched: usize, iters: usize) 
         "CREATE TABLE bench_customers (id INT PRIMARY KEY, email TEXT)",
     );
     exec(&rt, "CREATE STREAM bench_email_stream PARTITIONS 4");
-
-    // Seed customers in batches of 100
     for chunk_start in (0..customers).step_by(100) {
         let chunk_end = (chunk_start + 100).min(customers);
         let vals: Vec<String> = (chunk_start..chunk_end)
@@ -333,7 +314,6 @@ fn bench_table_left_join_stream(customers: usize, matched: usize, iters: usize) 
             ),
         );
     }
-    // Seed matched stream events via structured SQL INSERT
     for chunk_start in (0..matched).step_by(100) {
         let chunk_end = (chunk_start + 100).min(matched);
         let vals: Vec<String> = (chunk_start..chunk_end)
@@ -426,8 +406,6 @@ async fn bench_redwire_append(
         entries,
     })
     .expect("encode append");
-
-    // Warmup
     {
         let f =
             build_request_frame(10, MessageKind::StreamAppend, encoded_req.clone()).expect("frame");
@@ -488,8 +466,6 @@ async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize)
     });
 
     let mut client = connect_redwire(addr).await;
-
-    // Seed `total_events` in batches of 500 via Express Binary TCP
     let batch_size = 500usize;
     let raw = vec![0xABu8; payload_bytes];
     let encoded_seed = encode_stream_append(&StreamAppendRequest {
@@ -517,8 +493,6 @@ async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize)
         let r = read_frame_async(&mut client).await.expect("read");
         assert_eq!(r.kind, MessageKind::BulkOk);
     }
-
-    // 1. Pull StreamFetch (500 events/request)
     let mut fetch_lats = Vec::new();
     let mut next_offset = 1u64;
     let mut fetched_total = 0usize;
@@ -551,8 +525,6 @@ async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize)
     }
     let fetch_elapsed = fetch_start.elapsed();
     let (fp50, fp95, fp99) = percentiles_us(&mut fetch_lats);
-
-    // 2. Firehose Server-Push StreamSubscribe (prefetch_credits = 0 => unthrottled push!)
     let mut sub_client = connect_redwire(addr).await;
     let sub_req = encode_stream_subscribe(&StreamSubscribeRequest {
         stream: "rw_read_s".to_string(),
@@ -588,8 +560,6 @@ async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize)
     }
     let push_elapsed = push_start.elapsed();
     let (pp50, pp95, pp99) = percentiles_us(&mut push_batch_lats);
-
-    // 3. Live end-to-end producer -> StreamEventPush wakeup latency (200 live events!)
     let live_count = 200usize;
     let live_single = encode_stream_append(&StreamAppendRequest {
         stream: "rw_read_s".to_string(),
@@ -716,15 +686,11 @@ fn main() {
         .expect("tokio runtime");
 
     let mut rows = Vec::new();
-
-    // 1. In-memory SQL baselines
     rows.push(bench_sql_append_single(false, 2_000));
     rows.push(bench_sql_append_batch(false, 100, 100));
     rows.push(bench_sql_insert_rows(2_000));
     rows.push(bench_sql_vector_stream(1_000));
     rows.push(bench_table_left_join_stream(1_000, 900, 20));
-
-    // 2. In-memory RedWire Express Binary TCP
     let blob_256 = vec![0x5Au8; 256];
     let blob_1024 = vec![0x5Au8; 1_024];
     let vec_128 = vector_f32_128();
@@ -762,8 +728,6 @@ fn main() {
         || BinaryStreamPayload::Bytes(blob_1024.clone()),
     )));
     rows.extend(rt.block_on(bench_redwire_fetch_and_push(20_000, 256)));
-
-    // 3. Persistent WAL + Paged Storage (real durability + disk/WAL bytes per event)
     rows.push(bench_sql_append_single(true, 500));
     rows.push(bench_sql_append_batch(true, 50, 100));
     rows.push(rt.block_on(bench_redwire_append(

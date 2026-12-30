@@ -1,5 +1,3 @@
-//! A page may reach disk through cache eviction before the allocation header.
-//! Reopen must reserve that physical address, including after a torn tail.
 use reddb_server::storage::engine::{Page, PageType, Pager, PagerConfig, PAGE_SIZE};
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
@@ -14,8 +12,6 @@ fn reopen_never_allocates_over_a_page_written_beyond_the_persisted_counter() {
         stale_count = pager.page_count().expect("page count");
         pager.sync().expect("persist initial allocation header");
     }
-    // Crash image: writeback has persisted a referenced page, while the last
-    // valid superblock still contains the preceding allocation counter.
     let mut retained = Page::new(PageType::Overflow, stale_count + 3);
     retained.content_mut()[..8].copy_from_slice(b"retained");
     retained.update_checksum();

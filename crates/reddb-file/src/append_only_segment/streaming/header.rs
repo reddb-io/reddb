@@ -1,6 +1,3 @@
-//! A bounded pipe lets serde resume across ticks without buffering the header.
-//! Only validation metadata is retained; bloom/key strings are parsed as ignored
-//! JSON. Closing the pipe cancels an unfinished parser, including on cold boot.
 use std::io::{self, Read};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};

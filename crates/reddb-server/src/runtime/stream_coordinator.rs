@@ -1,7 +1,3 @@
-//! Durable Stream Coordinator: offset allocation, Kafka `read_committed` LSO
-//! visibility-order fencing, consumer group partition assignment, live tailing
-//! wait registry, and Prometheus telemetry (ADR 0090 / issue #2344).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,31 +10,18 @@ use super::queue_wait_registry::WaitOutcome;
 use super::stream_storage_index;
 use crate::storage::{EntityId, UnifiedStore};
 
-/// Default consumer group member heartbeat lease duration (30 s).
 pub(crate) const CONSUMER_LEASE_TTL_MS_DEFAULT: u64 = 30_000;
 
-/// Config key controlling the maximum allowed `STREAM READ ... WAIT <duration>`.
 pub(crate) const STREAM_MAX_WAIT_MS_CONFIG_KEY: &str = "stream.max_wait_ms";
 
-/// Default maximum wait duration for `STREAM READ ... WAIT` (60 s).
 pub(crate) const STREAM_MAX_WAIT_MS_DEFAULT: u64 = 60_000;
 
-/// Default deduplication window when `DEDUP` is supplied on a stream without an
-/// explicit `DEDUP_WINDOW` (5 minutes, matching SQS/queue defaults).
 pub(crate) const STREAM_DEDUP_WINDOW_MS_DEFAULT: u64 = 300_000;
 
-/// Per-`(stream, partition)` offset allocator, `read_committed` Last Stable
-/// Offset (LSO) visibility fence, and O(log N) resident `offset -> EntityId` index.
 struct PartitionState {
-    /// Highest offset allocated so far (committed or uncommitted).
     allocated_tail: u64,
-    /// Highest offset whose write has committed/published.
     committed_tail: u64,
-    /// Active uncommitted or in-flight `(offset, reservation_token)` entries.
-    /// `last_stable_offset` never advances past `min(active_uncommitted) - 1`.
     active_uncommitted: BTreeSet<(u64, u64)>,
-    /// O(log N) resident `offset -> EntityId` lookup enabling instant range
-    /// fetches and sub-millisecond live `StreamSubscribe` tailing.
     offset_index: BTreeMap<u64, EntityId>,
 }
 
@@ -62,8 +45,6 @@ impl PartitionState {
     }
 }
 
-/// Reservation returned when allocating one or more contiguous offsets on a
-/// partition. Must be committed or aborted so the LSO fence advances cleanly.
 #[derive(Debug, Clone)]
 pub(crate) struct OffsetReservation {
     pub(crate) stream: String,
@@ -80,9 +61,6 @@ impl OffsetReservation {
     }
 }
 
-/// RAII guard for autocommit appends: if an error occurs before `commit()` is
-/// invoked, `Drop` automatically releases the LSO reservation so readers can
-/// never wedge on an aborted write.
 pub(crate) struct AutoCommitOffsetGuard<'a> {
     coordinator: &'a StreamCoordinator,
     reservation: Option<OffsetReservation>,
@@ -95,7 +73,6 @@ impl<'a> AutoCommitOffsetGuard<'a> {
             .expect("invariant: reservation active until commit or drop")
     }
 
-    /// Mark the autocommit write published, advancing LSO and waking waiters.
     pub(crate) fn commit(mut self, scope: &str) {
         if let Some(res) = self.reservation.take() {
             self.coordinator.complete_reservation(&res, true, scope);
@@ -127,8 +104,6 @@ impl WaitSlot {
     }
 }
 
-/// Lost-wake-free wait registry for `STREAM READ ... WAIT` and RedWire
-/// `StreamSubscribe` (mirrors `QueueWaitRegistry`).
 pub(crate) struct StreamWaitRegistry {
     slots: Mutex<HashMap<(String, String), Arc<WaitSlot>>>,
     cancelled: AtomicBool,
@@ -264,7 +239,6 @@ impl StreamWaitRegistry {
     }
 }
 
-/// Lock-free Prometheus telemetry counters for durable streams (ADR 0090).
 #[derive(Default)]
 pub(crate) struct StreamTelemetry {
     pub(crate) appends_total: AtomicU64,
@@ -313,17 +287,10 @@ impl StreamTelemetry {
     }
 }
 
-/// Process-local coordinator managing durable stream partition tails, LSO
-/// transaction fences, keyless round-robin counters, consumer-group partition
-/// leases, wait notifications, and metrics.
 pub(crate) struct StreamCoordinator {
     partitions: Mutex<HashMap<(String, u32), PartitionState>>,
-    /// Per-connection uncommitted transactional reservations, released strictly
-    /// on COMMIT (`finalize_tx`) or ROLLBACK/abort (`discard_tx`).
     tx_reservations: Mutex<HashMap<u64, Vec<(OffsetReservation, String)>>>,
-    /// Round-robin partition selectors for keyless appends per stream.
     round_robin: Mutex<HashMap<String, u64>>,
-    /// Cooperative consumer-group member leases: `(stream, group)` -> `consumer -> expires_at_ms`.
     group_members: Mutex<HashMap<(String, String), BTreeMap<String, u64>>>,
     next_token: AtomicU64,
     pub(crate) wait_registry: Arc<StreamWaitRegistry>,
@@ -349,11 +316,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Deterministically route a record to a partition (`0..partition_count`).
-    ///
-    /// - Explicit `partition` wins (caller must validate `< partition_count`).
-    /// - `KEY` hashes via `blake3(key) % partition_count` for strict per-key FIFO.
-    /// - Keyless appends round-robin evenly across partitions.
     pub(crate) fn choose_partition(
         &self,
         stream: &str,
@@ -398,8 +360,6 @@ impl StreamCoordinator {
             })
     }
 
-    /// Record newly written `(partition, offset, entity_id)` entries into the
-    /// per-partition O(log N) resident offset index before LSO advances.
     pub(crate) fn record_appended_entities(
         &self,
         store: &UnifiedStore,
@@ -416,7 +376,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Remove trimmed or log-compacted offsets from the resident offset index.
     pub(crate) fn remove_indexed_offsets(&self, stream: &str, partition: u32, offsets: &[u64]) {
         if offsets.is_empty() {
             return;
@@ -429,8 +388,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Collect up to `max_count` ascending `(offset, EntityId)` entries within
-    /// `[from_offset, max_offset]` from the O(log N) resident offset index.
     pub(crate) fn collect_indexed_offsets_window(
         &self,
         store: &UnifiedStore,
@@ -453,9 +410,6 @@ impl StreamCoordinator {
             .collect()
     }
 
-    /// Reserve `count` contiguous 1-based monotonic offsets on `(stream, partition)`
-    /// for an autocommit append. Returns an RAII guard that releases the LSO
-    /// fence on commit or drop.
     pub(crate) fn reserve_autocommit(
         &self,
         store: &UnifiedStore,
@@ -470,9 +424,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Reserve `count` contiguous 1-based monotonic offsets inside an explicit
-    /// transaction bound to `conn_id`. The offsets remain fenced below LSO
-    /// until `finalize_tx(conn_id)` (COMMIT) or `discard_tx(conn_id)` (ROLLBACK).
     pub(crate) fn reserve_transactional(
         &self,
         store: &UnifiedStore,
@@ -544,8 +495,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Release a connection's transactional reservations on `COMMIT` (after MVCC
-    /// marks the transaction committed!), advancing LSO and waking waiters.
     pub(crate) fn finalize_tx(&self, conn_id: u64) {
         let Some(entries) = self.tx_reservations.lock().remove(&conn_id) else {
             return;
@@ -574,9 +523,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Release a connection's transactional reservations on `ROLLBACK` / conflict
-    /// abort (after MVCC marks rows aborted), advancing LSO past aborted slots
-    /// without exposing rolled-back data.
     pub(crate) fn discard_tx(&self, conn_id: u64) {
         let Some(entries) = self.tx_reservations.lock().remove(&conn_id) else {
             return;
@@ -605,8 +551,6 @@ impl StreamCoordinator {
         }
     }
 
-    /// Current `read_committed` Last Stable Offset (LSO) for `(stream, partition)`.
-    /// Readers must never expose committed offsets above this watermark.
     pub(crate) fn last_stable_offset(
         &self,
         store: &UnifiedStore,
@@ -618,29 +562,24 @@ impl StreamCoordinator {
         state.last_stable_offset()
     }
 
-    /// Current committed tail offset for `(stream, partition)`.
     pub(crate) fn committed_tail(&self, store: &UnifiedStore, stream: &str, partition: u32) -> u64 {
         let mut map = self.partitions.lock();
         let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
         state.committed_tail
     }
 
-    /// Drop in-memory partition/group state for a dropped or truncated stream.
     pub(crate) fn drop_stream(&self, stream: &str) {
         self.partitions.lock().retain(|(s, _), _| s != stream);
         self.round_robin.lock().remove(stream);
         self.group_members.lock().retain(|(s, _), _| s != stream);
     }
 
-    /// Drop in-memory member leases for a dropped consumer group.
     pub(crate) fn drop_group(&self, stream: &str, group: &str) {
         self.group_members
             .lock()
             .remove(&(stream.to_string(), group.to_string()));
     }
 
-    /// Refresh `consumer`'s heartbeat lease in `(stream, group)` and return the
-    /// deterministic subset of partitions `0..partition_count` assigned to it.
     pub(crate) fn heartbeat_and_assign_partitions(
         &self,
         stream: &str,
@@ -668,8 +607,6 @@ impl StreamCoordinator {
             .collect()
     }
 
-    /// Return current partition owner consumer for `(stream, group, partition)`
-    /// if any active consumer holds a live lease.
     pub(crate) fn partition_owner(
         &self,
         stream: &str,

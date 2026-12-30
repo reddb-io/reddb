@@ -1,9 +1,3 @@
-//! Fixed-capacity file adapter for files whose physical space was allocated up front.
-//!
-//! A board provisioner owns filesystem mounting and preallocation. This adapter
-//! keeps that policy below the canonical pager and makes every later
-//! [`VfsFile::reserve`] a bounded check rather than another allocation.
-
 use crate::VfsFile;
 use std::{
     fs::File,
@@ -13,9 +7,7 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedFileState {
-    /// A newly preallocated file that has not received a RedDB header yet.
     Empty,
-    /// A preallocated file containing an existing RedDB database.
     Existing,
 }
 
@@ -25,14 +17,6 @@ struct Shared {
     logical_len: Mutex<u64>,
 }
 
-/// A logical RedDB file backed by a physically preallocated fixed-size file.
-///
-/// The provisioner must guarantee that all `capacity` bytes have backing
-/// storage. A merely sparse host file does not satisfy this durability
-/// contract. The ESP-IDF firmware uses FatFS `f_expand(..., alloc_now=true)`.
-/// Existing files recover their logical length from the newest canonical
-/// RedDB superblock; physical preallocation must never be reported as used
-/// logical extent to the pager.
 pub struct FixedCapacityFile {
     shared: Arc<Shared>,
     position: u64,

@@ -1,6 +1,3 @@
-//! Page-image references for the generation proof of a published tree.
-//! The root belongs in the checksummed catalog, outside the pages it protects.
-
 pub const PROOF_FANOUT: usize = 256;
 pub const PROOF_LEVEL_MAX: u8 = 3;
 pub const PROOF_HEADER_BYTES: usize = 24;
@@ -50,7 +47,6 @@ fn validate_catalog(proofs: &CatalogProofs) -> crate::RdbFileResult<()> {
     Ok(())
 }
 
-/// The enclosing independently sealed catalog binds each data root to its proof.
 pub fn encode_catalog(out: &mut Vec<u8>, proofs: &CatalogProofs) -> crate::RdbFileResult<()> {
     validate_catalog(proofs)?;
     let count = u32::try_from(proofs.len()).map_err(|_| invalid_catalog())?;
@@ -116,7 +112,6 @@ pub fn page_digest(bytes: &[u8; crate::PAGED_PAGE_SIZE]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
-/// Seals the complete physical catalog chain, including its links and page IDs.
 #[derive(Default)]
 pub struct CatalogDigest(blake3::Hasher);
 

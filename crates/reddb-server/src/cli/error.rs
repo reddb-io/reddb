@@ -1,8 +1,3 @@
-/// CLI parse error with context for helpful messages.
-///
-/// Self-contained ANSI color constants -- no external terminal dependency.
-///
-/// Minimal ANSI escape codes for error formatting.
 mod ansi {
     pub const BOLD: &str = "\x1b[1m";
     pub const RESET: &str = "\x1b[0m";
@@ -13,54 +8,51 @@ mod ansi {
 
 #[derive(Debug, Clone)]
 pub enum ParseError {
-    /// Unknown flag not in schema
     UnknownFlag {
         flag: String,
         suggestions: Vec<String>,
     },
-    /// Flag expects a value but none provided
-    MissingFlagValue { flag: String, expected_type: String },
-    /// Flag value doesn't match expected type
+    MissingFlagValue {
+        flag: String,
+        expected_type: String,
+    },
     InvalidValue {
         flag: String,
         value: String,
         expected_type: String,
         reason: String,
     },
-    /// Flag value not in allowed choices
     InvalidChoice {
         flag: String,
         value: String,
         allowed: Vec<String>,
     },
-    /// Required flag not provided
-    MissingRequired { flag: String },
-    /// Unknown command (domain/resource/verb not found)
+    MissingRequired {
+        flag: String,
+    },
     UnknownCommand {
         tokens: Vec<String>,
         suggestions: Vec<String>,
     },
-    /// Domain found but missing resource
     MissingResource {
         domain: String,
         available: Vec<String>,
     },
-    /// Domain+resource found but missing verb
     MissingVerb {
         domain: String,
         resource: String,
         available: Vec<String>,
     },
-    /// Help was requested (not really an error)
-    HelpRequested { text: String },
-    /// Version was requested (not really an error)
-    VersionRequested { text: String },
-    /// Generic error with message
+    HelpRequested {
+        text: String,
+    },
+    VersionRequested {
+        text: String,
+    },
     Other(String),
 }
 
 impl ParseError {
-    /// Format as human-readable error message with colors
     pub fn format_human(&self) -> String {
         match self {
             ParseError::UnknownFlag { flag, suggestions } => {
@@ -237,9 +229,7 @@ impl ParseError {
         }
     }
 
-    /// Format as JSON error object
     pub fn format_json(&self) -> String {
-        // Manual JSON construction -- no serde, no external crates
         let escape = |s: &str| -> String {
             s.replace('\\', "\\\\")
                 .replace('"', "\\\"")
@@ -362,7 +352,6 @@ impl ParseError {
         }
     }
 
-    /// Is this a "not really an error" variant (help/version)?
     pub fn is_info(&self) -> bool {
         matches!(
             self,
@@ -381,8 +370,6 @@ impl std::error::Error for ParseError {}
 
 pub use reddb_types::text::levenshtein;
 
-/// Generate suggestions for a mistyped string from candidates.
-/// Returns up to `max_results` candidates sorted by ascending distance.
 pub fn suggest(input: &str, candidates: &[&str], max_results: usize) -> Vec<String> {
     let threshold = 3.max(input.chars().count() / 2);
     let mut scored: Vec<(usize, &str)> = candidates
@@ -415,7 +402,6 @@ mod tests {
 
     #[test]
     fn test_levenshtein_transposition() {
-        // Standard Levenshtein treats transposition as 2 ops (delete+insert)
         assert_eq!(levenshtein("ab", "ba"), 2);
     }
 

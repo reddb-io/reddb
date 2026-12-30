@@ -1,55 +1,27 @@
-//! Change Data Capture (CDC) — stream of database change events.
-//!
-//! Exposes entity mutations (insert, update, delete) as a pollable event stream.
-//! Consumers poll with a cursor (LSN) to receive new events since their last position.
-
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::{Map, Value as JsonValue};
 
-pub use reddb_wire::replication::{public_item_kind, ChangeOperation, ChangeRecord};
-// Issue #991 — range-authority fence types travel with the ChangeRecord
-// contract; re-exported separately to keep the pinned contract line above
-// byte-for-byte (see `protocol_authority` reddb-wire test).
-pub use reddb_wire::replication::{RangeAdmitError, RangeAuthority};
-// Issue #992 — range-indexed WAL streaming / per-range catch-up primitives.
-// The filtering and per-range progress contract lives in reddb-wire; the
-// server drives them over the single physical WAL's derived stream.
 pub use reddb_wire::replication::{
     classify_range_record, plan_range_catchup, RangeCatchupPlan, RangeProgressTracker,
     RangeStreamDecision, RangeStreamPosition, RangeStreamProgress, RangeStreamReject,
 };
+pub use reddb_wire::replication::{public_item_kind, ChangeOperation, ChangeRecord};
+pub use reddb_wire::replication::{RangeAdmitError, RangeAuthority};
 
-/// A single change event.
 #[derive(Debug, Clone)]
 pub struct ChangeEvent {
-    /// Monotonically increasing sequence number
     pub lsn: u64,
-    /// When the change occurred (unix ms)
     pub timestamp: u64,
-    /// Type of operation
     pub operation: ChangeOperation,
-    /// Collection name
     pub collection: String,
-    /// Entity ID affected
     pub entity_id: u64,
-    /// Entity kind (table, graph_node, graph_edge, vector, etc.)
     pub entity_kind: String,
-    /// For `Update` events, the list of column names whose values
-    /// changed (including added/removed columns). `None` when the
-    /// emitter didn't compute a damage vector (inserts, deletes, and
-    /// coarse-grained update paths that haven't been rewired yet).
-    /// Downstream CDC consumers can use this to skip replaying
-    /// updates that touched columns they don't care about.
     pub changed_columns: Option<Vec<String>>,
-    /// Optional KV-specific payload for WATCH subscribers. Boxed so non-KV
-    /// table/graph/vector events do not carry 144 bytes of inline KV fields.
     pub kv: Option<Box<KvWatchEvent>>,
-    /// For a deletion: the tenant that the row belonged to, if its table has a
-    /// tenant column. The row itself can't be tested any more.
     pub tenant: Option<Arc<str>>,
 }
 
@@ -63,7 +35,6 @@ impl ChangeEvent {
     }
 }
 
-/// A committed single-key KV change surfaced by WATCH.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KvWatchEvent {
     pub collection: String,
@@ -139,14 +110,7 @@ pub fn change_record_from_entity(
         entity_kind: entity_kind.into(),
         entity_bytes,
         metadata: metadata.map(server_json_to_wire_json),
-        publication: None,
-        old_key: None,
-        refresh_records: None,
-        // Issue #991 — range authority is stamped by callers that route the
-        // change through the ownership catalog via `with_range_authority`;
-        // the base builder leaves it unset so non-range paths are unaffected.
-        range_id: None,
-        ownership_epoch: None,
+        ..Default::default()
     }
 }
 
@@ -164,32 +128,8 @@ pub fn wire_json_to_server_json(
         .unwrap_or(JsonValue::Null)
 }
 
-/// CDC event buffer — circular buffer of change events.
-///
-/// Splits the "next LSN" counter (write-contended on every emit)
-/// from the event ring (short-hold push/pop) so that concurrent
-/// emitters don't serialise on a single RwLock. The previous
-/// design used one `RwLock<CdcState>` that turned every insert
-/// into a write-lock acquire, capping 16-way concurrent writes
-/// at ~1000 ops/s (each writer paid ~1ms queueing for the same
-/// mutex even though the work it guarded was a one-line VecDeque
-/// push).
-///
-/// New layout:
-///   - LSN is an `AtomicU64`, assigned with `fetch_add(1)`.
-///     Zero contention.
-///   - Events are guarded by a `parking_lot::Mutex<VecDeque>`.
-///     The critical section is `pop_front (if full) + push_back`
-///     — microseconds at most, parking-free at low contention.
-///
-/// Readers (`poll`, `current_lsn`, `stats`) take the same mutex
-/// briefly; they're cold paths compared to the write hot path.
-/// Sentinel index stored in `StoredChangeEvent::{collection_id, entity_kind_id}`
-/// when the intern table has reached [`MAX_INTERNED_CDC_STRINGS`].
 const CDC_STR_OVERFLOW: u16 = u16::MAX;
 
-/// Optional cold fields for a [`StoredChangeEvent`], allocated only when an
-/// event carries `changed_columns`, a `KvWatchEvent`, or an un-interned string.
 struct StoredChangeEventAux {
     changed_columns: Option<Box<[String]>>,
     kv: Option<Box<KvWatchEvent>>,
@@ -198,18 +138,6 @@ struct StoredChangeEventAux {
     tenant: Option<Arc<str>>,
 }
 
-/// Compact ring-resident representation of a [`ChangeEvent`] (40 bytes inline,
-/// down from 88 bytes).
-///
-/// Stores `collection` and `entity_kind` as `u16` indices into the ring's
-/// string intern table (falling back to `aux.overflow_*` beyond
-/// `MAX_INTERNED_CDC_STRINGS`) and packs rare `changed_columns` / `kv` fields
-/// behind a single `Option<Box<StoredChangeEventAux>>`. `poll()` materializes
-/// the public [`ChangeEvent`] shape on the cold read path.
-/// Default byte ceiling on retained [`KvWatchEvent`] payloads inside a
-/// [`CdcBuffer`]. Bounds untracked JSON copies on high-throughput KV workloads
-/// (`B-46`) while still retaining hundreds to thousands of recent KV events
-/// for `KV WATCH ... FROM LSN` resumption.
 pub const DEFAULT_MAX_KV_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 fn json_value_heap_bytes(value: &JsonValue) -> usize {
@@ -293,7 +221,6 @@ struct CdcRingState {
     kv_payload_bytes: usize,
     intern_vec: Vec<Arc<str>>,
     intern_map: std::collections::HashMap<Arc<str>, u16>,
-    /// Collection and tenant of rows whose deletion comes next, by entity.
     deleted_tenants: std::collections::HashMap<u64, (Arc<str>, Arc<str>)>,
 }
 
@@ -307,8 +234,6 @@ impl CdcRingState {
             deleted_tenants: std::collections::HashMap::new(),
         }
     }
-
-    /// The tenant noted for this event, if it is a deletion.
     #[inline]
     fn take_tenant(
         &mut self,
@@ -322,7 +247,6 @@ impl CdcRingState {
         let (noted, tenant) = self.deleted_tenants.remove(&entity_id)?;
         (*noted == *collection).then_some(tenant)
     }
-
     #[inline]
     fn pop_front_event(&mut self) {
         if let Some(evicted) = self.events.pop_front() {
@@ -365,13 +289,10 @@ pub struct CdcBuffer {
 }
 
 impl CdcBuffer {
-    /// Create a new CDC buffer with maximum event capacity and the default
-    /// KV payload byte ceiling ([`DEFAULT_MAX_KV_PAYLOAD_BYTES`]).
     pub fn new(max_size: usize) -> Self {
         Self::with_max_payload_bytes(max_size, DEFAULT_MAX_KV_PAYLOAD_BYTES)
     }
 
-    /// Create a new CDC buffer with explicit event and KV-payload byte bounds.
     pub fn with_max_payload_bytes(max_size: usize, max_payload_bytes: usize) -> Self {
         Self {
             next_lsn: AtomicU64::new(0),
@@ -381,9 +302,6 @@ impl CdcBuffer {
             payload_budget_configured: AtomicBool::new(false),
         }
     }
-
-    /// Configure the KV payload byte ceiling lazily once from the runtime
-    /// memory budget without contending on the ring mutex on subsequent emits.
     #[inline]
     pub fn ensure_payload_budget(&self, max_payload_bytes: usize) {
         if !self.payload_budget_configured.load(Ordering::Relaxed)
@@ -393,8 +311,6 @@ impl CdcBuffer {
         }
     }
 
-    /// Update the KV payload byte ceiling and immediately trim oldest events
-    /// if retained KV payloads exceed the new bound.
     pub fn set_max_payload_bytes(&self, max_payload_bytes: usize) {
         self.payload_budget_configured
             .store(true, Ordering::Release);
@@ -409,23 +325,18 @@ impl CdcBuffer {
         }
     }
 
-    /// Current byte footprint of retained [`KvWatchEvent`] payloads.
     pub fn kv_payload_bytes(&self) -> usize {
         self.state.lock().kv_payload_bytes
     }
 
-    /// Configured maximum byte budget for retained [`KvWatchEvent`] payloads.
     pub fn max_payload_bytes(&self) -> usize {
         self.max_payload_bytes.load(Ordering::Relaxed)
     }
 
-    /// Configured maximum number of events retained in the ring buffer.
     pub fn max_size(&self) -> usize {
         self.max_size
     }
 
-    /// Keep the tenants of rows for the deletions that follow. An event has its
-    /// tenant from the start: a reader's cursor passes each event only once.
     pub(crate) fn note_deleted_tenants(
         &self,
         collection: &str,
@@ -435,13 +346,11 @@ impl CdcBuffer {
             return;
         }
         let mut state = self.state.lock();
-        // Notes of deletions that failed stay behind.
         if state.deleted_tenants.len() >= self.max_size {
             state.deleted_tenants.clear();
         }
         let collection: Arc<str> = Arc::from(collection);
         for (id, tenant) in rows {
-            // A row without a tenant must not keep an older note.
             match tenant {
                 Some(tenant) => state
                     .deleted_tenants
@@ -451,10 +360,6 @@ impl CdcBuffer {
         }
     }
 
-    /// Emit a change event into the buffer. `changed_columns`
-    /// defaults to `None` for backwards compatibility; call sites
-    /// that have a damage vector available should use
-    /// [`Self::emit_with_columns`] instead.
     pub fn emit(
         &self,
         operation: ChangeOperation,
@@ -465,10 +370,6 @@ impl CdcBuffer {
         self.emit_with_columns(operation, collection, entity_id, entity_kind, None)
     }
 
-    /// Emit a change event with an optional list of column names
-    /// that were affected. Use from update paths that have already
-    /// computed a [`RowDamageVector`](crate::application::entity::RowDamageVector)
-    /// so CDC consumers can filter by touched column without re-diffing.
     pub fn emit_with_columns(
         &self,
         operation: ChangeOperation,
@@ -486,10 +387,6 @@ impl CdcBuffer {
             .unwrap_or_default()
             .as_millis() as u64;
         let changed_columns = changed_columns.map(Vec::into_boxed_slice);
-
-        // Allocate the LSN under the ring mutex so `state.events` is strictly
-        // sorted by `lsn` even under concurrent writers, enabling O(log N)
-        // binary-search `poll()` instead of scanning the entire ring buffer.
         let mut state = self.state.lock();
         let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         let (collection_id, overflow_collection) = match state.intern_id(collection) {
@@ -533,16 +430,10 @@ impl CdcBuffer {
         event_lsn
     }
 
-    /// Take `count` positions that never get an entry, and return the first.
-    /// A change in an open transaction needs one of its own: its entry comes
-    /// with the commit, at a later position, or never.
     pub(crate) fn reserve(&self, count: usize) -> u64 {
         self.next_lsn.fetch_add(count as u64, Ordering::AcqRel) + 1
     }
 
-    /// Emit many same-collection events with one LSN reservation and one
-    /// ring-buffer lock. This is used by bulk insert paths that do not need
-    /// per-row logical-WAL records.
     pub fn emit_batch_same_collection<I>(
         &self,
         operation: ChangeOperation,
@@ -622,8 +513,6 @@ impl CdcBuffer {
         lsns
     }
 
-    /// Emit a committed logical KV event into the same CDC ring used by
-    /// result-cache invalidation and `/changes` consumers.
     pub fn emit_kv(
         &self,
         operation: ChangeOperation,
@@ -635,12 +524,6 @@ impl CdcBuffer {
     ) -> u64 {
         self.emit_kv_with_watchers(operation, collection, key, entity_id, before, after, true)
     }
-
-    /// Emit a committed logical KV event while enforcing the ring's byte
-    /// budget (`B-46`). Oldest events are evicted first; if a single event's
-    /// JSON payload exceeds the entire byte budget while no live KV watch
-    /// stream is subscribed, its `before`/`after` values are elided so one
-    /// oversized value cannot pin multi-MiB RAM in CDC indefinitely.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_kv_with_watchers(
         &self,
@@ -715,8 +598,6 @@ impl CdcBuffer {
         event_lsn
     }
 
-    /// Poll for events since a given LSN in O(log N) via binary search over
-    /// the strictly LSN-ordered ring slices (O(1) fast path when already caught up).
     pub fn poll(&self, since_lsn: u64, max_count: usize) -> Vec<ChangeEvent> {
         if max_count == 0 {
             return Vec::new();
@@ -745,14 +626,10 @@ impl CdcBuffer {
         out
     }
 
-    /// Get the current (latest) LSN.
     pub fn current_lsn(&self) -> u64 {
         self.next_lsn.load(Ordering::Acquire)
     }
 
-    /// Restore the LSN cursor after process restart. Only advances;
-    /// never rewinds. Under concurrent emit this is guarded by a
-    /// compare-exchange loop.
     pub fn set_current_lsn(&self, lsn: u64) {
         let mut current = self.next_lsn.load(Ordering::Acquire);
         while lsn > current {
@@ -766,12 +643,10 @@ impl CdcBuffer {
         }
     }
 
-    /// Get the oldest available LSN (or None if empty).
     pub fn oldest_lsn(&self) -> Option<u64> {
         self.state.lock().events.front().map(|e| e.lsn)
     }
 
-    /// Get buffer stats (single lock acquisition — no deadlock risk).
     pub fn stats(&self) -> CdcStats {
         let state = self.state.lock();
         CdcStats {
@@ -783,7 +658,6 @@ impl CdcBuffer {
     }
 }
 
-/// CDC buffer statistics.
 #[derive(Debug, Clone)]
 pub struct CdcStats {
     pub buffered_events: usize,
@@ -808,7 +682,6 @@ mod tests {
         assert_eq!(events[0].operation, ChangeOperation::Insert);
         assert_eq!(events[1].operation, ChangeOperation::Update);
         assert_eq!(events[2].operation, ChangeOperation::Delete);
-        // Backwards-compat emit should leave changed_columns None.
         assert!(events[0].changed_columns.is_none());
         assert!(events[1].changed_columns.is_none());
     }
@@ -840,8 +713,6 @@ mod tests {
         buf.emit(ChangeOperation::Insert, "a", 1, "table");
         buf.emit(ChangeOperation::Insert, "b", 2, "table");
         buf.emit(ChangeOperation::Insert, "c", 3, "table");
-
-        // Poll from lsn=1, should get events 2 and 3
         let events = buf.poll(1, 10);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].collection, "b");
@@ -888,11 +759,11 @@ mod tests {
         buf.emit(ChangeOperation::Insert, "a", 1, "table");
         buf.emit(ChangeOperation::Insert, "b", 2, "table");
         buf.emit(ChangeOperation::Insert, "c", 3, "table");
-        buf.emit(ChangeOperation::Insert, "d", 4, "table"); // evicts "a"
+        buf.emit(ChangeOperation::Insert, "d", 4, "table");
 
         let events = buf.poll(0, 10);
         assert_eq!(events.len(), 3);
-        assert_eq!(events[0].collection, "b"); // "a" was evicted
+        assert_eq!(events[0].collection, "b");
     }
 
     #[test]
@@ -920,11 +791,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
             metadata: Some(server_json_to_wire_json(crate::json!({"role": "admin"}))),
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
 
         let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
@@ -935,12 +802,6 @@ mod tests {
         assert_eq!(decoded.entity_bytes, record.entity_bytes);
     }
 
-    /// Issue #596 slice 9d — refresh records survive a JSON round-trip
-    /// through the logical-WAL wire format the primary writes and the
-    /// replica reads. Bit-for-bit equality on every payload byte is the
-    /// contract — the replica calls `bulk_insert` with whatever bytes
-    /// land in `refresh_records`, so a decode that silently drops or
-    /// re-orders them would silently diverge replica state.
     #[test]
     fn test_change_record_refresh_roundtrip() {
         let records = vec![vec![0x10, 0x20, 0x30], vec![0xAA, 0xBB], Vec::new()];
@@ -966,31 +827,24 @@ mod tests {
     fn test_cdc_poll_binary_search_wrapped_ring_and_concurrent_monotonicity() {
         use std::sync::Arc;
         use std::thread;
-
-        // Exercise ring wrap-around (`front` + `back` slices non-empty) across 25,000 events.
         let buf = Arc::new(CdcBuffer::new(4096));
         for batch in 0..500u64 {
             let ids = (0usize..50).map(|j| batch * 50 + j as u64);
             buf.emit_batch_same_collection(ChangeOperation::Insert, "metrics", "table", ids);
         }
         assert_eq!(buf.current_lsn(), 25_000);
-        // Caught-up O(1) fast path
         assert!(buf.poll(25_000, 100).is_empty());
-        // Tail slice lookup
         let tail = buf.poll(24_995, 100);
         assert_eq!(
             tail.iter().map(|e| e.lsn).collect::<Vec<_>>(),
             vec![24_996, 24_997, 24_998, 24_999, 25_000]
         );
-        // Full retained window from older cursor (crossing ring wrap boundary)
         let oldest = buf.oldest_lsn().expect("oldest");
         assert_eq!(oldest, 25_000 - 4096 + 1);
         let head = buf.poll(oldest - 1, 10);
         assert_eq!(head.len(), 10);
         assert_eq!(head[0].lsn, oldest);
         assert_eq!(head[9].lsn, oldest + 9);
-
-        // Concurrent multi-thread writers must preserve strict ascending LSN order in ring.
         let conc = Arc::new(CdcBuffer::new(10_000));
         let mut handles = Vec::new();
         for t in 0..8u64 {
@@ -1032,15 +886,12 @@ mod tests {
         assert_eq!(last_tenant(), None);
         buf.emit(ChangeOperation::Delete, "notes", 1, "entity");
         assert_eq!(last_tenant().as_deref(), Some("acme"));
-        // Used once.
         buf.emit(ChangeOperation::Delete, "notes", 1, "entity");
         assert_eq!(last_tenant(), None);
 
         note("notes", 2, Some(&acme));
         buf.emit(ChangeOperation::Delete, "others", 2, "entity");
         assert_eq!(last_tenant(), None);
-
-        // The row lost its tenant before it was deleted.
         note("notes", 3, Some(&acme));
         note("notes", 3, None);
         buf.emit_batch_same_collection(
@@ -1093,13 +944,8 @@ mod tests {
                 .map(|kv| kv.key.as_str()),
             Some("k0199")
         );
-
-        // Live shrink trims retained KV events immediately.
         buf.set_max_payload_bytes(8 * 1024);
         assert!(buf.kv_payload_bytes() <= 8 * 1024);
-
-        // Single oversized payload with no active watcher strips before/after
-        // while keeping key/lsn metadata; with an active watcher it is preserved.
         let huge = "h".repeat(16 * 1024);
         buf.emit_kv_with_watchers(
             ChangeOperation::Insert,

@@ -1,8 +1,3 @@
-//! Unit-style coverage for `runtime::locking` — compatibility matrix,
-//! RAII release on drop, illegal-escalation rejection, the queue
-//! behind waiting DDL, and a 50-thread intent-lock stress test that
-//! must not deadlock or timeout.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -40,8 +35,6 @@ fn guard_acquires_and_releases_on_drop() {
         .unwrap();
         assert_eq!(g.held_count(), 2);
     }
-    // After drop, a second acquire in X must succeed — means the IS
-    // guard really released.
     let mut g = LockerGuard::new(m);
     g.acquire(Resource::Global, LockMode::Exclusive).unwrap();
 }
@@ -53,8 +46,6 @@ fn compatible_intent_locks_do_not_block() {
     let mut b = LockerGuard::new(m);
     a.acquire(Resource::Global, LockMode::IntentExclusive)
         .unwrap();
-    // Different txn takes IX on the same resource — IX/IX compatible,
-    // acquire must not block indefinitely.
     b.acquire(Resource::Global, LockMode::IntentExclusive)
         .unwrap();
 }
@@ -72,10 +63,6 @@ fn rejects_illegal_escalation() {
 
 #[test]
 fn stress_50_threads_random_intent_acquires_no_deadlock() {
-    // 50 threads × 10 rounds each, each picking among 8 collections
-    // and acquiring IS/IX via `Global → Collection`. Intent locks
-    // are mutually compatible, so no thread should ever deadlock or
-    // timeout.
     let m = mgr();
     let mut handles = Vec::new();
     for thread_no in 0..50 {
@@ -92,7 +79,6 @@ fn stress_50_threads_random_intent_acquires_no_deadlock() {
                 g.acquire(Resource::Global, mode).unwrap();
                 g.acquire(Resource::Collection(format!("c{coll}")), mode)
                     .unwrap();
-                // Drop releases both.
             }
         }));
     }
@@ -142,8 +128,6 @@ fn new_writes_queue_behind_waiting_ddl() {
     wait_until_waiting(&m, 1);
     let queued_write = acquire_in_thread(&m, new_write, b"t", LockMode::IntentExclusive);
     wait_until_waiting(&m, 2);
-
-    // Reads pass as before, and the holder can ask for its own lock again.
     assert_eq!(
         m.acquire(read, b"t", LockMode::IntentShared),
         LockResult::Granted
@@ -176,12 +160,10 @@ fn queued_writes_continue_when_ddl_gives_up() {
     let queued_write = acquire_in_thread(&m, new_write, b"t", LockMode::IntentExclusive);
 
     assert_eq!(waiting_ddl.join().unwrap(), LockResult::Timeout);
-    // The first write still holds its lock.
     assert_eq!(queued_write.join().unwrap(), LockResult::Granted);
     assert!(m.try_acquire_fast_intent(2).is_some());
 }
 
-/// 3 waits behind DDL 4, which waits for 1, which waits behind DDL 2, which waits for 3.
 #[test]
 fn deadlock_through_the_queue_is_detected() {
     let m = mgr_with_timeout(30);
@@ -261,7 +243,6 @@ fn ddl_gets_its_turn_while_writes_overlap() {
     assert!(results.iter().all(Result::is_ok), "{results:?}");
 }
 
-/// A request can be granted at the moment it gives up. Nobody would release it.
 #[test]
 fn requests_that_give_up_leave_no_lock_behind() {
     let m = mgr_with_timeout(5);

@@ -1,11 +1,3 @@
-//! TurboQuant per-vector encode + per-collection score driver.
-//!
-//! `EncodedVector` is a [`BlockedCodeStorage`] handle — `(block_idx,
-//! lane)` — per ADR 0024. The per-vector `Vec<u8>` of the rejected
-//! layout is gone; encoded codes live in collection-owned blocked
-//! buffers and are scored block-at-a-time through a
-//! [`PerBlockScorer`].
-
 use super::codebook::Codebook;
 use super::rotation::RotationMatrix;
 use super::scoring::{select_scorer, QueryLut};
@@ -51,8 +43,6 @@ impl Codec {
         self.dim.div_ceil(2)
     }
 
-    /// Encode `vector` into the packed 4-bit code groups +
-    /// pre-rotation L2 norm without appending to any storage.
     fn encode_packed(&self, vector: &[f32]) -> (Vec<u8>, f32) {
         assert_eq!(vector.len(), self.dim, "encode dimension must match codec",);
         let scale = distance::l2_norm(vector);
@@ -74,9 +64,6 @@ impl Codec {
         (packed, scale)
     }
 
-    /// Encode `vector` and append it to `storage`. Returns a handle the
-    /// caller can pass back to [`Self::score_many`] (indirectly through
-    /// the storage itself).
     pub fn encode_into(&self, storage: &mut BlockedCodeStorage, vector: &[f32]) -> EncodedVector {
         let (packed, scale) = self.encode_packed(vector);
         storage.append(&packed, scale).into()
@@ -95,10 +82,6 @@ impl Codec {
         }
     }
 
-    /// Score `query` against every vector currently in `storage`.
-    /// Returns a `Vec<f32>` of length `storage.n_blocks() * BLOCK_LANES`
-    /// indexed by `block_idx * BLOCK_LANES + lane`; entries in unused
-    /// trailing-block lanes are filled with `f32::NEG_INFINITY`.
     pub fn score_many(
         &self,
         query: &[f32],
@@ -113,7 +96,6 @@ impl Codec {
         }
     }
 
-    /// Poll before each packed scoring block; failed checks never return partial scores.
     pub(crate) fn score_many_checked<E>(
         &self,
         query: &[f32],
@@ -242,7 +224,6 @@ mod tests {
         let scores = codec.score_many(&[1.0, 0.0], &storage, distance::DistanceMetric::Cosine);
         let s0 = scores[h0.block_idx as usize * BLOCK_LANES + h0.lane as usize];
         let s1 = scores[h1.block_idx as usize * BLOCK_LANES + h1.lane as usize];
-        // Self-similarity dominates the orthogonal entry under cosine.
         assert!(
             s0 >= s1,
             "expected vector aligned with query to outrank orthogonal one: s0={s0}, s1={s1}",

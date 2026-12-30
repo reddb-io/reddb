@@ -1,8 +1,3 @@
-//! Parser coverage for the `AS OF` time-travel clause.
-//!
-//! Phase 4b: the parser records the clause in `TableQuery.as_of`;
-//! executor-side snapshot binding lands in Phase 4c.
-
 use reddb_rql::ast::{AsOfClause, QueryExpr};
 use reddb_rql::parser::parse;
 
@@ -86,9 +81,6 @@ fn no_as_of_leaves_field_none() {
 
 #[test]
 fn select_alias_with_as_still_works() {
-    // Prior bug: `is_clause_keyword` now includes Token::As, which
-    // could short-circuit `SELECT col AS alias` parsing. Guard
-    // against regression.
     let expr = parse("SELECT name AS full_name FROM users").expect("alias");
     let QueryExpr::Table(q) = expr.query else {
         panic!("expected Table");

@@ -1,35 +1,3 @@
-//! AskPipeline — issue #121.
-//!
-//! 4-stage funnel that turns a natural-language ASK question into a
-//! scoped, filtered candidate set the LLM call can synthesise an
-//! answer over. Each stage is a pure function so the pipeline reads
-//! top-to-bottom in `execute` and individual stages can be unit-tested
-//! in isolation:
-//!
-//! 1. **`extract_tokens`** — heuristic NER. Splits the question into
-//!    `keywords` (alphanumeric words) and `literals` (uppercase ID-like
-//!    tokens, e.g. `FDD-12313`). LLM-NER is reserved for slice #123.
-//! 2. **`match_schema`** — `SchemaVocabulary::lookup` per keyword;
-//!    the resulting collection set is intersected with the caller's
-//!    `EffectiveScope.visible_collections` so out-of-scope tables
-//!    never enter the candidate pool. Issue #119 pre-filter.
-//! 3. **`vector_search_scoped`** — best-effort embedding + similarity
-//!    over the candidate collections via `AuthorizedSearch`. When no
-//!    embedding API is available (most unit-test fixtures), the stage
-//!    short-circuits with an empty match list — Stage 4 still runs.
-//! 4. **`filter_values`** — applies literal tokens as exact filters
-//!    over candidate-collection columns, returning the rows that
-//!    actually mention each literal.
-//!
-//! Output: typed [`AskContext`] holding all four stage outputs plus
-//! per-stage timing. Empty token-set short-circuits with a structured
-//! error so callers don't pay for an LLM round-trip on a query that
-//! contained nothing addressable.
-//!
-//! The legacy `RedDBRuntime::search_context` is now a Stage-2-internal
-//! helper for the broad-recall fallback; ASK no longer reaches for it
-//! directly.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -46,19 +14,11 @@ use crate::application::SearchContextInput;
 use crate::storage::unified::entity::{EntityData, EntityKind, UnifiedEntity};
 use reddb_types::Value;
 
-/// Default cap for Stage 4 row output. Override per-call via
-/// [`AskPipeline::execute_with_limit`].
 pub const DEFAULT_ROW_CAP: usize = 20;
 
-/// Token bag produced by Stage 1.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenSet {
-    /// Lowercase keyword tokens (regex `[A-Za-z][A-Za-z0-9_]+`,
-    /// length ≥ 2). Used by Stage 2 to probe `SchemaVocabulary`.
     pub keywords: Vec<String>,
-    /// Literal-id tokens kept in their original case so Stage 4 can
-    /// run case-sensitive equality / substring filters. Matches
-    /// `[A-Z0-9-]{3,}` containing at least one digit OR `[0-9]{6,}`.
     pub literals: Vec<String>,
 }
 
@@ -68,19 +28,12 @@ impl TokenSet {
     }
 }
 
-/// Stage 2 output: collections likely to contain the answer.
 #[derive(Debug, Clone, Default)]
 pub struct CandidateCollections {
-    /// Collection names, sorted, deduplicated, intersected with the
-    /// caller's `EffectiveScope.visible_collections`.
     pub collections: Vec<String>,
-    /// Columns hinted by `SchemaVocabulary` for each candidate
-    /// collection. Used by Stage 4 to scope the literal filter to
-    /// promising columns first.
     pub columns_by_collection: HashMap<String, Vec<String>>,
 }
 
-/// One Stage 3 BM25 text hit from the context index.
 #[derive(Debug, Clone)]
 pub struct TextHit {
     pub collection: String,
@@ -88,8 +41,6 @@ pub struct TextHit {
     pub score: f32,
 }
 
-/// One Stage 3 vector hit, kept thin so the pipeline doesn't pull
-/// the full `ScoredMatch` shape from `dsl::QueryResult` through.
 #[derive(Debug, Clone)]
 pub struct VectorHit {
     pub collection: String,
@@ -97,7 +48,6 @@ pub struct VectorHit {
     pub score: f32,
 }
 
-/// One graph traversal hit for the ASK graph retrieval bucket.
 #[derive(Debug, Clone)]
 pub struct GraphHit {
     pub collection: String,
@@ -113,18 +63,14 @@ pub enum GraphHitKind {
     Edge,
 }
 
-/// Stage 4 output: rows that match a literal filter.
 #[derive(Debug, Clone)]
 pub struct FilteredRow {
     pub collection: String,
     pub entity: UnifiedEntity,
-    /// Literal token that matched this row.
     pub matched_literal: String,
-    /// Column where the match was found, when known.
     pub matched_column: Option<String>,
 }
 
-/// Per-stage timing in microseconds. Logged via tracing on every run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageTimings {
     pub extract_us: u64,
@@ -135,9 +81,6 @@ pub struct StageTimings {
     pub filter_us: u64,
 }
 
-/// Typed context handed back to the ASK caller. Carries all four
-/// stage outputs so the LLM-formatting helper (slice #122) can pick
-/// what it needs without re-running the funnel.
 #[derive(Debug, Clone)]
 pub struct AskContext {
     pub question: String,
@@ -167,7 +110,6 @@ impl Default for AskContext {
     }
 }
 
-/// One fused source reference in the final ASK context order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FusedSourceRef {
     FilteredRow(usize),
@@ -176,20 +118,15 @@ pub enum FusedSourceRef {
     GraphHit(usize),
 }
 
-/// One fused source reference plus its RRF score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusedSource {
     pub source: FusedSourceRef,
     pub rrf_score: f64,
 }
 
-/// Pipeline entry point. Instances are stateless — kept as an empty
-/// enum so callers spell `AskPipeline::execute(...)` (matches the
-/// shape #121 calls out).
 pub enum AskPipeline {}
 
 impl AskPipeline {
-    /// Run all four stages with the default row cap.
     pub fn execute(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -198,7 +135,6 @@ impl AskPipeline {
         Self::execute_with_limit(runtime, scope, question, DEFAULT_ROW_CAP)
     }
 
-    /// Run all four stages with a configurable Stage 4 row cap.
     pub fn execute_with_limit(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -208,8 +144,6 @@ impl AskPipeline {
         Self::execute_with_limit_and_min_score(runtime, scope, question, row_cap, None, None)
     }
 
-    /// Run all four stages with a configurable row cap and per-bucket
-    /// minimum score for retrieval stages that expose native scores.
     pub fn execute_with_limit_and_min_score(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -229,8 +163,6 @@ impl AskPipeline {
         )
     }
 
-    /// Budgeted turns use local retrieval. The optional NER and embedding
-    /// transports do not participate in the ASK generation ledger.
     pub(super) fn retrieve(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -249,11 +181,6 @@ impl AskPipeline {
             graph_depth = ?graph_depth,
         );
         let _enter = span.enter();
-
-        // Stage 1. Routed through `extract_tokens_routed` so the
-        // `ai.ner.backend` config knob can swap the heuristic for the
-        // opt-in LLM NER without converting the surrounding pipeline
-        // to async (see `extract_tokens_routed` for the rationale).
         let stage1 = Instant::now();
         let tokens = if remote {
             extract_tokens_routed(runtime, scope, question)?
@@ -280,8 +207,6 @@ impl AskPipeline {
                     .to_string(),
             ));
         }
-
-        // Stage 2.
         let stage2 = Instant::now();
         let candidates = match_schema(runtime, scope, &tokens)?;
         let schema_us = stage2.elapsed().as_micros() as u64;
@@ -292,8 +217,6 @@ impl AskPipeline {
             elapsed_us = schema_us,
             "stage 2 done"
         );
-
-        // Stage 3.
         let stage3 = Instant::now();
         let text_hits = text_search_bm25_scoped(runtime, scope, question, &candidates, row_cap);
         let text_us = stage3.elapsed().as_micros() as u64;
@@ -304,8 +227,6 @@ impl AskPipeline {
             elapsed_us = text_us,
             "stage 3 done"
         );
-
-        // Stage 3b.
         let stage3b = Instant::now();
         let vector_hits = if remote {
             vector_search_scoped(runtime, scope, question, &candidates, row_cap, min_score)
@@ -320,8 +241,6 @@ impl AskPipeline {
             elapsed_us = vector_us,
             "stage 3b done"
         );
-
-        // Stage 3c.
         let stage3c = Instant::now();
         let graph_hits = graph_search_scoped(
             runtime,
@@ -340,8 +259,6 @@ impl AskPipeline {
             elapsed_us = graph_us,
             "stage 3c done"
         );
-
-        // Stage 4.
         let stage4 = Instant::now();
         let filtered_rows = filter_values(runtime, scope, &candidates, &tokens, row_cap);
         let filter_us = stage4.elapsed().as_micros() as u64;
@@ -374,8 +291,6 @@ impl AskPipeline {
     }
 }
 
-/// Fuse row-filter and vector buckets into the single ranked source
-/// order used by prompt rendering and `sources_flat`.
 pub fn fused_source_order(ctx: &AskContext) -> Vec<FusedSourceRef> {
     fused_sources(ctx)
         .into_iter()
@@ -383,8 +298,6 @@ pub fn fused_source_order(ctx: &AskContext) -> Vec<FusedSourceRef> {
         .collect()
 }
 
-/// Fuse row-filter and vector buckets into the single ranked source
-/// order with the RRF score preserved for `EXPLAIN ASK`.
 pub fn fused_sources(ctx: &AskContext) -> Vec<FusedSource> {
     use super::ai::rrf_fuser::{fuse, Bucket, Candidate, RRF_K_DEFAULT};
 
@@ -483,13 +396,6 @@ fn source_identity(collection: &str, entity_id: u64) -> String {
     format!("{collection}/{entity_id}")
 }
 
-// ---------------------------------------------------------------------------
-// Stage 3 — BM25 text search scoped to the candidate collections.
-// ---------------------------------------------------------------------------
-
-/// Run the context index's sparse BM25 ranker over the candidate
-/// collections. This is the ASK text bucket used by RRF; literal row
-/// filtering remains as a separate high-precision bucket.
 pub fn text_search_bm25_scoped(
     runtime: &RedDBRuntime,
     scope: &EffectiveScope,
@@ -548,30 +454,6 @@ pub fn text_search_bm25_scoped(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Stage 1 — token / entity extraction (heuristic v1) + opt-in LLM NER routing.
-// ---------------------------------------------------------------------------
-
-/// Stage-1 dispatcher honouring the `ai.ner.backend` config knob.
-///
-/// The pipeline (and `execute_with_limit` in particular) stays
-/// **sync** per #123 deepening to avoid an async cascade through the
-/// rest of `ask_pipeline`. When the operator turns on
-/// `ai.ner.backend = "llm"`, we contain the async surface here by
-/// using `tokio::runtime::Handle::current().block_on(...)` — works
-/// when called from inside an async context (the production HTTP
-/// handler path), falls back to the heuristic with a warn-log when
-/// no Tokio runtime is reachable (sync test contexts and embedded
-/// callers without a runtime).
-///
-/// Auth gate: `LlmNer::extract` checks `ai:ner:read`. Today
-/// `EffectiveScope::has_capability` is a placeholder that always
-/// returns `false`, so a LLM-backend-configured deployment will see
-/// every call deny at the gate and the configured `HeuristicFallback`
-/// fires. A one-shot info log makes that visible in operator logs.
-/// Wiring the real capability check into the auth engine is future
-/// work — the routing seam is in place so that landing the auth
-/// extension is a one-line `EffectiveScope` change.
 fn extract_tokens_routed(
     runtime: &RedDBRuntime,
     scope: &EffectiveScope,
@@ -596,13 +478,7 @@ fn extract_tokens_routed(
         "propagate" => HeuristicFallback::Propagate,
         _ => HeuristicFallback::UseHeuristic,
     };
-
-    // Endpoint shape decides provider; default to OpenAI-compat when
-    // unspecified — matches the documented config shape.
     let provider = if endpoint.is_empty() && model.is_empty() {
-        // No network config provided — operator opted into "llm" but
-        // didn't wire a backend. Fall back to a Stub::Empty so the
-        // configured fallback policy fires deterministically.
         NerProvider::Stub(super::ai::ner::StubBehavior::Empty)
     } else {
         NerProvider::OpenAiCompat { endpoint, model }
@@ -621,10 +497,6 @@ fn extract_tokens_routed(
         Ok(tokens) => Ok(tokens),
         Err(NerError::AuthDenied) => {
             log_auth_denial_once();
-            // Auth denials never honour fallback inside `LlmNer`, so
-            // the routing layer applies the configured fallback here
-            // — this is the bridge until the auth engine wires the
-            // capability for real.
             apply_fallback(fallback, question)
         }
         Err(err) => {
@@ -648,9 +520,6 @@ fn apply_fallback(fallback: HeuristicFallback, question: &str) -> RedDBResult<To
     }
 }
 
-/// One-shot info log for the auth-gate placeholder. Until the auth
-/// engine learns to grant `ai:ner:read`, every routed call denies —
-/// we emit the explainer once per process so logs aren't spammed.
 fn log_auth_denial_once() {
     static EMITTED: AtomicBool = AtomicBool::new(false);
     if !EMITTED.swap(true, Ordering::Relaxed) {
@@ -663,9 +532,6 @@ fn log_auth_denial_once() {
     }
 }
 
-/// Adapter wrapping `EffectiveScope` so it can drive the
-/// `LlmNer`-side `AuthContext` trait without leaking that trait
-/// across the rest of the runtime.
 struct ScopeAuthAdapter<'a>(&'a EffectiveScope);
 
 impl<'a> std::fmt::Debug for ScopeAuthAdapter<'a> {
@@ -680,16 +546,6 @@ impl<'a> NerAuthContext for ScopeAuthAdapter<'a> {
     }
 }
 
-/// Split a question into a [`TokenSet`]. Pure function — no runtime
-/// lookups.
-///
-/// Rules (heuristic v1):
-/// - **Literals** match `[A-Z0-9-]{3,}` AND contain ≥1 digit, OR are
-///   pure digit runs of length ≥ 6. Captures id shapes like
-///   `FDD-12313`, `INV-2024-001`, `123456`.
-/// - **Keywords** match `[A-Za-z][A-Za-z0-9_]+` (length ≥ 2),
-///   normalised to lowercase. Stop words are dropped to avoid
-///   wasting Stage-2 lookups on noise.
 pub fn extract_tokens(question: &str) -> TokenSet {
     let mut keywords: Vec<String> = Vec::new();
     let mut literals: Vec<String> = Vec::new();
@@ -710,21 +566,15 @@ pub fn extract_tokens(question: &str) -> TokenSet {
             buf.push(ch);
         } else {
             flush(&mut buf, &mut keywords, &mut literals);
-            // Skip remaining whitespace / punctuation; loop continues.
             let _ = ch;
         }
-        // Look ahead to also flush on EOF.
         if chars.peek().is_none() {
             flush(&mut buf, &mut keywords, &mut literals);
         }
     }
-    // Final flush in case the loop body didn't see EOF (empty
-    // iterator path).
     if !buf.is_empty() {
         classify_token(&buf, &mut keywords, &mut literals);
     }
-
-    // Dedup keywords + literals while preserving order.
     let mut seen = HashSet::new();
     keywords.retain(|tok| seen.insert(tok.clone()));
     let mut seen_lit = HashSet::new();
@@ -734,8 +584,6 @@ pub fn extract_tokens(question: &str) -> TokenSet {
 }
 
 fn classify_token(word: &str, keywords: &mut Vec<String>, literals: &mut Vec<String>) {
-    // Literal: shape `[A-Z0-9-]{3,}` with at least one digit, OR
-    // pure-digit run of length ≥ 6.
     let is_upper_id_shape = word.len() >= 3
         && word
             .chars()
@@ -747,8 +595,6 @@ fn classify_token(word: &str, keywords: &mut Vec<String>, literals: &mut Vec<Str
         literals.push(word.to_string());
         return;
     }
-    // Keyword: starts with a letter, len ≥ 2, drop trailing/leading
-    // hyphens, lowercase.
     let trimmed = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     if trimmed.len() < 2 {
         return;
@@ -765,8 +611,6 @@ fn classify_token(word: &str, keywords: &mut Vec<String>, literals: &mut Vec<Str
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        // Hyphenated word that wasn't a literal — skip rather than
-        // index a fragmented token.
         return;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -776,22 +620,12 @@ fn classify_token(word: &str, keywords: &mut Vec<String>, literals: &mut Vec<Str
     keywords.push(lower);
 }
 
-/// Sorted ascii lowercase stop-word list. Kept tiny and curated so a
-/// regression in Stage 2 candidate-narrowing surfaces fast.
 const STOP_WORDS: &[&str] = &[
     "a", "about", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from", "how", "in",
     "is", "it", "of", "on", "or", "que", "qual", "quais", "sobre", "te", "the", "to", "what",
     "where", "which", "with",
 ];
 
-// ---------------------------------------------------------------------------
-// Stage 2 — schema-vocabulary match.
-// ---------------------------------------------------------------------------
-
-/// For each keyword, probe `SchemaVocabulary` and intersect the
-/// resulting collection set with `scope.visible_collections`. Returns
-/// the deduplicated, sorted candidate list plus a per-collection
-/// column hint set for Stage 4.
 pub fn match_schema(
     runtime: &RedDBRuntime,
     scope: &EffectiveScope,
@@ -799,20 +633,14 @@ pub fn match_schema(
 ) -> RedDBResult<CandidateCollections> {
     let visible = match scope.visible_collections() {
         Some(set) => set.clone(),
-        None => {
-            // No scope wired = embedded mode. Fall back to "every
-            // collection in the DB" so the pipeline still runs;
-            // AuthorizedSearch is the seam that refuses the deny-
-            // default for AI commands.
-            runtime
-                .inner
-                .db
-                .snapshot()
-                .store()
-                .list_collections()
-                .into_iter()
-                .collect()
-        }
+        None => runtime
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .list_collections()
+            .into_iter()
+            .collect(),
     };
 
     let mut collections: BTreeSet<String> = BTreeSet::new();
@@ -842,15 +670,7 @@ pub fn match_schema(
     })
 }
 
-/// Keep the top `k` items under `cmp` without a full O(n log n) sort when it
-/// pays off. Output is **bit-identical** to `items.sort_by(cmp);
-/// items.truncate(k)` for any input: the small-`n` branch performs exactly
-/// that stable sort, and the quickselect branch appends the original index as
-/// the final tie-break, making the comparator a strict total order so the
-/// unstable partition/sort reproduces the stable sort's first `k` elements
-/// (including the caller's own tie-breaks and any NaN/None fallback baked into
-/// `cmp`). Mirrors `join_filter::ordering::top_k_records_by_order_by_with_db`.
-fn partial_top_k<T: Clone>(
+pub(super) fn partial_top_k<T: Clone>(
     items: &mut Vec<T>,
     k: usize,
     cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
@@ -860,8 +680,6 @@ fn partial_top_k<T: Clone>(
         items.clear();
         return;
     }
-    // Quickselect only beats a full sort with headroom (n > 2k); below that,
-    // reproduce the original stable sort + truncate verbatim.
     if n <= k.saturating_mul(2) {
         items.sort_by(|a, b| cmp(a, b));
         items.truncate(k);
@@ -877,14 +695,6 @@ fn partial_top_k<T: Clone>(
     *items = idxs.into_iter().map(|i| orig[i].clone()).collect();
 }
 
-// ---------------------------------------------------------------------------
-// Stage 3 — vector search scoped to the candidate collections.
-// ---------------------------------------------------------------------------
-
-/// Embed the question (best-effort — skipped if no provider is
-/// configured, see `embed_question`) and run
-/// `AuthorizedSearch::execute_similar` over each candidate
-/// collection. Returns at most `top_k` hits sorted by similarity.
 pub fn vector_search_scoped(
     runtime: &RedDBRuntime,
     scope: &EffectiveScope,
@@ -957,13 +767,6 @@ pub fn vector_search_scoped(
     hits
 }
 
-// ---------------------------------------------------------------------------
-// Stage 3b — graph traversal scoped to candidate collections.
-// ---------------------------------------------------------------------------
-
-/// Run context search with graph expansion enabled and keep only
-/// graph-traversal hits. `ASK ... DEPTH N` controls the traversal
-/// horizon; absent depth follows the existing ASK tool default.
 pub fn graph_search_scoped(
     runtime: &RedDBRuntime,
     scope: &EffectiveScope,
@@ -982,11 +785,8 @@ pub fn graph_search_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let input = SearchContextInput {
         query: question.to_string(),
-        field: None,
-        vector: None,
         collections: Some(candidates.collections.clone()),
         graph_depth: Some(depth),
-        graph_max_edges: None,
         max_cross_refs: Some(0),
         follow_cross_refs: Some(false),
         expand_graph: Some(true),
@@ -994,6 +794,7 @@ pub fn graph_search_scoped(
         reindex: Some(false),
         limit: Some(top_k),
         min_score,
+        ..Default::default()
     };
     let result = match if scope.visible_collections().is_some() {
         super::authorized_search::AuthorizedSearch::execute_context(runtime, scope, input)
@@ -1040,9 +841,6 @@ pub fn graph_search_scoped(
     hits
 }
 
-/// Best-effort embedding. Returns `None` when no embedding provider
-/// is configured (the unit-test fixture path) — the caller treats
-/// `None` as "Stage 3 yielded zero hits" and continues.
 fn embed_question(runtime: &RedDBRuntime, question: &str) -> Option<Vec<f32>> {
     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
         match runtime.inner.db.snapshot().get_kv("red.config", key) {
@@ -1074,14 +872,6 @@ fn embed_question(runtime: &RedDBRuntime, question: &str) -> Option<Vec<f32>> {
     response.embeddings.into_iter().next()
 }
 
-// ---------------------------------------------------------------------------
-// Stage 4 — value filter using literal tokens.
-// ---------------------------------------------------------------------------
-
-/// Walk every candidate collection looking for rows whose columns
-/// contain any of the literal tokens. Caller-supplied `row_cap`
-/// bounds the result count; column hints from Stage 2 are visited
-/// first so promising columns find a match before a full scan.
 pub fn filter_values(
     runtime: &RedDBRuntime,
     scope: &EffectiveScope,
@@ -1102,9 +892,6 @@ pub fn filter_values(
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
     for collection in &candidates.collections {
-        // Defence-in-depth: redo the visibility check here so a Stage
-        // 2 regression can't smuggle an out-of-scope collection
-        // through.
         if let Some(set) = visible {
             if !set.contains(collection) {
                 continue;
@@ -1113,8 +900,6 @@ pub fn filter_values(
         let Some(manager) = store.get_collection(collection) else {
             continue;
         };
-        // A match tells the caller what a column holds. A masked or denied
-        // column takes no part in it, as in every other search.
         if runtime.has_active_masking_for(collection) {
             continue;
         }
@@ -1202,10 +987,6 @@ impl AskScopeGuard {
     pub(crate) fn install(runtime: &RedDBRuntime, scope: &EffectiveScope) -> Self {
         let prev_auth = crate::runtime::impl_core::current_auth_identity();
         let prev_principal = super::execution_context::current_auth_principal();
-
-        // Install the immutable credential principal as well as its SQL/RLS
-        // projection. Restoring only username + role could make a later ASK
-        // tool inherit an unrelated ambient principal at the deep IAM gate.
         crate::runtime::impl_core::clear_current_auth_identity();
         match (scope.auth_principal.as_ref(), scope.identity()) {
             (Some(principal), Some((user, role))) => {
@@ -1243,8 +1024,6 @@ impl Drop for AskScopeGuard {
     }
 }
 
-/// Look for any literal in any column value of `entity`. Hint
-/// columns are checked first; a positive hit short-circuits.
 fn literal_match_in_entity(
     entity: &UnifiedEntity,
     literals: &[String],
@@ -1254,8 +1033,6 @@ fn literal_match_in_entity(
         EntityData::Row(row) => row,
         _ => return None,
     };
-
-    // Pass 1: hint columns first.
     for column in hint_columns {
         if let Some(value) = row.get_field(column) {
             if let Some(lit) = first_literal_in_value(value, literals) {
@@ -1263,7 +1040,6 @@ fn literal_match_in_entity(
             }
         }
     }
-    // Pass 2: every other column.
     for (name, value) in row.iter_fields() {
         if hint_columns.iter().any(|c| c == name) {
             continue;
@@ -1285,9 +1061,6 @@ fn first_literal_in_value(value: &Value, literals: &[String]) -> Option<String> 
         _ => return None,
     };
     for lit in literals {
-        // Case-sensitive substring match: literals are id-shaped, so
-        // we want `FDD-12313` to find embedded `FDD-12313` in a free-
-        // form description column too.
         if rendered.contains(lit) {
             return Some(lit.clone());
         }
@@ -1299,13 +1072,9 @@ fn first_literal_in_value(value: &Value, literals: &[String]) -> Option<String> 
 mod tests {
     use super::*;
 
-    // -- Stage 1 ------------------------------------------------------
-
     #[test]
     fn extract_tokens_splits_keywords_and_literals() {
         let tokens = extract_tokens("quais as novidades sobre o passport FDD-12313?");
-        // `quais`, `as`, `sobre`, `o` are stop words; `novidades`,
-        // `passport` survive.
         assert!(tokens.keywords.contains(&"novidades".to_string()));
         assert!(tokens.keywords.contains(&"passport".to_string()));
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
@@ -1329,8 +1098,6 @@ mod tests {
 
     #[test]
     fn extract_tokens_short_uppercase_word_is_keyword_not_literal() {
-        // "USA" is uppercase but lacks a digit, so it stays a keyword
-        // (lowercased) — Stage 2 still gets to probe it.
         let tokens = extract_tokens("USA exports report");
         assert!(tokens.keywords.contains(&"usa".to_string()));
         assert!(tokens.literals.is_empty());
@@ -1345,8 +1112,6 @@ mod tests {
         );
         assert_eq!(tokens.literals.iter().filter(|l| *l == "FDD-1").count(), 1);
     }
-
-    // -- Stage 4 helper ----------------------------------------------
 
     #[test]
     fn first_literal_in_value_substring_match() {
@@ -1364,10 +1129,6 @@ mod tests {
                 .is_none()
         );
     }
-
-    // -- Pipeline-wide -----------------------------------------------
-
-    use crate::api::RedDBOptions;
     use crate::auth::Role;
     use crate::runtime::statement_frame::EffectiveScope;
     use crate::runtime::RedDBRuntime;
@@ -1389,7 +1150,7 @@ mod tests {
     }
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+        RedDBRuntime::in_memory().expect("runtime boots")
     }
 
     #[test]
@@ -1435,13 +1196,12 @@ mod tests {
                     row_id: id,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [("body".to_string(), Value::text("ticket FDD-1".to_string()))]
                             .into_iter()
                             .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
             matched_literal: "FDD-1".to_string(),
@@ -1559,14 +1319,11 @@ mod tests {
     #[test]
     fn text_search_bm25_scoped_ranks_specific_document_first() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)")
-            .expect("create docs");
-        rt.execute_query("INSERT INTO docs (body) VALUES ('passport renewal')")
-            .expect("insert specific doc");
-        rt.execute_query(
+        rt.exec("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)");
+        rt.exec("INSERT INTO docs (body) VALUES ('passport renewal')");
+        rt.exec(
             "INSERT INTO docs (body) VALUES ('passport renewal travel hotel airline visa luggage itinerary')",
-        )
-        .expect("insert broad doc");
+        );
 
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
@@ -1585,22 +1342,18 @@ mod tests {
     #[test]
     fn text_search_bm25_scoped_filters_rls_denied_hits() {
         let rt = fresh_runtime();
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) WITH CONTEXT INDEX ON (body)",
-        )
-        .expect("create docs");
-        rt.execute_query(
+        );
+        rt.exec(
             "INSERT INTO docs (id, tenant_id, body) VALUES \
              (1, 'acme', 'shared launch plan'), \
              (2, 'globex', 'shared launch plan')",
-        )
-        .expect("seed docs");
-        rt.execute_query(
+        );
+        rt.exec(
             "CREATE POLICY tenant_only ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-        )
-        .expect("create policy");
-        rt.execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
+        );
+        rt.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
 
         let _tenant = TenantGuard::set("acme");
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
@@ -1628,14 +1381,11 @@ mod tests {
     #[test]
     fn execute_pipeline_retrieves_known_good_bm25_source_order() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)")
-            .expect("create docs");
-        rt.execute_query("INSERT INTO docs (body) VALUES ('passport renewal')")
-            .expect("insert specific doc");
-        rt.execute_query(
+        rt.exec("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)");
+        rt.exec("INSERT INTO docs (body) VALUES ('passport renewal')");
+        rt.exec(
             "INSERT INTO docs (body) VALUES ('passport renewal travel hotel airline visa luggage itinerary')",
-        )
-        .expect("insert broad doc");
+        );
         rt.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
                 collection: "docs".to_string(),
@@ -1671,20 +1421,11 @@ mod tests {
     #[test]
     fn graph_search_scoped_honors_depth() {
         let rt = fresh_runtime();
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-            .expect("insert alice");
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-            .expect("insert bob");
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')")
-            .expect("insert carol");
-        rt.execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'alice', 'bob')",
-        )
-        .expect("insert alice-bob edge");
-        rt.execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'bob', 'carol')",
-        )
-        .expect("insert bob-carol edge");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')");
+        rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'alice', 'bob')");
+        rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'bob', 'carol')");
 
         let scope = make_scope(&rt, ["tales".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
@@ -1752,20 +1493,16 @@ mod tests {
     #[test]
     fn filter_values_filters_rls_denied_rows() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT)")
-            .expect("create docs");
-        rt.execute_query(
+        rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT)");
+        rt.exec(
             "INSERT INTO docs (id, tenant_id, body) VALUES \
              (1, 'acme', 'incident FDD-12313'), \
              (2, 'globex', 'incident FDD-12313')",
-        )
-        .expect("seed docs");
-        rt.execute_query(
+        );
+        rt.exec(
             "CREATE POLICY tenant_only ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-        )
-        .expect("create policy");
-        rt.execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
+        );
+        rt.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
 
         let _tenant = TenantGuard::set("acme");
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
@@ -1784,8 +1521,6 @@ mod tests {
         assert_eq!(row_text(&rows[0].entity, "tenant_id"), Some("acme"));
     }
 
-    /// Empty token sets short-circuit with a structured error before
-    /// any LLM round-trip.
     #[test]
     fn execute_refuses_empty_token_set() {
         let rt = fresh_runtime();
@@ -1799,16 +1534,9 @@ mod tests {
         );
     }
 
-    /// match_schema drops every collection that's outside
-    /// `scope.visible_collections`. Using a synthetic vocab via DDL
-    /// events on the live runtime so the assertion drives real
-    /// `RedDBRuntime::schema_vocabulary_lookup`.
     #[test]
     fn match_schema_intersects_with_visible_set() {
         let rt = fresh_runtime();
-        // Two collections both carry a `passport` column. Caller's
-        // scope only includes `travel`, so the `passport` column hit
-        // on `secrets` must be dropped.
         rt.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
                 collection: "travel".to_string(),
@@ -1834,21 +1562,12 @@ mod tests {
         let candidates = match_schema(&rt, &scope, &tokens).expect("ok");
         assert_eq!(candidates.collections, vec!["travel".to_string()]);
         assert!(!candidates.collections.contains(&"secrets".to_string()));
-        // Column hint surfaces for the surviving collection.
         let cols = candidates
             .columns_by_collection
             .get("travel")
             .expect("hint columns");
         assert!(cols.contains(&"passport".to_string()));
     }
-
-    // -- Property test (issue #121 acceptance row) -------------------
-    //
-    // For 256 random (question, scope) pairs: every Stage 4 row's
-    // collection MUST be inside `scope.visible_collections`. Drives
-    // `filter_values` directly with synthetic candidate sets so the
-    // invariant is pinned without an embedding API.
-
     use proptest::prelude::*;
 
     fn arb_collection() -> impl Strategy<Value = String> {
@@ -1871,11 +1590,6 @@ mod tests {
             candidate_names in arb_candidates(),
             literal_count in 0usize..3,
         ) {
-            // Single runtime shared across cases — `filter_values`
-            // only reads (no mutation), and we need the empty-store
-            // path so the invariant we want to pin is "no row escapes
-            // visible_collections" rather than "any specific row
-            // surfaces".
             let rt = PROPTEST_RUNTIME.get_or_init(fresh_runtime);
             let candidates = CandidateCollections {
                 collections: candidate_names,
@@ -1902,38 +1616,18 @@ mod tests {
 
     static PROPTEST_RUNTIME: std::sync::OnceLock<RedDBRuntime> = std::sync::OnceLock::new();
 
-    // -- Integration test (issue #121 acceptance row) ----------------
-    //
-    // Drives the four stages end-to-end through `AskPipeline::execute`
-    // with the question the issue calls out:
-    //   "quais as novidades sobre o passport FDD-12313?"
-    //
-    // Stage 1 must extract `passport` + `FDD-12313`. Stage 2 must
-    // narrow to the `passports` collection (visible to the caller).
-    // Stage 3 silently yields zero hits without an embedding provider
-    // — that's expected for the test fixture path. Stage 4 must surface
-    // the row whose `notes` column embeds `FDD-12313`.
-
     #[test]
     fn integration_passport_fdd_12313_funnels_through_four_stages() {
         let rt = fresh_runtime();
-        // The collection name itself + a `passport` column both feed
-        // Stage 2's vocabulary; either one is enough for the question
-        // "passport FDD-12313" to land here.
-        rt.execute_query("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)")
-            .expect("CREATE TABLE travel");
-        rt.execute_query(
+        rt.exec("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)");
+        rt.exec(
             "INSERT INTO travel (id, passport, notes) VALUES \
              (1, 'BR-001', 'unrelated note'), \
              (2, 'PT-002', 'incident FDD-12313 escalated'), \
              (3, 'US-003', 'standard renewal')",
-        )
-        .expect("seed rows");
-        // Out-of-scope collection — must NEVER surface in Stage 4.
-        rt.execute_query("CREATE TABLE secrets (id INT, passport TEXT)")
-            .expect("CREATE TABLE secrets");
-        rt.execute_query("INSERT INTO secrets (id, passport) VALUES (99, 'FDD-12313')")
-            .expect("seed secrets");
+        );
+        rt.exec("CREATE TABLE secrets (id INT, passport TEXT)");
+        rt.exec("INSERT INTO secrets (id, passport) VALUES (99, 'FDD-12313')");
 
         let visible: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let scope = make_scope(&rt, visible);
@@ -1944,23 +1638,10 @@ mod tests {
             "quais as novidades sobre o passport FDD-12313?",
         )
         .expect("pipeline runs");
-
-        // Stage 1: passport + FDD-12313 surfaced.
         assert!(ctx.tokens.keywords.contains(&"passport".to_string()));
         assert!(ctx.tokens.literals.contains(&"FDD-12313".to_string()));
-
-        // Stage 2: candidates narrowed to `travel` (the `passport`
-        // column on `secrets` is dropped by the visible-set
-        // intersection).
         assert_eq!(ctx.candidates.collections, vec!["travel".to_string()]);
-
-        // Stage 3: best-effort embedding — without a provider
-        // configured, Stage 3 silently returns []; the rest of the
-        // funnel still runs.
         let _ = &ctx.vector_hits;
-
-        // Stage 4: the row whose `notes` mentions `FDD-12313`
-        // surfaces; the out-of-scope `secrets` row does NOT.
         assert!(
             ctx.filtered_rows
                 .iter()
@@ -1974,36 +1655,17 @@ mod tests {
                 "secrets row leaked into Stage 4 output"
             );
         }
-
-        // Per-stage timing recorded.
-        // (The Instant-based measurements may be 0 on very fast hosts;
-        // we only check the field exists and was populated.)
         let _ = ctx.timings.extract_us
             + ctx.timings.schema_us
             + ctx.timings.vector_us
             + ctx.timings.filter_us;
     }
 
-    // -- Stage 1 routing (Lane 4/5: LlmNer wiring) -------------------
-    //
-    // The routing dispatcher is an `extract_tokens_routed` helper that
-    // reads `ai.ner.backend` and either passes through to the heuristic
-    // (default) or routes through `LlmNer::extract`. Today the
-    // capability gate (`EffectiveScope::has_capability`) is a placeholder
-    // that always returns `false`, so the LLM path always denies and
-    // the configured `HeuristicFallback` policy fires. The tests below
-    // pin every observable: heuristic stays the default, `llm + auth
-    // denied` honours each fallback mode, and the one-shot info log is
-    // best-effort (we don't assert it directly to avoid a coupling to
-    // the global `tracing` subscriber).
-
     fn write_config(rt: &RedDBRuntime, key: &str, value: &str) {
         let store = rt.inner.db.snapshot().store();
         store.set_config_tree(key, &crate::serde_json::Value::String(value.to_string()));
     }
 
-    /// Default backend stays heuristic — even with an open scope, the
-    /// pipeline returns the same tokens it would without any config.
     #[test]
     fn routed_default_backend_runs_heuristic() {
         let rt = fresh_runtime();
@@ -2014,8 +1676,6 @@ mod tests {
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
     }
 
-    /// `backend = llm` with `fallback = use_heuristic`: capability
-    /// denies (placeholder) → fallback → heuristic tokens surface.
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_uses_heuristic_fallback() {
         let rt = fresh_runtime();
@@ -2032,8 +1692,6 @@ mod tests {
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
     }
 
-    /// `backend = llm` with `fallback = empty_on_fail`: auth denies →
-    /// fallback returns an empty `TokenSet`.
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_empty_on_fail() {
         let rt = fresh_runtime();
@@ -2049,9 +1707,6 @@ mod tests {
         assert!(tokens.is_empty(), "expected empty TokenSet, got {tokens:?}");
     }
 
-    /// `backend = llm` with `fallback = propagate`: auth denies →
-    /// `extract_tokens_routed` surfaces a `RedDBError::Query` so the
-    /// caller can decide.
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_propagate_returns_error() {
         let rt = fresh_runtime();
@@ -2071,22 +1726,15 @@ mod tests {
         );
     }
 
-    /// AskPipeline end-to-end with `backend = llm` and the default
-    /// `use_heuristic` fallback: the pipeline still returns tokens (via
-    /// fallback), Stage 1 is the only routed stage, and the rest of the
-    /// funnel runs unchanged.
     #[tokio::test(flavor = "multi_thread")]
     async fn execute_with_llm_backend_falls_back_and_completes_pipeline() {
         let rt = fresh_runtime();
         write_config(&rt, "ai.ner.backend", "llm");
-        // default fallback is use_heuristic — leave it implicit.
-        rt.execute_query("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)")
-            .expect("CREATE TABLE travel");
-        rt.execute_query(
+        rt.exec("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)");
+        rt.exec(
             "INSERT INTO travel (id, passport, notes) VALUES \
              (2, 'PT-002', 'incident FDD-12313 escalated')",
-        )
-        .expect("seed rows");
+        );
         let visible: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let scope = make_scope(&rt, visible);
         let ctx = tokio::task::spawn_blocking(move || {

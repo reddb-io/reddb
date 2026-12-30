@@ -1,5 +1,3 @@
-//! `SEARCH SPATIAL` answers only what a `SELECT` of the same caller would.
-
 use std::sync::Arc;
 
 use super::execution_context::{clear_current_tenant, set_current_tenant};
@@ -10,7 +8,6 @@ use crate::auth::policies::Policy;
 use crate::auth::store::{AuthStore, PrincipalRef};
 use crate::auth::{Role, UserId};
 
-/// All four find the three rows of [`fill`].
 const SEARCHES: [&str; 4] = [
     "SEARCH SPATIAL RADIUS -23.42 -46.47 50 COLLECTION {t} COLUMN {c}",
     "SEARCH SPATIAL BBOX -24 -47 -23 -46 COLLECTION {t} COLUMN {c}",
@@ -36,7 +33,6 @@ fn ok(runtime: &RedDBRuntime, user: &str, sql: &str) -> RuntimeQueryResult {
     run(runtime, user, sql).unwrap_or_else(|error| panic!("{user} {sql}: {error}"))
 }
 
-/// The rows of an answer, in one order for all four forms.
 fn ids(result: &RuntimeQueryResult) -> Vec<String> {
     let records = result.result.records.iter();
     let mut ids: Vec<_> = records
@@ -46,8 +42,6 @@ fn ids(result: &RuntimeQueryResult) -> Vec<String> {
     ids
 }
 
-/// Two rows of `writer` and one of somebody else, in four collections:
-/// tables and documents, each with and without an index of the position.
 fn fill(runtime: &RedDBRuntime) -> [&'static str; 4] {
     let tables = ["spots", "spots_h3", "docs", "docs_h3"];
     for table in tables {
@@ -125,7 +119,6 @@ fn a_row_policy_hides_rows_from_each_form() {
                 let found = ids(&ok(&runtime, "writer", &sql));
                 assert_eq!(found, own, "{policy}: {sql}");
             }
-            // The nearest row is hidden: the next one takes its place.
             let nearest =
                 format!("SEARCH SPATIAL NEAREST -23.43 -46.47 K 1 COLLECTION {table} COLUMN loc");
             let found = ids(&ok(&runtime, "writer", &nearest));
@@ -188,8 +181,6 @@ fn each_form_needs_the_right_to_the_table_and_the_column() {
                 let error = run(&runtime, user, &sql).expect_err(&sql);
                 assert!(error.contains("denie"), "{user} {sql}: {error}");
             }
-            // A column that is missing doesn't lead to the denied one, and a
-            // longer name doesn't get past the denial.
             for column in ["zz", "zz.loc", "body.loc"] {
                 let sql = search(template, table, column);
                 let found = run(&runtime, "no_loc", &sql).map(|result| ids(&result));
@@ -219,7 +210,6 @@ fn a_masked_position_is_refused() {
         let error = run(&runtime, "writer", &sql).expect_err(&sql);
         assert!(error.contains("masked for you"), "{sql}: {error}");
         assert_eq!(ids(&ok(&runtime, "trusted", &sql)).len(), 1, "{sql}");
-        // Without the named column, the masked position doesn't stand in.
         let sql = search(template, "homes", "zz");
         assert!(ids(&ok(&runtime, "writer", &sql)).is_empty(), "{sql}");
     }
@@ -227,7 +217,6 @@ fn a_masked_position_is_refused() {
     assert_eq!(ids(&ok(&runtime, "writer", base)).len(), 1);
 }
 
-/// The notice about missing positions doesn't tell that there are other rows.
 #[test]
 fn the_notice_counts_only_visible_rows() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -253,7 +242,6 @@ fn the_notice_counts_only_visible_rows() {
     }
 }
 
-/// Of two positions in a row, the named column decides.
 #[test]
 fn the_named_position_is_the_one_that_is_searched() {
     let (runtime, _auth) = setup_auth_runtime();

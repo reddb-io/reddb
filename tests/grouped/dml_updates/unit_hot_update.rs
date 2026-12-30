@@ -1,8 +1,3 @@
-//! Unit coverage for the `hot_update` decision helper.
-//!
-//! Lives as an integration test because the lib-test target has
-//! pre-existing unrelated compile errors we're not fixing here.
-
 use std::collections::HashSet;
 
 use reddb::storage::engine::hot_update::{decide, HotUpdateInputs};

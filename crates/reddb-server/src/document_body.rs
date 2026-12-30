@@ -1,17 +1,3 @@
-//! Native binary document-body container wiring (PRD-1398, ADR-0063).
-//!
-//! DOCUMENT collections keep the canonical document under a `body` field.
-//! Behind the `storage.binary_document_body` flag, writes serialise that body into the
-//! native binary container ([`reddb_types::document_body_codec`]) instead of
-//! plain UTF-8 JSON. The container is self-describing — it starts with the
-//! `RDOC` magic — so every read path decodes it back to JSON transparently,
-//! regardless of the flag, keeping the wire/clients on JSON (no driver change).
-//!
-//! The binary form lives only inside the stored `Value::Json` bytes; the rest
-//! of the engine continues to see a JSON body in memory. This is the
-//! binary write + binary-to-JSON read path; bare field filters/projections
-//! offset-read from the body after the production cutover.
-
 use reddb_types::document_body_codec;
 
 use crate::application::entity::json_to_storage_value;
@@ -19,34 +5,13 @@ use crate::json::{to_vec as json_to_vec, Map, Value as JsonValue};
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 
-/// True when `bytes` begin with the document-body container magic.
-///
-/// A legacy UTF-8 JSON document body is an object and starts with `{`, so this
-/// magic check never collides with a JSON body.
 pub(crate) fn is_binary_container(bytes: &[u8]) -> bool {
     bytes.starts_with(document_body_codec::MAGIC)
 }
 
-/// Decode a binary document-body container back to its JSON object.
-///
-/// Returns `None` when `bytes` is not a container — so callers fall back to
-/// their existing JSON parse — or when a container fails to decode.
-///
-/// This is the form of an answer. To change a document and store it again, use
-/// [`decode_container_to_stored_json`]: it keeps numbers with many digits.
 pub(crate) use reddb_types::document_body_codec::decode_container_to_json;
 pub(crate) use reddb_types::document_body_codec::decode_container_to_stored_json;
 
-/// Offset-read a single top-level field from a stored document body.
-///
-/// Returns the field's storage [`Value`] decoded directly from the binary
-/// container by offset ([`document_body_codec::read_field_by_name`]) — no
-/// other field is touched. Returns `None` when `bytes` is not a binary
-/// container or the field is absent.
-///
-/// This is the read seam that makes the body the single source of truth: a
-/// `WHERE`/projection on a top-level field routes here to read it straight
-/// from the body.
 pub(crate) fn read_body_field(bytes: &[u8], name: &str) -> Option<Value> {
     if !is_binary_container(bytes) {
         return None;
@@ -56,10 +21,6 @@ pub(crate) fn read_body_field(bytes: &[u8], name: &str) -> Option<Value> {
         .flatten()
 }
 
-/// Decode every top-level field of a binary document body as storage values.
-///
-/// Returns `None` when `bytes` is not a binary container. Used to expand a
-/// `SELECT *` over a single-source document back into its top-level fields.
 pub(crate) fn body_fields(bytes: &[u8]) -> Option<Vec<(String, Value)>> {
     if !is_binary_container(bytes) {
         return None;
@@ -67,8 +28,6 @@ pub(crate) fn body_fields(bytes: &[u8]) -> Option<Vec<(String, Value)>> {
     document_body_codec::decode(bytes).ok()
 }
 
-/// List the top-level field names of a binary document body (offset-read of
-/// the keys section only). Returns `None` for non-container bytes.
 pub(crate) fn container_field_names(bytes: &[u8]) -> Option<Vec<String>> {
     if !is_binary_container(bytes) {
         return None;
@@ -76,11 +35,6 @@ pub(crate) fn container_field_names(bytes: &[u8]) -> Option<Vec<String>> {
     document_body_codec::field_names(bytes).ok()
 }
 
-/// Serialise a document body for storage in the `body` field.
-///
-/// With `binary` set and an object body, produce the native binary container;
-/// otherwise (or for a non-object body, which the container cannot represent)
-/// fall back to UTF-8 JSON bytes. The caller wraps the result in `Value::Json`.
 pub(crate) fn serialize_document_body(body: &JsonValue, binary: bool) -> RedDBResult<Vec<u8>> {
     if binary {
         if let JsonValue::Object(map) = body {
@@ -182,8 +136,6 @@ mod tests {
 
     #[test]
     fn rich_semantic_string_types_survive_round_trip() {
-        // On the JSON wire these are strings; the container must round-trip the
-        // exact JSON the client sent (Email/Ipv4/Subnet/Color string forms).
         let original = parse(
             r##"{"email":"user@example.com","ipv4":"127.0.0.1",
                "subnet":"10.0.0.0/8","color":"#DEADBE","url":"https://reddb.io"}"##,
@@ -213,7 +165,6 @@ mod tests {
         let (bytes, count) =
             measure_allocations(|| serialize_document_body(&original, true).unwrap());
         assert_eq!(decode_container_to_json(&bytes), Some(original));
-        // Allow vector growth, but no allocation per field name.
         assert!(count.allocs < 32, "{count:?}");
     }
 

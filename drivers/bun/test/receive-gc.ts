@@ -20,8 +20,6 @@ const pending = db.query('SELECT probe')
 const weak = receive()
 const value = await pending
 async function assertCollected(references: WeakRef<ArrayBufferLike>[], message: string) {
-  // Collection timing varies with VM scheduling; a live connection must still
-  // release every backing store within a bounded observation window.
   for (let i = 0; i < 100; i++) {
     await Bun.sleep(10)
     Bun.gc(true)

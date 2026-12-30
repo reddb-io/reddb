@@ -2,17 +2,6 @@ use super::*;
 use crate::storage::overflow::OverflowChain;
 
 impl<P: PageStore> BTree<P> {
-    /// If `stored` is a pointer cell (slice E layout), walk the overflow
-    /// chain anchored at it and return every page to the free list.
-    /// No-op for inline cells (raw or compressed) and for empty cells.
-    ///
-    /// Used by the B-tree paths that drop or overwrite a pointer cell —
-    /// `delete` and the shrinking branches of `upsert` /
-    /// `upsert_batch_sorted` (slice F of PRD #662). At the B-tree layer
-    /// this is synchronous: a higher transactional layer that needs
-    /// MVCC-aware reclamation must defer freeing through its own
-    /// snapshot machinery rather than calling these primitives during a
-    /// rollback-capable window.
     fn free_chain_if_pointer(&self, stored: &[u8]) -> BTreeResult<()> {
         if let Some(head) = value_layout::pointer_head(stored) {
             OverflowChain::new(self.pager.as_ref())
@@ -21,7 +10,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(())
     }
-    /// Create a new B+ tree using the given pager
     pub fn new(pager: Arc<P>) -> Self {
         Self {
             retirement_pin: Arc::new(()),
@@ -32,7 +20,6 @@ impl<P: PageStore> BTree<P> {
         }
     }
 
-    /// Create a B+ tree with an existing root
     pub fn with_root(pager: Arc<P>, root_page_id: u32) -> Self {
         Self {
             retirement_pin: Arc::new(()),
@@ -42,26 +29,20 @@ impl<P: PageStore> BTree<P> {
             writer: parking_lot::ReentrantMutex::new(()),
         }
     }
-
-    /// Get the root page ID (lock-free Acquire load)
     #[inline]
     pub fn root_page_id(&self) -> u32 {
         self.root_page_id.load(AtomicOrdering::Acquire)
     }
 
-    /// Start an authenticated tree. Retired proof paths remain owned until
-    /// the host publishes its replacement catalog through the pager fence.
     pub fn new_verified(pager: Arc<P>) -> BTreeResult<Self> {
         Self::with_verified_root(pager, 0, reddb_file::page_proof::PageProofRoot::default())
     }
 
-    /// Identity of the last sealed tree, unavailable during a mutation.
     pub fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         let _writer = self.writer.lock();
         Some((self.root_page_id(), self.pager.sealed_digest()?))
     }
 
-    /// For every method that writes pages after it has read some.
     fn change(&self) -> super::page_proofs::TreeChange<'_, P> {
         super::page_proofs::TreeChange::begin(&self.pager, &self.writer)
     }
@@ -70,7 +51,6 @@ impl<P: PageStore> BTree<P> {
         self.pager.has_page_proofs()
     }
 
-    /// Restore independently sealed page-image authority without scanning data.
     pub fn with_verified_root(
         pager: Arc<P>,
         root_page_id: u32,
@@ -95,9 +75,6 @@ impl<P: PageStore> BTree<P> {
         })
     }
 
-    /// The host must sync before publishing this pair in its catalog. Sealing
-    /// writes the proof entries the generation set, so it can allocate and
-    /// free proof pages: take page inventories after it, not before.
     pub fn seal_page_proofs(
         &self,
     ) -> BTreeResult<Option<(u32, reddb_file::page_proof::PageProofRoot)>> {
@@ -105,25 +82,19 @@ impl<P: PageStore> BTree<P> {
         Ok(self.pager.seal()?.map(|proof| (self.root_page_id(), proof)))
     }
 
-    /// Attach digests for overflow pages already allocated and streamed to the
-    /// underlying pager outside this tree (`B-114b`), prior to inserting their
-    /// pointer cells via [`Self::bulk_insert_preencoded_sorted`].
     pub fn attach_prewritten_page_proofs(&self, proofs: &[(u32, [u8; 32])]) -> BTreeResult<()> {
         let _writer = self.writer.lock();
         Ok(self.pager.attach_prewritten_page_proofs(proofs)?)
     }
 
-    /// Check if tree is empty
     pub fn is_empty(&self) -> bool {
         self.root_page_id() == 0
     }
 
-    /// Get value for a key
     pub fn get(&self, key: &[u8]) -> BTreeResult<Option<Vec<u8>>> {
         self.get_with_budget(key, usize::MAX)
     }
 
-    /// Point lookups in ascending key order; see [`SortedProbe`].
     pub fn sorted_probe(&self) -> SortedProbe<'_, P> {
         SortedProbe {
             tree: self,
@@ -132,8 +103,6 @@ impl<P: PageStore> BTree<P> {
         }
     }
 
-    /// The leaf `key` is in if the tree has it: the descent, then the
-    /// right-link hops `get` makes for a leaf split after the descent.
     pub(super) fn leaf_for(&self, key: &[u8]) -> BTreeResult<Option<Page>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -157,25 +126,17 @@ impl<P: PageStore> BTree<P> {
         Ok(Some(page))
     }
 
-    /// Bound value materialization before allocating overflow or decode buffers.
     pub fn get_with_budget(&self, key: &[u8], limit_bytes: usize) -> BTreeResult<Option<Vec<u8>>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
             return Ok(None);
         }
-
-        // Descend from root to target leaf and probe inline cells directly on
-        // borrowed `&Page` references (`M-15` Slice 0 + Slice 1), eliminating
-        // every 16 KiB `Page::clone()` on hot interior and inline leaf hits.
         let mut outcome = self.descend_and_probe_borrowed(root_id, key, limit_bytes)?;
-
-        // D3 — Lehman-Yao right-link traversal (also zero-clone on cache hits).
         const MAX_RIGHTLINK_HOPS: usize = 32;
         for hops in 0..=MAX_RIGHTLINK_HOPS {
             match outcome {
                 BorrowedLeafLookup::FoundInline(value) => return Ok(Some(value)),
                 BorrowedLeafLookup::FoundOverflow(stored) => {
-                    // Decode overflow chain outside all PageCache read guards.
                     let value = value_layout::decode_with_budget(
                         self.pager.as_ref(),
                         &stored,
@@ -194,8 +155,6 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-
-        // Exhausted hop limit — fall back to root descent (corrupt link chain)
         match self.descend_and_probe_borrowed(self.root_page_id(), key, limit_bytes)? {
             BorrowedLeafLookup::FoundInline(value) => Ok(Some(value)),
             BorrowedLeafLookup::FoundOverflow(stored) => Ok(Some(
@@ -239,14 +198,6 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Insert a key-value pair.
-    ///
-    /// Applies the value-layout spill ladder before touching the tree:
-    /// the 256 MB ceiling rejects here without any allocation; values
-    /// at or below `COMPRESSION_THRESHOLD` go inline raw; larger values
-    /// select raw/compressed bytes and spill beyond `OVERFLOW_THRESHOLD`
-    /// into an [`crate::storage::overflow::OverflowChain`].
-    /// The encoded bytes are then committed through [`Self::insert_encoded`].
     pub fn insert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
         if key.len() > MAX_KEY_SIZE {
@@ -256,19 +207,9 @@ impl<P: PageStore> BTree<P> {
         self.insert_encoded(key, &stored)
     }
 
-    /// Insert a key with bytes already produced by [`value_layout::encode`].
-    ///
-    /// Internal entry point used by `bulk_insert_sorted` so its fast
-    /// path can pre-encode the whole batch (eagerly allocating overflow
-    /// pages, surfacing oversize rows up front) and still re-use the
-    /// generic insert machinery for fallback. Public callers should go
-    /// through [`Self::insert`] which encodes for them.
     pub(crate) fn insert_encoded(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
         let root_id = self.root_page_id();
-
-        // Dispatch before reserving the existing-tree page buffers. A bulk
-        // checkpoint can create proof pages on the same worker stack.
         if root_id == 0 {
             return self.insert_encoded_new_root(key, value);
         }
@@ -293,10 +234,6 @@ impl<P: PageStore> BTree<P> {
         key: &[u8],
         value: &[u8],
     ) -> BTreeResult<()> {
-        // D2 fastpath: if key > cached rightmost high_key, go directly to
-        // the cached leaf without descending from the root. This cuts
-        // tree descent entirely for monotonic append workloads (timeseries,
-        // auto-increment entity IDs).
         let cached = {
             self.rightmost_leaf
                 .read()
@@ -306,85 +243,54 @@ impl<P: PageStore> BTree<P> {
         if let Some((cached_page_id, ref high_key)) = cached {
             if key > high_key.as_slice() {
                 let mut page = self.pager.read_page(cached_page_id)?;
-                // Confirm this page is still a valid leaf with a right-link
-                // of 0 (i.e., it IS the rightmost leaf — not mid-tree after
-                // a concurrent split moved the boundary).
                 let right_sibling = leaf_right_sibling(&page);
                 if right_sibling == 0 {
-                    // Still the rightmost leaf. Try fast append.
                     if place_in_leaf(&mut page, key, value)? {
-                        // Skip update_checksum here — pager.write_page
-                        // below recomputes it. Saves one CRC32 on 16 KiB
-                        // per insert on the hot append path.
                         let page_id = page.page_id();
-                        // Update cached high_key
                         *self.rightmost_leaf.write().map_err(|e| {
                             BTreeError::LockPoisoned(format!("rightmost_leaf write: {e}"))
                         })? = Some((page_id, key.to_vec()));
                         self.pager.write_page(page_id, page)?;
                         return Ok(());
                     }
-                    // Leaf is full — split. After split, invalidate cache
-                    // (the new rightmost leaf is the split result).
                     let (new_leaf, separator_key) = self.split_leaf(&mut page, key, value)?;
                     let new_leaf_id = new_leaf.page_id();
                     page.update_checksum();
                     let page_id = page.page_id();
                     self.pager.write_page(page_id, page.clone())?;
-                    // Cache the new rightmost leaf after split
                     self.cache_rightmost_leaf(&new_leaf)?;
-                    // Get parent path for the split propagation.
-                    // The left child is the original cached leaf.
                     let (_, path) = self.find_leaf(root_id, &separator_key)?;
                     self.insert_into_parent(path, cached_page_id, &separator_key, new_leaf_id)?;
                     return Ok(());
                 }
-                // right_sibling != 0: cached page is no longer rightmost.
-                // Fall through to the full find_leaf path below and
-                // refresh the cache.
                 *self.rightmost_leaf.write().map_err(|e| {
                     BTreeError::LockPoisoned(format!("rightmost_leaf write: {e}"))
                 })? = None;
             }
         }
-
-        // Find the leaf and path to it
         let (_, mut page, path) = self.find_leaf_for_write(root_id, key)?;
-
-        // Check for duplicate
         if let SearchResult::Found(_) = search_leaf(&page, key)? {
             return Err(BTreeError::DuplicateKey);
         }
-
-        // Try to insert into leaf
         if place_in_leaf(&mut page, key, value)? {
-            // Skip update_checksum — pager.write_page recomputes it.
             let page_id = page.page_id();
-            // If this is the rightmost leaf (right_sibling == 0), cache it.
             if leaf_right_sibling(&page) == 0 {
                 self.cache_rightmost_leaf(&page)?;
             }
             self.pager.write_page(page_id, page)?;
             return Ok(());
         }
-
-        // Need to split the leaf
         let (new_leaf, separator_key) = self.split_leaf(&mut page, key, value)?;
         let new_leaf_id = new_leaf.page_id();
         page.update_checksum();
         let page_id = page.page_id();
         self.pager.write_page(page_id, page.clone())?;
-        // Cache the new rightmost leaf (split result gets the larger keys)
         self.cache_rightmost_leaf(&new_leaf)?;
-
-        // Propagate split up the tree
         self.insert_into_parent(path, page_id, &separator_key, new_leaf_id)?;
 
         Ok(())
     }
 
-    /// Insert or update a key with one write of its leaf, unless the leaf has
-    /// no room for the new value and splits.
     pub fn upsert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
         if key.len() > MAX_KEY_SIZE {
@@ -405,15 +311,11 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Put an encoded value under `key` into the leaf that `key` belongs to,
-    /// over the old value if there is one. `false` when the leaf cannot hold
-    /// it: the key is then not in the leaf, and inserting it splits the leaf.
     fn upsert_in_leaf(&self, page: &mut Page, key: &[u8], stored: &[u8]) -> BTreeResult<bool> {
         if let SearchResult::Found(pos) = search_leaf(page, key)? {
             let (_, old) = read_leaf_cell_borrowed(page, pos)?;
             let packed = reference_dictionary::pack_existing(page, stored)?;
             let fits_old_cell = packed.len() <= old.len();
-            // The chain is unreachable once its pointer is gone (slice F).
             self.free_chain_if_pointer(old)?;
             if fits_old_cell {
                 overwrite_leaf_value(page, pos, &packed)?;
@@ -424,14 +326,6 @@ impl<P: PageStore> BTree<P> {
         place_in_leaf(page, key, stored)
     }
 
-    /// Batch upsert for sorted keys landing in a small set of leaves.
-    ///
-    /// Walks to each leaf once, puts every value that belongs there into it,
-    /// writes the page once, then moves on. A leaf that has no room for a
-    /// value is written and then split by the single-key insert.
-    ///
-    /// Callers pass lex-sorted `(key, value)` pairs. For the entity
-    /// UPDATE path, IDs are big-endian so u64 ordering = lex ordering.
     pub fn upsert_batch_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
         let _change = self.change();
         if let Some((key, _)) = items.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
@@ -450,10 +344,6 @@ impl<P: PageStore> BTree<P> {
         let mut current_leaf: Option<(u32, Page)> = None;
         for (key, value) in items {
             let stored = value_layout::encode(self.pager.as_ref(), value)?;
-            // The leaf in hand is this key's while it reaches that far: the
-            // descent used to be made for every key, three page reads to
-            // learn what the page already said. A key the leaf cannot hold
-            // is routed from the root, which a split below may have moved.
             let in_hand = match &current_leaf {
                 Some((_, page)) => leaf_holds_ascending(page, key)?,
                 None => false,
@@ -481,7 +371,6 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Write a changed leaf and remember it if it is the last one.
     fn write_batch_leaf(&self, id: u32, page: Page) -> BTreeResult<()> {
         if leaf_right_sibling(&page) == 0 {
             self.cache_rightmost_leaf(&page)?;
@@ -490,14 +379,6 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Remove keys and add others, each list in ascending order, wherever in
-    /// the tree they belong. Returns false at the first missing key, after
-    /// every change below it.
-    ///
-    /// Walks to a leaf once, makes every change that belongs there and writes
-    /// it once. An entry that changes its value or its row leaves and joins
-    /// the same leaf, or one nearby. A key that does not fit, or whose value
-    /// leaves the leaf, takes the single-key path, which splits.
     pub fn change_sorted(
         &self,
         removed: &[&[u8]],
@@ -507,7 +388,6 @@ impl<P: PageStore> BTree<P> {
         if let Some((key, _)) = added.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
-        // The next key of the two lists, and whether it is to be removed.
         let next = |gone: usize, new: usize| match (removed.get(gone), added.get(new)) {
             (Some(old), Some((key, _))) if key.as_slice() < *old => Some((key.as_slice(), false)),
             (Some(old), _) => Some((*old, true)),
@@ -550,8 +430,6 @@ impl<P: PageStore> BTree<P> {
                     delete_from_leaf(&mut leaf, index)?;
                     first_key_kept &= index > 0;
                     gone += 1;
-                    // When this delete needs a borrow or merge, revisit the
-                    // tree before acting on any subsequent key.
                     if used < minimum {
                         break;
                     }
@@ -587,34 +465,16 @@ impl<P: PageStore> BTree<P> {
         Ok(true)
     }
 
-    /// Bulk insert for sorted key-value pairs.
-    ///
-    /// Optimized for monotonically increasing keys (e.g. entity IDs):
-    /// - Walks to the target leaf ONCE, then appends many entries
-    ///   before re-walking.
-    /// - Writes each leaf only once per batch (amortized over many inserts).
-    ///
-    /// Falls back to per-entity `insert` on splits.
     pub fn bulk_insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
         let _change = self.change();
         if items.is_empty() {
             return Ok(());
         }
-        // Key check is a hard fail (oversized keys would corrupt the
-        // ordering invariant). Value oversize, by contrast, is skipped
-        // per-row so a single huge row in the middle of a batch cannot
-        // poison the rest — the caller still gets a signal because we
-        // return the first ValueTooLarge after the rest have landed.
         for (key, _) in items {
             if key.len() > MAX_KEY_SIZE {
                 return Err(BTreeError::KeyTooLarge(key.len()));
             }
         }
-
-        // Pre-encode every value through the spill ladder using parallel LZ4
-        // trial (when `full` + non-WASM) and batched direct-stream overflow
-        // allocation (`B-114b`). Oversized rows are dropped from the encoded
-        // batch but remembered so we surface the first ValueTooLarge at the end.
         let values: Vec<&[u8]> = items.iter().map(|(_, v)| v.as_slice()).collect();
         let (encoded_cells, first_oversize) =
             value_layout::encode_batch(self.pager.as_ref(), &values)?;
@@ -630,11 +490,6 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Insert sorted `(key, already_encoded_cell)` pairs directly into B-tree
-    /// leaves without re-running `value_layout::encode` (`B-114b`).
-    ///
-    /// Callers that pre-wrote overflow pages off-lock MUST call
-    /// [`Self::attach_prewritten_page_proofs`] before publishing the tree.
     pub fn bulk_insert_preencoded_sorted(
         &self,
         encoded_items: &[(&[u8], &[u8])],
@@ -652,38 +507,18 @@ impl<P: PageStore> BTree<P> {
     }
 
     fn bulk_insert_encoded_sorted_locked(&self, items: &[(&[u8], &[u8])]) -> BTreeResult<()> {
-        // Use PostgreSQL-style `16 MiB` `BulkWrite` ring for genuine bulk loads
-        // (`>= 64` sorted rows) so bulk ingestion recycles its own dirty ring
-        // instead of evicting the hot OLTP working set.
         let mut write_ring = (items.len() >= 64).then(RingBufferContext::bulk_write);
-
-        // After a filled leaf is written to disk, the next ascending
-        // key almost certainly belongs on the right-sibling leaf
-        // (leaves are linked via `leaf_right_sibling`). Cache the
-        // just-written leaf id so the next outer iteration can hop
-        // the sibling pointer in one page read instead of a full
-        // root-to-leaf walk. Any fallback to `self.insert` (which
-        // may split the tree) invalidates the hint.
         let mut last_filled_leaf: Option<u32> = None;
         let mut i = 0;
         while i < items.len() {
             let root_id = self.root_page_id();
             if root_id == 0 {
-                // Empty tree — use single insert to create root.
-                // Bytes are already encoded, so go through the internal
-                // entry point that skips the spill ladder.
                 let (k, v) = items[i];
                 self.insert_encoded(k, v)?;
                 i += 1;
                 last_filled_leaf = None;
                 continue;
             }
-
-            // Try the right-sibling hop first. Valid when: (a) we have
-            // a cached last-filled leaf, (b) it points to a non-zero
-            // sibling, (c) the current key > sibling's last key (or
-            // the sibling is empty). Any mismatch → fall back to
-            // `find_leaf`.
             let hint_leaf_id: Option<u32> = if let Some(prev) = last_filled_leaf {
                 let prev_page = self.pager.read_page(prev)?;
                 let sibling = leaf_right_sibling(&prev_page);
@@ -711,11 +546,6 @@ impl<P: PageStore> BTree<P> {
                 None => self.find_leaf_for_write(root_id, items[i].0)?,
             };
             let upper = self.leaf_ceiling(leaf_id, &page, &path)?;
-
-            // Snapshot the leaf's last key (via the O(1) slot lookup)
-            // and current free bytes. Both drive the append fast path
-            // below. The old O(M) forward-walk that this block used to
-            // do was made redundant by the slotted layout.
             let mut last_key_in_leaf: Option<Vec<u8>> = {
                 let cell_count = page.cell_count() as usize;
                 if cell_count == 0 {
@@ -724,21 +554,12 @@ impl<P: PageStore> BTree<P> {
                     Some(read_leaf_cell(&page, cell_count - 1)?.0)
                 }
             };
-
-            // Fast path for monotonically-ascending keys: append new
-            // cells at the tail of the cell-data area and push new
-            // slot pointers onto the slot array. Every key must be
-            // strictly greater than `last_key_in_leaf` and must still
-            // fit in the leaf's free bytes.
             let mut inserted = 0usize;
             while i + inserted < items.len() {
                 let (key, value) = items[i + inserted];
                 if upper.as_ref().is_some_and(|bound| key >= bound.as_slice()) {
                     break;
                 }
-
-                // Strictly-ascending check, doubles as duplicate
-                // detection without a leaf binary search.
                 if let Some(lk) = &last_key_in_leaf {
                     match key.cmp(lk.as_slice()) {
                         Ordering::Greater => {}
@@ -746,11 +567,6 @@ impl<P: PageStore> BTree<P> {
                         Ordering::Less => break,
                     }
                 }
-
-                // Free-space check: account for every slot appended in this
-                // batch even though `page.cell_count()` is only updated once
-                // at the end. Otherwise we can overrun the slot array into the
-                // cell area near the end of the page and persist bad offsets.
                 let cell_size =
                     4 + key.len() + reference_dictionary::packed_insert_bytes(&page, value)?;
                 let slot_end_after =
@@ -784,16 +600,8 @@ impl<P: PageStore> BTree<P> {
                     None => self.pager.write_page(leaf_id, page)?,
                 }
                 i += inserted;
-                // Remember this leaf; the next outer iteration will
-                // try its right sibling before re-walking from root.
                 last_filled_leaf = Some(leaf_id);
             } else {
-                // Couldn't fit even one entry via the fast path —
-                // either the leaf is full, or the next key belongs
-                // in the middle of the leaf. Delegate to the generic
-                // insert path which handles both splitting and
-                // mid-leaf positioning. Splits can invalidate the
-                // leaf-chain topology so drop the hint.
                 let (k, v) = items[i];
                 self.insert_encoded(k, v)?;
                 i += 1;
@@ -804,26 +612,17 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Delete a key
     pub fn delete(&self, key: &[u8]) -> BTreeResult<bool> {
         let _change = self.change();
         let root_id = self.root_page_id();
         if root_id == 0 {
             return Ok(false);
         }
-
-        // D3 — Lehman-Yao right-link traversal for delete.
-        // A split may have moved the key to a right sibling between our
-        // descent and the actual page read. Follow right-links before giving up.
         let (_, mut page, path) = self.find_leaf_for_write(root_id, key)?;
         const MAX_RIGHTLINK_HOPS: usize = 32;
         for _ in 0..MAX_RIGHTLINK_HOPS {
             match search_leaf(&page, key)? {
                 SearchResult::Found(pos) => {
-                    // Found — delete from this page (may be a right sibling).
-                    // If the cell carries a spill pointer, return every
-                    // overflow page to the free list before the leaf cell
-                    // goes away; otherwise the chain leaks (slice F).
                     let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
                     self.free_chain_if_pointer(stored)?;
                     delete_from_leaf(&mut page, pos)?;
@@ -856,8 +655,6 @@ impl<P: PageStore> BTree<P> {
     ) -> BTreeResult<()> {
         let page_id = page.page_id();
         let empty_root = page.cell_count() == 0 && page_id == root_id;
-        // A leaf that is full enough and starts where it did asks nothing of
-        // its parent or its neighbours.
         let settled = first_key_kept && reference_dictionary::full_enough(&page, leaf_min_bytes())?;
         self.pager.write_page(page_id, page)?;
 
@@ -876,15 +673,10 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Create a cursor at the first entry of a tree that nothing writes while
-    /// the cursor lives, such as a sorted run about to be merged. It keeps the
-    /// leaf it is on; a cursor from [`Self::cursor_first`] reads its leaf
-    /// again, and proves it again, for every entry.
     pub fn cursor_first_frozen(&self) -> BTreeResult<BTreeCursor<P>> {
         Ok(self.cursor_first()?.with_immutable_leaves())
     }
 
-    /// Create a cursor starting at the first entry
     pub fn cursor_first(&self) -> BTreeResult<BTreeCursor<P>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -899,8 +691,6 @@ impl<P: PageStore> BTree<P> {
                 scan_ring: None,
             });
         }
-
-        // Find leftmost leaf
         let first_leaf = self.find_first_leaf(root_id)?;
 
         Ok(BTreeCursor {
@@ -915,7 +705,6 @@ impl<P: PageStore> BTree<P> {
         })
     }
 
-    /// Create a cursor starting at or after the given key
     pub fn cursor_seek(&self, key: &[u8]) -> BTreeResult<BTreeCursor<P>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -945,7 +734,6 @@ impl<P: PageStore> BTree<P> {
         })
     }
 
-    /// Range scan from start_key to end_key (inclusive)
     pub fn range(&self, start_key: &[u8], end_key: &[u8]) -> BTreeResult<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut results = Vec::new();
         let mut cursor = self.cursor_seek(start_key)?;
@@ -960,7 +748,6 @@ impl<P: PageStore> BTree<P> {
         Ok(results)
     }
 
-    /// Count entries in the tree
     pub fn count(&self) -> BTreeResult<usize> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -976,12 +763,7 @@ impl<P: PageStore> BTree<P> {
         Ok(count)
     }
 
-    // ==================== Internal Methods ====================
-
     fn cache_rightmost_leaf(&self, page: &Page) -> BTreeResult<()> {
-        // A split's incoming key may land in its left half. Caching that
-        // key as the right half's maximum sends later inserts to the wrong
-        // leaf, even with a single writer (#2376).
         let cached = if leaf_right_sibling(page) == 0 {
             leaf_high_key(page)?.map(|high| (page.page_id(), high))
         } else {
@@ -993,9 +775,6 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// The first key of the first nonempty leaf after `page`: a hard ceiling
-    /// for keys placed in `page`. Leaves emptied by builds before #3261 are
-    /// skipped.
     fn next_leaf_floor(&self, page: &Page) -> BTreeResult<Option<Vec<u8>>> {
         match next_occupied_leaf(self.pager.as_ref(), page)? {
             Some((_, following)) => Ok(Some(read_leaf_cell(&following, 0)?.0)),
@@ -1003,9 +782,6 @@ impl<P: PageStore> BTree<P> {
         }
     }
 
-    /// Keys at or above this belong to a later leaf. The separator above the
-    /// leaf says so, and is never above the next leaf's first key; that leaf
-    /// is read only when no separator bounds this one.
     fn leaf_ceiling(
         &self,
         leaf_id: u32,
@@ -1021,9 +797,6 @@ impl<P: PageStore> BTree<P> {
         }
     }
 
-    /// Find the first upper separator on the path from a leaf to the root.
-    /// A separator may be lower than the next leaf's current minimum after
-    /// deletion, so the neighboring leaf alone is not a routing boundary.
     fn leaf_upper_bound(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<Option<Vec<u8>>> {
         let mut child_id = leaf_id;
         for &parent_id in path.iter().rev() {
@@ -1045,15 +818,8 @@ impl<P: PageStore> BTree<P> {
         Ok(None)
     }
 
-    /// Zero-clone descent from `page_id` resolving `(leaf_page_id, slot_pos)`
-    /// directly inside `with_read_page`, eliminating the 16 KiB leaf `Page`
-    /// clone previously performed and immediately discarded by `cursor_seek`
-    /// (`M-14`).
     fn find_leaf_and_position(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, usize)> {
         let mut current_id = page_id;
-
-        // A u32 page address space cannot contain a valid B-tree this deep.
-        // Bound corrupt child cycles before looping indefinitely.
         for _ in 0..64 {
             enum Step {
                 Leaf(usize),
@@ -1084,12 +850,6 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Visit the keys that are not above `upper` from the highest one down,
-    /// until `visit` breaks.
-    ///
-    /// It goes from parent to child only and never follows the links between
-    /// leaves. No page is read inside `visit`. The caller guarantees that the
-    /// tree does not change meanwhile, as a published generation does.
     #[cfg(feature = "full")]
     pub(crate) fn visit_keys_descending<E>(
         &self,
@@ -1101,7 +861,6 @@ impl<P: PageStore> BTree<P> {
         if root_id == 0 {
             return Ok(Ok(()));
         }
-        // Pages still to visit, the next one last.
         let mut pending = vec![(root_id, 1usize)];
         while let Some((page_id, depth)) = pending.pop() {
             if depth > MAX_TREE_DEPTH {
@@ -1113,8 +872,6 @@ impl<P: PageStore> BTree<P> {
                 .pager
                 .with_read_page(page_id, |page| match page.page_type()? {
                     PageType::BTreeInterior => {
-                        // A child holds the keys from the separator before it up
-                        // to its own: past `upper` no child is of interest.
                         for index in 0..usize::from(page.cell_count()) {
                             let (separator, child) = read_interior_cell_borrowed(page, index)?;
                             pending.push((child, depth + 1));
@@ -1156,31 +913,11 @@ impl<P: PageStore> BTree<P> {
         Ok(Ok(()))
     }
 
-    /// Visit keys `>= seek_key` in ascending order while borrowing leaf pages
-    /// directly from [`PageStore::with_read_page`], eliminating 16 KiB leaf
-    /// `Page::clone`s and cold BLAKE3 proof re-hashes on warm index lookups
-    /// (`M-14`).
-    ///
-    /// Callers must guarantee the tree is immutable for the duration of this
-    /// call (e.g. a pinned published generation in `SecondaryIndexRead`).
-    ///
-    /// Returns:
-    /// - `Ok(Ok(true))`: completed cleanly (`visit` returned `Break(())` or
-    ///   reached the end of the rightmost leaf).
-    /// - `Ok(Ok(false))`: hit a legacy emptied leaf or exceeded the bounded
-    ///   inline right-sibling hop budget (`MAX_BORROWED_LEAF_HOPS`); caller
-    ///   should fall back to a streaming cursor.
-    /// - `Ok(Err(e))`: `visit` returned an error (propagated without fallback).
-    /// - `Err(err)`: storage, page-proof, or corruption error (propagated
-    ///   without fallback).
     pub(crate) fn try_visit_keys_from_borrowed<E>(
         &self,
         seek_key: &[u8],
         mut visit: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, E>,
     ) -> BTreeResult<Result<bool, E>> {
-        // Handle single-leaf and small boundary-straddling buckets zero-clone,
-        // while delegating large multi-leaf scans to `BTreeCursor` so its
-        // `RingBufferContext::bulk_read()` protects hot cache residency.
         const MAX_BORROWED_LEAF_HOPS: usize = 4;
 
         let root_id = self.root_page_id();
@@ -1337,14 +1074,8 @@ impl<P: PageStore> BTree<P> {
         Ok(Ok(true))
     }
 
-    /// Read-only descent from `page_id` returning the leaf ID together with
-    /// the already-fetched (and verified, on proof-backed pagers) [`Page`],
-    /// avoiding 16 KiB interior clones (`M-15` Slice 1) and duplicate leaf fetches.
     fn find_leaf_page(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Page)> {
         let mut current_id = page_id;
-
-        // A u32 page address space cannot contain a valid B-tree this deep.
-        // Bound corrupt child cycles before looping indefinitely.
         for _ in 0..64 {
             enum Step {
                 Leaf(Page),
@@ -1370,14 +1101,11 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Find the leaf page containing the key (zero-clone on interior nodes).
     fn find_leaf(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Vec<u32>)> {
         let (leaf_id, (), path) = self.descend(page_id, key, |_| ())?;
         Ok((leaf_id, path))
     }
 
-    /// [`Self::find_leaf`] with a copy of the leaf to change, from the same
-    /// read. A second read would prove the same image again.
     fn find_leaf_for_write(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Page, Vec<u32>)> {
         self.descend(page_id, key, Page::clone)
     }
@@ -1390,9 +1118,6 @@ impl<P: PageStore> BTree<P> {
     ) -> BTreeResult<(u32, R, Vec<u32>)> {
         let mut current_id = page_id;
         let mut path = Vec::new();
-
-        // A u32 page address space cannot contain a valid B-tree this deep.
-        // Bound corrupt child cycles before they grow the descent path.
         for _ in 0..64 {
             enum Step<R> {
                 Leaf(R),
@@ -1421,10 +1146,8 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Find the leftmost leaf page (zero-clone on interior nodes).
     pub(crate) fn find_first_leaf(&self, page_id: u32) -> BTreeResult<u32> {
         let mut current_id = page_id;
-
         for _ in 0..64 {
             let child =
                 self.pager
@@ -1443,16 +1166,12 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Split a leaf page
     fn split_leaf(
         &self,
         page: &mut Page,
         new_key: &[u8],
         new_value: &[u8],
     ) -> BTreeResult<(Page, Vec<u8>)> {
-        // Keep a rightmost leaf packed at 75% live occupancy, or when the
-        // incoming cell wouldn't fit even after defragmenting it. Otherwise
-        // a balanced split of three wide rows can leave one row per leaf.
         let cell_count = page.cell_count() as usize;
         let old_next = read_next_leaf(page);
         let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
@@ -1471,20 +1190,13 @@ impl<P: PageStore> BTree<P> {
                 return Ok((new_page, new_key.to_vec()));
             }
         }
-
-        // Collect all entries including the new one
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
         for i in 0..cell_count {
             entries.push(read_leaf_cell(page, i)?);
         }
-
-        // Insert new entry in sorted position
         let insert_pos = entries.partition_point(|(k, _)| k.as_slice() < new_key);
         entries.insert(insert_pos, (new_key.to_vec(), new_value.to_vec()));
-
-        // Balance occupied bytes, including slots. A count midpoint can put
-        // almost every wide cell on one side of a mixed-width leaf.
         let mut right = reference_dictionary::Occupancy::from_entries(&entries);
         let mut left = reference_dictionary::Occupancy::default();
         let mut split = None;
@@ -1504,28 +1216,17 @@ impl<P: PageStore> BTree<P> {
         }
         let mid = split
             .ok_or_else(|| BTreeError::Corrupted("leaf entries cannot fit in two pages".into()))?;
-
-        // Create new leaf
         let mut new_page = self.pager.allocate_page(PageType::BTreeLeaf)?;
-
-        // Update leaf links
         init_leaf_links(&mut new_page, page.page_id(), old_next);
         set_next_leaf(page, new_page.page_id());
-
-        // Rebuild both halves through the slotted layout so their
-        // cell_count, free_start and free_end headers are consistent.
         write_leaf_entries(page, &entries[..mid])?;
         write_leaf_entries(&mut new_page, &entries[mid..])?;
-
-        // Separator is first key of new leaf
         let separator = entries[mid].0.clone();
 
         new_page.update_checksum();
         let new_page_id = new_page.page_id();
         self.pager.write_page(new_page_id, new_page.clone())?;
         if old_next != 0 {
-            // Splitting a non-rightmost leaf inserts a new predecessor for the
-            // old successor. Keep its backlink coherent with the forward chain.
             let mut successor = self.pager.read_page(old_next)?;
             if successor.page_type()? != PageType::BTreeLeaf {
                 return Err(BTreeError::Corrupted("invalid split successor type".into()));
@@ -1538,7 +1239,6 @@ impl<P: PageStore> BTree<P> {
         Ok((new_page, separator))
     }
 
-    /// Insert into parent after split
     fn insert_into_parent(
         &self,
         mut path: Vec<u32>,
@@ -1569,15 +1269,12 @@ impl<P: PageStore> BTree<P> {
                 self.split_interior(&mut parent, &key, left_child, right_child)?;
             parent.update_checksum();
             self.pager.write_page(parent_id, parent)?;
-            // Only compact identities ascend; 16-KiB page buffers must not
-            // accumulate recursively while a salvage visitor is also active.
             left_child = parent_id;
             right_child = new_interior;
             key = std::borrow::Cow::Owned(separator);
         }
     }
 
-    /// Split an interior node
     fn split_interior(
         &self,
         page: &mut Page,
@@ -1594,13 +1291,8 @@ impl<P: PageStore> BTree<P> {
 
         keys.insert(key_insert_pos, new_key.to_vec());
         children.insert(child_insert_pos + 1, right_child);
-
-        // The promoted separator does not stay in either side; each
-        // resulting page is rebuilt through the shared slotted writer.
         let mid = interior_split_point(&keys)?;
         let separator = keys[mid].clone();
-
-        // Create new interior node
         let mut new_page = self.pager.allocate_page(PageType::BTreeInterior)?;
 
         write_interior_entries(page, &keys[..mid], &children[..mid + 1])?;
@@ -1614,8 +1306,6 @@ impl<P: PageStore> BTree<P> {
     }
 
     fn rebalance_leaf(&self, leaf_id: u32, mut path: Vec<u32>) -> BTreeResult<()> {
-        // Finish the leaf step before ascending so its page buffers do not
-        // accumulate with interior buffers on ordinary worker stacks.
         if let Some(parent_id) = self.rebalance_leaf_step(leaf_id, &path)? {
             path.pop();
             self.rebalance_interior(parent_id, path)?;
@@ -1640,10 +1330,6 @@ impl<P: PageStore> BTree<P> {
             BTreeError::Corrupted("rebalance_leaf: path unexpectedly empty".into())
         })?;
         let mut parent = self.pager.read_page(parent_id)?;
-        // Most deletes leave the leaf full enough and its first key where the
-        // parent says it is. Answer that from the page bytes: decoding the
-        // leaf and its parent for every deleted row was most of a checkpoint
-        // that applied a retention sweep.
         let full_enough = reference_dictionary::full_enough(&leaf, min_bytes)?;
         if full_enough {
             match interior_child_slot(&parent, leaf_id)? {
@@ -1667,12 +1353,8 @@ impl<P: PageStore> BTree<P> {
             self.remove_leaf_under_keyless_parent(leaf_id, &leaf, path)?;
             return Ok(None);
         }
-
         if child_index > 0 {
             if let Some((first_key, _)) = leaf_entries.first() {
-                // A delete only raises the leaf's first key, so the old
-                // separator still divides the two leaves. Keep it when the
-                // new first key is longer than the parent has room for.
                 if parent_keys.get(child_index - 1).map(|k| k.as_slice())
                     != Some(first_key.as_slice())
                     && interior_keys_fit_replacing(&parent_keys, child_index - 1, first_key)
@@ -1688,22 +1370,16 @@ impl<P: PageStore> BTree<P> {
         if full_enough {
             return Ok(None);
         }
-
         if child_index > 0 {
             let left_id = parent_children[child_index - 1];
             let mut left = self.pager.read_page(left_id)?;
             let mut left_entries = read_leaf_entries(&left)?;
-            // Take entries until the two leaves are even, not only until
-            // this one reaches the minimum: topped up to the minimum, the
-            // next row deleted here borrows again, and a sweep in key order
-            // rewrote both leaves and their parent for every row.
             let taken = reference_dictionary::borrow_count(
                 &leaf_entries,
                 &left_entries,
                 left_entries.iter().rev(),
                 min_bytes,
             );
-            // The first borrowed key becomes the separator.
             let borrowed = taken > 0
                 && interior_keys_fit_replacing(
                     &parent_keys,
@@ -1746,7 +1422,6 @@ impl<P: PageStore> BTree<P> {
                 right_entries.iter(),
                 min_bytes,
             );
-            // The right leaf's first remaining key becomes the separator.
             let borrowed = taken > 0
                 && right_entries.get(taken).is_none_or(|(separator, _)| {
                     interior_keys_fit_replacing(&parent_keys, child_index, separator)
@@ -1774,9 +1449,6 @@ impl<P: PageStore> BTree<P> {
                 return Ok(None);
             }
         }
-
-        // A borrow the parent had no room for leaves a merge that may not
-        // fit either; an underfull leaf is still a valid tree.
         if child_index > 0 {
             let left_id = parent_children[child_index - 1];
             let mut left = self.pager.read_page(left_id)?;
@@ -1848,7 +1520,6 @@ impl<P: PageStore> BTree<P> {
     }
 
     fn rebalance_interior(&self, mut node_id: u32, mut path: Vec<u32>) -> BTreeResult<()> {
-        // Each completed step releases its page buffers before the next level.
         while let Some(parent_id) = self.rebalance_interior_step(node_id, &mut path)? {
             node_id = parent_id;
         }
@@ -1897,7 +1568,6 @@ impl<P: PageStore> BTree<P> {
 
             if let Some(borrow_key) = left_keys.last().cloned() {
                 let borrow_size = interior_key_size(&borrow_key);
-                // The borrowed key replaces the parent's separator.
                 if interior_entries_size(&left_keys).saturating_sub(borrow_size) >= min_bytes
                     && interior_keys_fit_replacing(&parent_keys, child_index - 1, &borrow_key)
                 {
@@ -1966,9 +1636,6 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-
-        // Merges pull the parent's separator down beside both pages' keys;
-        // an underfull interior page is still a valid tree.
         let mut left_merge = None;
         if child_index > 0 {
             let left_id = parent_children[child_index - 1];
@@ -2047,13 +1714,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(None)
     }
-
-    /// A non-root interior page without a separator routes every key to one
-    /// child, and a leaf emptied below it would have no sibling to merge
-    /// with. When neither merge fits, the sibling holds at least two
-    /// separators (one plus the parent's always fits) and lends its edge
-    /// child. Its edge key replaces the separator pulled down into the node;
-    /// the parent splits when that key does not fit.
     #[allow(clippy::too_many_arguments)]
     fn lend_to_keyless_interior(
         &self,
@@ -2076,9 +1736,6 @@ impl<P: PageStore> BTree<P> {
         } else {
             child_index
         };
-        // Only a parent or sibling left without separators by an older build
-        // lacks a lender. Writes below already happened, so leave this page:
-        // reads and later deletes handle keyless pages.
         let sibling_id = if from_left {
             parent_children[child_index - 1]
         } else {
@@ -2118,8 +1775,6 @@ impl<P: PageStore> BTree<P> {
         self.write_interior_or_split(parent, &parent_keys, parent_children, path)
     }
 
-    /// Write an interior page; when its keys no longer fit, split it and
-    /// insert the promoted separator into its parent, as an insert does.
     fn write_interior_or_split(
         &self,
         mut page: Page,
@@ -2146,9 +1801,6 @@ impl<P: PageStore> BTree<P> {
         self.insert_into_parent(path.to_vec(), page_id, &keys[mid], right_id)
     }
 
-    /// The leaf before `leaf_id` in the chain, found through the tree: the
-    /// rightmost leaf of the nearest subtree to its left along `path`, or 0
-    /// for the first leaf. It must link forward to `leaf_id`.
     fn chain_predecessor(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<u32> {
         let mut child = leaf_id;
         for &ancestor in path.iter().rev() {
@@ -2191,18 +1843,12 @@ impl<P: PageStore> BTree<P> {
         Ok(0)
     }
 
-    /// Builds before #3261 could leave a non-root interior page without a
-    /// separator, so a leaf emptied below it has no sibling. Unlink and free
-    /// the leaf, drop each ancestor it leaves childless together with the
-    /// separator beside it, and rebalance the first ancestor that remains.
     fn remove_leaf_under_keyless_parent(
         &self,
         leaf_id: u32,
         leaf: &Page,
         path: &[u32],
     ) -> BTreeResult<()> {
-        // Find the predecessor before writing anything: files written before
-        // v1.27.10 can carry a stale backlink, so `prev` is not trusted.
         let prev = self.chain_predecessor(leaf_id, path)?;
         let next = read_next_leaf(leaf);
         if prev != 0 {
@@ -2234,8 +1880,6 @@ impl<P: PageStore> BTree<P> {
                 child = page_id;
                 continue;
             }
-            // The neighbour on the side of the removed separator takes over
-            // the removed child's (now empty) key range.
             keys.remove(index.saturating_sub(1));
             write_interior_entries(&mut page, &keys, &children)?;
             page.update_checksum();
@@ -2248,8 +1892,6 @@ impl<P: PageStore> BTree<P> {
     }
 }
 
-/// Zero-sized guard ensuring inline leaf-cell decoding inside a borrowed
-/// `PageCache` read guard can never perform I/O or re-enter the cache.
 pub(super) struct NoIoPageStore;
 
 impl PageStore for NoIoPageStore {

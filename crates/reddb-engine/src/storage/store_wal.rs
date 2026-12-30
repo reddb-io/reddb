@@ -1,4 +1,3 @@
-//! Canonical logical store actions; physical WAL framing belongs to reddb-file.
 use super::entity::UnifiedEntity;
 use super::metadata::Metadata;
 use std::io;
@@ -19,40 +18,23 @@ pub enum StoreWalAction {
         collection: String,
         entity_id: u64,
     },
-    /// Batched upsert — one WAL action carrying N serialized entity
-    /// records for the same collection. Saves the per-row Begin/
-    /// PageWrite/Commit framing overhead on the bulk insert hot path.
-    /// Replay applies every contained record in order.
     BulkUpsertEntityRecords {
         collection: String,
         records: Vec<Vec<u8>>,
     },
-    /// Atomic full-collection replace — issue #595 slice 9c.
-    /// Replay drops the in-memory collection state and rebuilds it
-    /// from the contained records. Used by REFRESH MATERIALIZED VIEW
-    /// so a concurrent reader sees either the prior contents or the
-    /// new contents, never a partial state, and a crash mid-refresh
-    /// leaves the prior contents intact on recovery (the action is
-    /// only durable once the WAL commit lands).
     RefreshCollection {
         collection: String,
         records: Vec<Vec<u8>>,
     },
-    /// Single-file collection contracts must survive acknowledged DDL even
-    /// when no snapshot checkpoint has run before process loss.
     SetAuxMetadata {
         bytes: Vec<u8>,
     },
-    /// Compact MVCC bulk tombstone stamp: records only `(stamp, branch_epoch, entity_ids)`
-    /// instead of re-serializing full row payloads on bulk `DELETE`.
     BulkStampXmax {
         collection: String,
         stamp: u64,
         branch_epoch: Option<u64>,
         entity_ids: Vec<u64>,
     },
-    /// Compact physical bulk delete: one WAL action carrying N deleted entity IDs
-    /// (used by `VACUUM` physical tombstone reclamation instead of N single frames).
     BulkDeleteEntityRecords {
         collection: String,
         entity_ids: Vec<u64>,
@@ -206,9 +188,6 @@ impl StoreWalAction {
     }
 }
 
-/// Host integration boundary for canonical logical WAL replay. The host applies
-/// pager effects at its existing mutation boundaries; replay targets are private
-/// until recovery completes successfully.
 pub trait StoreReplayTarget {
     fn set_aux_metadata(&self, _bytes: &[u8]) -> Result<(), super::error::StoreError> {
         Err(super::error::StoreError::Serialization(
@@ -252,8 +231,6 @@ pub trait StoreReplayTarget {
     }
 }
 
-/// Apply the existing native action semantics. Hosts retain publication and
-/// rollback responsibilities; recovery targets remain private until success.
 pub fn apply_replayed_action(
     target: &impl StoreReplayTarget,
     action: &StoreWalAction,

@@ -1,4 +1,3 @@
-//! Generation-bound newest-first ledger postings. Source rows remain authoritative.
 use super::control_events::CONTROL_EVENTS_COLLECTION;
 use super::RedDBRuntime;
 use crate::storage::unified::store::secondary_index::{
@@ -38,8 +37,6 @@ impl SecondaryIndexProjector for Projection {
             return Ok(Some(1));
         };
         if id.len() != 36 {
-            // Keep an explicit fallback marker: an incomplete index must never
-            // omit legacy/unsupported rows from an otherwise successful query.
             key[0] = 0;
             return Ok(Some(1));
         }
@@ -93,10 +90,6 @@ fn eligible(query: &TableQuery) -> bool {
         })
 }
 
-/// Visit all visible overlay rows, then only the best qualifying base window.
-/// The caller applies scope/filter and returns whether the row matched. Its
-/// final bounded sort merges the two sets and applies OFFSET/LIMIT once.
-/// Returns false before visiting anything when a complete index is unavailable.
 pub(super) fn try_visit_ordered(
     runtime: &RedDBRuntime,
     query: &TableQuery,
@@ -107,8 +100,6 @@ pub(super) fn try_visit_ordered(
         return Ok(false);
     }
     let store = runtime.db().store();
-    // The caller has reserved scratch/output before taking publication locks.
-    // Pin paired source/postings and fence overlay changes for the whole merge.
     let _publication = store.vault_publication_lock.lock();
     let Some(index) = store.secondary_index(CONTROL_EVENTS_COLLECTION, NAME, &identity()) else {
         return Ok(false);

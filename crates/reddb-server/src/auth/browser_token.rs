@@ -1,52 +1,3 @@
-//! Browser credential layer — the hybrid token model (issue #936, PRD
-//! #930, ADR 0036 §"Connection security", ADR 0029 §Authorization).
-//!
-//! A browser SPA cannot safely hold a long-lived bearer credential: any
-//! token reachable from JavaScript is exfiltrable by an XSS payload. The
-//! hybrid model splits the credential in two:
-//!
-//!   * a **short-lived access JWT** held only in memory (a JS variable),
-//!     presented in the RedWire-over-WSS handshake (ADR 0036) exactly
-//!     where native drivers present a bearer/OAuth-JWT, and
-//!   * a **long-lived refresh token** delivered as an
-//!     `HttpOnly; Secure; SameSite` cookie that JavaScript can never
-//!     read. The browser silently mints a fresh access JWT from it at
-//!     the `/auth/browser/refresh` endpoint.
-//!
-//! Both tokens are HS256 JWTs minted and verified by *this* server with
-//! a single symmetric secret — RedDB is both issuer and verifier, so the
-//! asymmetric RS256/JWKS machinery of [`super::oauth`] (which exists to
-//! trust a *foreign* IdP) is unnecessary weight here. The vetted
-//! `jsonwebtoken` crate owns signature construction and verification;
-//! this module owns the issuer/audience/type/expiry policy on top.
-//!
-//! ## Why access-token rotation does not tear down in-flight streams
-//!
-//! ADR 0029 §Authorization makes the bearer token authenticate only the
-//! *open* of a stream; an internal, unforwarded **stream lease** bound to
-//! the MVCC snapshot pin is the credential consulted for every subsequent
-//! chunk. So when a browser's access JWT expires and it mints a new one
-//! at `/auth/browser/refresh`, the new token is used for the *next*
-//! handshake — the streams already accepted on the live RedWire
-//! connection keep flowing under their leases, untouched. The refresh
-//! cadence is decoupled from result-set delivery time. This module mints
-//! the tokens; that decoupling lives in the stream lease (see
-//! `crate::server::output_stream`) and is exercised end-to-end by the
-//! issue-#936 integration test.
-//!
-//! ## What this module deliberately does not do
-//!
-//! mTLS stays native-only (ADR 0036): browser client certificates are
-//! hostile UX, so there is no browser mTLS path here. The access JWT /
-//! refresh cookie pair is the browser's sole credential.
-//!
-//! Each login has a stable session ID. The access JWT carries it in `sid`
-//! and the refresh token carries it in the family portion of its `jti`.
-//! Rotation atomically replaces the live member of the family. A new RedWire
-//! connection checks the signed access JWT and reads the current family from
-//! the database credential registry. The connection rechecks that family before
-//! admitting each new data command. Logout removes the family for this login.
-
 use super::credential_registry::{
     owner_key, session_keys, CredentialRegistry, Grant, LoginGrantMemo,
 };
@@ -59,18 +10,8 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 
 use super::Role;
 
-/// Minimum HS256 secret length. RFC 7518 §3.2 requires a key at least as
-/// long as the HMAC output (256 bits / 32 bytes); a shorter key is a
-/// silent downgrade of the signature's security, so we reject it at
-/// construction rather than mint weakly-keyed tokens.
 pub const MIN_SECRET_BYTES: usize = 32;
 
-/// `SameSite` cookie attribute for the refresh cookie. `Strict` is the
-/// secure default — the refresh cookie is never attached to a
-/// cross-site navigation, which is the cleanest CSRF posture for a
-/// same-origin SPA. `Lax`/`None` exist for deployments that serve the
-/// SPA from a different site; `None` *requires* `Secure` (enforced in
-/// [`BrowserTokenConfig::sanitised`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameSite {
     Strict,
@@ -88,40 +29,20 @@ impl SameSite {
     }
 }
 
-/// Configuration for the hybrid-token authority. Secure by default:
-/// `Secure` cookies, `SameSite=Strict`, a short access TTL, and an
-/// `HttpOnly` refresh cookie.
 #[derive(Debug, Clone)]
 pub struct BrowserTokenConfig {
-    /// HS256 signing/verification secret. Must be ≥ [`MIN_SECRET_BYTES`].
     pub secret: Vec<u8>,
-    /// `iss` claim stamped on every token and required on verify.
     pub issuer: String,
-    /// `aud` claim stamped on every token and required on verify.
     pub audience: String,
-    /// Access-JWT lifetime, seconds. Short by design (default 15 min):
-    /// the blast radius of a leaked in-memory access token is one TTL.
     pub access_ttl_secs: i64,
-    /// Refresh-cookie lifetime, seconds (default 30 days). Bounds how
-    /// long a stolen refresh cookie is useful and sets the cookie's
-    /// `Max-Age`.
     pub refresh_ttl_secs: i64,
-    /// `Secure` attribute on the refresh cookie. Default true — the
-    /// cookie must only ride HTTPS. Tests on a clear-text loopback set
-    /// this false explicitly.
     pub cookie_secure: bool,
-    /// `SameSite` attribute on the refresh cookie.
     pub same_site: SameSite,
-    /// Cookie name. Default `reddb_refresh`.
     pub cookie_name: String,
-    /// Cookie `Path` — scopes which requests carry the refresh cookie.
-    /// Default `/auth/browser`, so it reaches `refresh`/`logout` but no
-    /// other endpoint ever sees it.
     pub cookie_path: String,
 }
 
 impl BrowserTokenConfig {
-    /// Build a config with secure defaults around an explicit secret.
     pub fn new(secret: impl Into<Vec<u8>>) -> Self {
         Self {
             secret: secret.into(),
@@ -136,9 +57,6 @@ impl BrowserTokenConfig {
         }
     }
 
-    /// Apply cross-field invariants. `SameSite=None` is meaningless
-    /// without `Secure` (modern browsers reject it), so we force `Secure`
-    /// on rather than mint a cookie the browser will silently drop.
     fn sanitised(mut self) -> Self {
         if self.same_site == SameSite::None {
             self.cookie_secure = true;
@@ -147,9 +65,6 @@ impl BrowserTokenConfig {
     }
 }
 
-/// Mint a unique refresh-token id. 128 bits from the OS CSPRNG: the value
-/// is a registry key rather than a secret (the JWT signature is what
-/// authenticates), but it must not collide across concurrently live tokens.
 fn new_token_id() -> String {
     let mut bytes = [0u8; 16];
     crate::crypto::os_random::fill_bytes(&mut bytes)
@@ -161,7 +76,6 @@ fn epoch_ms(seconds: i64) -> u128 {
     u128::from(u64::try_from(seconds).unwrap_or_default()) * 1000
 }
 
-/// The identity carried by a validated browser token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserIdentity {
     pub username: String,
@@ -169,8 +83,6 @@ pub struct BrowserIdentity {
     pub role: Role,
 }
 
-/// Claims verified at admission. The owner key and login ID suffice for later
-/// registry checks without retaining the bearer JWT or renewing its lifetime.
 pub(crate) struct VerifiedBrowserCredential {
     pub(crate) identity: BrowserIdentity,
     owner: String,
@@ -179,27 +91,13 @@ pub(crate) struct VerifiedBrowserCredential {
     grant_memo: LoginGrantMemo,
 }
 
-/// Reasons a token is refused. Kept distinct so the WS handshake and the
-/// refresh endpoint can log *why* without leaking detail to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserTokenError {
-    /// Signature, issuer, audience, or structural decode failure. The
-    /// string is for server-side logs only.
     Decode(String),
-    /// A refresh token was presented where an access token was required,
-    /// or vice-versa. A refresh token must never authenticate a session
-    /// directly — it only mints access tokens.
-    WrongType {
-        expected: TokenType,
-        got: String,
-    },
-    /// `exp` is at or before now.
+    WrongType { expected: TokenType, got: String },
     Expired,
-    /// `nbf` is in the future.
     NotYetValid,
-    /// The embedded `role` claim is not a known [`Role`].
     BadRole(String),
-    /// The token no longer identifies an active login or refresh grant.
     Revoked,
     Unavailable,
 }
@@ -226,10 +124,6 @@ impl std::fmt::Display for BrowserTokenError {
 
 impl std::error::Error for BrowserTokenError {}
 
-/// Which leg of the hybrid pair a token is. Stamped into the `typ` claim
-/// and checked on verify so a refresh token can never be replayed as a
-/// session credential (and an access token can never be replayed at the
-/// refresh endpoint).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
     Access,
@@ -245,9 +139,6 @@ impl TokenType {
     }
 }
 
-/// JWT claim set. `exp`/`iat` are unix seconds. `typ` discriminates the
-/// pair; `tenant` is omitted entirely when the identity is
-/// platform-scoped so the wire form stays minimal.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Claims {
     iss: String,
@@ -261,28 +152,19 @@ struct Claims {
     role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tenant: Option<String>,
-    /// Access tokens name the login that issued them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sid: Option<String>,
-    /// Refresh tokens identify the current member of a login's family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jti: Option<String>,
 }
 
-/// The pair returned to the browser by a successful login / refresh: the
-/// access JWT (held in memory) and the refresh JWT (set as a cookie).
 #[derive(Debug, Clone)]
 pub struct IssuedTokens {
     pub access_token: String,
-    /// Seconds until the access token expires — the SPA schedules its
-    /// silent refresh a little before this.
     pub access_expires_in: i64,
     pub refresh_token: String,
 }
 
-/// Mints and verifies the hybrid-token pair for the browser credential
-/// layer. Cheap to clone the `Arc` the runtime holds; the keys inside are
-/// derived once at construction.
 pub struct BrowserTokenAuthority {
     config: BrowserTokenConfig,
     encoding: EncodingKey,
@@ -292,7 +174,6 @@ pub struct BrowserTokenAuthority {
 
 impl std::fmt::Debug for BrowserTokenAuthority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never render the keys.
         f.debug_struct("BrowserTokenAuthority")
             .field("issuer", &self.config.issuer)
             .field("audience", &self.config.audience)
@@ -303,9 +184,6 @@ impl std::fmt::Debug for BrowserTokenAuthority {
 }
 
 impl BrowserTokenAuthority {
-    /// Construct an authority. Fails if the secret is shorter than
-    /// [`MIN_SECRET_BYTES`] — a weak key is rejected loudly rather than
-    /// silently weakening every token.
     pub fn new(config: BrowserTokenConfig) -> Result<Self, String> {
         if config.secret.len() < MIN_SECRET_BYTES {
             return Err(format!(
@@ -332,14 +210,11 @@ impl BrowserTokenAuthority {
         &self.config.cookie_name
     }
 
-    /// Mint an access + refresh pair for an authenticated identity at
-    /// `now` (unix seconds). Used by `/auth/browser/login`.
     pub fn issue(&self, identity: &BrowserIdentity, now: i64) -> Result<IssuedTokens, String> {
         self.replace(identity, now, None, None)
             .map_err(|e| e.to_string())
     }
 
-    /// Number of registered refresh credentials, for diagnostics.
     pub fn live_refresh_count(&self) -> usize {
         self.registry.read().refresh_count().unwrap_or_default()
     }
@@ -394,8 +269,6 @@ impl BrowserTokenAuthority {
         previous: Option<&str>,
         account: Option<&str>,
     ) -> Result<IssuedTokens, BrowserTokenError> {
-        // Each login owns one refresh family. Only its current member can
-        // rotate, but an in-flight logout can still withdraw its successor.
         let family = previous
             .and_then(|key| key.strip_prefix("r:"))
             .and_then(|id| id.split_once('.'))
@@ -454,7 +327,6 @@ impl BrowserTokenAuthority {
         })
     }
 
-    /// Mint access for the same login from a live refresh token.
     pub fn issue_access(&self, refresh: &str, now: i64) -> Result<String, String> {
         let credential = self
             .validate(refresh, TokenType::Refresh, now)
@@ -557,7 +429,6 @@ impl BrowserTokenAuthority {
             })
     }
 
-    /// Verify an access token presented in the RedWire WS handshake.
     pub fn validate_access(
         &self,
         token: &str,
@@ -567,8 +438,6 @@ impl BrowserTokenAuthority {
             .map(|credential| credential.identity)
     }
 
-    /// Verify a refresh token presented (as a cookie) at the refresh
-    /// endpoint.
     pub fn validate_refresh(
         &self,
         token: &str,
@@ -578,10 +447,6 @@ impl BrowserTokenAuthority {
             .map(|credential| credential.identity)
     }
 
-    /// Signature + issuer + audience are verified by the vetted
-    /// `jsonwebtoken` decode; the temporal checks (`exp`/`nbf`) run here
-    /// against the injected `now` so the clock is testable — mirroring
-    /// the injected-clock pattern of [`super::oauth::OAuthValidator`].
     pub(crate) fn validate(
         &self,
         token: &str,
@@ -591,10 +456,6 @@ impl BrowserTokenAuthority {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.set_audience(&[self.config.audience.as_str()]);
-        // We own the clock: disable the library's own exp/nbf checks (it
-        // reads the wall clock, which tests cannot freeze) and enforce
-        // them below against the injected `now`. The signature, `iss`,
-        // and `aud` checks the library *does* run are the security core.
         validation.validate_exp = false;
         validation.validate_nbf = false;
         validation.required_spec_claims = HashSet::new();
@@ -666,16 +527,10 @@ impl BrowserTokenAuthority {
         Ok(())
     }
 
-    /// `Set-Cookie` value that installs the refresh token. `HttpOnly`
-    /// (unreadable from JS), plus the configured `Secure`/`SameSite`/
-    /// `Path` and a `Max-Age` matching the refresh TTL.
     pub fn refresh_cookie(&self, refresh_token: &str) -> String {
         self.build_cookie(refresh_token, self.config.refresh_ttl_secs)
     }
 
-    /// `Set-Cookie` value that clears the refresh cookie (logout). Empty
-    /// value, `Max-Age=0`, same attributes so the browser matches and
-    /// evicts it.
     pub fn clear_cookie(&self) -> String {
         self.build_cookie("", 0)
     }
@@ -696,9 +551,6 @@ impl BrowserTokenAuthority {
     }
 }
 
-/// Extract a named cookie's value from a raw `Cookie:` request header.
-/// Returns the first match. Cookie values are not URL-decoded — JWT
-/// compact serialization is already cookie-safe (base64url + `.`).
 pub fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     cookie_header.split(';').find_map(|pair| {
         let pair = pair.trim();
@@ -765,7 +617,6 @@ mod tests {
     fn expired_access_token_rejected() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        // 15-minute TTL; ask at now + 16 minutes.
         let err = auth
             .validate_access(&tokens.access_token, NOW + 16 * 60)
             .unwrap_err();
@@ -776,7 +627,6 @@ mod tests {
     fn not_yet_valid_token_rejected() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        // nbf = NOW; validate at NOW - 10.
         let err = auth
             .validate_access(&tokens.access_token, NOW - 10)
             .unwrap_err();
@@ -785,9 +635,6 @@ mod tests {
 
     #[test]
     fn refresh_token_cannot_authenticate_a_session() {
-        // A refresh token presented where an access token is required
-        // (the WS handshake) must be refused on type, even though its
-        // signature is perfectly valid.
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
         let err = auth
@@ -810,11 +657,8 @@ mod tests {
     fn refresh_validates_and_mints_new_access() {
         let auth = authority();
         let tokens = auth.issue(&identity(), NOW).unwrap();
-        // Later, the cookie is replayed to mint a new access token.
         let later = NOW + 10 * 60;
         let new_access = auth.issue_access(&tokens.refresh_token, later).unwrap();
-        // The freshly-minted access token is valid well past the
-        // original access token's expiry — refresh genuinely extends.
         let got = auth.validate_access(&new_access, NOW + 20 * 60).unwrap();
         assert_eq!(got, identity());
     }
@@ -871,7 +715,7 @@ mod tests {
     fn samesite_none_forces_secure() {
         let mut cfg = BrowserTokenConfig::new(b"0123456789abcdef0123456789abcdef".to_vec());
         cfg.same_site = SameSite::None;
-        cfg.cookie_secure = false; // should be overridden
+        cfg.cookie_secure = false;
         let auth = BrowserTokenAuthority::new(cfg).unwrap();
         let cookie = auth.refresh_cookie("x");
         assert!(cookie.contains("SameSite=None"));

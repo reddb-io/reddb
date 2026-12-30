@@ -1,6 +1,3 @@
-//! Build this fixture under crates/reddb-server/src/bin in each revision with
-//! cargo build --release --locked -p reddb-io-server --bin redwire_session_bench.
-//! The same client executable measures both sets of workers. See run.py.
 use std::io::{self, Read};
 use std::net::TcpListener as StdListener;
 use std::path::Path;

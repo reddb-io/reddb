@@ -5,10 +5,6 @@ import 'dart:typed_data';
 import '../value.dart';
 import 'frame.dart';
 
-/// Parameter value codec for RedWire `QueryWithParams` frames.
-///
-/// Mirrors the engine-side Value tag table. Each parameter is encoded as one
-/// tag byte followed by either a fixed-width scalar or a little-endian length.
 class ValueCodec {
   static const int tagNull = 0x00;
   static const int tagBool = 0x01;

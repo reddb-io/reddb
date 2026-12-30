@@ -1,13 +1,3 @@
-//! RedWire Express Binary Queue & Credit-Based Push/Prefetch Streaming (`M-11` Wave 3).
-//!
-//! Handles:
-//! - `MessageKind::QueuePush` (`0x36`): zero-RQL-parser binary single/batch push.
-//! - `MessageKind::QueueAck` (`0x35`): zero-RQL-parser binary batch ACK with
-//!   optional atomic credit replenishment on the matching `stream_id`.
-//! - `MessageKind::QueueSubscribe` (`0x34`): persistent credit-based server-push
-//!   prefetch stream delivering compact binary `QueueEventPush` batches over
-//!   `stream_id` with zero client polling round trips.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -30,11 +20,8 @@ use super::queue_wait as qw;
 use crate::runtime::queue_wait_registry::WaitOutcome;
 use crate::runtime::{QueueCaller, RedDBRuntime};
 
-/// How long an idle subscription waits before it checks again what it may read.
-/// Every delivery checks that first, however short the wait was.
 const IDLE_RECHECK: Duration = Duration::from_secs(5);
 
-/// Per-subscription shared credit & cancellation control block.
 pub(crate) struct QueueSubscriptionState {
     credits: AtomicU32,
     credit_notify: Notify,
@@ -86,7 +73,6 @@ impl QueueSubscriptionState {
     }
 }
 
-/// Connection-scoped registry of active credit-based `QueueSubscribe` streams.
 #[derive(Default)]
 pub(crate) struct QueueSubscriptionRegistry {
     active: Mutex<HashMap<u16, Arc<QueueSubscriptionState>>>,
@@ -163,7 +149,6 @@ fn escape_sql_literal(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Execute `MessageKind::QueuePush` (`0x36`) directly without RQL lexing/parsing.
 pub(crate) fn run_queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     super::session::reply_after_commit_policy(runtime, frame, || queue_push(runtime, frame))
 }
@@ -273,8 +258,6 @@ fn queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     build_dispatch_reply_frame(frame.correlation_id, MessageKind::BulkOk, payload)
 }
 
-/// Execute `MessageKind::QueueAck` (`0x35`) directly without RQL lexing/parsing,
-/// atomically refilling prefetch credits on `frame.stream_id` when requested.
 pub(crate) fn run_queue_ack(
     runtime: &RedDBRuntime,
     frame: &Frame,
@@ -319,8 +302,6 @@ fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegi
     });
 
     let acknowledged = runtime.execute_prepared_query_clustered(raw_sql, expr);
-    // The messages are acknowledged here, so their credits are free even when
-    // the replicas have not confirmed it or do not get it.
     let stored = matches!(
         acknowledged,
         Ok(_) | Err(crate::api::RedDBError::CommitUncertain { .. })
@@ -344,7 +325,6 @@ fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegi
     reply
 }
 
-/// Spawn a persistent credit-based push/prefetch consumer task on `queue_wait_tasks`.
 pub(crate) async fn run_queue_subscribe_task(
     runtime: Arc<RedDBRuntime>,
     out_tx: FrameTx,
@@ -416,8 +396,6 @@ pub(crate) async fn run_queue_subscribe_task(
         }
         return;
     };
-
-    // Confirm subscription live via OpenAck before pushing any messages.
     if let Ok(ack) = build_stream_frame(
         corr_id,
         sid,
@@ -437,7 +415,6 @@ pub(crate) async fn run_queue_subscribe_task(
     #[cfg(target_family = "wasm")]
     let is_clustered = false;
     let mut consecutive_empty: u32 = 0;
-    // The error ends the subscription, and the client sees why.
     let fail = |err: crate::RedDBError| {
         qw::build_queue_wait_error_frame(
             corr_id,
@@ -458,14 +435,12 @@ pub(crate) async fn run_queue_subscribe_task(
             let cancel_fut = state.cancel_notify.notified();
             tokio::pin!(credit_fut);
             tokio::pin!(cancel_fut);
-            // Re-check after arming notifications to prevent lost wakes.
             if state.is_cancelled() || state.available_credits() > 0 {
                 continue;
             }
             tokio::select! {
                 _ = &mut credit_fut => {}
                 _ = &mut cancel_fut => break,
-                // In a cluster the owner of the queue checks each delivery.
                 _ = tokio::time::sleep(IDLE_RECHECK), if !is_clustered => {
                     let allowed = runtime
                         .redwire_queue_subscribe_check(
@@ -486,8 +461,6 @@ pub(crate) async fn run_queue_subscribe_task(
             }
             continue;
         }
-
-        // Snapshot wake generation BEFORE probing so concurrent pushes never miss a wake.
         let waiter = registry.async_waiter(&wait_scope, &req.queue);
         let claim_limit = (credits as usize).min(max_batch);
         let (delivered, next_available_at_ns) = match runtime
@@ -539,12 +512,6 @@ pub(crate) async fn run_queue_subscribe_task(
             }
             continue;
         }
-
-        // Queue currently empty: park asynchronously until a push wakes us,
-        // a delayed message matures, or the client cancels the stream.
-        // In clustered mode, another cluster node may push to the queue owner
-        // without triggering this node's local `QueueWaitRegistry`, so bound
-        // the park horizon with a smooth adaptive remote-wake interval.
         let max_park = if is_clustered {
             crate::runtime::impl_queue::clustered_wait_poll_interval(consecutive_empty)
         } else {
@@ -594,7 +561,6 @@ pub(crate) async fn run_queue_subscribe_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::wire::redwire::start_redwire_listener_on;
     use reddb_wire::redwire::{
         build_auth_response_anonymous_payload, build_client_hello_frame, build_query_frame,
@@ -629,7 +595,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_binary_queue_push_credit_subscribe_ack_refill_and_cancel() {
-        let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let rt_srv = Arc::clone(&rt);
@@ -638,8 +604,6 @@ mod tests {
         });
 
         let mut client = connect_anonymous(addr).await;
-
-        // Create a VOLATILE-lease queue + consumer group via standard Query frame.
         for (cid, sql) in [
             (10, "CREATE QUEUE qstream LEASE_DURABILITY VOLATILE"),
             (11, "QUEUE GROUP CREATE qstream workers"),
@@ -649,8 +613,6 @@ mod tests {
             let r = read_frame_async(&mut client).await.expect("reply");
             assert_eq!(r.kind, MessageKind::Result, "sql failed: {sql}");
         }
-
-        // Push 6 messages using Express Binary QueuePush (zero RQL parsing).
         let push_payload = encode_queue_push(&QueuePushRequest {
             queue: "qstream".into(),
             side: BinaryQueueSide::Right,
@@ -669,8 +631,6 @@ mod tests {
         assert_eq!(push_ok.kind, MessageKind::BulkOk);
         let pushed_ids = decode_queue_push_ok(&push_ok.payload).expect("decode ids");
         assert_eq!(pushed_ids.len(), 6);
-
-        // Open credit-based push subscription: prefetch=4, max_batch=2 on stream_id=7.
         let sub_payload = encode_queue_subscribe(&QueueSubscribeRequest {
             queue: "qstream".into(),
             group: "workers".into(),
@@ -689,8 +649,6 @@ mod tests {
         let open_ack = read_frame_async(&mut client).await.expect("open ack");
         assert_eq!(open_ack.kind, MessageKind::OpenAck);
         assert_eq!(open_ack.stream_id, 7);
-
-        // Server pushes 2 batches of 2 (4 messages = prefetch budget) immediately without polling.
         let b1 = read_frame_async(&mut client).await.expect("batch 1");
         assert_eq!(b1.kind, MessageKind::QueueEventPush);
         assert_eq!(b1.stream_id, 7);
@@ -701,17 +659,12 @@ mod tests {
         assert_eq!(b2.kind, MessageKind::QueueEventPush);
         let msgs2 = decode_queue_push_batch_event(&b2.payload).expect("decode b2");
         assert_eq!(msgs2.len(), 2);
-
-        // At 0 credits, server must NOT push batch 3 yet!
         assert!(
             tokio::time::timeout(Duration::from_millis(80), read_frame_async(&mut client))
                 .await
                 .is_err(),
             "subscription must respect zero prefetch credits"
         );
-
-        // ACK batch 1 + batch 2 with auto_refill_credits=true on stream_id=7 ->
-        // server immediately pushes remaining 2 messages (batch 3) with zero poll RTT!
         let ack_ids: Vec<u64> = msgs1
             .iter()
             .chain(msgs2.iter())
@@ -730,8 +683,6 @@ mod tests {
             .write_all(&encode_frame(&ack_frame))
             .await
             .expect("send ack");
-
-        // Receive BulkOk + pushed batch 3 (order between ack reply and async push can interleave).
         let mut got_ack_ok = false;
         let mut msgs3 = Vec::new();
         for _ in 0..2 {
@@ -766,8 +717,6 @@ mod tests {
             all_payloads,
             vec!["job-0", "job-1", "job-2", "job-3", "job-4", "job-5"]
         );
-
-        // ACK final 2 messages and cancel subscription cleanly.
         let ack2 = build_stream_frame(
             15,
             7,
@@ -801,7 +750,7 @@ mod tests {
         assert_eq!(end.kind, MessageKind::StreamEnd);
         assert_eq!(end.stream_id, 7);
 
-        let len_res = rt.execute_query("QUEUE LEN qstream").expect("len");
+        let len_res = rt.exec("QUEUE LEN qstream");
         assert_eq!(
             len_res.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
@@ -827,33 +776,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_read_count_zero_validates_group_without_claiming_messages() {
-        let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
-        rt.execute_query("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE")
-            .expect("create queue");
-        rt.execute_query("QUEUE GROUP CREATE qzero workers")
-            .expect("create group");
-        rt.execute_query("QUEUE PUSH qzero 'stay-ready'")
-            .expect("push");
-
-        // COUNT 0 validates queue + group with zero claims.
-        let probe = rt
-            .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0")
-            .expect("count 0 probe");
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+        rt.exec("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE");
+        rt.exec("QUEUE GROUP CREATE qzero workers");
+        rt.exec("QUEUE PUSH qzero 'stay-ready'");
+        let probe = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0");
         assert!(probe.result.records.is_empty());
-
-        // Missing group still fails cleanly.
-        let err = rt
-            .execute_query("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0")
-            .expect_err("missing group must fail");
+        let err = rt.exec_err("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0");
         assert!(
             err.to_string().contains("missing_grp"),
             "unexpected error: {err}"
         );
-
-        // Message must remain unclaimed and deliverable to the next real read.
-        let real = rt
-            .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1")
-            .expect("real read");
+        let real = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(real.result.records.len(), 1);
     }
 }

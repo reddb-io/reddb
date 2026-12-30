@@ -1,16 +1,13 @@
-//! CREATE INDEX reads every row. Its answer must not tell a user about values
-//! that a SELECT of the same user would not show.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
 const DENIED: &str = "permission denied: a policy denies you";
 
-/// The answer of the statement, or its error.
 fn run(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
     match runtime.execute_query(sql) {
         Ok(result) => Ok(format!("{:?}", result.result.records)),
@@ -22,8 +19,6 @@ fn ok(runtime: &RedDBRuntime, sql: &str) -> String {
     run(runtime, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// Run as a user who may do everything except read `pay.salary` and
-/// `docs.deep.pin`.
 fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
     struct Reset;
     impl Drop for Reset {
@@ -37,7 +32,7 @@ fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
 }
 
 fn with_clerk(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
         ok(&runtime, sql);
     }
@@ -94,10 +89,8 @@ fn an_index_on_a_denied_column_is_refused_like_a_select() {
     let error = clerk(&runtime, "CREATE UNIQUE INDEX i ON pay (note, salary)")
         .expect_err("one of two columns");
     assert!(error.contains(DENIED), "{error}");
-    // The other columns stay free, and nothing was built by a refused one.
     clerk(&runtime, "CREATE UNIQUE INDEX i ON pay (note)").expect("allowed column");
     clerk(&runtime, "CREATE UNIQUE INDEX j ON docs (deep.org)").expect("allowed field");
-    // The administrator still learns which rows are in the way.
     let error = run(&runtime, "CREATE UNIQUE INDEX twice ON pay (salary)").expect_err("duplicate");
     assert!(error.contains("share the same (salary) key"), "{error}");
     assert!(!error.contains(": rows share"), "{error}");

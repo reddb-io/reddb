@@ -1,5 +1,3 @@
-// Compiled into the two demo service workers. Only the requesting tab owns
-// the database and the list of published fields. Never fall back to HTTP.
 self.addEventListener('message', event => {
   if (event.data?.type === 'rest-ready') event.ports[0]?.postMessage(true)
 })
@@ -22,7 +20,6 @@ async function localRest(event, url) {
   if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) return fail(405, 'Unsupported method')
   if (url.href.length > 4608) return fail(414, 'URL too long')
   let text = ''
-  // Firefox exposes the uploaded bytes through blob() but can omit Request.body.
   if (method !== 'GET') {
     const stream = body ?? (await event.request.blob()).stream()
     const reader = stream.getReader()

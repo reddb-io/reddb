@@ -1,22 +1,8 @@
-// Regression coverage for issue #555 — Documents: SQL aggregates +
-// stable `COUNT(*) AS count` alias.
-//
-// Each test maps to one bullet in the issue's `## Acceptance` list:
-//   - Each aggregate (COUNT/SUM/AVG/MIN/MAX) produces the expected
-//     result over a document collection.
-//   - `COUNT(*) AS count` returns column name exactly `count`.
-//   - `GROUP BY body.field` works.
-//   - Regression tests for aggregates + alias stability.
-//
-// User stories: PRD #449 #14, #15.
-
+use crate::runtime_ext::rt as runtime;
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn numeric(value: &Value) -> f64 {
     match value {
@@ -39,12 +25,8 @@ fn first_numeric_for(record: &UnifiedRecord, candidates: &[&str]) -> f64 {
     );
 }
 
-// Seed five documents with a known shape:
-//   { "level": "info" | "warn" | "error", "score": <int> }
-// COUNT/SUM/AVG/MIN/MAX of `score` are deterministic.
 fn seed_documents(rt: &RedDBRuntime, collection: &str) {
-    rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
-        .expect("CREATE DOCUMENT");
+    rt.exec(&format!("CREATE DOCUMENT {collection}"));
     let docs = [
         r#"{"level":"info","score":10}"#,
         r#"{"level":"info","score":20}"#,
@@ -53,53 +35,42 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str) {
         r#"{"level":"error","score":50}"#,
     ];
     for d in docs {
-        rt.execute_query(&format!("INSERT INTO {collection} DOCUMENT VALUES ({d})"))
-            .expect("INSERT DOCUMENT");
+        rt.exec(&format!("INSERT INTO {collection} DOCUMENT VALUES ({d})"));
     }
 }
 
 #[test]
 fn repeated_document_inserts_keep_single_scalar_values_inside_their_containers() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT cached_docs").unwrap();
+    rt.exec("CREATE DOCUMENT cached_docs");
     for score in [10, 20, 10] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             r#"INSERT INTO cached_docs DOCUMENT VALUES ({{"score":{score}}})"#
-        ))
-        .expect("one JSON field is not a scalar bind");
+        ));
     }
-    let page = rt
-        .execute_query("SELECT SUM(body.score) AS total FROM cached_docs")
-        .unwrap();
+    let page = rt.exec("SELECT SUM(body.score) AS total FROM cached_docs");
     assert_eq!(page.result.records.len(), 1);
     assert_eq!(first_numeric_for(&page.result.records[0], &["total"]), 40.0);
 }
 
-// Bullet 1: each aggregate produces the expected result over a doc collection.
-// COUNT(*) over the whole collection.
 #[test]
 fn sql_count_star_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_count_star");
 
-    let page = rt
-        .execute_query("SELECT COUNT(*) FROM issue555_count_star")
-        .expect("SELECT COUNT(*) FROM doc_collection should succeed");
+    let page = rt.exec("SELECT COUNT(*) FROM issue555_count_star");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let count = first_numeric_for(record, &["COUNT(*)", "count(*)", "COUNT", "count"]);
     assert_eq!(count, 5.0);
 }
 
-// Bullet 2: `COUNT(*) AS count` returns column name exactly `count`.
 #[test]
 fn sql_count_star_as_count_returns_stable_count_column_name() {
     let rt = runtime();
     seed_documents(&rt, "issue555_count_alias");
 
-    let page = rt
-        .execute_query("SELECT COUNT(*) AS count FROM issue555_count_alias")
-        .expect("SELECT COUNT(*) AS count FROM doc_collection should succeed");
+    let page = rt.exec("SELECT COUNT(*) AS count FROM issue555_count_alias");
     assert_eq!(
         page.result.columns,
         vec!["count".to_string()],
@@ -114,84 +85,64 @@ fn sql_count_star_as_count_returns_stable_count_column_name() {
     assert_eq!(numeric(value), 5.0);
 }
 
-// Bullet 1 cont. — SUM(body.score).
 #[test]
 fn sql_sum_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_sum");
 
-    let page = rt
-        .execute_query("SELECT SUM(body.score) AS total FROM issue555_sum")
-        .expect("SELECT SUM(body.score) should succeed");
+    let page = rt.exec("SELECT SUM(body.score) AS total FROM issue555_sum");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let total = numeric(record.get("total").expect("total column"));
     assert_eq!(total, 150.0);
 }
 
-// Bullet 1 cont. — AVG(body.score).
 #[test]
 fn sql_avg_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_avg");
 
-    let page = rt
-        .execute_query("SELECT AVG(body.score) AS avg_score FROM issue555_avg")
-        .expect("SELECT AVG(body.score) should succeed");
+    let page = rt.exec("SELECT AVG(body.score) AS avg_score FROM issue555_avg");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let avg = numeric(record.get("avg_score").expect("avg_score column"));
     assert_eq!(avg, 30.0);
 }
 
-// Bullet 1 cont. — MIN(body.score).
 #[test]
 fn sql_min_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_min");
 
-    let page = rt
-        .execute_query("SELECT MIN(body.score) AS lowest FROM issue555_min")
-        .expect("SELECT MIN(body.score) should succeed");
+    let page = rt.exec("SELECT MIN(body.score) AS lowest FROM issue555_min");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let min = numeric(record.get("lowest").expect("lowest column"));
     assert_eq!(min, 10.0);
 }
 
-// Bullet 1 cont. — MAX(body.score).
 #[test]
 fn sql_max_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_max");
 
-    let page = rt
-        .execute_query("SELECT MAX(body.score) AS max_score FROM issue555_max")
-        .expect("SELECT MAX(body.score) should succeed");
+    let page = rt.exec("SELECT MAX(body.score) AS max_score FROM issue555_max");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let max = numeric(record.get("max_score").expect("max_score column"));
     assert_eq!(max, 50.0);
 }
 
-// Bullet 3: `GROUP BY body.field` works. Combined with COUNT and
-// stable alias surface.
 #[test]
 fn sql_group_by_body_field_with_count_alias() {
     let rt = runtime();
     seed_documents(&rt, "issue555_group_by");
 
-    let page = rt
-        .execute_query(
-            "SELECT body.level, COUNT(*) AS count FROM issue555_group_by \
+    let page = rt.exec(
+        "SELECT body.level, COUNT(*) AS count FROM issue555_group_by \
              GROUP BY body.level ORDER BY body.level",
-        )
-        .expect("GROUP BY body.field with COUNT(*) AS count should succeed");
+    );
     assert_eq!(page.result.records.len(), 3);
-
-    // Collect (level, count) tuples — accept any reasonable column
-    // name for the grouping key (body.level, body.LEVEL, level) so
-    // the contract pinned here is the *value*, not the casing.
     let mut tuples: Vec<(String, u64)> = page
         .result
         .records

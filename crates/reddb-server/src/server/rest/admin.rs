@@ -42,8 +42,6 @@ impl RedDBServer {
                 .map_err(|_| json_error(403, "forbidden"))?;
             rt.check_write(crate::runtime::write_gate::WriteKind::Ddl)
                 .map_err(|_| json_error(503, "A writable database is required"))?;
-            // Use the same hierarchy as visitor writes. This serializes grants,
-            // revocations and replacements for one table across server handles.
             let mut locks = LockerGuard::new(rt.lock_manager());
             for (resource, mode) in [
                 (LockResource::Global, LockMode::IntentExclusive),
@@ -194,8 +192,6 @@ impl RedDBServer {
             if replacement.is_some() {
                 validate_table(rt, &parsed, name)?;
             }
-            // SET CONFIG uses this same reentrant store lock. Only compare and
-            // persist under it; schema validation does not hold the storage lock.
             let guard = store.vault_publication_lock.lock();
             if config(rt, CATALOG_KEY)? != before {
                 continue;

@@ -1,5 +1,3 @@
-//! Reuse native table results only after the statement's live IAM, column and
-//! RLS checks. The REST reader executes synchronously on the request thread.
 use super::execution_context::{
     current_auth_identity, current_auth_principal, current_connection_id,
     current_snapshot_requires_index_fallback, current_tenant,
@@ -64,8 +62,6 @@ impl RestReads {
         {
             return None;
         }
-        // Capture before the statement acquires its MVCC snapshot. The native
-        // put verifies both the data epoch and the cache revision under lock.
         let (epoch, revision) = rt.result_cache_snapshot();
         let epoch = epoch.filter(|epoch| *epoch != 0)?;
         let entry = Statement {
@@ -89,8 +85,6 @@ impl Drop for StatementGuard {
     }
 }
 
-// Only ordinary columns, bound scalar comparisons, and the engine's tenant
-// predicate have stable values between requests. Other policies execute live.
 fn column(field: &FieldRef, name: &str) -> bool {
     matches!(field, FieldRef::TableColumn { table, column } if (table.is_empty() || table == name) && !column.is_empty() &&
         column.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
@@ -134,8 +128,6 @@ pub(super) fn authorized(
         {
             return None;
         }
-        // Original SQL fixes fields, ordering and page size. The bound filter
-        // includes the actual values and the exact RLS predicate just applied.
         let identity = (
             current_auth_principal()?,
             current_auth_identity()?,
@@ -151,7 +143,6 @@ pub(super) fn authorized(
     let Some((key, epoch, revision)) = ticket else {
         return execute(table);
     };
-    // A newer entry can appear after this reader acquired its snapshot.
     let hit = rt
         .get_result_cache_entry(&key, Some(epoch))
         .filter(|_| rt.db().store().result_cache_epoch() == Some(epoch));

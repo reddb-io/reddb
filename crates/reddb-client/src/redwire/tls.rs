@@ -1,9 +1,3 @@
-//! TLS / mTLS support for the RedWire client.
-//!
-//! Behind the `redwire-tls` Cargo feature so users that don't
-//! need TLS aren't billed for tokio-rustls + rustls + pemfile in
-//! their dep tree.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,12 +8,6 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 
 use crate::error::{ClientError, ErrorCode, Result};
 
-/// TLS / mTLS configuration for `RedWireClient::connect`.
-///
-/// PEM bytes can be loaded from disk via the `from_files` builder
-/// or passed in directly. mTLS requires both `client_cert` and
-/// `client_key`; server-cert verification can be skipped via
-/// `dangerous_accept_invalid_certs` (dev only).
 #[derive(Debug, Clone, Default)]
 pub struct TlsConfig {
     pub ca_pem: Option<Vec<u8>>,
@@ -34,9 +22,6 @@ impl TlsConfig {
         Self::default()
     }
 
-    /// Convenience builder: read CA / client cert / client key from
-    /// filesystem paths. `client_cert` and `client_key` are
-    /// optional — pass `None` for server-only TLS.
     pub fn from_files(
         ca: Option<&Path>,
         client_cert: Option<&Path>,
@@ -87,9 +72,6 @@ pub(super) async fn wrap_client(
                 .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("add CA cert: {e}")))?;
         }
     } else {
-        // Trust the public WebPKI roots when no explicit CA was supplied.
-        // Allows `reds://` against a public-cert server without forcing
-        // callers to provide a CA bundle through the lower-level API.
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
 

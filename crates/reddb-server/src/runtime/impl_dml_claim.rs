@@ -1,9 +1,3 @@
-//! DML claim-telemetry + compound-assignment helpers extracted from
-//! `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1633); `pub(super)` visibility keeps the
-//! sibling `impl_dml` call sites unchanged.
-
 use super::*;
 use reddb_rql::ast::BinOp;
 

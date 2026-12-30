@@ -1,15 +1,10 @@
-//! Passwords and secrets are not in a dump. `red restore` leaves them empty and
-//! says where, so that nobody takes `***` for a working secret.
-
 use std::collections::BTreeMap;
 
 use reddb::json::{Map, Value as JsonValue};
 use reddb::RedDBRuntime;
 use reddb_rql::ast::InsertEntityType;
 
-/// Stands in a dump for a value that isn't in it.
 const MARK: &str = "$secret";
-/// What earlier versions wrote instead. An ordinary text can say the same.
 const STARS: &str = "***";
 
 pub(super) fn mark() -> JsonValue {
@@ -22,7 +17,6 @@ pub(super) fn is_mark(value: &JsonValue) -> bool {
         .is_some_and(|map| map.len() == 1 && map.get(MARK) == Some(&JsonValue::Null))
 }
 
-/// How many values in `value`, also in an array, are what `is_it` looks for.
 fn count(value: &JsonValue, is_it: fn(&JsonValue) -> bool) -> usize {
     match value.as_object().and_then(|map| map.get("$array")) {
         Some(JsonValue::Array(items)) => items.iter().map(|item| count(item, is_it)).sum(),
@@ -48,17 +42,13 @@ fn stars_to_marks(value: &mut JsonValue) {
     }
 }
 
-/// The secrets of one line.
 pub(crate) enum Found {
-    /// The names of the fields that stay empty.
     Empty(Vec<String>),
-    /// A key or a setting without its value is no use.
     LeaveOut(String),
 }
 
 #[derive(Default)]
 pub(crate) struct Secrets {
-    /// The dump comes from a version that wrote `***`.
     only_stars: bool,
     declared: BTreeMap<String, Vec<String>>,
     empty: BTreeMap<String, usize>,
@@ -74,7 +64,6 @@ impl Secrets {
         }
     }
 
-    /// Look for secrets in `fields`, and mark those that are only `***`.
     pub(crate) fn find(
         &mut self,
         rt: &RedDBRuntime,
@@ -83,7 +72,6 @@ impl Secrets {
         fields: &mut Map<String, JsonValue>,
     ) -> Found {
         let is_setting = collection == "red.config";
-        // `SET CONFIG name = SECRET('...')` stores the stars themselves.
         if self.only_stars || is_setting {
             let declared = self
                 .declared
@@ -141,7 +129,6 @@ impl Secrets {
         })
     }
 
-    /// What the user has to do before the database is complete.
     pub(crate) fn to_set(&self) -> Option<String> {
         let mut places: Vec<String> = self
             .empty

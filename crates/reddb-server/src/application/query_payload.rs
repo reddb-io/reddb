@@ -131,10 +131,8 @@ pub(crate) fn parse_similar_search_input(
         .and_then(JsonValue::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-
-    // Either vector or text must be provided
     let vector = if text.is_some() {
-        Vec::new() // will be generated from text at runtime
+        Vec::new()
     } else {
         json_vector_field(payload, "vector")?
     };

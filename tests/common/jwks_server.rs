@@ -1,19 +1,3 @@
-//! Minimal HTTP/1.1 JWKS endpoint for OAuth-JWT smoke tests.
-//!
-//! Uses raw `tokio::net::TcpListener` + a hand-rolled request
-//! reader so we don't drag axum/hyper into dev-dependencies.
-//! HTTP/1.1 surface is intentionally tiny:
-//!
-//!   GET /.well-known/openid-configuration → discovery JSON
-//!   GET /jwks.json                        → JWK set JSON
-//!
-//! Anything else gets a 404. The server runs until its
-//! `JoinHandle` is aborted by the test.
-//!
-//! The server binds to `127.0.0.1:0` and surfaces the resolved
-//! `SocketAddr` via [`spawn`] so the test can plug it into
-//! `OAuthConfig.jwks_url`.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -21,7 +5,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-/// Handle to a running JWKS server.
 pub struct JwksServer {
     pub addr: SocketAddr,
     pub issuer: String,
@@ -31,8 +14,6 @@ pub struct JwksServer {
 }
 
 impl JwksServer {
-    /// Stop the server. Idempotent — fine to drop the handle
-    /// without calling shutdown explicitly.
     pub fn shutdown(self) {
         self.handle.abort();
     }
@@ -44,10 +25,6 @@ impl Drop for JwksServer {
     }
 }
 
-/// Spin up an in-process JWKS server bound to an OS-picked port.
-///
-/// `jwks_body` is the JSON returned at `/jwks.json`. The
-/// `iss` claim should match the returned `issuer`.
 pub async fn spawn(jwks_body: serde_json::Value) -> JwksServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind jwks");
     let addr = listener.local_addr().expect("local_addr");
@@ -72,8 +49,6 @@ pub async fn spawn(jwks_body: serde_json::Value) -> JwksServer {
                     let discovery = discovery.clone();
                     tokio::spawn(async move {
                         if let Err(err) = serve_one(stream, body, discovery).await {
-                            // Don't escalate — connection drops are
-                            // benign on test teardown.
                             let _ = err;
                         }
                     });
@@ -97,8 +72,6 @@ async fn serve_one(
     jwks_body: Arc<Vec<u8>>,
     discovery: Arc<Vec<u8>>,
 ) -> std::io::Result<()> {
-    // Read request bytes until we hit the end-of-headers marker.
-    // Headers cap at 4 KiB — way more than the GETs we serve need.
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
     loop {
@@ -111,7 +84,6 @@ async fn serve_one(
             break;
         }
         if total == buf.len() {
-            // Headers exceeded the cap — drop the connection.
             return Ok(());
         }
     }

@@ -1,23 +1,5 @@
-//! Keys in `red.config` that are not ordinary settings.
-//!
-//! The engine keeps part of its own state next to the settings: which tables
-//! have row security, which column holds the tenant, partition bounds,
-//! registries, rank sketches, what first boot did, how far replication and
-//! the WAL archive got. Two rules follow from that:
-//!
-//! - Only the statement or the job that owns the state changes it
-//!   (`ALTER TABLE`, `CREATE SEQUENCE`, a backup, ...). The config surfaces
-//!   refuse to write it for everyone: a value written by hand would not
-//!   match the state that it stands for.
-//! - Most of these keys name collections of every tenant, and some values come
-//!   from their rows, so only a platform administrator sees them.
-//!
-//! A new key the engine writes here belongs in one of the lists below, unless
-//! it is a setting an operator may change.
-
 use super::*;
 
-/// State whose keys all share a prefix.
 const STATE_PREFIXES: &[&str] = &[
     "rls.enabled",
     "rls.required",
@@ -26,16 +8,12 @@ const STATE_PREFIXES: &[&str] = &[
     "durability.collection",
     "partition",
     "ranking.sketch",
-    // First boot: whether it ran, for whom, and which settings are managed.
     "system.bootstrap",
-    // Where sketches lived before they had collections of their own. Boot
-    // still reads them, and stops at one it cannot decode.
     "probabilistic.hll",
     "probabilistic.sketch",
     "probabilistic.filter",
 ];
 
-/// State held in one key.
 const STATE_KEYS: &[&str] = &[
     "ranking.entries_json",
     "analytics.metrics.entries_json",
@@ -46,8 +24,6 @@ const STATE_KEYS: &[&str] = &[
     super::integrity_tombstone::TOMBSTONE_KEY,
 ];
 
-/// State under `<prefix>.<object name>.<field>`. These prefixes also hold
-/// settings, or keys an application may have chosen, so the field decides.
 const STATE_FIELDS: &[(&str, &[&str])] = &[
     (
         "collection",
@@ -74,10 +50,6 @@ const STATE_FIELDS: &[(&str, &[&str])] = &[
     ("vault", &["key_scope", "status"]),
 ];
 
-/// Where this node stands: replication, the WAL archive, one-time migrations.
-/// These name no collection, so the ordinary read rules apply. Listed one by
-/// one because an operator may set the others, such as `replication.replica_id`
-/// and `timeline.id`.
 const NODE_STATE: &[&str] = &[
     "replication.state",
     "replication.last_error",
@@ -104,9 +76,6 @@ const NODE_STATE: &[&str] = &[
     "storage.legacy_manifest_imported",
 ];
 
-/// Where the settings of the server lie. They apply to every tenant, so no
-/// user of a tenant writes a key below one of these names. An application
-/// keeps its own settings under another name.
 const SERVER_SETTINGS: &[&str] = &[
     "acl",
     "ai",
@@ -150,18 +119,15 @@ const SERVER_SETTINGS: &[&str] = &[
     "wal",
 ];
 
-/// Whether `key` lies among the settings of the server, in any case.
 pub(crate) fn is_server_setting(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase();
     let name = key.split('.').next().unwrap_or_default();
     SERVER_SETTINGS.contains(&name)
 }
 
-/// Settings of the server's operator that name collections.
 const REST_PUBLICATIONS: &str = "rest.resources";
 const FIELD_CONSISTENCY: &str = "ec";
 
-/// The part of `key` after `prefix` and a dot; empty for the prefix itself.
 fn below<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = key.strip_prefix(prefix)?;
     if rest.is_empty() {
@@ -170,8 +136,6 @@ fn below<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
     rest.strip_prefix('.')
 }
 
-/// Whether `key` holds engine state about collections or first boot. No config
-/// surface writes it, and only a platform administrator reads it.
 fn is_engine_state(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase();
     STATE_KEYS.contains(&key.as_str())
@@ -189,7 +153,6 @@ fn is_engine_state(key: &str) -> bool {
         })
 }
 
-/// Whether `key` holds state that only its owner on this server writes.
 pub(crate) fn is_server_state(key: &str) -> bool {
     is_engine_state(key)
         || NODE_STATE
@@ -197,9 +160,6 @@ pub(crate) fn is_server_state(key: &str) -> bool {
             .any(|state| key.trim().eq_ignore_ascii_case(state))
 }
 
-/// Whether `key` names objects that its reader may not know about. `value` is
-/// the stored one: `CREATE SCHEMA` leaves `schema.<name> = true`, and older
-/// versions let an application keep settings of its own under the prefix.
 pub(crate) fn names_engine_objects(key: &str, value: Option<&Value>) -> bool {
     if is_engine_state(key) {
         return true;
@@ -211,17 +171,13 @@ pub(crate) fn names_engine_objects(key: &str, value: Option<&Value>) -> bool {
             && below(&key, "schema").is_some_and(|name| !name.is_empty()))
 }
 
-/// Refuse a config write that no caller, or not this one, may make.
 pub(crate) fn check_engine_config_write(key: &str) -> RedDBResult<()> {
-    // `CREATE SCHEMA` keeps its names under `schema`. Unlike the state of this
-    // server, they go to the replicas, so the lists above leave them out.
     let is_schema = below(&key.trim().to_ascii_lowercase(), "schema").is_some();
     if is_schema || is_server_state(key) {
         return Err(RedDBError::Query(format!(
             "config key `{key}` holds engine state and cannot be set; change it with the statement that owns it, such as ALTER TABLE"
         )));
     }
-    // The routes that publish collections ask for the same.
     if key.trim().eq_ignore_ascii_case(REST_PUBLICATIONS)
         && !super::authz::privilege::caller_is_platform_admin()
     {
@@ -233,8 +189,6 @@ pub(crate) fn check_engine_config_write(key: &str) -> RedDBResult<()> {
 }
 
 impl RedDBRuntime {
-    /// Whether the caller sees the keys [`names_engine_objects`] is about: a
-    /// platform administrator, embedded use, or a server without auth.
     pub(crate) fn may_read_engine_config(&self) -> bool {
         self.auth_store().is_none() || super::authz::privilege::caller_is_platform_admin()
     }
@@ -259,17 +213,15 @@ mod tests {
 
     fn act<T>((user, tenant, role): User, work: impl FnOnce() -> T) -> T {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, work)
     }
 
-    /// Every value of a result, with JSON spelled out.
     fn text(result: &RuntimeQueryResult) -> String {
         let mut values = Vec::new();
         for record in &result.result.records {
@@ -297,8 +249,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("{}: {statement}: {error}", user.0))
     }
 
-    /// Give every user a policy that allows everything, or no policy at all:
-    /// then the role alone decides.
     fn install_auth(runtime: &RedDBRuntime, policies: bool) {
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -400,7 +350,6 @@ mod tests {
                 setting.key
             );
         }
-        // Settings and catalog entries: written elsewhere, hidden all the same.
         for (key, value) in [
             ("rest.resources", Value::text("{}")),
             ("ec.t.balance.mode", Value::text("sync")),
@@ -411,10 +360,8 @@ mod tests {
         }
     }
 
-    /// What every config surface answers when `user` tries to change `key`.
     fn write_attempts(runtime: &RedDBRuntime, user: User, key: &str) -> Vec<Result<(), String>> {
         let mut outcomes = Vec::new();
-        // SQL takes a segment that starts with a digit only in quotes.
         let name = match key.rsplit_once('.') {
             Some((parent, last)) if last.starts_with(|c: char| c.is_ascii_digit()) => {
                 format!("{parent}.\"{last}\"")
@@ -487,8 +434,6 @@ mod tests {
         }
     }
 
-    /// Nobody writes engine state through a config surface, whatever the role
-    /// and the policies say, and the protections are there after a restart.
     #[test]
     fn config_writes_leave_row_security_and_tenancy_alone() {
         for policies in [true, false] {
@@ -559,7 +504,6 @@ mod tests {
             drop(runtime);
             let runtime = open();
             check(&runtime, "after a restart");
-            // The statements that own the state still change it.
             ok(
                 &runtime,
                 ROOT,
@@ -572,9 +516,6 @@ mod tests {
         }
     }
 
-    /// A database that carries every kind of engine state, some of it from old
-    /// releases, opens and keeps it: the engine's own writes and migrations
-    /// work, and the config surfaces cannot move any of it.
     #[test]
     fn bootstrap_replication_and_archive_state_stay_with_the_engine() {
         let dir = tempfile::tempdir().expect("directory");
@@ -586,7 +527,6 @@ mod tests {
             runtime
         };
         let runtime = open();
-        // Sketches as old releases stored them: hex, next to the settings.
         let mut hll = crate::storage::primitives::hyperloglog::HyperLogLog::new();
         for member in ["a", "b", "c"] {
             hll.add(member.as_bytes());
@@ -653,12 +593,10 @@ mod tests {
             }
         }
         assert_eq!(stored(&runtime), before, "nothing was written");
-        // An operator still names the replica and the timeline.
         for (key, value) in [("replication.replica_id", "r-1"), ("timeline.id", "blue")] {
             ok(&runtime, ROOT, &format!("SET CONFIG {key} = '{value}'"));
             assert_eq!(runtime.config_string(key, ""), value);
         }
-        // So does the engine, for its own part.
         runtime
             .mark_replica_rejoin_rewind_confirmed(2, 6)
             .expect("engine write");
@@ -676,7 +614,6 @@ mod tests {
             Some(Value::Boolean(true))
         );
         assert!(ok(&runtime, ROOT, "HLL COUNT own_old").contains('3'));
-        // First boot is nobody's business but the platform administrator's.
         for user in [ANN, CHIEF, PLAIN] {
             let seen = ok(&runtime, user, "SHOW CONFIG");
             assert!(!seen.contains("system.bootstrap"), "{}: {seen}", user.0);
@@ -684,8 +621,6 @@ mod tests {
         assert!(ok(&runtime, ROOT, "SHOW CONFIG").contains("system.bootstrap.completed"));
     }
 
-    /// The bootstrap manifest can put settings under management. Emptying the
-    /// list of those settings would free them at the next start.
     #[test]
     fn managed_settings_stay_managed_after_a_restart() {
         use crate::cli::bootstrap_manifest::{apply_manifest_file, rehydrate_manifest_registry};
@@ -751,9 +686,6 @@ mod tests {
         assert_managed(&runtime);
     }
 
-    /// `CONFIG()`, `$config` and `KV()` answer the same for a schema that
-    /// exists and for one that does not, and leave the settings of an
-    /// application under the same prefix readable.
     #[test]
     fn a_guessed_schema_name_is_not_confirmed() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -765,7 +697,6 @@ mod tests {
         ] {
             ok(&runtime, ROOT, statement);
         }
-        // As an older version has stored them.
         for (key, value) in [("version", "3"), ("owner", "MARKOWNER")] {
             let value = crate::serde_json::Value::String(value.to_string());
             runtime
@@ -803,7 +734,6 @@ mod tests {
         }
     }
 
-    /// A setting would take the name from `CREATE SCHEMA`, or drop the schema.
     #[test]
     fn only_the_schema_statements_change_schema_names() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -819,7 +749,6 @@ mod tests {
         }
         let error = run(&runtime, ROOT, "CREATE SCHEMA sales").expect_err("it exists");
         assert!(error.contains("already exists"), "{error}");
-        // A name is free again after `DROP SCHEMA`.
         for _ in 0..2 {
             ok(&runtime, ROOT, "CREATE SCHEMA free");
             ok(&runtime, ROOT, "DROP SCHEMA free");
@@ -847,7 +776,6 @@ mod tests {
         install_auth(&runtime, true);
         let matrix = crate::runtime::config_matrix::MATRIX;
         let mut keys: Vec<String> = matrix.iter().map(|entry| entry.key.to_string()).collect();
-        // What the first start stored, and what only the code names.
         runtime
             .db()
             .store()
@@ -908,8 +836,6 @@ mod tests {
         }
     }
 
-    /// Search and ASK read the collections of this scope. The system ones
-    /// describe every tenant.
     #[test]
     fn search_leaves_out_system_collections_for_a_tenant_administrator() {
         for policies in [false, true] {
@@ -934,8 +860,6 @@ mod tests {
         }
     }
 
-    /// No config reader names a collection, or shows a value taken from its
-    /// rows, to a caller other than a platform administrator.
     #[test]
     fn config_readers_do_not_describe_collections() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -964,7 +888,6 @@ mod tests {
         ] {
             ok(&runtime, ROOT, statement);
         }
-        // Written by paths this test does not run.
         for key in [
             "collection_tenants.zzhid_owned",
             "durability.collection.zzhid_async",

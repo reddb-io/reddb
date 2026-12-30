@@ -1,11 +1,9 @@
 import { RedDBError } from './errors.js'
 
 const MAX_REPLICAS = 256
-// Canonical contract: reddb-wire::routing; checked by shared conformance fixtures.
 export const TOPOLOGY_TRANSPORT_METADATA_KEY = 'x-reddb-topology-transport'
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
-/** Canonical v1 topology shared by gRPC and RedWire, including WS. */
 export function decodeTopology(bytes) {
   if (bytes.length < 5) throw new RedDBError('PROTOCOL', 'truncated topology')
   if (bytes[0] !== 1) return null
@@ -56,9 +54,6 @@ export function topologyAddress(address, protocol) {
   }
 }
 
-/** Only a single, conservatively classified SELECT may leave the writer.
- * Unknown functions, CTEs, locking reads and session statements stay there.
- */
 function sqlTokens(sql) {
   if (typeof sql !== 'string' || sql.length > 1_048_576) return null
   const tokens = []

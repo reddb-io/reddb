@@ -1,33 +1,7 @@
-//! Queue lifecycle telemetry — slice 10 of issue #527.
-//!
-//! Process-local Prometheus counters per ADR-0017 that the
-//! `QueueLifecycle` Module bumps on every state transition. Rendered onto the
-//! `/metrics` body alongside the rest of the engine's exposition.
-//!
-//! Series exposed:
-//!
-//! - `queue_delivered_total{queue, group, mode}` — counter, one
-//!   increment per message handed back from a deliver/read call.
-//! - `queue_acked_total{queue, group, mode}` — counter, one
-//!   increment per `ACK`.
-//! - `queue_nacked_total{queue, group, mode, outcome=dlq|retry|drop}`
-//!   — counter, increment per NACK tagged with the lifecycle's
-//!   retirement choice.
-//! - `queue_pending_gauge{queue, group}` — gauge, scraped live
-//!   from `red.queue.meta` at render time so it can't drift from
-//!   the source of truth. Not stored in this module.
-//!
-//! Cardinality is bounded by the catalog: queue + group + mode are
-//! all values the operator already created. No payload data leaks
-//! into label space.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// NACK retirement outcome — mirrors the lifecycle's
-/// `RetirementOutcome` but uses the short Prometheus label string
-/// dashboards already think in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NackOutcomeLabel {
     Retry,
@@ -45,17 +19,10 @@ impl NackOutcomeLabel {
     }
 }
 
-/// Terminal outcome of a `QUEUE READ … WAIT` park lifecycle — slice D
-/// of PRD #718 (#729). One outcome counter increment per `started`
-/// increment; the histogram captures started→resolved duration for the
-/// same lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcomeLabel {
-    /// A notify fired and the post-wake re-probe handed back a message.
     Woken,
-    /// The WAIT budget elapsed without a delivery.
     Timeout,
-    /// The registry was cancelled (shutdown drain).
     Cancelled,
 }
 
@@ -69,9 +36,6 @@ impl WaitOutcomeLabel {
     }
 }
 
-/// Histogram bucket upper bounds in milliseconds for `queue_wait_duration_ms`.
-/// Le-buckets in classical Prometheus shape (each value is `le=<n>`); a
-/// final `+Inf` bucket is emitted by the renderer.
 pub const WAIT_DURATION_BUCKETS_MS: &[u64] = &[10, 50, 100, 500, 1_000, 5_000, 30_000, 60_000];
 
 #[derive(Debug, Default)]
@@ -79,10 +43,6 @@ struct CounterCell {
     value: AtomicU64,
 }
 
-/// Per-`(scope, queue)` histogram snapshot for `queue_wait_duration_ms`.
-/// `bucket_counts[i]` is the cumulative count of samples whose value
-/// is `<= WAIT_DURATION_BUCKETS_MS[i]`; the renderer emits the
-/// trailing `+Inf` bucket as `count` itself.
 #[derive(Debug, Clone, Default)]
 pub struct WaitDurationHistogram {
     pub bucket_counts: Vec<u64>,
@@ -90,24 +50,15 @@ pub struct WaitDurationHistogram {
     pub count: u64,
 }
 
-/// Materialised snapshot returned to the metrics handler. Read-only
-/// — pricing the lock once per scrape is cheap relative to the
-/// rest of `/metrics`.
 #[derive(Debug, Clone, Default)]
 pub struct QueueTelemetrySnapshot {
     pub delivered: Vec<((String, String, String), u64)>,
     pub acked: Vec<((String, String, String), u64)>,
     pub nacked: Vec<((String, String, String, &'static str), u64)>,
-    /// Slice D of PRD #718 (#729) — `queue_wait_started_total` per
-    /// `(scope, queue)`.
     pub wait_started: Vec<((String, String), u64)>,
-    /// `queue_wait_woken_total` per `(scope, queue)`.
     pub wait_woken: Vec<((String, String), u64)>,
-    /// `queue_wait_timed_out_total` per `(scope, queue)`.
     pub wait_timed_out: Vec<((String, String), u64)>,
-    /// `queue_wait_cancelled_total` per `(scope, queue)`.
     pub wait_cancelled: Vec<((String, String), u64)>,
-    /// `queue_wait_duration_ms` histogram per `(scope, queue)`.
     pub wait_duration: Vec<((String, String), WaitDurationHistogram)>,
 }
 
@@ -156,17 +107,9 @@ impl HistogramCell {
 
 #[derive(Debug, Default)]
 pub(crate) struct QueueTelemetryCounters {
-    /// (queue, group, mode) → count. `Mutex<BTreeMap>` keeps the
-    /// render path deterministic for the integration test and is
-    /// cheap relative to a queue operation; the hot path lives on
-    /// the atomic inside the cell.
     delivered: Mutex<BTreeMap<(String, String, String), CounterCell>>,
     acked: Mutex<BTreeMap<(String, String, String), CounterCell>>,
-    /// (queue, group, mode, outcome) → count.
     nacked: Mutex<BTreeMap<(String, String, String, &'static str), CounterCell>>,
-    /// Slice D of PRD #718 (#729) — `(scope, queue)` keyed wait
-    /// counters and histogram. Scope is the registry scope (today
-    /// `current_tenant().unwrap_or_default()`).
     wait_started: Mutex<BTreeMap<(String, String), CounterCell>>,
     wait_woken: Mutex<BTreeMap<(String, String), CounterCell>>,
     wait_timed_out: Mutex<BTreeMap<(String, String), CounterCell>>,
@@ -244,13 +187,6 @@ impl QueueTelemetryCounters {
             .collect()
     }
 
-    // -----------------------------------------------------------------
-    // Wait counters & histogram — slice D of PRD #718 (#729).
-    // -----------------------------------------------------------------
-
-    /// One increment when a WAIT lifecycle enters the park loop (after
-    /// the first non-blocking probe returned empty). Pairs 1:1 with
-    /// exactly one terminal outcome counter increment.
     pub(crate) fn record_wait_started(&self, scope: &str, queue: &str) {
         let key = (scope.to_string(), queue.to_string());
         let mut map = self.wait_started.lock().unwrap_or_else(|p| p.into_inner());
@@ -260,9 +196,6 @@ impl QueueTelemetryCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records the terminal outcome plus the started→resolved duration
-    /// in the histogram. Single point so the counter and histogram can
-    /// never drift apart.
     pub(crate) fn record_wait_outcome(
         &self,
         scope: &str,
@@ -364,16 +297,13 @@ mod tests {
     #[test]
     fn wait_duration_histogram_buckets_observations_correctly() {
         let c = QueueTelemetryCounters::default();
-        // 42ms -> falls in <=50 and all higher buckets.
         c.record_wait_outcome("", "q", WaitOutcomeLabel::Woken, 42);
-        // 750ms -> <=1000 and higher.
         c.record_wait_outcome("", "q", WaitOutcomeLabel::Timeout, 750);
 
         let hist: BTreeMap<_, _> = c.wait_duration_snapshot().into_iter().collect();
         let h = &hist[&("".to_string(), "q".to_string())];
         assert_eq!(h.count, 2);
         assert_eq!(h.sum_ms, 792);
-        // buckets = [10, 50, 100, 500, 1000, 5000, 30000, 60000]
         assert_eq!(
             h.bucket_counts[0], 0,
             "0ms <=10 should be 0 (42 and 750 both above)"

@@ -1,10 +1,3 @@
-//! Structured audit log: every emit site outputs valid JSONL with the
-//! new schema (action / principal / outcome / event_id / source / ts).
-//!
-//! This guards the SOC 2 / HIPAA contract: a downstream SIEM that
-//! parses one event must be able to parse all events without
-//! per-site exceptions.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -50,10 +43,6 @@ fn record_event_emits_jsonl_with_required_fields() {
 
 #[test]
 fn legacy_record_path_still_emits_structured_jsonl() {
-    // Existing emit sites that haven't been migrated still call the
-    // 5-arg `record(action, principal, target, result, details)` API.
-    // The back-compat shim wraps them into the new schema so a SIEM
-    // querying by `action` / `outcome` finds them all.
     let data = temp_path("legacy-shim");
     let logger = AuditLogger::for_data_path(&data);
     logger.record(
@@ -101,7 +90,6 @@ fn hash_chain_is_present_after_first_event() {
     let body = std::fs::read_to_string(logger.path()).unwrap();
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines.len(), 3);
-    // First line must NOT carry a prev_hash; subsequent lines must.
     assert!(!lines[0].contains("\"prev_hash\""));
     assert!(lines[1].contains("\"prev_hash\""));
     assert!(lines[2].contains("\"prev_hash\""));
@@ -109,9 +97,6 @@ fn hash_chain_is_present_after_first_event() {
 
 #[test]
 fn outcome_denied_distinct_from_error() {
-    // Compliance reports often distinguish "explicitly denied"
-    // (auth said no) from "system error" (the request failed for
-    // other reasons). The schema must surface that distinction.
     let data = temp_path("denied");
     let logger = AuditLogger::for_data_path(&data);
     logger.record_event(

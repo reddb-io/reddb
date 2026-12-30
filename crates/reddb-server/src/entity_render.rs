@@ -1,10 +1,3 @@
-//! Entity JSON rendering shared by the engine and the presentation layer.
-//!
-//! Lives at the crate root rather than under `presentation` so runtime code
-//! can render an entity without importing the presentation layer (Spec #2111:
-//! the dependency arrow points one way). `presentation::entity_json`
-//! re-exports these so its own surface is unchanged.
-
 use std::collections::{BTreeSet, HashMap};
 
 use crate::json::{to_string as json_to_string, Map, Value as JsonValue};

@@ -1,13 +1,6 @@
-//! End-to-end smoke for RedWire: spin up the engine listener
-//! on an ephemeral port, drive it from the reference client.
-//!
-//! Validates handshake (anonymous), `version` query round-trip,
-//! ping/pong, and clean Bye close.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use reddb::api::RedDBOptions;
 use reddb::wire::redwire::{start_redwire_listener, start_redwire_listener_on, RedWireConfig};
 use reddb::RedDBRuntime;
 use reddb_client::redwire::{
@@ -21,12 +14,10 @@ mod free_port;
 use free_port::free_port;
 
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    // Bind to :0 so the OS picks a free port — keeps tests
-    // parallelisable and isolated from any running server.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let handle = tokio::spawn(async move {
         start_redwire_listener_on(listener, runtime)
             .await
@@ -43,15 +34,9 @@ async fn handshake_query_close_round_trip() {
     )
     .await
     .expect("connect");
-
-    // Bounce a trivial query through the wire.
     let result = client.query("SELECT 1").await.expect("query");
     assert!(!result.statement.is_empty(), "server populated statement");
-
-    // Ping/pong.
     client.ping().await.expect("ping");
-
-    // Clean shutdown.
     client.close().await.expect("close");
 }
 
@@ -63,15 +48,10 @@ async fn insert_dispatch_round_trip() {
     )
     .await
     .expect("connect");
-
-    // Create a tiny table the inserts can target.
     client
         .query("CREATE TABLE smoke_users (name TEXT, age INTEGER)")
         .await
         .expect("create");
-
-    // Single insert via the BulkInsert (0x04) frame with a
-    // `payload` key (single-row shape).
     let mut row = serde_json::Map::new();
     row.insert("name".into(), serde_json::Value::String("alice".into()));
     row.insert("age".into(), serde_json::Value::Number(30.into()));
@@ -80,8 +60,6 @@ async fn insert_dispatch_round_trip() {
         .await
         .expect("insert");
     assert!(affected >= 1, "single insert affected at least one row");
-
-    // Bulk insert.
     let mut rows = Vec::new();
     for n in 0..3 {
         let mut r = serde_json::Map::new();
@@ -106,7 +84,6 @@ async fn query_with_params_round_trip() {
     )
     .await
     .expect("connect");
-
     client
         .query("CREATE TABLE qwp_users (id INT, name TEXT)")
         .await
@@ -156,15 +133,10 @@ async fn binary_bulk_insert_fast_path() {
     )
     .await
     .expect("connect");
-
     client
         .query("CREATE TABLE bin_users (name TEXT, age INTEGER)")
         .await
         .expect("create");
-
-    // Binary fast path: typed values, zero JSON encoding/decoding.
-    // Reuses the v1 MSG_BULK_INSERT_BINARY codec on the engine
-    // side — same hot-loop perf as examples/stress_wire_client.rs.
     let columns = ["name", "age"];
     let rows = vec![
         vec![BinaryValue::Text("alice".into()), BinaryValue::I64(30)],
@@ -183,8 +155,6 @@ async fn binary_bulk_insert_fast_path() {
 #[tokio::test]
 async fn frame_round_trip_with_zstd_compression() {
     use reddb_wire::redwire::{decode_frame, encode_frame};
-    // Highly compressible payload — zstd level 1 should cut this
-    // by ~80% even on a tiny dataset.
     let payload = b"abcabc".repeat(500);
     let frame = Frame::new(MessageKind::Result, 1, payload.clone()).with_flags(Flags::COMPRESSED);
     let bytes = encode_frame(&frame);
@@ -196,12 +166,9 @@ async fn frame_round_trip_with_zstd_compression() {
 
 #[tokio::test]
 async fn scram_sha_256_end_to_end() {
-    // Engine listener with auth.enabled = true and a user that
-    // has a SCRAM verifier. Client sends client-first / parses
-    // server-first / sends client-final / receives AuthOk.
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));
@@ -228,7 +195,6 @@ async fn scram_sha_256_end_to_end() {
     )
     .await
     .expect("Rust RedWire client should complete SCRAM");
-
     let result = client.query("SELECT 1").await.expect("authenticated query");
     assert!(!result.statement.is_empty());
     client.close().await.expect("close");
@@ -236,11 +202,9 @@ async fn scram_sha_256_end_to_end() {
 
 #[tokio::test]
 async fn bearer_required_when_anonymous_unsupported() {
-    // Spin up a listener with an auth store that has auth.enabled.
-    // A client offering only `anonymous` should be refused.
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));
@@ -268,7 +232,7 @@ async fn bearer_required_when_anonymous_unsupported() {
 async fn configured_listener_cannot_bypass_runtime_authentication() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));

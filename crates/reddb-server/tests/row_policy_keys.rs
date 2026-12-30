@@ -1,5 +1,5 @@
-//! Row policies and tenancy on key-value collections. A key that the caller
-//! may not see reads as absent, and nothing they write replaces or duplicates it.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::EntityUseCases;
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{
@@ -8,23 +8,22 @@ use reddb_server::runtime::mvcc::{
 };
 use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
-/// The caller may write any key, and see only `open` and the `new` ones.
 const MAY_WRITE_ANY_KEY: &[&str] = &[
     "CREATE POLICY read_keys ON cache FOR SELECT USING (key = 'open' OR key LIKE 'new%')",
     "CREATE POLICY add_keys ON cache FOR INSERT USING (true)",
     "CREATE POLICY change_keys ON cache FOR UPDATE USING (true)",
     "CREATE POLICY remove_keys ON cache FOR DELETE USING (true)",
 ];
-/// The same keys, one policy for every action.
 const ONE_POLICY: &[&str] =
     &["CREATE POLICY own_keys ON cache USING (key = 'open' OR key LIKE 'new%')"];
 const STORED: &[(&str, &str)] = &[("hits", "5"), ("open", "b"), ("secret", "a")];
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, &["CREATE KV cache"]);
     root(&runtime, setup);
     runtime
@@ -91,7 +90,6 @@ fn keys(result: RedDBResult<RuntimeQueryResult>) -> Vec<String> {
     keys
 }
 
-/// Every stored row, read with the policies off. A duplicate shows up twice.
 fn stored(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, String)> {
     root(
         runtime,
@@ -100,8 +98,7 @@ fn stored(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, String)> {
         )],
     );
     let mut rows: Vec<_> = runtime
-        .execute_query(&format!("SELECT key, value FROM {collection}"))
-        .expect("stored rows")
+        .exec(&format!("SELECT key, value FROM {collection}"))
         .result
         .records
         .iter()
@@ -148,7 +145,6 @@ fn a_hidden_key_reads_as_absent() {
         assert_eq!(text(open.result.records[0].get("value")), "b");
 
         assert_eq!(keys(as_clerk(&runtime, "LIST KV cache")), ["open"]);
-        // `hits` sorts first, so a hidden key must not use up the limit.
         assert_eq!(keys(as_clerk(&runtime, "LIST KV cache LIMIT 1")), ["open"]);
         assert!(keys(as_clerk(&runtime, "LIST KV cache PREFIX secret")).is_empty());
         let json = as_clerk(&runtime, "LIST KV cache AS JSON").expect("list");
@@ -212,8 +208,6 @@ fn a_hidden_key_is_never_replaced_or_duplicated() {
                 });
                 assert_refused(result, "typed put");
             }
-
-            // A guess at the hidden value answers as it does for an absent key.
             for guess in ["a", "wrong"] {
                 let sql = format!("KV CAS cache.secret EXPECT '{guess}' SET 'x'");
                 let answer = as_clerk(&runtime, &sql).expect(&sql);
@@ -280,7 +274,6 @@ fn a_visible_key_that_may_not_change_is_not_replaced() {
     ] {
         assert_refused(as_clerk(&runtime, sql), sql);
     }
-    // This one changes nothing, so it only reports that the key exists.
     as_clerk(&runtime, "KV PUT cache.secret = 'x' IF NOT EXISTS").expect("the key is visible");
     assert_eq!(stored(&runtime, "cache"), pairs(STORED));
     as_clerk(&runtime, "KV PUT cache.open = 'c'").expect("allowed");
@@ -327,35 +320,24 @@ fn one_tenant_cannot_read_or_change_the_keys_of_another() {
             let entities = EntityUseCases::new(&runtime);
             assert!(entities.get_kv("shared", own).expect("own").is_some());
             assert!(entities.get_kv("shared", other).expect("other").is_none());
-            let hidden = runtime
-                .execute_query(&format!("KV GET shared.{other}"))
-                .expect("get");
+            let hidden = runtime.exec(&format!("KV GET shared.{other}"));
             assert_eq!(hidden.result.records[0].get("value"), Some(&Value::Null));
             for value in ["{org: 'acme', v: 9}", "{org: 'globex', v: 9}"] {
                 let sql = format!("KV PUT shared.{other} = {value}");
                 assert!(runtime.execute_query(&sql).is_err(), "{tenant}: {sql}");
             }
-            runtime
-                .execute_query(&format!("KV PUT shared.{own} = {{org: '{tenant}', v: 3}}"))
-                .expect("own key");
-            runtime
-                .execute_query(&format!("KV DELETE shared.{other}"))
-                .expect("delete");
+            runtime.exec(&format!("KV PUT shared.{own} = {{org: '{tenant}', v: 3}}"));
+            runtime.exec(&format!("KV DELETE shared.{other}"));
         });
     }
     root(&runtime, &["ALTER TABLE shared DISABLE TENANCY"]);
-    let rows = runtime
-        .execute_query("SELECT key FROM shared")
-        .expect("stored rows");
+    let rows = runtime.exec("SELECT key FROM shared");
     assert_eq!(keys(Ok(rows)), ["k_acme", "k_globex"]);
 }
 
-/// `acme` owns the values below 100 and `globex` the others. The key `n` has a
-/// row of each.
 fn duplicated(before: &[&str]) -> RedDBRuntime {
     let runtime = runtime(before);
     root(&runtime, &["KV PUT cache.n = 100 TAGS [theirs]"]);
-    // No command adds a second row to a key. An older server could.
     let store = runtime.db().store();
     let rows = store.get_collection("cache").expect("rows");
     let mut second = UnifiedEntity::new(
@@ -365,13 +347,12 @@ fn duplicated(before: &[&str]) -> RedDBRuntime {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [("key", Value::text("n")), ("value", Value::Integer(1))]
                     .map(|(name, value)| (name.to_string(), value))
                     .into(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     second.set_xmin(rows.query_all(|_| true)[0].xmin);
@@ -440,7 +421,6 @@ fn each_tenant_keeps_its_own_row_of_a_duplicated_key() {
 
             run("KV DELETE cache.n");
             assert_eq!(stored(&runtime, "cache"), pairs(&[("n", others)]));
-            // The key now belongs to the other tenant alone.
             assert_refused(
                 acting(Some(tenant), || {
                     runtime.execute_query(&format!("KV PUT cache.n = {own}"))
@@ -495,7 +475,6 @@ fn the_kv_function_follows_the_row_policies() {
             let fallback = format!("SELECT KV('cache', '{key}', 'none') AS v");
             assert_eq!(read(&fallback), value.unwrap_or("none"), "{fallback}");
         }
-        // One row at a time, and enough rows for more than one thread.
         let values: Vec<_> = (0..5_000).map(|id| format!("({id})")).collect();
         root(
             &runtime,

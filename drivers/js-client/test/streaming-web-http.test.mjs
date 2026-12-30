@@ -1,14 +1,3 @@
-/**
- * Web-streaming over the real `fetch` transport (#876).
- *
- * The parity suite proves wrapper behaviour against mock sessions; this file
- * proves the Web implementation drives the *actual* Web-native HTTP transport
- * — reading `fetch`'s `response.body` ReadableStream for SELECT, streaming a
- * chunked request body for input, and aborting the `fetch` on cancel. The Web
- * streaming impl is injected into the transport-agnostic core `RedDB`, exactly
- * as a browser entry would wire it.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -169,8 +158,6 @@ test('web/http: cancel() aborts the underlying fetch and rejects the iteration',
       timer = setInterval(() => {
         if (!res.writableEnded) res.write(ndjson({ row: { id: n++ } }))
       }, 5)
-      // The fetch abort severs the response mid-stream: res closes before it
-      // ends normally. That early close is the server-side proof of abort.
       res.on('close', () => {
         clearInterval(timer)
         if (!res.writableEnded) seen.responseAborted = true
@@ -191,7 +178,6 @@ test('web/http: cancel() aborts the underlying fetch and rejects the iteration',
       (err) => err instanceof RedDBError && err.code === 'STREAM_CANCELLED',
     )
     assert.equal(rows[0].id, 1)
-    // Give the abort a moment to land server-side.
     await new Promise((r) => setTimeout(r, 30))
     assert.ok(srv.seen.responseAborted, 'cancel() must abort the underlying fetch (server saw the response severed mid-stream)')
     await db.close()

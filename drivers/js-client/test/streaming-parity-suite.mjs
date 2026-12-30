@@ -1,30 +1,8 @@
-/**
- * Shared behavioural streaming suite (PRD #874 / #876).
- *
- * One suite, run against every streaming implementation that satisfies the
- * injected-streaming interface (`createSelectStream` / `createInputStream` +
- * the row reader/writer wrappers). It drives the implementation **directly
- * through that interface** against in-memory mock transport sessions — the
- * exact `{ [Symbol.asyncIterator], cancel }` read-session and
- * `{ write, close, cancel }` write-session contracts the wrappers consume —
- * so it asserts wrapper behaviour (frame classification, ordering,
- * cancellation, terminal envelope) without coupling to any one wire.
- *
- * Both `src/streaming.js` (Node) and `src/streaming-web.js` (Web) run this
- * same suite, so parity is *proven by shared execution*, not asserted.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { RedDBError } from '../src/protocol.js'
 
-/**
- * A mock read transport: `streamSelect()` returns a session whose iterator
- * replays `script` — an array of typed frames `{type,value}`, where an item
- * shaped `{ throw: err }` makes the iterator throw mid-stream (an error
- * frame). Records the cancel reason and the select opts.
- */
 function mockReadClient(script) {
   const calls = { selectOpts: null, cancelReasons: [] }
   const client = {
@@ -53,7 +31,6 @@ function mockReadClient(script) {
   return { client, calls }
 }
 
-/** A mock read transport that dribbles rows forever until cancelled. */
 function infiniteRowClient() {
   const calls = { cancelReasons: [] }
   const client = {
@@ -80,10 +57,6 @@ function infiniteRowClient() {
   return { client, calls }
 }
 
-/**
- * A mock write transport: `streamInput()` records every written row in order,
- * resolves `close()` with `envelope`, and records cancel reasons.
- */
 function mockWriteClient(envelope) {
   const calls = { inputOpts: null, rows: [], closed: false, cancelReasons: [] }
   const client = {
@@ -106,11 +79,6 @@ function mockWriteClient(envelope) {
   return { client, calls }
 }
 
-/**
- * Register the behavioural suite for one streaming implementation.
- * @param {string} label e.g. 'node' / 'web'
- * @param {{ createSelectStream: Function, createInputStream: Function }} streaming
- */
 export function runStreamingParitySuite(label, streaming) {
   test(`${label}: select yields typed frames in order, capturing descriptor/cursor/end`, async () => {
     const script = [
@@ -133,7 +101,6 @@ export function runStreamingParitySuite(label, streaming) {
     assert.equal(stream.descriptor.schema_fingerprint, 'fp')
     assert.deepEqual(stream.cursor, { token: 'tok-1', resumable: true })
     assert.equal(stream.endInfo.row_count, 2)
-    // The wrapper forwards the query through the transport session contract.
     assert.equal(calls.selectOpts.sql, 'SELECT id, name FROM users')
   })
 
@@ -154,7 +121,6 @@ export function runStreamingParitySuite(label, streaming) {
       })(),
       (err) => err instanceof RedDBError && err.code === 'query_error',
     )
-    // A row consumed before the error is fine; the contract is error propagation.
     assert.ok(rows.length <= 1, `unexpected rows before error: ${JSON.stringify(rows)}`)
     if (rows.length === 1) assert.deepEqual(rows[0], { id: 1 })
   })
@@ -211,14 +177,9 @@ export function runStreamingParitySuite(label, streaming) {
   test(`${label}: input cancel() aborts the session and rejects completion()`, async () => {
     const { client, calls } = mockWriteClient({ row_count: 0 })
     const sink = streaming.createInputStream(client, 'events')
-    // A cancelled writable surfaces the failure on its 'error' event too (the
-    // Node `Writable` raises it on `destroy(err)`); absorb it so the contract
-    // under test — completion() rejecting — is what's asserted.
     sink.on('error', () => {})
 
     sink.write({ id: 1 })
-    // Let the lazy transport session settle so cancel reaches it on both impls
-    // (the Node `Writable` only forwards cancel to an already-resolved session).
     await new Promise((resolve) => setTimeout(resolve, 0))
     await sink.cancel('abort ingest')
 

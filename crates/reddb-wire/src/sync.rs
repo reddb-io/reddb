@@ -1,7 +1,3 @@
-//! Selective reconciliation of one revisioned text row. The caller fetches
-//! the server row through the authenticated query path. Missing rows are never
-//! tombstones. A server can omit unchanged text by projecting NULL at base_rev.
-
 use reddb_types::json::Value;
 
 pub const ROW_V1: &str = "sync.row.v1";
@@ -16,7 +12,6 @@ pub enum RowStep<'a> {
         id: &'a str,
         revision: &'a str,
         body: Option<&'a str>,
-        /// The two local revisions observed before the request, or a first pull.
         expected: Option<(&'a str, &'a str)>,
     },
 }
@@ -36,8 +31,6 @@ fn body(row: &Value) -> Result<Option<&str>, &'static str> {
     }
 }
 
-/// Decide whether to upload, preserve both versions, or atomically install
-/// the observed server revision. A lost acknowledgement is safe to replay.
 pub fn reconcile_row(params: &Value) -> Result<RowStep<'_>, &'static str> {
     let drafts = token(params, "drafts")?;
     if drafts.len() > 63

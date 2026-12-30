@@ -1,4 +1,3 @@
-//! Full shared-pager fixture, executed natively and over real OPFS.
 use reddb_engine::storage::{
     page::{Page, PageType},
     pager::{NoWal, Pager, PagerConfig, PagerError},
@@ -41,7 +40,6 @@ pub fn update<F: VfsFile>(file: F) -> Result<(), PagerError> {
     assert_eq!(pager.read_page(PAGE_ID)?.read_cell(0)?.1, b"before");
     assert!(pager.header()?.checkpoint_in_progress);
     pager.write_page(PAGE_ID, page(b"after"))?;
-    // The test interrupts this call after the DWB barrier, in the home write.
     pager.sync()
 }
 

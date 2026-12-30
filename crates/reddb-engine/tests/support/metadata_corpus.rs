@@ -1,4 +1,3 @@
-//! Inputs for metadata bytes frozen from the native writer before extraction.
 use reddb_engine::storage::{
     entity::EntityId,
     metadata::{Metadata, MetadataValue as M, RefTarget},

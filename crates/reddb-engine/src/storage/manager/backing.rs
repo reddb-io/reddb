@@ -1,5 +1,3 @@
-//! Disk-backed collection state. Publication remains a host-owned write fence.
-
 use super::*;
 use crate::storage::collection_read::{
     BorrowedRecordPayload, CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay,
@@ -17,39 +15,20 @@ use crate::storage::metadata_codec::{
 };
 use std::collections::HashSet;
 
-/// How long an in-place append waits for base readers that are merely busy.
 const UNSHARED_BACKING_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
-/// A scan of the base holds it for as long as the collection is large, and the
-/// alternative to waiting for it is to publish every one of those rows again,
-/// at several times a scan's cost per row. So the wait grows with the rows at
-/// stake, up to a bound a caller holding a publication fence can afford.
 const UNSHARED_BACKING_WAIT_PER_ROW: std::time::Duration = std::time::Duration::from_micros(25);
 const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Item yielded by [`SegmentManager::try_scan_projected_for_group_agg`] (`B-35c`).
-/// Resident overlay rows and fallback backed rows are yielded as `&UnifiedEntity`;
-/// hot backed table rows are yielded as zero-allocation [`ProjectedGroupRow`] slices
-/// borrowed straight from the pinned B-tree leaf page.
 pub enum ProjectedGroupScanItem<'a> {
     Projected(ProjectedGroupRow<'a>),
     Entity(&'a UnifiedEntity),
 }
 
-/// Item yielded by [`SegmentManager::try_scan_borrowed_documents`] and
-/// [`SegmentManager::try_scan_borrowed_documents_parallel`] (`B-42`).
-///
-/// Hot backed `RDOC` documents are yielded as zero-allocation
-/// [`BorrowedDocumentEnvelope`] views directly out of pinned B-tree leaf pages;
-/// resident overlay rows and non-canonical fallback rows are yielded as
-/// `&UnifiedEntity`.
 pub enum BorrowedDocumentScanItem<'a> {
     Borrowed(BorrowedDocumentEnvelope<'a>),
     Entity(&'a UnifiedEntity),
 }
 
-/// Exact per-scan instrumentation separating leaf visits, overflow reads,
-/// resident overlay rows, shadowed base rows, full-entity fallbacks, owned hot
-/// `Page::clone` hits, and borrowed page hits / miss fallbacks (`B-42`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BorrowedDocumentScanMetrics {
     pub leaf_visits: u64,
@@ -82,21 +61,16 @@ impl BorrowedDocumentScanMetrics {
     }
 }
 
-/// A collection's base locked for writing by a host that will install a new
-/// base under it; see `SegmentManager::reserve_backing`.
 pub struct BackingReservation<'a> {
     guard: ShardedRwLockWriteGuard<'a, Option<BackingRead>>,
     manager: &'a SegmentManager,
 }
 
 impl BackingReservation<'_> {
-    /// `SegmentManager::backing_root_page`, read under the reservation: the
-    /// manager's own accessor would wait for it.
     pub fn root_page(&self) -> Option<u32> {
         self.guard.as_ref().map(|base| base.root_page)
     }
 
-    /// `SegmentManager::backing_count_at_root`, read under the reservation.
     pub fn count_at_root(&self, root_page: u32) -> Option<u64> {
         self.guard
             .as_ref()
@@ -105,14 +79,10 @@ impl BackingReservation<'_> {
     }
 }
 
-/// Why a delta could not have a collection's base to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackingRefusal {
-    /// A reader holds the base's lock: a scan in progress.
     ReaderHoldsLock,
-    /// A reader holds the base's source: a cursor that outlives its scan.
     ReaderHoldsSource,
-    /// A reader held the base and had left by the time this was asked.
     ReaderLeft,
     NoBacking,
     OtherRoot,
@@ -133,7 +103,6 @@ impl BackingRefusal {
         }
     }
 
-    /// Whether a reader, and nothing else, kept the delta from the base.
     pub fn is_reader(self) -> bool {
         matches!(
             self,
@@ -146,24 +115,13 @@ pub(super) struct BackingRead {
     pub source: Arc<dyn CollectionRead + Send + Sync>,
     pub root_page: u32,
     pub total_entities: u64,
-    /// Highest physical entity ID proven present in `source`, or `Some(0)` when
-    /// `source` is proven empty. `None` when `source` cannot prove a bound
-    /// (`B-35a`).
     pub max_entity_id: Option<u64>,
     pub format_version: u32,
     pub read_bytes_max: usize,
     pub removed: HashSet<EntityId>,
-    // Bounded subset of tombstones whose physical delete was appended to the WAL.
     logged_removals: HashSet<EntityId>,
 }
 
-/// Borrowed view of a collection's pinned immutable backing generation and
-/// live overlay under `self.backing.read()`.
-///
-/// Holding the backing read lock prevents in-place backing replacement while a
-/// derived accelerator (such as the Frozen RDOC Document Bitmap-Cache) learns
-/// leaf/row bitmaps or skips empty leaves while merging resident overlay rows
-/// in strict ascending `EntityId` order.
 pub struct PinnedBackingView<'a> {
     manager: &'a SegmentManager,
     backing: &'a BackingRead,
@@ -174,39 +132,31 @@ impl PinnedBackingView<'_> {
     pub fn source(&self) -> &Arc<dyn CollectionRead + Send + Sync> {
         &self.backing.source
     }
-
     #[inline]
     pub fn root_page(&self) -> u32 {
         self.backing.root_page
     }
-
     #[inline]
     pub fn total_entities(&self) -> u64 {
         self.backing.total_entities
     }
-
     #[inline]
     pub fn format_version(&self) -> u32 {
         self.backing.format_version
     }
-
     #[inline]
     pub fn read_bytes_max(&self) -> usize {
         self.backing.read_bytes_max
     }
-
     #[inline]
     pub fn backing_revision(&self) -> u64 {
         self.manager.backing_revision()
     }
-
     #[inline]
     pub fn is_removed(&self, id: EntityId) -> bool {
         self.backing.removed.contains(&id)
     }
 
-    /// Sorted, deduplicated resident overlay entity IDs shadowing or augmenting
-    /// the published immutable base.
     pub fn resident_identities(&self) -> Vec<EntityId> {
         let mut identities = Vec::new();
         self.manager.for_each_entity(|entity| {
@@ -218,9 +168,6 @@ impl PinnedBackingView<'_> {
         identities
     }
 
-    /// Visit one resident overlay row by ID under its segment read guard,
-    /// enforcing the exact same `ReadLimitExceeded` check as
-    /// `try_for_each_backed_entity`.
     pub fn visit_resident(
         &self,
         id: EntityId,
@@ -241,8 +188,6 @@ impl PinnedBackingView<'_> {
         result.transpose()
     }
 
-    /// Read only the columns of `spec` from one physical base record. The
-    /// caller decodes the whole record on `NeedFullDecode`.
     pub fn project_base_record<'p>(
         &self,
         id: EntityId,
@@ -261,8 +206,6 @@ impl PinnedBackingView<'_> {
         )
     }
 
-    /// Decode one physical base record with budget enforcement and restore any
-    /// collection-owned row schema, matching `try_for_each_backed_entity`.
     pub fn decode_base_record(
         &self,
         record: &EncodedRecord,
@@ -295,7 +238,6 @@ impl PinnedBackingView<'_> {
     }
 }
 
-/// A cold collection with no resident changes at the checkpoint boundary.
 pub struct CleanBackingCut {
     source: Arc<dyn CollectionRead + Send + Sync>,
     physical_count: u64,
@@ -315,8 +257,6 @@ impl CleanBackingCut {
     }
 }
 
-/// Frozen base/overlay cursor for a lazy query source. The source generation
-/// remains pinned through the owned page cursor, not a manager topology lock.
 pub struct PagedEntityCursor {
     cursor: Box<dyn CollectionCursor>,
     format_version: u32,
@@ -408,11 +348,6 @@ impl Drop for DocumentScanHelpers {
 }
 
 impl SegmentManager {
-    /// Visit the physical base and resident replacements without an ID-order
-    /// workspace. This is for order-independent metadata reductions, not SQL
-    /// ordering. The host must fence writers throughout this reduction so a
-    /// materialized base row cannot be counted twice. Callbacks must not mutate
-    /// or re-enter this collection.
     pub fn try_for_each_entity_unordered(
         &self,
         limit_bytes: usize,
@@ -454,10 +389,6 @@ impl SegmentManager {
         result
     }
 
-    /// Visit up to `count` of the newest base rows, for a sample. The newest
-    /// `count` IDs come first. IDs are shared between collections, so when they
-    /// hold too few rows, older and wider ranges follow, each from its start.
-    /// Resident rows are left out, and so is a base that can't be searched by ID.
     pub fn try_for_each_newest_base_entity(
         &self,
         count: usize,
@@ -506,8 +437,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// The host must fence publication while capturing the base and overlay.
-    /// This retains O(dirty overlay) state and decodes at most one base row.
     pub fn try_paged_entity_cursor(
         &self,
         snapshot: Option<SnapshotContext>,
@@ -515,14 +444,10 @@ impl SegmentManager {
         self.try_paged_cursor(snapshot, true, None)
     }
 
-    /// Raw physical records and their frozen metadata, including superseded
-    /// versions. Hosts fence publication while capturing this cursor.
     pub fn try_paged_physical_cursor(&self) -> Result<Option<PagedEntityCursor>, StoreError> {
         self.try_paged_cursor(None, false, None)
     }
 
-    /// Visit every physical version and its metadata in ID order. The caller
-    /// fences publication so the base and the dirty overlay share one cut.
     pub fn try_for_each_physical_with_metadata(
         &self,
         mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
@@ -540,8 +465,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Freeze only this key's payloads and metadata, retaining other dirty IDs
-    /// as masks. Every decoded candidate is checked against the logical key.
     pub fn try_paged_key_entity_cursor(
         &self,
         key: &str,
@@ -550,7 +473,6 @@ impl SegmentManager {
         self.try_paged_cursor(snapshot, true, Some(key))
     }
 
-    /// Like the visible keyed cursor, but includes superseded physical history.
     pub fn try_paged_key_physical_cursor(
         &self,
         key: &str,
@@ -603,9 +525,6 @@ impl SegmentManager {
         self.backing.read().is_some()
     }
 
-    /// Execute `f` with a pinned immutable backing view while holding
-    /// `self.backing.read()`. Returns `Ok(None)` when the collection has no
-    /// paged backing.
     pub fn try_with_pinned_backing<T>(
         &self,
         f: impl FnOnce(&PinnedBackingView<'_>) -> Result<T, StoreError>,
@@ -621,12 +540,10 @@ impl SegmentManager {
         f(&view).map(Some)
     }
 
-    /// Identity of the immutable base currently installed by the host.
     pub fn backing_root_page(&self) -> Option<u32> {
         self.backing.read().as_ref().map(|base| base.root_page)
     }
 
-    /// Pin the installed base without copying its set of physical removals.
     pub fn backing_source(&self) -> Option<Arc<dyn CollectionRead + Send + Sync>> {
         self.backing
             .read()
@@ -634,15 +551,10 @@ impl SegmentManager {
             .map(|base| Arc::clone(&base.source))
     }
 
-    /// Changes whenever a checkpoint publishes a different physical base,
-    /// including an in-place delta that keeps the same root page. Sample under
-    /// the host write fence together with resident revisions and removals.
     pub fn backing_revision(&self) -> u64 {
         self.backing_revision.load(Ordering::Relaxed)
     }
 
-    /// The host applies the same row allowance to model-specific expansion
-    /// such as decrypting a compressed Vault value after native record decode.
     pub fn backing_read_bytes_max(&self) -> Option<usize> {
         self.backing
             .read()
@@ -650,8 +562,6 @@ impl SegmentManager {
             .map(|backing| backing.read_bytes_max)
     }
 
-    /// Capture under the host write fence. Pinning the source also excludes
-    /// in-place modifications to the base until the decision to retain it.
     pub fn clean_backing_cut(&self) -> Option<CleanBackingCut> {
         let guard = self.backing.read();
         let base = guard.as_ref()?;
@@ -667,9 +577,6 @@ impl SegmentManager {
         })
     }
 
-    /// Install the checkpoint projection under the host write fence. Return
-    /// the installed segment revisions, or None when the captured base is still
-    /// current and the caller must retain its original revision boundary.
     pub fn publish_checkpoint_backing<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -700,8 +607,6 @@ impl SegmentManager {
         )
     }
 
-    /// As `publish_checkpoint_backing`, waiting for the readers of the base at
-    /// most `wait`: `None` when one still held it, and nothing was installed.
     pub fn publish_checkpoint_backing_within<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -733,9 +638,6 @@ impl SegmentManager {
         ))
     }
 
-    /// What `publish_checkpoint_backing` answers when it has nothing to
-    /// change, found without the base's write lock, which waits for every
-    /// reader of it: `None` when the base must change.
     fn checkpoint_backing_unchanged<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -773,8 +675,6 @@ impl SegmentManager {
             .then(|| Some(self.checkpoint_revisions()))
     }
 
-    /// As `publish_checkpoint_backing`, under a lock the host reserved
-    /// beforehand: no reader can arrive between that and this.
     pub fn publish_checkpoint_backing_reserved<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -817,7 +717,6 @@ impl SegmentManager {
                 if source.shares_trees_with(cut.source.as_ref()) {
                     return None;
                 }
-                // Only the lookup tree changed.
                 backing.as_mut().expect("fenced checkpoint base").source = Arc::new(source);
                 return None;
             }
@@ -834,10 +733,6 @@ impl SegmentManager {
         Some(self.checkpoint_revisions())
     }
 
-    /// The base's lock, held for writing within `wait`: no reader of the base
-    /// is in progress, and none can start until the reservation is used or
-    /// dropped. For a host that installs a new base later in the same
-    /// publication and must not wait for a reader then.
     pub fn reserve_backing(&self, wait: std::time::Duration) -> Option<BackingReservation<'_>> {
         self.backing
             .try_write_for(wait)
@@ -847,8 +742,6 @@ impl SegmentManager {
             })
     }
 
-    /// Install a published base under the host's write fence. An untouched cold
-    /// table can keep serving base readers without taking the exclusive lock.
     pub fn install_paged_backing<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -938,8 +831,6 @@ impl SegmentManager {
         .expect("unconditional backing installation");
     }
 
-    /// The host must fence writers and publish the new durable tree first.
-    /// Captured resident readers retain their old sources through weak tracking.
     pub fn install_backing(
         &self,
         source: Arc<dyn CollectionRead + Send + Sync>,
@@ -960,11 +851,6 @@ impl SegmentManager {
         )
         .expect("unconditional backing installation");
     }
-
-    /// Publish a first, disjoint base while retaining the inserts excluded by
-    /// the host's checkpoint snapshot. The caller holds the publication fence
-    /// and supplies strictly increasing physical IDs from that exact cut.
-    /// The predicate runs under segment locks and must not reenter the manager.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_first_backing_with_inserts<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
@@ -1003,7 +889,6 @@ impl SegmentManager {
         )?;
         Some(self.checkpoint_revisions())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn install_backing_in(
         &self,
@@ -1018,8 +903,6 @@ impl SegmentManager {
         let mut consolidation = self.consolidation.write();
         let mut growing = self.growing.write();
         let mut sealed = self.sealed.write();
-        // Capture each entity and its metadata under the same segment guard.
-        // Validate the complete cut before retiring any of the old segments.
         let overlay = if let Some(cut) = retain {
             let segments = growing
                 .iter()
@@ -1073,8 +956,6 @@ impl SegmentManager {
         *consolidation = None;
         self.entity_segment.write().clear();
         if let Some(segment) = overlay {
-            // The physical count already includes these resident inserts. Only
-            // the projected count belongs to the immutable backing below.
             segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
             *growing = Some(Arc::new(ShardedRwLock::new(segment)));
         } else {
@@ -1096,18 +977,6 @@ impl SegmentManager {
         self.unconfirmed_removals.lock().clear();
         Some(())
     }
-
-    /// Fence acquisition of new base readers while a host checks all native
-    /// cursor/tree pins and applies WAL-protected inserts. The source must have
-    /// no strong or weak owners outside this manager. The host still owns the
-    /// mutation/publication fence and must not re-enter backing methods here.
-    /// A successful projection updates the root and its exact physical count.
-    ///
-    /// The host calls this inside the pager's ownership epoch. A base reader
-    /// loads its pages without waiting for that epoch, so the bounded wait
-    /// here outlasts a read in progress, and a scan of a collection in
-    /// proportion to its size; a base that stays in use longer is declined
-    /// like any other reader pin.
     #[doc(hidden)]
     pub fn try_with_unshared_backing<T>(
         &self,
@@ -1116,10 +985,6 @@ impl SegmentManager {
     ) -> Option<T> {
         self.try_with_unshared_backing_delta(root_page, 0, |_| update())
     }
-
-    /// Under the host's publication fence, allow a bounded set of WAL-confirmed
-    /// physical deletes alongside the resident changes. Unlogged removes and
-    /// borrowed generations require immutable replacement.
     #[doc(hidden)]
     pub fn try_with_unshared_backing_delta<T>(
         &self,
@@ -1131,8 +996,6 @@ impl SegmentManager {
             update(removed)
         })
     }
-
-    /// Check derived tree identity while the unique backing source is fenced.
     #[doc(hidden)]
     pub fn try_with_unshared_backing_source_delta<T>(
         &self,
@@ -1155,10 +1018,6 @@ impl SegmentManager {
             .clamp(UNSHARED_BACKING_WAIT, UNSHARED_BACKING_WAIT_MAX)
             .min(wait_max)
     }
-
-    /// As `try_with_unshared_backing_source_delta`, waiting for base readers
-    /// for at most `wait_max`. A host that can defer the delta to a later
-    /// checkpoint has no reason to hold its writers while a scan finishes.
     #[doc(hidden)]
     pub fn try_with_unshared_backing_source_delta_within<T>(
         &self,
@@ -1190,10 +1049,6 @@ impl SegmentManager {
         }
         Some(result)
     }
-
-    /// Whether a delta could have the backing right now: nothing is reading
-    /// it. For a host that can come back later, where the alternative to the
-    /// delta is to publish every row of the collection again.
     #[doc(hidden)]
     pub fn backing_is_free(&self) -> bool {
         match self.backing.try_write() {
@@ -1203,10 +1058,6 @@ impl SegmentManager {
             None => false,
         }
     }
-
-    /// Why `try_with_unshared_backing_source_delta` declined. The host still
-    /// holds its publication fence, so the answer is the one that call saw
-    /// unless a reader left in between.
     #[doc(hidden)]
     pub fn backing_delta_refusal(&self, root_page: u32, max_removals: usize) -> BackingRefusal {
         let Some(mut backing) = self.backing.try_write_for(UNSHARED_BACKING_WAIT) else {
@@ -1235,9 +1086,6 @@ impl SegmentManager {
             .filter(|base| base.root_page == root_page)
             .map(|base| base.total_entities)
     }
-
-    /// Reconcile a verified physical count while a recovered store is still
-    /// exclusively owned and has not been made available to readers.
     #[doc(hidden)]
     pub fn set_recovered_backing_count(&self, root_page: u32, count: u64) -> bool {
         let mut backing = self.backing.write();
@@ -1251,9 +1099,6 @@ impl SegmentManager {
         true
     }
 
-    /// Whether a projected base posting has been replaced or physically
-    /// removed. The host must fence publication/mutations while merging the
-    /// projected base with resident rows. This never reads a base payload.
     pub fn backing_row_is_shadowed(&self, id: EntityId) -> bool {
         let backing = self.backing.read();
         backing
@@ -1262,8 +1107,6 @@ impl SegmentManager {
             || self.get_with(id, |_| ()).is_some()
     }
 
-    /// Whether the published base still lists a row that has been physically
-    /// removed since it was published.
     pub fn backing_row_is_removed(&self, id: EntityId) -> bool {
         self.backing
             .read()
@@ -1271,8 +1114,6 @@ impl SegmentManager {
             .is_some_and(|base| base.removed.contains(&id))
     }
 
-    /// The rows the published base still lists that have been physically
-    /// removed since it was published.
     pub fn backing_removed_rows(&self) -> Vec<EntityId> {
         self.backing
             .read()
@@ -1281,7 +1122,6 @@ impl SegmentManager {
             .unwrap_or_default()
     }
 
-    /// How many rows [`Self::backing_removed_rows`] lists.
     pub fn backing_removed_count(&self) -> usize {
         self.backing
             .read()
@@ -1305,7 +1145,6 @@ impl SegmentManager {
         })
     }
 
-    /// Preserve I/O and decode failures instead of treating them as absent rows.
     pub fn try_get(
         &self,
         id: EntityId,
@@ -1316,13 +1155,6 @@ impl SegmentManager {
         })
     }
 
-    /// Fetch a cold (non-resident) entity together with its persisted metadata
-    /// and the pinned `backing_revision` under a single B-tree lookup (`B-35c`).
-    ///
-    /// Callers must check resident segments first (`get_with`) and pass the
-    /// returned revision to [`Self::is_cold_unchanged`] /
-    /// [`Self::update_replacing_backed`] to guarantee no concurrent checkpoint
-    /// or deletion invalidated the cached cold image.
     pub fn try_get_cold_with_metadata(
         &self,
         id: EntityId,
@@ -1347,9 +1179,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(Some((entity, metadata, rev)))
     }
-
-    /// Verify that a previously fetched cold entity's backing generation is
-    /// still active and the physical ID has not been tombstoned in `removed`.
     #[inline]
     pub fn is_cold_unchanged(&self, id: EntityId, expected_backing_rev: u64) -> bool {
         let backing_guard = self.backing.read();
@@ -1455,10 +1284,6 @@ impl SegmentManager {
         Ok(Some(entity))
     }
 
-    /// Fallible keyed projection. Resident mode keeps the segment key indexes.
-    /// Prepared bases seek physical candidates through their paired key index;
-    /// unindexed legacy sources retain a one-row streaming fallback. Hosts must
-    /// fence publication, and callbacks must not mutate or re-enter this collection.
     pub fn try_project_key_entity<T>(
         &self,
         key: &str,
@@ -1476,9 +1301,6 @@ impl SegmentManager {
         )
     }
 
-    /// Like [`Self::try_project_key_entity`], preserving entity metadata across
-    /// both resident segments and backed page decodes (`B-67`) so keyed readers
-    /// enforce exact millisecond TTL without re-entering storage.
     pub fn try_project_key_entity_with_metadata<T>(
         &self,
         key: &str,
@@ -1519,8 +1341,6 @@ impl SegmentManager {
             None => backing.source.cursor()?,
         };
         while let Some(id) = cursor.peek_id()? {
-            // A physical replacement or deletion masks the old base value,
-            // even when it no longer matches this logical key.
             if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
                 cursor.skip_record()?;
                 continue;
@@ -1550,9 +1370,6 @@ impl SegmentManager {
         Ok(best.map(|(_, projected)| projected))
     }
 
-    /// Every row of `key` that `snapshot` sees, with its metadata, newest first.
-    /// The rows are owned, so the caller may test them by reading this or
-    /// another collection.
     pub fn try_visible_key_entities(
         &self,
         key: &str,
@@ -1562,7 +1379,6 @@ impl SegmentManager {
             if let Some(cursor) = self.try_paged_key_entity_cursor(key, Some(snapshot.clone()))? {
                 break cursor.collect::<Result<Vec<_>, _>>()?;
             }
-            // Hold the guard, so that no row moves to a backing meanwhile.
             let backing = self.backing.read();
             if backing.is_none() {
                 break self.resident_key_entities(key, snapshot);
@@ -1572,9 +1388,6 @@ impl SegmentManager {
         Ok(rows)
     }
 
-    /// Visit the merged physical view in ID order without hydrating the base.
-    /// Only overlay identities and one decoded base record are retained. Like
-    /// resident visitors, callbacks must not mutate or re-enter this collection.
     pub fn try_for_each_entity(
         &self,
         limit_bytes: usize,
@@ -1583,10 +1396,6 @@ impl SegmentManager {
         self.try_for_each_entity_with_time(limit_bytes, None, callback)
     }
 
-    /// Visit the merged physical view in ascending `EntityId` order while
-    /// decoding only `needed_columns` for paged SQL `TableRow` records.
-    /// Uses leaf-borrowed cursor payloads to avoid per-row record copies and
-    /// skips unneeded columns (including Zstd payloads) without decompression.
     pub fn try_for_each_entity_projected(
         &self,
         limit_bytes: usize,
@@ -1674,8 +1483,6 @@ impl SegmentManager {
         }
     }
 
-    /// Snapshot-filtered counterpart of [`Self::try_for_each_entity_projected`],
-    /// matching [`Self::try_scan_for_each`] visibility semantics.
     pub fn try_scan_for_each_projected(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -1704,9 +1511,6 @@ impl SegmentManager {
         })
     }
 
-    /// Visit the same physical entities in the same order as an ordinary scan.
-    /// A caller-proven projection can supply a row by ID, avoiding the backing
-    /// record's payload decode. The host fences mutations for the whole scan.
     pub fn try_for_each_entity_with_projection(
         &self,
         limit_bytes: usize,
@@ -1718,9 +1522,6 @@ impl SegmentManager {
         })
     }
 
-    /// As above, but pass ownership of a decoded base row and its metadata
-    /// together. Borrowed overlay rows need a separate metadata lookup after
-    /// the scan releases the segment lock. Projected IDs carry neither.
     pub fn try_for_each_projected_record(
         &self,
         limit_bytes: usize,
@@ -1752,13 +1553,6 @@ impl SegmentManager {
         )
     }
 
-    /// Streaming zero-allocation projected scan over resident overlay + paged
-    /// B-tree backing for single-column `GROUP BY` numeric aggregates (`B-35c`).
-    ///
-    /// Preserves exact base/overlay `EntityId` shadowing, `backing.removed`
-    /// tombstones, MVCC snapshot visibility, moderation hiding, SSI tracking,
-    /// and `ReadLimitExceeded` guards, while projecting only the requested
-    /// group and numeric columns straight out of pinned leaf pages.
     pub fn try_scan_projected_for_group_agg(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -1786,12 +1580,6 @@ impl SegmentManager {
         let mut vocab_cache = LeafVocabCache::default();
         let mut sealed_cache = Some(SealedBlockCache::default());
         let mut stopped = false;
-
-        // Primary fast path: leaf-batched zero-copy borrowed scan directly via
-        // `PageStore::with_read_page` (zero 16 KiB page clones, zero 256 KiB
-        // ring-buffer self-eviction, one dictionary decode per leaf). Any
-        // `NeedFullDecode` row or resident overlay row is processed AFTER
-        // `with_read_page` releases its PageCache shard lock so no locks ever nest.
         let overlay_set: HashSet<EntityId> = if identities.is_empty() {
             HashSet::new()
         } else {
@@ -1900,8 +1688,6 @@ impl SegmentManager {
         let mut cursor = backing.source.cursor()?;
 
         if identities.is_empty() && backing.removed.is_empty() {
-            // Fast path: 0 overlay rows & 0 tombstones -> single cursor pass
-            // without per-row `peek_id` or overlay merge overhead.
             while !stopped {
                 let mut cb = |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| {
                     self.visit_backed_projected_payload(
@@ -2058,7 +1844,6 @@ impl SegmentManager {
             }
         }
     }
-
     #[inline]
     fn borrowed_doc_visible(
         snapshot: Option<&SnapshotContext>,
@@ -2083,18 +1868,6 @@ impl SegmentManager {
         }
     }
 
-    /// Streaming zero-copy borrowed scan over paged `RDOC` documents + resident
-    /// overlay (`B-42`).
-    ///
-    /// Uses leaf-batched `with_read_page` traversal (`0` resident 16 KiB
-    /// `Page::clone`s), keeping the V14 envelope and `RDOC` body borrowed
-    /// straight from each pinned leaf page while preserving exact overlay
-    /// shadowing, `backing.removed` tombstones, MVCC visibility, moderation
-    /// hiding, SSI tracking, and `ReadLimitExceeded` limits.
-    ///
-    /// Any non-canonical row (extra envelope columns, plain UTF-8 JSON body,
-    /// branch provenance, frame metadata, or sealed series) is deferred until
-    /// the leaf borrow releases and delivered as `BorrowedDocumentScanItem::Entity`.
     pub fn try_scan_borrowed_documents(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2254,8 +2027,6 @@ impl SegmentManager {
                 return Ok(metrics);
             }
         }
-
-        // Generic cursor fallback for non-paged CollectionRead implementations.
         let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
         let mut fallback_cb =
             |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| -> Result<bool, StoreError> {
@@ -2370,18 +2141,6 @@ impl SegmentManager {
         Ok(metrics)
     }
 
-    /// Morsel-driven parallel leaf-batched zero-copy scan over paged `RDOC`
-    /// documents + resident overlay (`B-42`).
-    ///
-    /// Partitions the immutable B-tree's leaf directory into `morsel_leaves`-page
-    /// work units stolen dynamically across `workers` threads via `std::thread::scope`
-    /// (`with_read_page`, zero 16 KiB page clones, zero cross-thread contention).
-    /// Falls back transparently to single-threaded execution on WASM, tiny trees,
-    /// `workers <= 1`, or SSI (`serializable_reader.is_some()`).
-    ///
-    /// Each morsel chunk invokes `process_item(&mut acc, chunk_idx, item)` and
-    /// after all workers finish, caller receives `(worker_accs, overlay_acc, metrics)`
-    /// for deterministic merge.
     #[cfg(not(target_family = "wasm"))]
     pub fn try_scan_borrowed_documents_parallel<A, Init, Visit>(
         &self,
@@ -2653,8 +2412,6 @@ impl SegmentManager {
             accs.push(acc);
             metrics.merge_from(local);
         }
-
-        // Visit resident overlay rows cleanly after base leaf morsels complete.
         if !stop_all.load(Ordering::Acquire) && !identities.is_empty() {
             identities.sort_unstable();
             identities.dedup();
@@ -2703,7 +2460,6 @@ impl SegmentManager {
         Ok((accs, metrics))
     }
 
-    /// Count the physical sources at the visitor boundary, after base/overlay reconciliation.
     pub fn try_for_each_entity_observed(
         &self,
         limit_bytes: usize,
@@ -2772,9 +2528,6 @@ impl SegmentManager {
         identities.dedup();
         let mut identities = identities.into_iter().peekable();
         let mut cursor = backing.source.cursor()?;
-        // Always reuse a single bounded decoded block across adjacent selectors
-        // in the same scan — not only when a time_filter is active — so full
-        // and non-time-filtered scans do not decompress each 8-row LZ4 block 8x.
         let mut sealed_cache = Some(SealedBlockCache::default());
         loop {
             let base = cursor.peek_id()?;
@@ -2846,9 +2599,6 @@ impl SegmentManager {
         }
     }
 
-    /// Page the same base/overlay physical view used by fallible query reads.
-    /// Prefix records are skipped without decoding; only the requested page is
-    /// cloned. The manager's counter includes base rows and resident mutations.
     pub fn try_page_in_id_order(
         &self,
         offset: usize,
@@ -2864,9 +2614,6 @@ impl SegmentManager {
         let mut retained_bytes = 0_usize;
         let mut error = None;
         let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
-            // Eager file recovery sees these named records before runtime
-            // rehydrates the declared column schema. Reproduce that layout
-            // only for decoded base rows; live overlays keep their wire shape.
             if let std::borrow::Cow::Owned(entity) = &mut entity {
                 self.restore_recovery_row_layout(entity, None);
             }
@@ -2902,9 +2649,6 @@ impl SegmentManager {
         Ok((total, items))
     }
 
-    /// Page a caller-filtered logical view while keeping the visible total exact.
-    /// Unlike post-page filtering, this never leaks the number or position of
-    /// rows rejected by `predicate`.
     pub fn try_page_in_id_order_where(
         &self,
         offset: usize,
@@ -2915,9 +2659,6 @@ impl SegmentManager {
         self.try_page_in_id_order_where_at_snapshot(None, offset, limit, limit_bytes, predicate)
     }
 
-    /// Page a caller-filtered logical view under an explicit MVCC snapshot.
-    /// Visibility is applied before the predicate, total, and offset so an
-    /// aborted writer or an in-progress deleter cannot distort pagination.
     pub fn try_page_in_id_order_where_at_snapshot(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2950,8 +2691,6 @@ impl SegmentManager {
                 return false;
             }
             retained_bytes = required_bytes;
-            // Match physical paging: only base rows use the recovered
-            // layout, while live overlays retain their original fields.
             if let std::borrow::Cow::Owned(entity) = &mut entity {
                 self.restore_recovery_row_layout(entity, None);
             }
@@ -2970,8 +2709,6 @@ impl SegmentManager {
         Ok((visible, items))
     }
 
-    /// Physical key history. Indexed bases avoid unrelated payload reads;
-    /// resident and unindexed sources still verify each logical key.
     pub fn try_for_each_key_entity(
         &self,
         key: &str,
@@ -3001,9 +2738,6 @@ impl SegmentManager {
         self.try_scan_for_each_in_time_range(snapshot, limit_bytes, None, callback)
     }
 
-    /// Visit every snapshot-visible entity together with its decoded metadata
-    /// across resident and paged backing without requiring re-entrant manager
-    /// lookups (`B-67`).
     pub fn try_scan_for_each_with_metadata(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3024,8 +2758,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Reject disjoint sealed blocks before expansion. The caller still
-    /// checks the exact time predicate. Serializable readers keep all reads.
     pub fn try_scan_for_each_in_time_range(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3040,8 +2772,6 @@ impl SegmentManager {
         })
     }
 
-    /// Resident trees use their segment zones. Paged trees use the bounds
-    /// carried by sealed records and retain the caller's residual predicate.
     pub fn try_scan_for_each_zoned_with_stats(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3061,8 +2791,6 @@ impl SegmentManager {
         })
     }
 
-    /// Preserve the resident projection fast path; cold mode streams candidates.
-    /// Hosts own admission for retained projections independently of row decoding.
     pub fn try_scan_project_zoned_with_stats<T, F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3094,8 +2822,6 @@ impl SegmentManager {
         Ok((projected, stats))
     }
 
-    /// Point-read allowance applies to each row. Hosts separately admit the
-    /// retained output vector; this method is not a global result quota.
     pub fn try_get_many(
         &self,
         ids: &[EntityId],
@@ -3149,9 +2875,6 @@ impl SegmentManager {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Visit ascending physical IDs while sharing the current leaf. A pinned
-    /// backing cannot change in place. If publication replaces it, each later
-    /// read uses the current source, just as in `try_for_each_id`.
     pub fn try_for_each_sorted_id(
         &self,
         ids: &[EntityId],
@@ -3184,10 +2907,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Like [`Self::try_for_each_id`], decoding only `needed_columns` for paged
-    /// SQL `TableRow` records while skipping unneeded columns (including Zstd
-    /// payloads) without decompression. Falls back cleanly to full decoding for
-    /// empty `needed_columns`, resident-only collections, or non-table rows.
     pub fn try_for_each_id_projected(
         &self,
         ids: &[EntityId],
@@ -3217,9 +2936,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Like [`Self::try_for_each_sorted_id`], sharing leaf probes across
-    /// ascending IDs while decoding only `needed_columns` for paged SQL
-    /// `TableRow` records and skipping unneeded columns without decompression.
     pub fn try_for_each_sorted_id_projected(
         &self,
         ids: &[EntityId],
@@ -3261,18 +2977,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Visit every physical ID in `ids` in caller order, invoking
-    /// `visit(position, entity)` for EVERY position — including `None` for
-    /// missing or tombstoned rows so paged index validators can detect
-    /// dangling postings and fail closed.
-    ///
-    /// - Shares a single `SortedRecordProbe` leaf across ascending IDs
-    ///   (`ids.len() >= 2 && ids.is_sorted()`), avoiding repeated B-tree root
-    ///   descents on clustered index candidates.
-    /// - When `needed_columns` is non-empty, decodes only those columns for
-    ///   paged SQL `TableRow` records (skipping unneeded Zstd payloads); when
-    ///   empty, decodes full entities while still sharing `SortedRecordProbe`.
-    /// - Borrows resident entities zero-copy when their schema is intact.
     pub fn try_visit_ids_projected(
         &self,
         ids: &[EntityId],
@@ -3397,7 +3101,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Inserts must not overwrite a physical identity in the published base.
     pub(super) fn reject_backing_duplicate(&self, id: EntityId) -> Result<(), SegmentError> {
         let backing = self.backing.read();
         let Some(backing) = backing.as_ref() else {
@@ -3421,11 +3124,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Batch counterpart of [`reject_backing_duplicate`] (`B-35a`): acquires
-    /// `self.backing.read()` once for the whole batch and elides every B-tree
-    /// seek in O(1) when all explicit IDs lie strictly above `backing.max_entity_id`.
-    /// When any explicit ID may overlap the published base, probes only those IDs
-    /// (sharing leaves via `sorted_record_probe` when `strictly_ascending`).
     pub(super) fn reject_backing_duplicates_batch(
         &self,
         entities: &[UnifiedEntity],
@@ -3477,9 +3175,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Metadata reads carry the same I/O failure contract as entity reads.
-    /// Uses `read_recursive` so callers scanning under `try_scan_for_each`
-    /// cannot deadlock against a concurrent writer waiting on `backing.write()`.
     pub fn try_get_metadata(
         &self,
         id: EntityId,
@@ -3510,8 +3205,6 @@ impl SegmentManager {
             .map(Option::flatten)
     }
 
-    /// Rebuild one legacy per-row TTL projection entry without materializing
-    /// the cold row. The caller inventories IDs in bounded ticks.
     pub fn rebuild_metadata_expiry(&self, id: EntityId) -> Result<(), StoreError> {
         if let Some(entity) = self.get(id) {
             let metadata = self.get_metadata(id);
@@ -3568,7 +3261,6 @@ impl SegmentManager {
         };
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         self.restore_snapshot_entity(entity)?;
-        // This row was already included in the persisted cardinality.
         self.total_entities_atomic.fetch_sub(1, Ordering::Relaxed);
         if let Some(metadata) = metadata {
             self.set_metadata(id, metadata)?;
@@ -3576,12 +3268,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Replace a cold backed entity directly with its updated postimage
-    /// without re-reading and decoding the superseded preimage from the B-tree
-    /// under the host's publication lock (`B-35c`).
-    ///
-    /// Falls back transparently to [`Self::update`] if the entity became
-    /// resident in the meantime or if `backing_revision` / `removed` changed.
     pub fn update_replacing_backed(
         &self,
         mut entity: UnifiedEntity,
@@ -3616,9 +3302,6 @@ impl SegmentManager {
             .fetch_max(entity_id.raw().saturating_add(1), Ordering::SeqCst);
         self.with_restoration_segment(entity_id, |segment| {
             let segment_id = segment.id();
-            // This row was already included in persisted backing cardinality,
-            // so adopting it directly without incrementing `total_entities_atomic`
-            // preserves exact count parity with `materialize_backing_entity` + `update`.
             segment.adopt_dirty_entity(entity, known_backed_metadata);
             self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
             Ok(())
@@ -3637,7 +3320,6 @@ impl SegmentManager {
         if let Some(backing) = backing.as_mut() {
             backing.removed.insert(id);
             backing.logged_removals.remove(&id);
-            // A confirmation still waiting belongs to an earlier removal of this row.
             self.unconfirmed_removals
                 .lock()
                 .retain(|other| *other != id);
@@ -3649,14 +3331,8 @@ impl SegmentManager {
         let mut backing = self.backing.write();
         self.remember_backing_delete_locked(&mut backing, id);
     }
-
-    /// Called under the publication fence after a successful WAL append.
     #[doc(hidden)]
     pub fn confirm_logged_removals(&self, ids: &[EntityId]) {
-        // Do not make collection maintenance wait for a base reader under the
-        // host's publication fence: keep the confirmation for whoever takes
-        // the backing next. Dropping it made the next checkpoint treat the
-        // removal as unlogged and publish the whole collection again.
         let Some(mut backing) = self.backing.try_write() else {
             let mut waiting = self.unconfirmed_removals.lock();
             if waiting.len() + ids.len() <= crate::storage::segment::CHECKPOINT_MUTATIONS_MAX {
@@ -3681,10 +3357,6 @@ impl SegmentManager {
         }
     }
 
-    /// Visit every row of the collection by ID: those of the base, and instead
-    /// of them the changed ones in memory. Only one changed row is encoded at a
-    /// time, however many there are. A row that `encode` leaves out stays as
-    /// the base has it. The host keeps writers out; `false` means no base.
     pub fn visit_base_and_changes(
         &self,
         limit_bytes: usize,
@@ -3705,7 +3377,6 @@ impl SegmentManager {
              -> Result<(), StoreError> {
                 while let Some(id) = base.peek_id()? {
                     if before.is_some_and(|before| id >= before) {
-                        // The changed row takes its place.
                         if before == Some(id) {
                             base.skip_record()?;
                         }
@@ -3742,8 +3413,6 @@ impl SegmentManager {
         Ok(true)
     }
 
-    /// Encodes every changed row at once. Copy a collection with
-    /// [`visit_base_and_changes`](Self::visit_base_and_changes).
     pub fn current_backing_overlay(
         &self,
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
@@ -3759,10 +3428,6 @@ impl SegmentManager {
         Some((Arc::clone(&backing.source), Arc::new(overlay)))
     }
 
-    /// What memory changes for the rows of `key`: its rows there, and a mask for
-    /// each of its saved rows that was removed or replaced. A row renamed away
-    /// from the key must still hide its saved version. The cost follows the rows
-    /// of this key, not all rows changed since the last checkpoint.
     fn current_backing_key_overlay(
         &self,
         key: &str,
@@ -3781,7 +3446,6 @@ impl SegmentManager {
                 saved.skip_record()?;
             }
         } else {
-            // Without a key index the reader goes through every saved row.
             self.rows_walked
                 .fetch_add(backing.removed.len() as u64, Ordering::Relaxed);
             overlay.extend(backing.removed.iter().map(|id| (*id, None)));
@@ -3921,7 +3585,7 @@ mod projected_scan_tests {
         ]);
         let tree = Arc::new(BTree::new(Arc::new(TestPages::default())));
         for id in 1u64..=64 {
-            let entity = build_row(id, &schema, 250); // ~8 KiB compressible Zstd payload
+            let entity = build_row(id, &schema, 250);
             let encoded = serialize_paged_entity_record(&entity, None, STORE_VERSION_CURRENT);
             tree.insert(&id.to_be_bytes(), &encoded)
                 .expect("invariant: insert base row");
@@ -3936,8 +3600,6 @@ mod projected_scan_tests {
             1024 * 1024,
             64,
         );
-
-        // Mutate resident overlay: update one base row, delete one base row, insert one new row.
         let mut updated = build_row(10, &schema, 10);
         if let EntityData::Row(ref mut row) = updated.data {
             row.columns[0] = Value::text("msg-00010-updated");
@@ -3965,8 +3627,6 @@ mod projected_scan_tests {
         };
 
         let needed = ["message_id", "thread_id"];
-
-        // 1. Sorted candidate IDs.
         let sorted_ids: Vec<EntityId> = (1u64..=65).map(EntityId::new).collect();
         let mut full_sorted = Vec::new();
         manager
@@ -3983,8 +3643,6 @@ mod projected_scan_tests {
             })
             .expect("invariant: projected sorted scan");
         assert_eq!(proj_sorted, full_sorted);
-
-        // 2. Unsorted candidate IDs.
         let unsorted_ids: Vec<EntityId> = [65, 10, 20, 3, 44, 1, 13, 26]
             .into_iter()
             .map(EntityId::new)
@@ -4004,8 +3662,6 @@ mod projected_scan_tests {
             })
             .expect("invariant: projected unsorted scan");
         assert_eq!(proj_unsorted, full_unsorted);
-
-        // 3. Full-table sequential scan.
         let mut full_all = Vec::new();
         manager
             .try_for_each_entity(usize::MAX, |e| {
@@ -4021,6 +3677,6 @@ mod projected_scan_tests {
             })
             .expect("invariant: projected entity scan");
         assert_eq!(proj_all, full_all);
-        assert_eq!(proj_all.len(), 64); // 64 base - 1 deleted + 1 inserted
+        assert_eq!(proj_all.len(), 64);
     }
 }

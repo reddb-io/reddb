@@ -1,13 +1,3 @@
-//! Serverless WAL archive drills (RPO ≤ 5 s) against the real `red` binary.
-//!
-//! Every node runs with the RedDB Cloud pod's engine flags
-//! (`--vault true --bootstrap-preset cloud …`, a paged vault store with its
-//! support directory) plus the serverless lease env, against an in-process
-//! S3-compatible server that honors R2's conditional-write semantics
-//! (`If-None-Match: *` / `If-Match` → 412, paginated ListObjectsV2). Nodes
-//! share nothing but the bucket and the vault certificate, so a second node is
-//! a "new node" whose local disk never saw the first one.
-
 #![cfg(all(feature = "backend-s3", unix))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,17 +14,9 @@ const DATABASE_KEY: &str = "tenants/t-archive/data.rdb";
 const HEAD_PASSWORD: &str = "HeadPassw0rd!archive-1";
 const CUSTOMER_PASSWORD: &str = "CustPassw0rd!archive-1";
 const ROWS_PER_BATCH: u64 = 5;
-/// Default archive window: batches are sealed and uploaded at least this
-/// often so the recovery point, upload included, stays within 5 s.
 const ARCHIVE_WINDOW: Duration = Duration::from_secs(4);
-/// Documented recovery point.
 const RPO: Duration = Duration::from_secs(5);
-/// "Plus one batch": one more upload/scheduling slot on a loaded CI host.
 const ONE_BATCH_ALLOWANCE: Duration = Duration::from_millis(1_500);
-
-// ---------------------------------------------------------------------------
-// In-process S3-compatible object store with R2 conditional-write semantics.
-// ---------------------------------------------------------------------------
 
 mod fake_s3 {
     use super::*;
@@ -51,7 +33,6 @@ mod fake_s3 {
         max_keys: usize,
         hold_prefix: Option<String>,
         held: u64,
-        /// Behave like an S3-compatible API that ignores preconditions.
         ignore_conditions: bool,
     }
 
@@ -134,7 +115,6 @@ mod fake_s3 {
                 .map(|obj| obj.bytes.as_ref().clone())
         }
 
-        /// PUTs (Class A writes) whose key satisfies `filter`, with times.
         pub fn puts(&self, filter: impl Fn(&str) -> bool) -> Vec<(Instant, String)> {
             let state = self.state.0.lock().unwrap();
             state
@@ -145,7 +125,6 @@ mod fake_s3 {
                 .collect()
         }
 
-        /// Accept but do not apply PUTs under `prefix` until released.
         pub fn hold_puts(&self, prefix: &str) {
             self.state.0.lock().unwrap().hold_prefix = Some(prefix.to_string());
         }
@@ -172,7 +151,6 @@ mod fake_s3 {
     }
 
     fn etag_of(bytes: &[u8]) -> String {
-        // FNV-1a: content-derived like S3's MD5 ETag for single-part PUTs.
         let mut hash: u64 = 0xcbf29ce484222325;
         for byte in bytes {
             hash ^= u64::from(*byte);
@@ -393,11 +371,6 @@ mod fake_s3 {
 
 use fake_s3::FakeS3;
 
-// ---------------------------------------------------------------------------
-// `red server` nodes configured like the RedDB Cloud pod.
-// ---------------------------------------------------------------------------
-
-/// `REDDB_ARCHIVE_RED_BIN` points the measurement at an optimized build.
 fn red_binary() -> PathBuf {
     std::env::var_os("REDDB_ARCHIVE_RED_BIN")
         .map(PathBuf::from)
@@ -440,8 +413,6 @@ impl Cluster {
         self.root.path().join(name)
     }
 
-    /// Boot a node. `cert_from` copies the vault certificate of an earlier
-    /// node, as the cloud pod restores it from its secret backup.
     fn spawn(&self, name: &str, cert_from: Option<&str>) -> Node {
         self.spawn_with_args(name, cert_from, &[])
     }
@@ -517,7 +488,6 @@ impl Cluster {
         }
     }
 
-    /// Boot and wait until the node serves an authenticated query.
     fn boot(&self, name: &str, cert_from: Option<&str>) -> Node {
         let mut node = self.spawn(name, cert_from);
         node.wait_ready(Duration::from_secs(120));
@@ -593,7 +563,6 @@ impl Node {
         }
     }
 
-    /// Wait for the process to exit; `None` on timeout.
     fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -643,7 +612,6 @@ impl Node {
         serde_json::from_str(&text).map_err(|e| format!("{e}: {text}"))
     }
 
-    /// Publish a generation through the dedicated checkpoint operation.
     fn checkpoint(&self) {
         let token = self.token.lock().unwrap().clone();
         let (status, text) =
@@ -670,7 +638,6 @@ impl Node {
             .expect("create ledger");
     }
 
-    /// One multi-row statement: the batch must be all-or-nothing.
     fn insert_batch(&self, batch: u64, note: &str) -> Result<(), String> {
         let rows: Vec<String> = (0..ROWS_PER_BATCH)
             .map(|seq| format!("({batch}, {seq}, '{note}')"))
@@ -682,7 +649,6 @@ impl Node {
         .map(|_| ())
     }
 
-    /// `batch -> rows present` for the whole ledger.
     fn ledger(&self) -> BTreeMap<u64, u64> {
         let value = self
             .query("SELECT batch, seq FROM ledger")
@@ -729,7 +695,6 @@ fn http(
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    // A generation checkpoint uploads the entire database before replying.
     let timeout = if path == "/checkpoint" { 900 } else { 60 };
     stream
         .set_read_timeout(Some(Duration::from_secs(timeout)))
@@ -782,14 +747,12 @@ fn dechunk(mut body: &str) -> String {
     out
 }
 
-/// Acknowledged batches with their acknowledgement time.
 #[derive(Default)]
 struct AckLog {
     acks: Mutex<Vec<(u64, Instant)>>,
     sent: AtomicU64,
 }
 
-/// Write batches `first..` from a background thread until `stop`.
 fn start_writer(
     node: Arc<Node>,
     first: u64,
@@ -813,8 +776,6 @@ fn start_writer(
     })
 }
 
-/// Restored state must be an exact committed prefix: batches `0..k` with no
-/// holes and no partially applied batch.
 fn assert_exact_prefix(rows: &BTreeMap<u64, u64>, first: u64) -> u64 {
     let mut expected = first;
     for (batch, count) in rows.range(first..) {
@@ -832,26 +793,13 @@ fn wait_lease_expiry(cluster: &Cluster) {
     std::thread::sleep(Duration::from_millis(cluster.lease_ttl_secs * 1000 + 1500));
 }
 
-// ---------------------------------------------------------------------------
-// Drills
-// ---------------------------------------------------------------------------
-
-/// kill -9 the writer mid-write, restore on a new node: everything up to the
-/// last archived LSN survives, nothing after it is half-applied, and the loss
-/// stays inside the archive window. Small generation thresholds make
-/// generations, checkpoint truncation, and segment GC happen mid-run.
 #[test]
 fn kill9_during_writes_restores_an_exact_committed_prefix() {
-    // Refresh runs at one third of the lease. Leave room for a full archive
-    // window even just before refresh. The takeover drill uses a short lease.
     let cluster = Cluster::new(10).with_env("RED_SERVERLESS_GENERATION_WAL_BYTES", "65536");
     let a = Arc::new(cluster.boot("a", None));
     a.create_ledger();
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(AckLog::default());
-    // A scheduler stall longer than the old three-second lease used to fence
-    // the writer before the DDL reached the bucket. Count the first batch
-    // against the same recovery bound as every subsequent acknowledgement.
     a.insert_batch(0, "w").expect("seed committed batch");
     log.acks.lock().unwrap().push((0, Instant::now()));
     a.signal("STOP");
@@ -865,8 +813,6 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
         Arc::clone(&log),
     );
     std::thread::sleep(Duration::from_secs(14));
-    // This is a mid-write crash drill. A lease lost or a writer stopped
-    // before the kill would exercise a different failure mode.
     let writer_active = !writer.is_finished();
     let killed_at = Instant::now();
     a.signal("KILL");
@@ -911,7 +857,6 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
         RPO + ONE_BATCH_ALLOWANCE,
         a.stderr()
     );
-    // The restored node keeps writing and archiving under its own epoch.
     b.insert_batch(restored, "after-restore")
         .expect("restored node accepts writes");
 }
@@ -931,8 +876,6 @@ fn writer_join_owned(arc: Arc<Node>) -> Node {
     }
 }
 
-/// Node loss: no shutdown, local disk deleted. The writes lost are bounded by
-/// the archive window plus one batch upload.
 #[test]
 fn node_loss_is_bounded_by_the_archive_window() {
     let cluster = Cluster::new(3);
@@ -991,8 +934,6 @@ fn node_loss_is_bounded_by_the_archive_window() {
     );
 }
 
-/// The disk survives: every acknowledged write is there after each crash, also
-/// those that never reached the bucket.
 #[test]
 fn a_restart_on_the_same_disk_loses_nothing() {
     let cluster = Cluster::new(3);
@@ -1012,13 +953,10 @@ fn a_restart_on_the_same_disk_loses_nothing() {
     }
     a.kill9();
     wait_lease_expiry(&cluster);
-    // Each start published what it found on the disk.
     let b = cluster.boot("b", Some("a"));
     assert_eq!(assert_exact_prefix(&b.ledger(), 0), 3);
 }
 
-/// A bucket that accepts writes whose If-Match / If-None-Match no longer
-/// hold (as OCI's S3-compatible API does) cannot fence a lease: boot fails.
 #[test]
 fn boot_refuses_a_bucket_that_ignores_conditional_writes() {
     let cluster = Cluster::new(30);
@@ -1042,7 +980,6 @@ fn boot_refuses_a_bucket_that_ignores_conditional_writes() {
     );
 }
 
-/// Graceful sleep (SIGTERM) and move to another node lose nothing, twice.
 #[test]
 fn graceful_sleep_and_move_lose_nothing() {
     let cluster = Cluster::new(30);
@@ -1058,7 +995,6 @@ fn graceful_sleep_and_move_lose_nothing() {
         "graceful shutdown failed:\n{}",
         a.stderr()
     );
-    // No lease wait: the sleeping writer released it after verifying.
     let mut b = cluster.boot("b", Some("a"));
     let rows = b.ledger();
     assert_eq!(assert_exact_prefix(&rows, 0), 40, "{rows:?}");
@@ -1076,9 +1012,6 @@ fn graceful_sleep_and_move_lose_nothing() {
     assert_eq!(assert_exact_prefix(&c.ledger(), 0), 55);
 }
 
-/// The writer is frozen with an archive upload in flight, a successor takes
-/// over, and the stale upload lands afterwards. Restore must follow the
-/// successor's epoch only, and the stale writer must not accept writes.
 #[test]
 fn lease_takeover_fences_the_stale_writer() {
     let cluster = Cluster::new(3);
@@ -1087,7 +1020,6 @@ fn lease_takeover_fences_the_stale_writer() {
     for batch in 0..20 {
         a.insert_batch(batch, "a").unwrap();
     }
-    // Let those batches reach the bucket.
     std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(2));
     let epoch_a = cluster.head()["wal_epochs"][0]["epoch"].as_u64().unwrap();
     let stale_prefix = format!("{DATABASE_KEY}.serverless/wal/{epoch_a:020}/");
@@ -1117,8 +1049,6 @@ fn lease_takeover_fences_the_stale_writer() {
     let successor = epochs.last().unwrap();
     let successor_start = successor["start_lsn"].as_u64().unwrap();
     assert!(successor["epoch"].as_u64().unwrap() > epoch_a);
-
-    // The frozen writer wakes up: its held upload lands now.
     a.signal("CONT");
     cluster.s3.release_puts();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1142,8 +1072,6 @@ fn lease_takeover_fences_the_stale_writer() {
         std::thread::sleep(Duration::from_millis(100));
     };
     eprintln!("stale segments in bucket after takeover: {stale_landed:?}");
-    // No split brain: the stale writer refuses writes once it sees its lease
-    // is gone.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if a.insert_batch(5000, "split-brain").is_err() {
@@ -1174,8 +1102,6 @@ fn lease_takeover_fences_the_stale_writer() {
     );
 }
 
-/// Replay is idempotent: restoring the same head twice yields byte-identical
-/// files, and two independent boots from the bucket see the same state.
 #[test]
 fn restore_is_deterministic_and_replay_is_idempotent() {
     use reddb_server::runtime::serverless_wal_archive::restore_generation;
@@ -1217,7 +1143,6 @@ fn restore_is_deterministic_and_replay_is_idempotent() {
             relative.display()
         );
     }
-    // Restoring into a populated directory refuses instead of double-applying.
     assert!(restore_generation(&backend, &head, first.path()).is_err());
 
     wait_lease_expiry(&cluster);
@@ -1243,8 +1168,6 @@ fn walk(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// A corrupted or missing segment fails the restore closed; the node refuses
-/// to boot instead of opening with a gap.
 #[test]
 fn corrupted_or_missing_segment_fails_closed() {
     use reddb_server::runtime::serverless_wal_archive::restore_generation;
@@ -1264,8 +1187,6 @@ fn corrupted_or_missing_segment_fails_closed() {
         .unwrap();
     let head = reddb_file::decode_serverless_snapshot_head_json(&head_bytes).unwrap();
     let generation_lsn = head.generation.as_ref().unwrap().wal_lsn;
-    // Only segments after the generation are needed; the last one cannot be
-    // told apart from "never uploaded", so damage one before it.
     let mut needed: Vec<(u64, String)> = cluster
         .segment_keys()
         .into_iter()
@@ -1308,8 +1229,6 @@ fn corrupted_or_missing_segment_fails_closed() {
     assert!(!status.success());
 }
 
-/// Idle databases issue no archive writes; steady writes issue at most one
-/// segment PUT per archive window. Prints PUTs/hour for the report.
 #[test]
 fn archive_put_rate_is_zero_when_idle_and_windowed_under_writes() {
     let cluster = Cluster::new(30);
@@ -1378,9 +1297,6 @@ fn archived_batches_survive_both_wal_and_generation_restore() {
     restore_bulk(8);
 }
 
-/// Manual measurement on a ~500 MB database: archive lag under load,
-/// generation publication, and restore time on a new node.
-/// `cargo test --features backend-s3 --test serverless_wal_archive -- --ignored --nocapture`
 #[test]
 #[ignore = "manual 500 MB measurement"]
 fn measure_500mb_archive_lag_and_restore() {
@@ -1398,8 +1314,6 @@ fn restore_bulk(statements: u64) {
     let mut a = cluster.boot("a", None);
     a.query("CREATE TABLE bulk (id INT, payload TEXT)").unwrap();
     a.query("CREATE TABLE archive_fence (tag TEXT)").unwrap();
-    // Pseudo-random payloads so page compression cannot shrink the store
-    // far below the logical size.
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-*/=<>()[]{}!?#$%&@^_~:;,.";
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut payload = || {
@@ -1441,9 +1355,6 @@ fn restore_bulk(statements: u64) {
         }
     }
     let load = started.elapsed();
-    // Capture and upload run asynchronously. Both LSNs can still describe
-    // an earlier batch, even when the pending-byte gauge is zero. Fence the
-    // crash on a later transaction observed in the remote WAL itself.
     const MARKER: &str = "after_last_bulk_commit_42fb9b6e";
     let mut inspected: std::collections::HashSet<_> = cluster.segment_keys().into_iter().collect();
     a.query(&format!(
@@ -1476,12 +1387,9 @@ fn restore_bulk(statements: u64) {
         metrics["reddb_serverless_wal_archive_segments_total"],
         metrics["reddb_serverless_wal_archive_bytes_total"],
     );
-    // Restore #1: generation 1 (tiny) + the whole WAL stream.
     a.kill9();
     wait_lease_expiry(&cluster);
     let boot = Instant::now();
-    // Allow the checkpoint handler to upload the full store within the
-    // same budget as the bulk HTTP client.
     let mut b = cluster.spawn_with_args("b", Some("a"), &["--http-handler-timeout-ms", "900000"]);
     b.wait_ready(Duration::from_secs(900));
     let restore_wal = boot.elapsed();
@@ -1501,7 +1409,6 @@ fn restore_bulk(statements: u64) {
         "restore from WAL stream: ready in {restore_wal:?} (download+replay {:.2}s)",
         b_metrics["reddb_serverless_restore_duration_seconds"]
     );
-    // Publish a full generation, then sleep (WAL flush only).
     let generation_started = Instant::now();
     b.checkpoint();
     let generation_time = generation_started.elapsed();
@@ -1548,7 +1455,6 @@ fn median(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// Only the database's archive, credential registry and leases belong in the bucket.
 #[test]
 fn archive_objects_stay_under_the_database_root() {
     let cluster = Cluster::new(30);

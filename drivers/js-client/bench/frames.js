@@ -1,6 +1,5 @@
 import { countFrameCopies, openFrameReader } from '../test/fixtures/frame-reader.mjs'
 
-// Production reader and decoder, with scripted transport events and prebuilt input.
 export async function measureFrames(baseline, candidate, { rounds = 20, sampleMs = 20 } = {}) {
   const workloads = [
     { name: 'contiguous-1KiB', size: 1024, chunkSize: 1024, count: 1 },

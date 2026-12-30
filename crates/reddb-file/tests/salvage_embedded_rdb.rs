@@ -67,7 +67,6 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
 fn salvage_keeps_the_commits_before_damaged_wal() {
     let dir = temp_dir("wal-damage");
     let commits = [vec![0x11; 300], vec![0x22; 300], vec![0x33; 300]];
-    // Damage in the last commit, then in one that a complete commit follows.
     for (damaged, kept, reason) in [
         (2, 2, "the last commit (sequence 3) is damaged"),
         (1, 1, "every commit from there on was left out"),

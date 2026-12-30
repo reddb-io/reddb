@@ -1,22 +1,19 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(rt: &RedDBRuntime, query: &str) {
-    rt.execute_query(query)
-        .unwrap_or_else(|err| panic!("{query}: {err}"));
+    rt.exec(query);
 }
 
 fn duplicate(rt: &RedDBRuntime, query: &str) {
-    let error = rt
-        .execute_query(query)
-        .expect_err("duplicate must fail")
-        .to_string();
+    let error = rt.exec_err(query).to_string();
     assert!(error.to_ascii_lowercase().contains("unique"), "{error}");
 }
 
 #[test]
 fn table_unique_constraints_enforce_tuples_nulls_updates_and_savepoints() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     execute(&rt, "CREATE TABLE pairs (id INT PRIMARY KEY, left_key INT, right_key TEXT, CONSTRAINT pair_key UNIQUE (left_key, right_key))");
     execute(&rt, "INSERT INTO pairs (id,left_key,right_key) VALUES (1,1,'a'),(2,1,'b'),(3,2,'a'),(4,NULL,'a'),(5,NULL,'a'),(6,1,NULL),(7,1,NULL)");
     duplicate(
@@ -45,27 +42,23 @@ fn table_unique_constraints_enforce_tuples_nulls_updates_and_savepoints() {
         &rt,
         "INSERT INTO pairs (id,left_key,right_key) VALUES (9,1,'a')",
     );
-    let result = rt
-        .execute_query("SELECT id FROM pairs WHERE left_key=1 AND right_key='b'")
-        .expect("failed update is atomic");
+    let result = rt.exec("SELECT id FROM pairs WHERE left_key=1 AND right_key='b'");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
 }
 
 #[test]
 fn table_unique_constraints_reject_invalid_definitions_before_creation() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     for clause in [
         "UNIQUE (missing)",
         "UNIQUE (left_key, LEFT_KEY)",
         "CONSTRAINT same UNIQUE (left_key), CONSTRAINT SAME UNIQUE (right_key)",
         "CONSTRAINT uniq_left_key UNIQUE (right_key)",
     ] {
-        let error = rt
-            .execute_query(&format!(
-                "CREATE TABLE invalid_pair (left_key INT UNIQUE, right_key TEXT, {clause})"
-            ))
-            .expect_err("invalid definition");
+        let error = rt.exec_err(&format!(
+            "CREATE TABLE invalid_pair (left_key INT UNIQUE, right_key TEXT, {clause})"
+        ));
         assert!(error.to_string().contains("UNIQUE"), "{error}");
         execute(&rt, "CREATE TABLE invalid_pair (id INT)");
         execute(&rt, "DROP TABLE invalid_pair");
@@ -84,7 +77,7 @@ fn table_unique_constraints_survive_reopen_and_show_create_roundtrip() {
             &rt,
             "INSERT INTO pairs (id,left_key,right_key) VALUES (1,1,'a')",
         );
-        let result = rt.execute_query("SHOW CREATE TABLE pairs").expect("DDL");
+        let result = rt.exec("SHOW CREATE TABLE pairs");
         let Some(Value::Text(value)) = result.result.records[0].get("ddl") else {
             panic!("DDL text")
         };
@@ -103,7 +96,7 @@ fn table_unique_constraints_survive_reopen_and_show_create_roundtrip() {
         &reopened,
         "INSERT INTO pairs (id,left_key,right_key) VALUES (2,1,'a')",
     );
-    let fresh = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("fresh");
+    let fresh = RedDBRuntime::in_memory().expect("fresh");
     for statement in ddl
         .split(';')
         .map(str::trim)
@@ -123,7 +116,7 @@ fn table_unique_constraints_survive_reopen_and_show_create_roundtrip() {
 
 #[test]
 fn table_unique_constraints_explain_alter_never_omits_constraint_changes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     execute(
         &rt,
         "CREATE TABLE pairs (left_key INT, right_key TEXT, UNIQUE (left_key, right_key))",
@@ -133,7 +126,7 @@ fn table_unique_constraints_explain_alter_never_omits_constraint_changes() {
         "EXPLAIN ALTER FOR CREATE TABLE pairs (left_key INT, right_key TEXT)",
         "EXPLAIN ALTER FOR CREATE TABLE fresh (left_key INT, right_key TEXT, UNIQUE (left_key, right_key))",
     ] {
-        let error = rt.execute_query(query).expect_err("unsupported constraint migration");
+        let error = rt.exec_err(query);
         assert!(error.to_string().contains("table-level UNIQUE"), "{error}");
     }
 }

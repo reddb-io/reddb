@@ -20,8 +20,6 @@ struct OfflineFixture {
     db_relative_path: String,
 }
 
-/// Requires an immutable, complete archive from a stopped and independently
-/// fenced synthetic staging writer. Does not qualify online checkpoints/PITR.
 #[test]
 #[ignore = "requires REDDB_OFFLINE_R2_FIXTURE and a fenced synthetic staging archive"]
 fn complete_offline_layout_survives_native_r2_transport_and_restore() {
@@ -50,7 +48,6 @@ fn complete_offline_layout_survives_native_r2_transport_and_restore() {
     let restore_config = S3Config::generic(&fixture.endpoint, &fixture.bucket, "", "")
         .with_region("auto")
         .with_prefix(&fixture.prefix);
-    // Independent client and credentials; no dependence on a process cache.
     let restore_backend =
         S3Backend::new(restore_config).with_credentials_file(&fixture.second_credentials_file);
     let directory = tempfile::tempdir().expect("independent private restore directory");

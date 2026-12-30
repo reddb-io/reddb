@@ -1,5 +1,3 @@
-//! `x >= a AND x < b` is one range of one column: `COUNT` and `SUM` answer it
-//! from the saved column, as they do for `BETWEEN`.
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -10,7 +8,6 @@ fn seeded(path: &std::path::Path) -> RedDBRuntime {
     for sql in [
         "SET CONFIG runtime.result_cache.enabled = false",
         "CREATE TABLE sales (id BIGINT PRIMARY KEY, day INTEGER, shop INTEGER, amount BIGINT, note TEXT)",
-        // As in a web application: the range column has an index too.
         "CREATE INDEX sales_day ON sales (day) USING BTREE",
     ] {
         rt.execute_query(sql).unwrap();
@@ -18,7 +15,6 @@ fn seeded(path: &std::path::Path) -> RedDBRuntime {
     for base in (0..ROWS).step_by(500) {
         let values: Vec<_> = (base..base + 500)
             .map(|id| {
-                // Every tenth row has no day.
                 let day = if id % 10 == 3 {
                     "NULL".into()
                 } else {
@@ -68,13 +64,10 @@ fn two_bounds_on_one_column_use_the_saved_column() {
         "day BETWEEN 0 AND 2999 AND day >= 1000",
     ];
     let other = [
-        // Nothing can match.
         "day >= 3000 AND day < 1000",
         "day > 5 AND day < 6",
-        // The edges of the column.
         "day >= -9000000000000000 AND day <= 9000000000000000",
         "day >= 0 AND day < 5999",
-        // Two columns, and conditions that aren't a range.
         "day >= 1000 AND shop = 2",
         "day >= 1000 AND day < 3000 AND shop < 3",
         "day >= 1000 AND day <> 2000",
@@ -82,7 +75,6 @@ fn two_bounds_on_one_column_use_the_saved_column() {
         "day >= 1000 AND day IS NOT NULL",
         "day >= 1000.5 AND day < 3000",
     ];
-    // Before the checkpoint every query reads the rows.
     let by_rows: Vec<_> = one_range
         .iter()
         .chain(&other)
@@ -96,7 +88,6 @@ fn two_bounds_on_one_column_use_the_saved_column() {
     for (condition, rows) in one_range.iter().chain(&other).zip(&by_rows) {
         assert_eq!(&answer(&rt, condition), rows, "{condition}");
     }
-    // Two columns keep the present way.
     for condition in [
         "day >= 1000 AND shop = 2",
         "day >= 1000 AND day < 3000 AND shop < 3",

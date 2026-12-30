@@ -1,4 +1,3 @@
-//! Collection publication commands for an authenticated HTTP server.
 use super::types::FlagValue;
 use ::serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};

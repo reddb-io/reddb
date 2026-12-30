@@ -1,8 +1,3 @@
-//! Operator-supplied multi-level failure domains for live cluster placement.
-//! Supports both structured (`region=...,zone=...,rack=...,host=...,disk=...`)
-//! and legacy shorthand (`host` or `host/disk`) specs via [`FailureDomainMap`].
-//! Peers without any entry share one unknown domain when a map is non-empty.
-
 use std::collections::BTreeMap;
 
 use super::*;
@@ -16,8 +11,6 @@ impl FailureDomains {
         Self(map)
     }
 
-    /// Parse `REDDB_CLUSTER_FAILURE_DOMAINS` fail-closed.
-    /// Returns an empty map when the env var is unset or whitespace-only.
     pub(super) fn from_env() -> Result<Self, String> {
         let Ok(raw) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") else {
             return Ok(Self::default());
@@ -25,14 +18,12 @@ impl FailureDomains {
         Self::parse_strict(&raw)
     }
 
-    /// Parse a cluster failure-domain env string fail-closed.
     pub(super) fn parse_strict(raw: &str) -> Result<Self, String> {
         FailureDomainMap::parse_cluster_env(raw)
             .map(Self)
             .map_err(|err| format!("invalid REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))
     }
 
-    /// Compatibility parser returning `None` on empty or malformed specs.
     #[cfg(test)]
     pub(super) fn parse(raw: &str) -> Option<Self> {
         if raw.trim().is_empty() {
@@ -102,8 +93,6 @@ impl FailureDomains {
         })
     }
 
-    /// Preserve the candidate order as the tie breaker. Retain RF when there
-    /// are fewer hosts than copies, without repeating a member.
     pub(super) fn mirrors<'a>(
         &self,
         owner: &str,
@@ -135,11 +124,6 @@ impl FailureDomains {
         chosen
     }
 
-    /// Compare physical spread before considering logical load. When
-    /// `spread_key` is set, never allow a move that co-locates copies in the
-    /// same `spread_key` domain (or onto a member missing the `spread_key`
-    /// label). An absent map leaves the original node-only balancing order
-    /// unchanged.
     pub(super) fn move_score_with_spread(
         &self,
         range: &RangeOwnership,
@@ -170,8 +154,6 @@ impl FailureDomains {
         self.move_score(range, from, to)
     }
 
-    /// Compare physical spread before considering logical load. An absent
-    /// map leaves the original node-only balancing order unchanged.
     pub(super) fn move_score(
         &self,
         range: &RangeOwnership,

@@ -1,18 +1,3 @@
-//! Local AI embedding model registry tests.
-//!
-//! Covers the HTTP surface introduced for #678:
-//!
-//! * Register a local HuggingFace embedding model and inspect it.
-//! * Reject empty / invalid `source`, `model name`, `task`, `revision`.
-//! * Reject unsupported tasks (especially `prompt` / `generation`).
-//! * Trust policy defaults to `disabled` and refuses unsafe settings
-//!   unless explicitly acknowledged.
-//! * Duplicate registration and invalid updates fail deterministically.
-//! * Metadata persists across runtime restart by snapshot/restart of
-//!   the same on-disk path.
-//!
-//! No artifacts are pulled — this slice is metadata-only.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -235,8 +220,6 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
     let (status, body) = send(&addr, "POST", "/ai/models", payload);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("acknowledge_remote_code_risk"), "{body}");
-
-    // garbage trust policy → rejected
     let bad = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -248,8 +231,6 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
     let (status, body) = send(&addr, "POST", "/ai/models", bad);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("trust_policy"), "{body}");
-
-    // acknowledged → accepted
     let safe = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -272,8 +253,6 @@ fn update_rejects_missing_or_invalid_fields() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-update-invalid");
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
-
-    // Updating a non-registered model → 404
     let other = r#"{
         "name":"ghost",
         "source":"x/y",
@@ -283,8 +262,6 @@ fn update_rejects_missing_or_invalid_fields() {
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/ghost", other);
     assert_eq!(status, 404, "{body}");
-
-    // Update with invalid task → 400
     let bad = r#"{
         "name":"minilm-l6-v2",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -294,8 +271,6 @@ fn update_rejects_missing_or_invalid_fields() {
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", bad);
     assert_eq!(status, 400, "{body}");
-
-    // Update with mismatched path name → 400
     let mismatch = r#"{
         "name":"some-other-name",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -306,8 +281,6 @@ fn update_rejects_missing_or_invalid_fields() {
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", mismatch);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("does not match"), "{body}");
-
-    // Valid update bumps revision deterministically
     let bumped = r#"{
         "name":"minilm-l6-v2",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -332,15 +305,10 @@ fn inspect_unknown_model_returns_404() {
 
 #[test]
 fn registered_model_survives_runtime_handoff() {
-    // Persistence within the same runtime handle is the strongest
-    // guarantee we can prove with the in-memory runtime, which still
-    // exercises the durable red.config storage layer.
     let (_db, rt) = support::persistent_runtime("ai-registry-handoff");
     let addr = spawn_http_server(rt);
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
-
-    // A fresh request through the live server still observes the entry.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");

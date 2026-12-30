@@ -8,9 +8,6 @@ import tempfile
 
 from check_coverage import HERE, SOURCES, SRC
 
-
-# Each edit changes one production expression. Matching exactly once keeps a
-# future refactor from silently dropping a check or mutating a test instead.
 MUTATIONS = {
     "encoding/base64.rs": [
         ("pairs(URL_SAFE)", "pairs(STANDARD)"),
@@ -60,9 +57,7 @@ MUTATIONS = {
     ],
 }
 
-
 def run_tests(root):
-    # Build the library without cfg(test), exactly as for the coverage gate.
     library = "libprimitive_compat.rlib"
     suite = root / "regressions.exe"
     for args in [
@@ -81,7 +76,6 @@ def run_tests(root):
         raise RuntimeError(f"Incomplete regression run\n{result.stdout}\n{result.stderr}")
     return set(outcomes), failed
 
-
 def check(root):
     if set(MUTATIONS) != set(SOURCES) or not all(MUTATIONS.values()):
         raise ValueError("Every coverage source must have mutations")
@@ -99,8 +93,6 @@ def check(root):
         original = path.read_text(encoding="utf-8")
         killed = 0
         for old, new in changes:
-            # Production items can follow a test module. The rlib is built
-            # without cfg(test), so a test-only edit necessarily survives.
             if old == new or original.count(old) != 1:
                 raise ValueError(f"{name}: stale mutation {old!r}")
             path.write_text(original.replace(old, new, 1), encoding="utf-8")
@@ -115,7 +107,6 @@ def check(root):
         print(f"{name}: killed {killed}/{len(changes)}", flush=True)
     if survivors:
         raise SystemExit("Surviving mutations:\n" + "\n".join(survivors))
-
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="reddb-mutants-") as directory:

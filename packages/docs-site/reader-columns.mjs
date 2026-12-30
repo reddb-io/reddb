@@ -1,7 +1,5 @@
 import { parseFragment, serializeOuter } from 'parse5'
 
-// Keep an example with the prose that introduces it. The DOM stays in reading
-// order when the two tracks collapse, including without JavaScript.
 export function readerColumns(article, editorial, { inlineNotes = false } = {}) {
   const pairs = []
   let prose = [], examples = []

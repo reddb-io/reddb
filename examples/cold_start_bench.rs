@@ -1,38 +1,3 @@
-//! PLAN.md B1 — cold-start P95 measurement.
-//!
-//! Drives one cold-start scenario at a time. Three scenarios match
-//! PLAN.md B1 targets:
-//!
-//!   - `warm`         — data dir present, fresh process. Target P95 < 2s.
-//!   - `volume_only`  — alias of `warm`; identical under a fresh-process
-//!                      bench harness. Kept for symmetry with the PLAN.
-//!   - `cold_remote`  — data dir wiped before every iteration, remote
-//!                      backend (`LocalBackend` rooted at a tmp dir)
-//!                      seeded with one snapshot. Auto-restore pulls
-//!                      from the backend on open. Target P95 < 10s for 1 GB.
-//!
-//! Per iteration:
-//!   1. (warm/volume_only) Open the existing data dir.
-//!   2. (cold_remote) Wipe the data dir, then open — auto-restore fires.
-//!   3. Measure open-time + per-phase markers, drop runtime, repeat.
-//!
-//! Emits a single JSON record on stdout for the shell driver
-//! (`scripts/cold-start-bench.sh`) to aggregate into
-//! `bench/cold-start-baseline.md`.
-//!
-//! Env (all optional):
-//!   COLD_START_SCENARIO   — `warm` | `volume_only` | `cold_remote`; default `warm`
-//!   COLD_START_SIZE_MB    — target DB size; default 100
-//!   COLD_START_ITERS      — measured iterations; default 20
-//!   COLD_START_WARMUP     — discarded warmup iterations; default 2
-//!   COLD_START_DATA_DIR   — pre-populated data dir; if unset, a fresh
-//!                           dir is built and torn down per run
-//!   COLD_START_REMOTE_DIR — pre-seeded remote dir for `cold_remote`;
-//!                           if unset, a fresh remote is built
-//!   COLD_START_KEEP_DIR   — when set, leaves data + remote dirs intact
-//!                           (used by the shell driver to reuse a large
-//!                           DB across scenarios)
-
 use reddb::api::RedDBOptions;
 use reddb::application::{CreateRowInput, CreateRowsBatchInput, EntityUseCases};
 use reddb::storage::backend::LocalBackend;
@@ -93,9 +58,7 @@ fn populate(rt: &RedDBRuntime, target_bytes: u64) {
                         Value::text("x".repeat(TARGET_BYTES_PER_ROW as usize / 2)),
                     ),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             });
         }
         uc.create_rows_batch(CreateRowsBatchInput {
@@ -118,17 +81,9 @@ struct Sample {
 }
 
 fn options_with_optional_remote(data_dir: &PathBuf, remote_dir: Option<&PathBuf>) -> RedDBOptions {
-    // `RedDBOptions::persistent` expects a file path (the `data.rdb`
-    // blob). Anchoring it inside `data_dir` keeps every artifact the
-    // engine writes (`data.rdb`, lease, manifest, WAL segments) under
-    // the same directory the bench can wipe between iterations.
     let opts = RedDBOptions::persistent(data_dir.join("data.rdb"));
     match remote_dir {
         Some(rd) => {
-            // LocalBackend treats the `remote_key` as a filesystem path and
-            // derives snapshot/wal prefixes from `remote_namespace_prefix()`
-            // (parent directory of `remote_key`). Anchoring the key under
-            // `<remote_dir>/data.rdb` keeps every prefix below `remote_dir`.
             let key = rd.join("data.rdb").to_string_lossy().to_string();
             opts.with_remote_backend(Arc::new(LocalBackend), key)
         }
@@ -232,12 +187,6 @@ fn main() {
         data_dir.display(),
         remote_dir.display(),
     );
-
-    // Populate phase. For `warm` / `volume_only` we just fill the data
-    // dir to the target size. For `cold_remote` we additionally seed
-    // the remote with one snapshot via `trigger_backup`, then leave
-    // the remote untouched while the iteration loop wipes the data
-    // dir per cycle so auto-restore fires from the remote each open.
     let needs_populate = match scenario {
         Scenario::Warm | Scenario::VolumeOnly => provided_dir.is_none(),
         Scenario::ColdRemote => provided_remote.is_none(),
@@ -285,8 +234,6 @@ fn main() {
     let mut samples: Vec<Sample> = Vec::with_capacity(iters);
     for i in 0..total_iters {
         if scenario == Scenario::ColdRemote {
-            // Wipe local data dir so the open path takes the
-            // auto-restore branch in `RedDB::open_with_options`.
             let _ = std::fs::remove_dir_all(&data_dir);
             std::fs::create_dir_all(&data_dir).expect("mkdir data dir before iter");
         }

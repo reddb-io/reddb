@@ -1,13 +1,3 @@
-//! Direct zero-JSON binary N-API query, prepared-statement, and V8 conversion path.
-//!
-//! Bypasses JSON-RPC 2.0 text serialization, `JsonValue` AST construction/cloning,
-//! and JS `normalizeResult` deep-cloning:
-//! - JS bind arrays convert directly from V8 values into `Vec<reddb_types::Value>`.
-//! - Frequently repeated queries hit a lock-friendly 256-entry LRU plan cache
-//!   storing DDL-epoch-pinned `FastPointLookupPlan` and `FastParamInsertPlan` tokens.
-//! - Query results convert directly into V8 `{ statement, affected, columns, rows }`
-//!   objects with hoisted V8 column-name keys (allocated once per result set, not per row).
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -28,19 +18,13 @@ use reddb_types::document_body_codec;
 use reddb_types::encoding::{base64::Base64, hex};
 use reddb_types::Value;
 
-/// Maximum entries kept in the transparent SQL -> fast-plan LRU cache per engine.
 const PLAN_CACHE_CAPACITY: usize = 256;
 
-/// Explicit recursion depth cap for untrusted JS object/array parameter trees
-/// and decoded JSON result trees (STYLE.md §7).
 const JSON_BRIDGE_MAX_DEPTH: usize = 128;
 
-/// Maximum integer representable losslessly as an IEEE-754 JS `Number` (`2^53 - 1`).
 const MAX_JS_SAFE_INTEGER_I64: i64 = 9_007_199_254_740_991;
 const MAX_JS_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
 
-/// Exact lower/upper f64 boundaries for lossless conversion to `i64`:
-/// `-2^63` is exact in IEEE-754; `2^63` is also exact so `< MAX` excludes overflow.
 const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
 const I64_UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
 
@@ -53,12 +37,6 @@ const KEY_HEX: &CStr = c"hex";
 const KEY_OBJECT: &CStr = c"Object";
 const KEY_PROTOTYPE: &CStr = c"prototype";
 
-// ---------------------------------------------------------------------------
-// Structured RedDB error bridge
-// ---------------------------------------------------------------------------
-
-/// Encode a typed RedDB error code + message into a `napi::Error` that
-/// `NativeRpcClient` unwraps back into a `RedDBError(code, message)`.
 pub(crate) fn reddb_error(code: &str, message: impl std::fmt::Display) -> Error {
     Error::new(
         Status::GenericFailure,
@@ -74,10 +52,6 @@ pub(crate) fn map_runtime_error(error: RedDBError) -> Error {
     };
     reddb_error(code, error)
 }
-
-// ---------------------------------------------------------------------------
-// SQL classification (single pass, zero allocations)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SqlFlags {
@@ -154,9 +128,6 @@ fn leading_sql_keyword(sql: &str) -> ([u8; 16], usize) {
     (buffer, count)
 }
 
-/// Scan `sql` outside string literals, quoted identifiers, and SQL comments to
-/// detect positional bind placeholders (`$1..`, `?`) and non-trailing `;`
-/// statement separators.
 fn scan_sql_tokens(sql: &str) -> (bool, bool, bool) {
     let bytes = sql.as_bytes();
     let mut index = 0;
@@ -245,10 +216,6 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool, bool) {
     (has_placeholder, has_multi_statement, has_star)
 }
 
-// ---------------------------------------------------------------------------
-// Direct query outcome (Send across libuv worker -> V8 main thread)
-// ---------------------------------------------------------------------------
-
 #[doc(hidden)]
 pub enum DirectQueryOutcome {
     FastSelect {
@@ -262,10 +229,6 @@ pub enum DirectQueryOutcome {
     Direct(Box<RuntimeQueryResult>),
     Owned(OwnedQueryResult),
 }
-
-// ---------------------------------------------------------------------------
-// Concurrent 256-entry LRU fast-plan cache + explicit prepared table
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 pub(crate) enum FastSelectSlot {
@@ -295,9 +258,6 @@ pub(crate) fn resolve_fast_select_slot(
     flags: SqlFlags,
     ddl_epoch: u64,
 ) -> FastSelectSlot {
-    // `SELECT *` includes RedDB envelope columns (`rid`, `rcollection`, ...) on
-    // the JSON-RPC path, while `FastPointLookupPlan` emits only user columns;
-    // route `SELECT *` through `DirectQueryOutcome::Direct` for 100% column parity.
     if !flags.uses_user_placeholders
         || !flags.is_select
         || flags.has_star
@@ -380,10 +340,6 @@ impl CachedPlanEntry {
     }
 }
 
-/// 256-entry concurrent-read LRU cache mapping SQL text -> resolved fast-path
-/// plan tokens + SQL metadata. Cache hits take only a shared `RwLock::read()`
-/// and update a relaxed `AtomicU64` timestamp, avoiding lock contention across
-/// concurrent libuv worker threads.
 pub(crate) struct PlanCache {
     entries: RwLock<HashMap<Arc<str>, Arc<CachedPlanEntry>>>,
     access_tick: AtomicU64,
@@ -420,8 +376,6 @@ impl PlanCache {
             fast_insert,
             last_used: AtomicU64::new(tick),
         });
-
-        // Do not bloat the cache with huge one-off literal mutations (> 2 KiB).
         if sql.len() <= 2048 {
             if let Ok(mut guard) = self.entries.write() {
                 if !guard.contains_key(sql) && guard.len() >= PLAN_CACHE_CAPACITY {
@@ -451,7 +405,6 @@ fn evict_lru_entry(entries: &mut HashMap<Arc<str>, Arc<CachedPlanEntry>>) {
     }
 }
 
-/// Entry for an explicit `engine.prepare(sql)` handle.
 pub(crate) struct PreparedHandle {
     pub(crate) sql: String,
     pub(crate) flags: SqlFlags,
@@ -612,9 +565,6 @@ impl PreparedTable {
     }
 }
 
-/// Execute a direct query using the cached fast-plan tokens when eligible,
-/// falling back to `RedDBRuntime::execute_query_with_params` (which skips
-/// double-parsing while preserving canonical validation error codes).
 pub(crate) fn execute_with_cached_plan(
     runtime: &RedDBRuntime,
     entry: &CachedPlanEntry,
@@ -650,8 +600,6 @@ pub(crate) fn execute_with_cached_plan(
     Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
-/// Execute an explicit prepared statement handle using compiled fast-path
-/// tokens when eligible, or `PreparedRegistry` / `execute_query_with_params`.
 pub(crate) fn execute_prepared_handle(
     runtime: &RedDBRuntime,
     registry: &PreparedRegistry,
@@ -724,12 +672,6 @@ fn value_to_param_value(value: &Value) -> ParamValue {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Direct JS -> Rust parameter conversion (ZERO JSON strings)
-// ---------------------------------------------------------------------------
-
-/// Decode an optional JS parameter array into `Vec<Value>` directly via N-API.
-/// Mirrors `drivers/js/src/index.js::serializeParam` + `ParamValue::decode_json`.
 pub(crate) fn decode_js_params(
     env: sys::napi_env,
     params: Option<Unknown<'_>>,
@@ -742,7 +684,6 @@ pub(crate) fn decode_js_params(
     if matches!(value_type, ValueType::Undefined | ValueType::Null) {
         return Ok(Vec::new());
     }
-
     let mut is_array = false;
     check_status!(unsafe { sys::napi_is_array(env, raw, &mut is_array) })?;
     if !is_array {
@@ -838,21 +779,16 @@ fn decode_js_object_param(
     val: sys::napi_value,
     object_proto_cache: &mut Option<sys::napi_value>,
 ) -> Result<Value> {
-    // 1. TypedArray (covers Uint8Array, Node Buffer, Float32Array, Float64Array).
     let mut is_typedarray = false;
     check_status!(unsafe { sys::napi_is_typedarray(env, val, &mut is_typedarray) })?;
     if is_typedarray {
         return decode_typedarray_param(env, val);
     }
-
-    // 2. Plain Array -> numeric vector (Float32).
     let mut is_array = false;
     check_status!(unsafe { sys::napi_is_array(env, val, &mut is_array) })?;
     if is_array {
         return decode_number_array_param(env, val);
     }
-
-    // 3. Date -> Timestamp in nanoseconds.
     let mut is_date = false;
     check_status!(unsafe { sys::napi_is_date(env, val, &mut is_date) })?;
     if is_date {
@@ -874,8 +810,6 @@ fn decode_js_object_param(
         })?;
         return Ok(Value::Timestamp(nanos));
     }
-
-    // 4. Plain Object (`Object.getPrototypeOf(val) === Object.prototype`).
     if !is_plain_js_object(env, val, object_proto_cache)? {
         return Err(reddb_error(
             "UNSUPPORTED_PARAM",
@@ -952,8 +886,6 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
             let mut out = Vec::with_capacity(length);
             let raw_ptr = data.cast::<f64>();
             for index in 0..length {
-                // SAFETY: `raw_ptr` points to `length` valid f64 elements; `read_unaligned`
-                // guards against unaligned sub-views.
                 let coord = unsafe { ptr::read_unaligned(raw_ptr.add(index)) };
                 #[allow(clippy::cast_possible_truncation)]
                 out.push(coord as f32);
@@ -1122,7 +1054,6 @@ fn js_plain_object_to_json(
         let mut prop_val = ptr::null_mut();
         check_status!(unsafe { sys::napi_get_property(env, obj, js_key, &mut prop_val) })?;
         let prop_type = napi_typeof(env, prop_val)?;
-        // Match `JSON.stringify`: omit keys whose value is `undefined`, symbol, or function.
         if matches!(
             prop_type,
             ValueType::Undefined | ValueType::Symbol | ValueType::Function
@@ -1142,7 +1073,6 @@ fn single_key_json(key: &str, value: JsonValue) -> JsonValue {
     JsonValue::Object(map)
 }
 
-/// Parse an ASCII UUID string (`8-4-4-4-12` hex digits) into 16 bytes with zero allocations.
 fn try_parse_uuid_str(text: &str) -> Option<[u8; 16]> {
     let bytes = text.as_bytes();
     if bytes.len() != 36
@@ -1181,11 +1111,6 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Direct Rust -> V8 query result conversion (ZERO JSON, hoisted column keys)
-// ---------------------------------------------------------------------------
-
-/// Build the `{ statement, affected, columns, rows }` JS object directly via N-API.
 pub(crate) fn outcome_to_napi<'env>(
     env: sys::napi_env,
     outcome: DirectQueryOutcome,
@@ -1222,9 +1147,6 @@ fn build_fast_select_result(
     if rows.is_empty() {
         return build_empty_result(env, "select", 0);
     }
-
-    // Sort column indices alphabetically so `columns` and row key insertion order
-    // match `UnifiedRecord::names_of_all` and `tagged_record` 100%.
     let mut col_order: Vec<usize> = (0..columns.len()).collect();
     col_order.sort_by(|&a, &b| columns[a].as_ref().cmp(columns[b].as_ref()));
 
@@ -1253,9 +1175,6 @@ fn build_runtime_query_result(
     if records.is_empty() {
         return build_empty_result(env, result.statement_type, result.affected_rows);
     }
-
-    // Fast path: all records share the same columnar schema with no overflow and
-    // unique column names -> hoist V8 property keys ONCE for all rows.
     if let Some(first_schema) = uniform_columnar_schema(records) {
         let mut col_order: Vec<usize> = (0..first_schema.len()).collect();
         col_order.sort_by(|&a, &b| first_schema[a].as_ref().cmp(first_schema[b].as_ref()));
@@ -1289,8 +1208,6 @@ fn build_runtime_query_result(
             );
         }
     }
-
-    // General path: ragged/overflow records or heterogeneous schemas.
     let col_names = UnifiedRecord::names_of_all(records);
     let mut key_map: HashMap<&str, sys::napi_value> = HashMap::with_capacity(col_names.len());
     let columns_array = create_array(env, col_names.len())?;
@@ -1305,8 +1222,6 @@ fn build_runtime_query_result(
     for (row_idx, record) in records.iter().enumerate() {
         fields.clear();
         fields.extend(record.iter_fields().map(|(k, v)| (k.as_ref(), v)));
-        // Stable sort preserves last-write-wins for duplicate keys, matching
-        // `BTreeMap::insert` inside `tagged_record`.
         fields.sort_by(|a, b| a.0.cmp(b.0));
 
         let row_obj = create_object(env)?;
@@ -1367,8 +1282,6 @@ fn build_result_envelope(
     Ok(envelope)
 }
 
-/// Convert a storage `reddb_types::Value` directly to a V8 `napi_value`.
-/// Matches `presentation::query_result::tagged_value` + JS `normalizeResult` 100%.
 fn value_to_napi(env: sys::napi_env, value: &Value) -> Result<sys::napi_value> {
     match value {
         Value::Null => create_null(env),
@@ -1446,9 +1359,6 @@ fn json_bytes_to_napi(env: sys::napi_env, bytes: &[u8]) -> Result<sys::napi_valu
     }
 }
 
-/// Convert a decoded `reddb::json::Value` into V8 while unwrapping single-key
-/// tagged envelopes (`$bytes`, `$uuid`, `$float`, `$int`, `$uint`, `$decimal`, `$ts`)
-/// identically to `drivers/js/src/index.js::normalizeResult`.
 fn json_value_to_napi(
     env: sys::napi_env,
     value: &JsonValue,
@@ -1562,7 +1472,6 @@ fn try_unwrap_tagged_json_envelope(
     Ok(None)
 }
 
-/// Format 16 UUID bytes into a 36-byte lowercase ASCII buffer on the stack (zero allocs).
 fn format_uuid_stack(bytes: &[u8; 16]) -> [u8; 36] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [b'-'; 36];
@@ -1577,10 +1486,6 @@ fn format_uuid_stack(bytes: &[u8; 16]) -> [u8; 36] {
     }
     out
 }
-
-// ---------------------------------------------------------------------------
-// Low-level zero-allocation N-API helpers
-// ---------------------------------------------------------------------------
 
 #[inline]
 fn napi_typeof(env: sys::napi_env, val: sys::napi_value) -> Result<ValueType> {
@@ -1622,7 +1527,6 @@ fn napi_get_string(env: sys::napi_env, val: sys::napi_value) -> Result<String> {
             &mut copied,
         )
     })?;
-    // SAFETY: `napi_get_value_string_utf8` wrote `copied` valid UTF-8 bytes into `buf`.
     unsafe { buf.set_len(copied) };
     String::from_utf8(buf)
         .map_err(|err| reddb_error("INVALID_PARAMS", format!("invalid UTF-8 string: {err}")))

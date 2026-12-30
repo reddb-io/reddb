@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::EntityKind;
@@ -5,9 +6,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(runtime: &RedDBRuntime, query: &str) {
-    runtime
-        .execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    runtime.exec(query);
 }
 
 fn fixture(runtime: &RedDBRuntime) -> u64 {
@@ -42,7 +41,7 @@ fn assert_path(runtime: &RedDBRuntime, edge: &str, score: Option<i64>, rid: u64)
     let query = format!(
         "MATCH (a)-[e:{edge}]->(b) RETURN b.score AS score, b.id AS rid, e.visible AS visible"
     );
-    let result = runtime.execute_query(&query).expect("path");
+    let result = runtime.exec(&query);
     assert_eq!(
         result.result.records.len(),
         usize::from(score.is_some()),
@@ -92,7 +91,7 @@ fn versioned_paths_survive_savepoint_commit_delete_and_rollback() {
         );
         execute(&runtime, "COMMIT");
         assert_path(&runtime, "step", Some(2), rid);
-        let call = runtime.execute_query("CALL path_scores()").expect("CALL");
+        let call = runtime.exec("CALL path_scores()");
         assert_eq!(call.result.records.len(), 1);
         assert_eq!(
             call.result.records[0].get("score"),
@@ -120,7 +119,6 @@ fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
         );
         let intermediate = physical_bob(&runtime);
         assert_ne!(intermediate, rid);
-        // Numeric endpoints preserve compatibility with previously persisted physical references.
         execute(&runtime, &format!("INSERT INTO archived_edges EDGE (label, from_rid, to_rid, visible) VALUES ('legacy', {rid}, {intermediate}, true)"));
         execute(&runtime, "INSERT INTO links EDGE (label, from_rid, to_rid, visible) VALUES ('later', 'alice', 'bob', true)");
         execute(
@@ -142,11 +140,9 @@ fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
         &runtime,
         "INSERT INTO links NODE (label, score) VALUES ('bob', 9)",
     );
-    let error = runtime
-        .execute_query(
-            "INSERT INTO links EDGE (label, from_rid, to_rid) VALUES ('ambiguous', 'alice', 'bob')",
-        )
-        .expect_err("distinct nodes remain ambiguous");
+    let error = runtime.exec_err(
+        "INSERT INTO links EDGE (label, from_rid, to_rid) VALUES ('ambiguous', 'alice', 'bob')",
+    );
     assert!(error.to_string().contains("ambiguous label"), "{error}");
 }
 
@@ -218,9 +214,7 @@ fn versioned_endpoint_aliases_do_not_bypass_node_or_edge_rls() {
 }
 
 fn assert_stored_node(runtime: &RedDBRuntime, rid: u64, score: Option<i64>) {
-    let rows = runtime
-        .execute_query("SELECT node_key FROM bookmarks")
-        .expect("read the referring table");
+    let rows = runtime.exec("SELECT node_key FROM bookmarks");
     assert_eq!(rows.result.records.len(), 1);
     let Some(Value::NodeRef(stored)) = rows.result.records[0].get("node_key") else {
         panic!("expected one typed NODEREF");
@@ -295,9 +289,7 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
         &runtime,
         "INSERT INTO links NODE (label, score) VALUES ('bob', 9)",
     );
-    let replacement = runtime
-        .execute_query("GRAPH PROPERTIES 'bob'")
-        .expect("new node");
+    let replacement = runtime.exec("GRAPH PROPERTIES 'bob'");
     assert_eq!(replacement.result.records.len(), 1);
     let node = &replacement.result.records[0];
     let id = node.get("node_id").and_then(Value::as_text).expect("id");

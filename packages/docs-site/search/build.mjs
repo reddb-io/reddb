@@ -10,8 +10,6 @@ import { decodeHTML } from 'entities'
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const file = name => fileURLToPath(new URL(name, import.meta.url))
 
-// Read the rendered articles, before navigation, redirects or live data are
-// attached. The cards on the landing and lab pages lack dedicated HTML IDs.
 function sections({ path, article, title: pageTitle }) {
   const records = []
   let current
@@ -71,7 +69,6 @@ export async function buildHybridSearch(pages, output) {
     const offset = engine.embed()
     vectors.set(new Uint8Array(engine.memory.buffer, offset, 256), i * 256)
   }
-  // Little-endian count, signed byte vectors in catalog order, UTF-8 catalog.
   const count = Buffer.alloc(4)
   count.writeUInt32LE(records.length)
   const index = gzipSync(Buffer.concat([count, vectors, Buffer.from(JSON.stringify(records))]), { level: 9 })

@@ -1,8 +1,8 @@
-//! A cached answer must not outlive a change to anything its statement read,
-//! and it must outlive every other change.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 use std::time::{Duration, Instant};
 
 const SETUP: &[&str] = &[
@@ -31,9 +31,7 @@ const PEOPLE: &str = "MATCH (a:person) RETURN a.name";
 const FRIENDS: &str = "MATCH (a)-[r:knows]->(b) RETURN a.name, b.name";
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn runtime() -> RedDBRuntime {
@@ -49,9 +47,7 @@ fn runtime_with(options: RedDBOptions) -> RedDBRuntime {
 }
 
 fn answer(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     let mut rows: Vec<String> = result
         .result
         .records
@@ -70,7 +66,6 @@ fn answer(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
     rows
 }
 
-/// What the statement answers without the cache: other text, other entry.
 fn computed(runtime: &RedDBRuntime, sql: &str, spaces: usize) -> Vec<String> {
     answer(runtime, &sql.replacen(' ', &" ".repeat(spaces), 1))
 }
@@ -191,8 +186,6 @@ fn a_cached_match_drops_an_expired_node() {
     assert_eq!(answer(&runtime, PEOPLE).len(), 1);
 }
 
-/// Nobody else may get an answer that was read inside an open transaction, and
-/// nobody at all may get it after a rollback.
 #[test]
 fn an_answer_read_inside_a_transaction_is_not_cached() {
     let in_table = "SELECT id FROM t WHERE id IN (SELECT o_id FROM other)";
@@ -242,8 +235,6 @@ fn the_clock_does_not_stand_still() {
     }
 }
 
-/// Runs the statement until it comes from the cache. A read does not wait to
-/// store its answer while another thread uses the cache.
 fn warm(runtime: &RedDBRuntime, sql: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -260,7 +251,6 @@ fn warm(runtime: &RedDBRuntime, sql: &str) {
 #[test]
 fn answers_are_still_cached() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    // A database on disk also stores its cached answers, and those expire.
     for options in [
         RedDBOptions::in_memory(),
         RedDBOptions::persistent(directory.path().join("data.rdb")),
@@ -300,7 +290,6 @@ fn a_write_to_another_table_keeps_a_cached_read() {
             run(&runtime, read);
         }
         let kept = runtime.result_cache_metrics().0 - hits;
-        // Not exactly one hit per read: see `warm`.
         assert!(kept >= WRITES * 9 / 10, "{read}: {kept} of {WRITES}");
     }
 }

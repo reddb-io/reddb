@@ -106,7 +106,6 @@ pub(crate) fn query_expr_name(expr: &QueryExpr) -> &'static str {
     }
 }
 
-/// Evaluate a scalar function on a record's values.
 pub(super) fn evaluate_scalar_function(
     name: &str,
     args: &[Projection],
@@ -124,7 +123,6 @@ pub(crate) fn evaluate_scalar_function_with_db(
     try_evaluate_scalar_function_with_db(db, name, args, source).unwrap_or(Some(Value::Null))
 }
 
-/// The same, with the error of a function that the caller may not use.
 pub(crate) fn try_evaluate_scalar_function_with_db(
     db: Option<&RedDB>,
     name: &str,
@@ -134,8 +132,6 @@ pub(crate) fn try_evaluate_scalar_function_with_db(
     let function = name.split(':').next().unwrap_or(name);
     match db {
         Some(db) if super::super::function_access::is_checked(function) => {
-            // Evaluate each argument once, so the check and the function see
-            // the same values.
             let resolved: Vec<Value> = (0..args.len())
                 .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
                 .collect();
@@ -186,9 +182,6 @@ fn dispatch_scalar_function(
         func_name.to_ascii_uppercase().as_str(),
         "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
     ) {
-        // Resolve every arg to a Value first, then route to the
-        // expr_eval dispatcher so the two surfaces share exactly
-        // one code path.
         let resolved: Vec<Value> = (0..args.len())
             .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
             .collect();
@@ -293,8 +286,6 @@ impl reddb_engine::query::runtime::scalar_functions::ScalarFunctionHost
     }
     fn resolve_argument(&self, argument: &Projection, source: &UnifiedRecord) -> Option<Value> {
         eval_projection_value(argument, source).or_else(|| {
-            // A field omitted from a sparse row has the same SQL value as an
-            // explicit NULL. Preserve other failures, including denied inputs.
             if !self.missing_is_null {
                 return None;
             }
@@ -331,13 +322,9 @@ fn evaluate_native_scalar_function(
     args: &[Projection],
     source: &UnifiedRecord,
 ) -> Option<Value> {
-    // Strip alias suffix if present (e.g. "GEO_DISTANCE:dist_km" → "GEO_DISTANCE")
     let func_name = name.split(':').next().unwrap_or(name);
 
     match func_name {
-        // H3 hexagonal index scalars (PRD #1574 slice 1, #1575). Mirror
-        // of the `expr_eval::dispatch_builtin_function` arms for the
-        // legacy projection / WHERE-clause path.
         "H3_INDEX" => {
             let lat = value_as_number(&resolve_scalar_arg(args, 0, source)?)?.as_f64();
             let lon = value_as_number(&resolve_scalar_arg(args, 1, source)?)?.as_f64();
@@ -390,9 +377,6 @@ fn evaluate_native_scalar_function(
             ))
         }
         "VERIFY_PASSWORD" => {
-            // VERIFY_PASSWORD(column, 'candidate') — compares a
-            // plaintext candidate against the argon2id hash stored in
-            // a Value::Password column. Returns a boolean.
             let stored = resolve_scalar_arg(args, 0, source)?;
             let candidate = resolve_scalar_arg(args, 1, source)?;
             let hash: String = match stored {
@@ -408,12 +392,6 @@ fn evaluate_native_scalar_function(
                 &plain, &hash,
             )))
         }
-        // Session-context scalars — match the `expr_eval` filter-side
-        // dispatcher so `SELECT CURRENT_TENANT(), CURRENT_USER, …`
-        // (no FROM, scalar projection path) returns the same values
-        // RLS policies see in their predicates. Honours `WITHIN …`,
-        // `SET LOCAL TENANT`, and `SET TENANT` overrides via the
-        // shared accessors.
         "CURRENT_TENANT" => Some(
             crate::runtime::impl_core::current_tenant()
                 .map(Value::text)
@@ -431,7 +409,6 @@ fn evaluate_native_scalar_function(
         ),
         "PG_ADVISORY_LOCK" => {
             let key = value_as_i64(&resolve_scalar_arg(args, 0, source)?)?;
-            // Without the lock, the statement fails at its next check.
             crate::auth::locks::global().acquire(
                 key,
                 crate::runtime::impl_core::current_connection_id(),

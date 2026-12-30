@@ -1,19 +1,7 @@
-//! UnifiedStore WAL action frame contract.
-//!
-//! `reddb-server` owns the semantic meaning of each action. This module owns
-//! the persisted byte envelope: version byte, action tag, string framing,
-//! record framing, and scalar byte order.
-
 use std::io;
 
 pub const STORE_WAL_ACTION_VERSION: u8 = 1;
 
-/// Magic prefix for an atomic multi-action embedded transaction WAL envelope.
-///
-/// The leading byte (`b'R' = 0x52`) is disjoint from [`STORE_WAL_ACTION_VERSION`]
-/// (`0x01`), preserving full backward compatibility with legacy single-action
-/// embedded WAL payloads while allowing a multi-statement transaction to occupy
-/// a single CRC-chained V3 embedded WAL frame.
 pub const STORE_WAL_TX_BATCH_MAGIC: [u8; 8] = *b"RDBETXB1";
 pub const STORE_WAL_TX_BATCH_VERSION: u16 = 1;
 const STORE_WAL_TX_BATCH_HEADER_BYTES: usize = 8 + 2 + 4;
@@ -21,19 +9,12 @@ const STORE_WAL_TX_BATCH_CHECKSUM_BYTES: usize = 4;
 const STORE_WAL_TX_BATCH_MIN_BYTES: usize =
     STORE_WAL_TX_BATCH_HEADER_BYTES + STORE_WAL_TX_BATCH_CHECKSUM_BYTES;
 
-/// Returns `true` if `bytes` begins with the atomic multi-action transaction
-/// envelope magic (`RDBETXB1`).
 #[inline]
 pub fn is_store_wal_tx_batch_envelope(bytes: &[u8]) -> bool {
     bytes.len() >= STORE_WAL_TX_BATCH_MAGIC.len()
         && bytes[..STORE_WAL_TX_BATCH_MAGIC.len()] == STORE_WAL_TX_BATCH_MAGIC
 }
 
-/// Encode one or more pre-encoded `StoreWalActionFrame` slices into a single
-/// checksummed atomic transaction batch envelope (`RDBETXB1`).
-///
-/// Layout:
-/// `[magic: 8][version: u16 LE][action_count: u32 LE]([len: u32 LE][bytes])*[crc32: u32 LE]`
 pub fn encode_store_wal_tx_batch_slices(actions: &[&[u8]]) -> io::Result<Vec<u8>> {
     if actions.is_empty() {
         return Err(io::Error::new(
@@ -91,10 +72,6 @@ pub fn encode_store_wal_tx_batch_slices(actions: &[&[u8]]) -> io::Result<Vec<u8>
     Ok(out)
 }
 
-/// Length of the one envelope that holds every action of `payloads`.
-///
-/// `None` when they must stay separate: there is only one, one of them is not a
-/// store action, or the envelope would exceed the length field of a WAL frame.
 pub(crate) fn merged_store_wal_payloads_len(payloads: &[Vec<u8>]) -> Option<u32> {
     if payloads.len() < 2 {
         return None;
@@ -112,11 +89,6 @@ pub(crate) fn merged_store_wal_payloads_len(payloads: &[Vec<u8>]) -> Option<u32>
     u32::try_from(len).ok()
 }
 
-/// Append to `out` one envelope that holds every action of `payloads` in order,
-/// and return the hash of what it appended.
-///
-/// Each envelope is checked and merged in one pass, so sharing a frame hashes
-/// the payloads as often as writing them separately.
 pub(crate) fn append_merged_store_wal_payloads(
     out: &mut Vec<u8>,
     payloads: &[Vec<u8>],
@@ -161,12 +133,10 @@ pub(crate) fn append_merged_store_wal_payloads(
 struct StoreWalTxBatchParts<'a> {
     header: &'a [u8],
     count: u32,
-    /// `([len: u32 LE][bytes])*`
     actions: &'a [u8],
     stored_crc: u32,
 }
 
-/// Split an envelope without checking its checksum.
 fn split_store_wal_tx_batch(bytes: &[u8]) -> io::Result<StoreWalTxBatchParts<'_>> {
     if bytes.len() < STORE_WAL_TX_BATCH_MIN_BYTES {
         return Err(io::Error::new(
@@ -209,18 +179,11 @@ fn check_store_wal_tx_batch_crc(stored_crc: u32, computed_crc: u32) -> io::Resul
     Ok(())
 }
 
-/// Encode owned pre-encoded `StoreWalActionFrame` buffers into a single
-/// checksummed atomic transaction batch envelope (`RDBETXB1`).
 pub fn encode_store_wal_tx_batch(actions: &[Vec<u8>]) -> io::Result<Vec<u8>> {
     let slices: Vec<&[u8]> = actions.iter().map(Vec::as_slice).collect();
     encode_store_wal_tx_batch_slices(&slices)
 }
 
-/// Verify magic, version, trailing CRC32, action count, exact framing, and
-/// return all contained raw `StoreWalActionFrame` byte slices without copying.
-///
-/// Rejects any truncated, bit-flipped, nested, empty, or trailing-garbage
-/// payload before the caller applies any sub-action.
 pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> {
     let envelope = split_store_wal_tx_batch(bytes)?;
     let body_end = bytes.len() - STORE_WAL_TX_BATCH_CHECKSUM_BYTES;
@@ -234,7 +197,6 @@ pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> 
     }
     let body = &bytes[..body_end];
     let payload_bytes = body_end - STORE_WAL_TX_BATCH_HEADER_BYTES;
-    // Each sub-action needs at least a 4-byte length prefix plus 1 byte of data.
     if count > payload_bytes / 5 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -411,10 +373,6 @@ pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<
     encode_store_wal_action_frame_ref(&borrowed)
 }
 
-/// Write the header of a `BulkUpsertEntityRecords` store WAL action
-/// (`[version, tag=5, col_len, col_bytes, record_count]`) directly into `out`,
-/// allowing callers to append length-prefixed native records inline without
-/// allocating an intermediate `Vec<Vec<u8>>` (`M-15` Slice 2).
 pub fn write_bulk_upsert_action_header(
     out: &mut Vec<u8>,
     collection: &str,
@@ -550,8 +508,6 @@ pub fn encode_store_wal_action_frame_ref(
     Ok(out)
 }
 
-/// The collection of an upsert action and how many entity records it has,
-/// without a look at the records. `None` for an action of another kind.
 pub fn store_wal_entity_record_target(bytes: &[u8]) -> io::Result<Option<(&str, usize)>> {
     let [STORE_WAL_ACTION_VERSION, kind, ..] = bytes else {
         return Err(io::Error::new(
@@ -577,8 +533,6 @@ pub fn store_wal_entity_record_target(bytes: &[u8]) -> io::Result<Option<(&str, 
     Ok(Some((collection, count)))
 }
 
-/// Visit borrowed entity records and their byte offsets within an upsert action.
-/// Other action kinds carry no retained row proof. No record payload is cloned.
 pub fn visit_store_wal_entity_records(
     bytes: &[u8],
     mut visit: impl FnMut(&str, usize, &[u8]) -> io::Result<()>,
@@ -635,9 +589,6 @@ pub fn visit_store_wal_entity_records(
     Ok(())
 }
 
-/// Where the action that begins in `bytes` ends according to its own content,
-/// which gives the length of every field. Beyond `bytes` if they are cut off.
-/// `None` if they are no action, or not one that tells its length.
 pub(crate) fn store_wal_action_end(bytes: &[u8]) -> Option<usize> {
     const NUMBER: usize = size_of::<u32>();
     let number = |at: usize| {
@@ -654,7 +605,6 @@ pub(crate) fn store_wal_action_end(bytes: &[u8]) -> Option<usize> {
         return cut_off;
     };
     let mut end = 2 + NUMBER + length;
-    // Every kind but 7 begins with the name of its collection.
     let name = &bytes[2 + NUMBER..end.min(bytes.len())];
     let no_text = |error: std::str::Utf8Error| error.error_len().is_some() || end <= bytes.len();
     if kind != 7 && std::str::from_utf8(name).is_err_and(no_text) {
@@ -678,7 +628,6 @@ pub(crate) fn store_wal_action_end(bytes: &[u8]) -> Option<usize> {
     };
     for _ in 0..records {
         match number(end) {
-            // No record is empty: these are bytes that were never written.
             Some(0) => return None,
             Some(length) => end += NUMBER + length,
             None => return Some(end + NUMBER),
@@ -818,8 +767,6 @@ fn read_record_list(data: &[u8], pos: &mut usize, label: &'static str) -> io::Re
         ));
     }
     let count = read_u32(data, pos)? as usize;
-    // Every record needs at least its u32 byte-length prefix. Reject an
-    // impossible count before reserving a potentially enormous record vector.
     if count > data.len().saturating_sub(*pos) / std::mem::size_of::<u32>() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1024,7 +971,6 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
-        // Reject invalid branch_epoch flag (> 1) and trailing bytes on tags 8 & 9.
         {
             let mut bad_flag = vec![STORE_WAL_ACTION_VERSION, 8];
             write_string(&mut bad_flag, "data").expect("collection");
@@ -1127,16 +1073,12 @@ mod tests {
         assert!(is_store_wal_tx_batch_envelope(&envelope));
         let decoded = decode_store_wal_tx_batch_slices(&envelope).unwrap();
         assert_eq!(decoded, vec![a1.as_slice(), a2.as_slice(), a3.as_slice()]);
-
-        // Every truncated prefix must fail cleanly.
         for cut in 0..envelope.len() {
             assert!(
                 decode_store_wal_tx_batch_slices(&envelope[..cut]).is_err(),
                 "truncated prefix len={cut} must be rejected"
             );
         }
-
-        // Any 1-bit corruption anywhere in the envelope must fail CRC/magic/version.
         for pos in [0, 7, 8, 10, 14, envelope.len() / 2, envelope.len() - 1] {
             let mut bad = envelope.clone();
             bad[pos] ^= 0x01;
@@ -1145,8 +1087,6 @@ mod tests {
                 "corrupted byte at {pos} must be rejected"
             );
         }
-
-        // Trailing bytes (even with recomputed CRC) must be rejected.
         let mut with_trailing = envelope[..envelope.len() - 4].to_vec();
         with_trailing.push(0xAA);
         let crc = crc32fast::hash(&with_trailing);
@@ -1157,8 +1097,6 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
-
-        // Zero count and impossible count (with valid CRC) must be rejected before allocation.
         for bogus_count in [0u32, u32::MAX] {
             let mut bad = Vec::new();
             bad.extend_from_slice(&STORE_WAL_TX_BATCH_MAGIC);
@@ -1171,8 +1109,6 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
-
-        // Empty batch, empty action, and nested batch envelopes must be rejected.
         assert!(encode_store_wal_tx_batch(&[]).is_err());
         assert!(encode_store_wal_tx_batch(&[Vec::new()]).is_err());
         assert!(encode_store_wal_tx_batch(&[envelope]).is_err());

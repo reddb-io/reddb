@@ -14,8 +14,6 @@ fn small_cache(bytes: usize) -> BlobCache {
     )
 }
 
-/// A real sweep holds one shard exclusively. A read of another shard must
-/// return its bytes *before* the sweep can release that lock.
 #[test]
 fn sweep_lets_other_shards_serve_hits_while_its_write_lock_is_held() {
     use std::sync::mpsc;
@@ -107,8 +105,6 @@ fn slow_l2_promotion_preserves_concurrent_mutations() {
                 _ => {
                     assert!(cache.invalidate_namespace("race"));
                     cache.put("race", key, put(b"new")).unwrap();
-                    // A reader that captured the previous namespace generation
-                    // must not delete this newly published row.
                     let old = cache.current_generation("race") - 1;
                     assert!(cache
                         .l2_handle()
@@ -277,11 +273,6 @@ fn l2_cache_with_promotion_policy(path: &Path, promotion_policy: L2PromotionPoli
 }
 
 fn remove_l2(path: &Path) {
-    // Remove the L2 `.rdb` AND every sidecar so nothing is left for the leak
-    // guard (scripts/check-temp-residue.sh). The blob-cache L2 file format is
-    // owned by reddb-file, so derive each sidecar path through its authoritative
-    // helpers rather than re-declaring suffix literals here (enforced by
-    // reddb-file's `server_does_not_redeclare_blob_cache_l2_file_format`).
     let control = reddb_file::blob_cache_control_path(path);
     for sidecar in [
         path.to_path_buf(),
@@ -1467,11 +1458,6 @@ fn stale_synopsis_bits_after_delete_cannot_produce_present() {
         )
         .unwrap();
     assert_eq!(cache.invalidate_key("n", "deleted"), 1);
-
-    // Bloom filter cannot clear bits, so the key still hashes positive
-    // — but `exists` must surface that ambiguity as `MaybePresent`, not a
-    // false `Present`. The authoritative `get` then returns None and
-    // bumps the synopsis-false-positive counter.
     assert_eq!(cache.exists("n", "deleted"), CachePresence::MaybePresent);
     assert!(cache.get("n", "deleted").is_none());
     let stats = cache.stats();
@@ -1498,10 +1484,6 @@ fn stale_synopsis_bits_after_expiry_cannot_produce_present() {
             1_000,
         )
         .unwrap();
-
-    // Filter still says maybe (bits cannot be cleared), so `exists`
-    // returns MaybePresent. The authoritative `get` walks the metadata,
-    // observes the expiry, and returns None.
     assert_eq!(
         cache.exists_at("n", "expired", 1_010),
         CachePresence::MaybePresent
@@ -1554,20 +1536,12 @@ fn deleted_l2_entries_never_return_present_under_repeated_stale_synopsis() {
             )
             .unwrap();
         assert_eq!(cache.invalidate_key("n", &key), 1);
-        // After delete the Bloom filter still has stale bits — exists
-        // can answer MaybePresent or Absent depending on whether the
-        // hash collides with a still-live key. The strict invariant is
-        // that `get` (the authoritative path) NEVER returns Some for a
-        // deleted key.
         assert!(matches!(
             cache.exists("n", &key),
             CachePresence::MaybePresent | CachePresence::Absent
         ));
         assert!(cache.get("n", &key).is_none());
     }
-    // Each `get` of a deleted key with positive Bloom bits walks the
-    // metadata and finds nothing; that's the false-positive cost. Filter
-    // sizing (10K capacity / 1% FPR) means most lookups hit fast.
     assert_eq!(cache.stats().l2_metadata_reads, 1_000);
     drop(cache);
     remove_l2(&path);
@@ -1601,16 +1575,10 @@ fn metric_name_is_stable_for_observability_adapter() {
     );
 }
 
-// -- API review #151 follow-ups -----------------------------------------
-
 #[test]
 fn cache_presence_from_bool_round_trips_present_and_absent() {
     assert_eq!(CachePresence::from(true), CachePresence::Present);
     assert_eq!(CachePresence::from(false), CachePresence::Absent);
-    // The `MaybePresent` variant is emitted by the L2 Bloom synopsis
-    // (#146); the `From<bool>` adapter still maps the binary case
-    // exactly so callers that have a definitive answer can lift it
-    // without going through the synopsis.
     let _ = CachePresence::MaybePresent;
 }
 
@@ -1650,8 +1618,6 @@ fn invalidate_tags_batched_call_removes_keys_from_multiple_labels() {
             BlobCachePut::new(b"c".to_vec()).with_tags(["blue"]),
         )
         .unwrap();
-
-    // One batched call removes the two named tags but leaves "blue".
     assert_eq!(cache.invalidate_tags("n", &["red", "green"]), 2);
     assert!(cache.get("n", "a").is_none());
     assert!(cache.get("n", "b").is_none());
@@ -1669,9 +1635,6 @@ fn invalidate_dependencies_batched_call_dedups_multi_label_keys() {
             BlobCachePut::new(b"x".to_vec()).with_dependencies(["row:1", "row:2"]),
         )
         .unwrap();
-
-    // The same key matches both dependencies; the batched form must
-    // count it once, not twice.
     assert_eq!(cache.invalidate_dependencies("n", &["row:1", "row:2"]), 1);
     assert!(cache.get("n", "shared").is_none());
 }
@@ -1715,7 +1678,6 @@ fn blob_cache_stats_getters_match_internal_field_state() {
     let _ = cache.get("n", "missing");
 
     let stats = cache.stats();
-    // Each getter must mirror the internal field that backs it.
     assert_eq!(stats.hits(), stats.hits);
     assert_eq!(stats.misses(), stats.misses);
     assert_eq!(stats.insertions(), stats.insertions);
@@ -1785,9 +1747,6 @@ fn blob_cache_policy_setter_then_getter_round_trips() {
 
 #[test]
 fn blob_cache_is_send_and_sync_across_thread_boundary() {
-    // Belt and braces alongside the file-level `assert_send_sync` const:
-    // actually exercise the contract by sharing an `Arc<BlobCache>` with
-    // a worker thread.
     use std::thread;
     let cache = Arc::new(small_cache(128));
     cache
@@ -1804,19 +1763,10 @@ fn blob_cache_is_send_and_sync_across_thread_boundary() {
     assert_eq!(observed.as_deref(), Some(b"v".as_slice()));
 }
 
-// -- Async promotion wiring (issue #193, lane 1/5) ----------------------
-
 fn cleanup_l2(path: &Path) {
-    // Remove the L2 `.rdb` and every sidecar via the authoritative reddb-file
-    // path helpers (see `remove_l2`). Callers must drop the cache BEFORE calling
-    // this so the pager's drop-time flush cannot re-create a sidecar after
-    // removal.
     remove_l2(path);
 }
 
-/// Slow executor that sleeps `delay` then increments a counter.
-/// Used to make the hot-path / worker-path latency split observable
-/// without relying on real L2 read time.
 fn slow_executor(
     delay: std::time::Duration,
     counter: Arc<std::sync::atomic::AtomicUsize>,
@@ -1828,8 +1778,6 @@ fn slow_executor(
     })
 }
 
-/// Hot-path latency on an L2-hit drops to near-zero when async
-/// promotion is enabled — the slow executor only blocks the worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l2_hit_with_async_on_returns_immediately() {
     let path = l2_path("async-on");
@@ -1837,12 +1785,9 @@ async fn l2_hit_with_async_on_returns_immediately() {
         &path,
         L2PromotionPolicy::Immediate,
     ));
-    // Seed L2: put then evict from L1 by namespace flush so next get
-    // misses L1 and re-reads L2.
     cache
         .put("ns", "k", BlobCachePut::new(b"hello".to_vec()))
         .expect("put");
-    // Force L1 eviction of "k" by overflowing the byte cap with fillers.
     for i in 0..40 {
         cache
             .put(
@@ -1871,8 +1816,6 @@ async fn l2_hit_with_async_on_returns_immediately() {
         elapsed < std::time::Duration::from_millis(20),
         "hot path should not block on slow executor; elapsed={elapsed:?}"
     );
-
-    // Wait for the worker to drain so cleanup is sound.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while executed.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1884,9 +1827,6 @@ async fn l2_hit_with_async_on_returns_immediately() {
     cleanup_l2(&path);
 }
 
-/// Same slow executor, but with async OFF (default). The hot path
-/// pays the full sync promotion cost — but with no executor in the
-/// loop it should still be fast. Sanity: opt-in didn't break legacy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l2_hit_with_async_off_uses_legacy_sync_path() {
     let path = l2_path("async-off");
@@ -1906,7 +1846,6 @@ async fn l2_hit_with_async_off_uses_legacy_sync_path() {
             )
             .expect("filler");
     }
-    // Async NOT enabled — pool is None.
     assert!(cache.promotion_pool_handle().is_none());
 
     let start = std::time::Instant::now();
@@ -1914,7 +1853,6 @@ async fn l2_hit_with_async_off_uses_legacy_sync_path() {
     let elapsed = start.elapsed();
     eprintln!("async-off (legacy sync) hot-path latency: {elapsed:?}");
     assert_eq!(&*hit.bytes, b"hello");
-    // Stats show zero promotion activity in legacy mode.
     let s = cache.stats();
     assert_eq!(s.promotion_queued(), 0);
     assert_eq!(s.promotion_completed(), 0);
@@ -1925,9 +1863,6 @@ async fn l2_hit_with_async_off_uses_legacy_sync_path() {
     cleanup_l2(&path);
 }
 
-/// Saturating the promotion queue does not corrupt `get`'s response —
-/// the L2 read still happens on the hot path, so callers always see
-/// the correct bytes even when the pool drops the promotion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_on_saturation_never_loses_correctness() {
     let path = l2_path("async-saturate");
@@ -1935,13 +1870,11 @@ async fn drop_on_saturation_never_loses_correctness() {
         &path,
         L2PromotionPolicy::Immediate,
     ));
-    // Seed many distinct keys in L2.
     for i in 0..32 {
         cache
             .put("ns", &format!("k{i}"), BlobCachePut::new(vec![i as u8; 4]))
             .expect("put");
     }
-    // Evict L1.
     for i in 0..40 {
         cache
             .put(
@@ -1951,8 +1884,6 @@ async fn drop_on_saturation_never_loses_correctness() {
             )
             .expect("filler");
     }
-    // Tiny queue, sleep-forever-ish executor — first request blocks
-    // the worker, queue saturates almost instantly.
     let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
@@ -1961,8 +1892,6 @@ async fn drop_on_saturation_never_loses_correctness() {
         },
         slow_executor(std::time::Duration::from_millis(500), Arc::clone(&blocked)),
     );
-
-    // Hammer the cache; bytes must always come back unchanged.
     for i in 0..32 {
         let hit = cache.get("ns", &format!("k{i}")).expect("L2 hit");
         assert_eq!(&*hit.bytes, &vec![i as u8; 4][..]);
@@ -1979,7 +1908,6 @@ async fn drop_on_saturation_never_loses_correctness() {
     cleanup_l2(&path);
 }
 
-/// Shutdown drains queued requests within a bounded budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_drains_pool_within_budget() {
     let path = l2_path("async-shutdown");
@@ -2013,7 +1941,6 @@ async fn shutdown_drains_pool_within_budget() {
     let mut scheduled = 0u64;
     for i in 0..20 {
         let _ = cache.get("ns", &format!("k{i}"));
-        // Each L2 hit schedules at most one promotion.
         scheduled += 1;
     }
     cache.shutdown_async_promotion();
@@ -2034,8 +1961,6 @@ async fn shutdown_drains_pool_within_budget() {
     cleanup_l2(&path);
 }
 
-/// The executor closure holds only a `Weak<BlobCache>` — dropping the
-/// `Arc<BlobCache>` releases the cache even while the pool is alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_arc_cycle_executor_holds_only_weak_reference() {
     let path = l2_path("async-noarccycle");
@@ -2044,34 +1969,17 @@ async fn no_arc_cycle_executor_holds_only_weak_reference() {
         queue_capacity: 4,
         worker_count: 1,
     });
-
-    // Construct the canary weak BEFORE we drop the strong arc.
     let canary: Weak<BlobCache> = Arc::downgrade(&cache);
     assert!(canary.upgrade().is_some());
-
-    // Drop the user-held strong arc. The pool itself may still hold
-    // refs to its own internal queue/executor, but the executor
-    // closure was built on a `Weak<BlobCache>`, so the cache should
-    // be deallocatable.
     drop(cache);
-
-    // Pool is still alive (its workers are running), but the cache
-    // is gone — the canary cannot be upgraded.
     assert!(
         canary.upgrade().is_none(),
         "BlobCache leaked: executor closure still holds a strong reference"
     );
-
-    // Cleanup: tell the pool to stop. We can't call shutdown via the
-    // cache (it's dropped) but we have the pool handle.
     Arc::clone(&pool).shutdown();
     cleanup_l2(&path);
 }
 
-// -- L2 compression wiring (#192 lane 2/5) -----------------------------
-
-/// Build a 4 KB payload of repetitive Lorem text — guaranteed to
-/// compress well under the default zstd settings.
 fn lorem_4kb() -> Vec<u8> {
     let unit = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. \
                      Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. \
@@ -2085,8 +1993,6 @@ fn lorem_4kb() -> Vec<u8> {
     out
 }
 
-/// Linear congruential generator — deterministic high-entropy bytes
-/// without pulling in `rand`.
 fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
     let mut out = Vec::with_capacity(len);
@@ -2100,9 +2006,6 @@ fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
 }
 
 fn l2_cache_with_compression(path: &Path, mode: L2Compression) -> BlobCache {
-    // L1 is sized large enough to admit the blob (`validate_blob_size`
-    // checks against `l1_bytes_max`), but every put uses
-    // `L1Admission::Never` so the L2 path is what we exercise.
     BlobCache::open_with_l2(
         BlobCacheConfig::default()
             .with_l1_bytes_max(64 * 1024)
@@ -2128,13 +2031,8 @@ fn l2_round_trip_compresses_text_payload_and_returns_original_bytes() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
-    // Round-trip through L2: bytes returned must match the original.
     let hit = cache.get("n", "doc").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
-    // L2 budget accounting must reflect the *compressed* size, well
-    // below the original 4 KB.
     let stats = cache.stats();
     assert!(
         stats.l2_bytes_in_use < payload.len() as u64,
@@ -2164,13 +2062,9 @@ fn l2_round_trip_with_compression_off_stores_raw_bytes() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "doc").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
-    // `Off` skips the compress call entirely → entry counted as
-    // skipped, stored bytes equal original size.
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
     assert_eq!(stats.l2_bytes_saved_total(), 0);
@@ -2184,8 +2078,6 @@ fn l2_round_trip_with_compression_off_stores_raw_bytes() {
 fn l2_round_trip_with_image_content_type_stores_raw() {
     let path = l2_path("compression-image-ct");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
-    // 4 KB of zero bytes would otherwise compress superbly; the
-    // content-type rule must short-circuit that.
     let payload = vec![0u8; 4096];
     let metadata = BTreeMap::from([("content-type".to_string(), "image/png".to_string())]);
 
@@ -2198,10 +2090,8 @@ fn l2_round_trip_with_image_content_type_stores_raw() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "img").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
@@ -2215,8 +2105,6 @@ fn l2_round_trip_with_image_content_type_stores_raw() {
 fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
     let path = l2_path("compression-entropy");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
-    // 8 KB of LCG output — zstd cannot meaningfully shrink it, so
-    // the `max_ratio` gate fires and the entry stores raw.
     let payload = pseudo_random(0xCAFE_F00D, 8 * 1024);
 
     cache
@@ -2227,10 +2115,8 @@ fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "noise").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
@@ -2243,14 +2129,10 @@ fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
 fn l2_forward_compat_reads_legacy_v1_entry_written_before_compression() {
     let path = l2_path("compression-v1-compat");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
-    // Synthesise a legacy entry on disk: raw bytes, no v2 framing.
     let payload = b"legacy-payload-pre-issue-192".to_vec();
     cache
         .inject_l2_v1_entry("n", "legacy", &payload)
         .expect("inject v1");
-
-    // Subsequent `get` must dispatch on the record's `format_version`
-    // and return the raw bytes verbatim — no decompress, no framing.
     let hit = cache.get("n", "legacy").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
 
@@ -2260,15 +2142,9 @@ fn l2_forward_compat_reads_legacy_v1_entry_written_before_compression() {
 
 #[test]
 fn l2_budget_amplifies_when_entries_compress() {
-    // Original L2 budget that fits ~10 raw entries of 4 KB (40 KB
-    // total). With compression on, the *stored* bytes are far smaller,
-    // so all 10 entries must be admitted without `L2Full`.
     let path = l2_path("compression-budget");
     let payload = lorem_4kb();
     let raw_total = (payload.len() * 10) as u64;
-    // Pick a budget below `raw_total` but above the expected
-    // compressed total. zstd typically shrinks Lorem to <30% so 25%
-    // of `raw_total` is a comfortable headroom.
     let budget = raw_total / 4;
     let cache = BlobCache::open_with_l2(
         BlobCacheConfig::default()
@@ -2300,7 +2176,6 @@ fn l2_budget_amplifies_when_entries_compress() {
         stats.l2_bytes_in_use,
         budget
     );
-    // Sanity: would have blown past the budget at raw sizing.
     assert!(stats.l2_bytes_in_use < raw_total / 2);
 
     drop(cache);
@@ -2311,8 +2186,6 @@ fn l2_budget_amplifies_when_entries_compress() {
 fn l2_compression_metrics_partition_compressible_and_skipped_entries() {
     let path = l2_path("compression-metrics");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
-
-    // 10 compressible Lorem entries.
     let payload = lorem_4kb();
     for i in 0..10 {
         cache
@@ -2324,8 +2197,6 @@ fn l2_compression_metrics_partition_compressible_and_skipped_entries() {
             )
             .expect("put");
     }
-    // 5 high-entropy entries — these must hit the `max_ratio` gate
-    // and land in the `skipped` counter.
     for i in 0..5 {
         let bin = pseudo_random(0x1234_5678 ^ i as u64, 4 * 1024);
         cache
@@ -2350,13 +2221,6 @@ fn l2_compression_metrics_partition_compressible_and_skipped_entries() {
     cleanup_l2(&path);
 }
 
-// ----------------------------------------------------------------------
-// Extended TTL wiring (issue #194 lane 3/5)
-// ----------------------------------------------------------------------
-
-/// Backwards compat — when extended is `off()`, the cache must behave
-/// exactly like the legacy hard-TTL path: past hard TTL → None, no
-/// stale serve, no idle bookkeeping leaking.
 #[test]
 fn extended_off_preserves_legacy_hard_ttl_behavior() {
     let cache = small_cache(128);
@@ -2369,7 +2233,6 @@ fn extended_off_preserves_legacy_hard_ttl_behavior() {
             1_000,
         )
         .unwrap();
-    // Past hard TTL → None.
     assert!(cache.get_at("n", "k", 1_051).is_none());
     let stats = cache.stats();
     assert_eq!(stats.expirations(), 1);
@@ -2377,8 +2240,6 @@ fn extended_off_preserves_legacy_hard_ttl_behavior() {
     assert_eq!(stats.l1_stale_serves_total(), 0);
 }
 
-/// Idle TTL evicts an entry that has not been accessed within
-/// `idle_ttl_ms`, even when its hard TTL is far in the future.
 #[test]
 fn extended_idle_ttl_evicts_dormant_entry() {
     let cache = small_cache(128);
@@ -2396,16 +2257,12 @@ fn extended_idle_ttl_evicts_dormant_entry() {
             1_000,
         )
         .unwrap();
-    // 200ms after put, no intervening access → idle window blown.
     assert!(cache.get_at("n", "k", 1_200).is_none());
     let stats = cache.stats();
     assert_eq!(stats.l1_idle_evicts_total(), 1);
     assert_eq!(stats.expirations(), 1);
 }
 
-/// Idle TTL must reset on every successful `get`. Two accesses spaced
-/// 150ms apart with `idle_ttl_ms = 200ms` keep the entry alive across
-/// 250ms of wall clock.
 #[test]
 fn extended_idle_ttl_resets_on_access() {
     let cache = small_cache(128);
@@ -2423,19 +2280,13 @@ fn extended_idle_ttl_resets_on_access() {
             1_000,
         )
         .unwrap();
-    // First access at +100ms — still within idle window, last_access
-    // bumps to 1_100.
     assert!(cache.get_at("n", "k", 1_100).is_some());
-    // Second access at +250ms (= 150ms past the previous access):
-    // because last_access was reset, idle = 150 ≤ 200 → still Fresh.
     assert!(cache.get_at("n", "k", 1_250).is_some());
     let stats = cache.stats();
     assert_eq!(stats.l1_idle_evicts_total(), 0);
     assert_eq!(stats.hits(), 2);
 }
 
-/// SWR window — past hard TTL but inside `stale_serve_ms` returns a
-/// `BlobCacheHit` flagged stale with the remaining window.
 #[test]
 fn extended_stale_serve_returns_stale_hit() {
     let cache = small_cache(128);
@@ -2453,8 +2304,6 @@ fn extended_stale_serve_returns_stale_hit() {
             1_000,
         )
         .unwrap();
-    // hard expires at 1_050, stale window runs to 1_150.
-    // get at 1_060 → Stale with ~90ms remaining.
     let hit = cache.get_at("n", "k", 1_060).expect("stale hit");
     assert!(hit.is_stale());
     assert_eq!(hit.stale_window_remaining_ms(), Some(90));
@@ -2462,8 +2311,6 @@ fn extended_stale_serve_returns_stale_hit() {
     assert_eq!(stats.l1_stale_serves_total(), 1);
 }
 
-/// Past the cumulative `hard + stale_serve_ms` window, the entry is
-/// hard-expired regardless of how big the stale window was.
 #[test]
 fn extended_stale_serve_expires_after_window_closes() {
     let cache = small_cache(128);
@@ -2481,15 +2328,12 @@ fn extended_stale_serve_expires_after_window_closes() {
             1_000,
         )
         .unwrap();
-    // get at 1_200 → past 1_150 stale deadline → Expired.
     assert!(cache.get_at("n", "k", 1_200).is_none());
     let stats = cache.stats();
     assert_eq!(stats.l1_stale_serves_total(), 0);
     assert_eq!(stats.expirations(), 1);
 }
 
-/// Jitter at insert time spreads `expires_at_unix_ms` deterministically
-/// inside `[base_ttl, base_ttl * (1 + pct/100)]` for unique keys.
 #[test]
 fn extended_jitter_spreads_expires_at_within_bound() {
     let cache = BlobCache::new(
@@ -2505,8 +2349,6 @@ fn extended_jitter_spreads_expires_at_within_bound() {
     };
     let policy = BlobCachePolicy::default().ttl_ms(1_000).extended(extended);
     let now = 10_000u64;
-    // Probe 1000 entries; each must remain Fresh at +1000ms (the base
-    // TTL floor) and Expired by +1200ms (the jittered ceiling, +20%).
     for i in 0..1_000u32 {
         let key = format!("k{i}");
         cache
@@ -2517,14 +2359,10 @@ fn extended_jitter_spreads_expires_at_within_bound() {
                 now,
             )
             .expect("put");
-        // At now + base_ttl - 1 → must still be Fresh (jitter only
-        // ever pushes expiry later, never earlier).
         assert!(
             cache.get_at("n", &key, now + 999).is_some(),
             "entry {key} should be Fresh at base_ttl - 1",
         );
-        // At now + base_ttl * (1 + pct/100) + 1 → must be Expired
-        // (jitter ceiling crossed).
         assert!(
             cache.get_at("n", &key, now + 1_201).is_none(),
             "entry {key} should be Expired beyond jitter ceiling",
@@ -2532,8 +2370,6 @@ fn extended_jitter_spreads_expires_at_within_bound() {
     }
 }
 
-/// Jitter must be deterministic — same `(namespace, key, now_ms)`
-/// triple must produce the same expires_at across independent caches.
 #[test]
 fn extended_jitter_is_deterministic_per_triple() {
     let extended = ExtendedTtlPolicy {
@@ -2563,9 +2399,6 @@ fn extended_jitter_is_deterministic_per_triple() {
                 now,
             )
             .unwrap();
-        // The two caches will have computed identical expires_at_unix_ms.
-        // Probe the boundary: any time `t` where one cache returns Some
-        // and the other returns None proves they diverge.
         for t_offset in [999u64, 1_000, 1_100, 1_250, 1_499, 1_500, 1_501] {
             let a = cache_a.get_at("n", key, now + t_offset).is_some();
             let b = cache_b.get_at("n", key, now + t_offset).is_some();
@@ -2577,18 +2410,11 @@ fn extended_jitter_is_deterministic_per_triple() {
     }
 }
 
-/// Performance contract — when extended is `off()`,
-/// `EffectiveExpiry::compute` must NEVER be called from the hot path.
-/// Verified via a process-global counter incremented inside the
-/// extended branch of `Shard::get`.
 #[test]
 fn extended_off_skips_effective_expiry_compute() {
-    // Thread-local counter — no cross-test race. Reset to 0 at the
-    // start so the absolute value below is the count contributed by
-    // this test alone.
     EFFECTIVE_EXPIRY_COMPUTE_CALLS.with(|c| c.set(0));
     let cache = small_cache(128);
-    let policy = BlobCachePolicy::default().ttl_ms(10_000); // extended defaults to off()
+    let policy = BlobCachePolicy::default().ttl_ms(10_000);
     cache
         .put_at(
             "n",
@@ -2607,14 +2433,9 @@ fn extended_off_skips_effective_expiry_compute() {
     );
 }
 
-// -------------------------------------------------------------------------
-// open_with_l2 error-path tests (#220)
-// -------------------------------------------------------------------------
-
 #[test]
 fn open_with_l2_returns_err_on_corrupt_control_sidecar() {
     let path = l2_path("corrupt-ctl");
-    // Write garbage to the control sidecar so L2Control::read returns Err.
     let ctl = reddb_file::blob_cache_control_path(&path);
     std::fs::create_dir_all(path.parent().unwrap()).ok();
     std::fs::write(&ctl, b"not-a-valid-control-file").unwrap();
@@ -2625,21 +2446,13 @@ fn open_with_l2_returns_err_on_corrupt_control_sidecar() {
         Err(other) => panic!("expected L2Io error, got: {other:?}"),
         Ok(_) => panic!("expected L2Io error, got Ok(BlobCache)"),
     }
-    // Process is still alive — test reaches here.
     let _ = std::fs::remove_file(&ctl);
 }
 
 #[test]
 fn open_with_l2_returns_err_on_readonly_path() {
-    // Create the pager file's parent as a file (so opening the pager path
-    // as a file underneath it fails with an I/O error).
     let path = l2_path("readonly");
-    // Write a regular file at the path so Pager::open gets an I/O error
-    // when it tries to create/open the pager file (or the control sidecar
-    // can't be created because the path itself is a directory with no write
-    // permission — use a read-only directory instead).
     std::fs::create_dir_all(path.parent().unwrap()).ok();
-    // Create the pager path as a directory so opening it as a file fails.
     std::fs::create_dir_all(&path).unwrap();
 
     let result = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&path));

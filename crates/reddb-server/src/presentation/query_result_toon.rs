@@ -1,19 +1,3 @@
-//! Direct zero-allocation `ColumnarRow -> TOON / TOONL` encoder (`M-13A`).
-//!
-//! Streams [`RuntimeQueryResult`] directly from [`UnifiedRecord::columnar()`]
-//! into any [`std::fmt::Write`] sink (including [`RedDBRuntime::serialize_query_json_with`]'s
-//! budget-admitted `OwnedQueryBuffer`) without constructing intermediate
-//! `JsonValue` / `BTreeMap` DOM trees or per-cell `String` allocations.
-//!
-//! Wire format parity:
-//! - **TOON (`text/toon; charset=utf-8`)**: matches `reddb-client`'s canonical
-//!   tabular TOON format (`[N]{c1,c2,...}:\n  v1,v2,...\n`) byte-for-byte on
-//!   tabular results, and emits a compact TOON key-value summary for DML/DDL
-//!   acknowledgements that return no rows.
-//! - **TOONL (`application/toonl; charset=utf-8`)**: line-oriented streaming
-//!   TOON using an unbounded tabular header (`[]{c1,c2,...}:\n`) followed by
-//!   one newline-terminated row (`  v1,v2,...\n`) per record.
-
 use std::fmt;
 use std::sync::Arc;
 
@@ -25,7 +9,6 @@ use reddb_types::Value as StorageValue;
 
 const INLINE_COLUMN_SLOTS: usize = 16;
 
-/// Negotiated wire format for HTTP `/query` and MCP tool outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QueryResponseFormat {
     #[default]
@@ -35,7 +18,6 @@ pub enum QueryResponseFormat {
 }
 
 impl QueryResponseFormat {
-    /// Canonical MIME `Content-Type` header value for HTTP responses.
     #[inline]
     pub const fn content_type(self) -> &'static str {
         match self {
@@ -44,8 +26,6 @@ impl QueryResponseFormat {
             Self::Toonl => "application/toonl; charset=utf-8",
         }
     }
-
-    /// Canonical lowercase format name (`json`, `toon`, `toonl`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -55,8 +35,6 @@ impl QueryResponseFormat {
         }
     }
 
-    /// Parse an explicit format name (e.g. MCP tool `format` argument or
-    /// `X-RedDB-Format` header).
     pub fn from_name(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("json") {
@@ -70,9 +48,6 @@ impl QueryResponseFormat {
         }
     }
 
-    /// Negotiate format from HTTP query parameters (`?format=toon|toonl`),
-    /// `X-RedDB-Format` header, or RFC 9110 `Accept` header (in that precedence
-    /// order), defaulting to [`Self::Json`].
     pub fn from_http_request(
         headers: &std::collections::BTreeMap<String, String>,
         query: &std::collections::BTreeMap<String, String>,
@@ -89,15 +64,6 @@ impl QueryResponseFormat {
         Self::from_accept_header(headers.get("accept").map(String::as_str))
     }
 
-    /// Negotiate response format from an HTTP `Accept` header per RFC 9110.
-    ///
-    /// - Missing, empty, or `*/*` defaults to [`Self::Json`] (zero breaking
-    ///   change for existing clients).
-    /// - Supports `text/toon`, `application/toon`, `application/toonl`,
-    ///   `text/toonl`, `application/x-toonl`, and `application/json`.
-    /// - Respects `q` quality weights (`0.0..=1.0`; `q=0` excludes a type),
-    ///   prefers specific media types over wildcards at equal `q`, and breaks
-    ///   equal-specificity ties by header appearance order.
     pub fn from_accept_header(accept: Option<&str>) -> Self {
         let Some(raw) = accept else {
             return Self::Json;
@@ -106,7 +72,6 @@ impl QueryResponseFormat {
         if raw.is_empty() {
             return Self::Json;
         }
-        // Fast path: common exact headers without parameters or commas.
         if !raw.contains(',') && !raw.contains(';') {
             if raw.eq_ignore_ascii_case("application/json") || raw == "*/*" {
                 return Self::Json;
@@ -123,9 +88,6 @@ impl QueryResponseFormat {
             }
             return Self::Json;
         }
-
-        // Candidate scoring: (q_milli: u16, specificity: u8, neg_order: usize, format)
-        // Specificity: 2 = exact type/subtype, 1 = type/*, 0 = */*
         let mut best: Option<(u16, u8, usize, Self)> = None;
         for (order, part) in raw.split(',').enumerate() {
             let mut segments = part.split(';');
@@ -202,8 +164,6 @@ fn parse_q_value_milli(raw: &str) -> Option<u16> {
     Some((parsed * 1000.0).round() as u16)
 }
 
-/// Stack-inline schema-to-column index map avoiding heap allocations for tables
-/// with up to [`INLINE_COLUMN_SLOTS`] (16) projected columns.
 struct ColumnSlotCache {
     schema_ptr: usize,
     len: usize,
@@ -221,7 +181,6 @@ impl ColumnSlotCache {
             spill: Vec::new(),
         }
     }
-
     #[inline]
     fn resolve(&mut self, schema: &Arc<Vec<Arc<str>>>, columns: &[&str]) {
         let ptr = Arc::as_ptr(schema) as usize;
@@ -233,8 +192,6 @@ impl ColumnSlotCache {
         if columns.len() <= INLINE_COLUMN_SLOTS {
             self.spill.clear();
             for (idx, col) in columns.iter().enumerate() {
-                // Mirror `UnifiedRecord::get`: last occurrence wins when schema
-                // has duplicate names (e.g. sys key + user column).
                 self.inline[idx] = schema.iter().rposition(|name| name.as_ref() == *col);
             }
         } else {
@@ -246,7 +203,6 @@ impl ColumnSlotCache {
             }
         }
     }
-
     #[inline]
     fn slot(&self, col_idx: usize) -> Option<usize> {
         if self.len <= INLINE_COLUMN_SLOTS {
@@ -257,8 +213,6 @@ impl ColumnSlotCache {
     }
 }
 
-/// Stream a [`RuntimeQueryResult`] directly as canonical TOON (`text/toon`)
-/// into `out` without building an intermediate `JsonValue` DOM.
 pub(crate) fn write_runtime_query_toon<W: fmt::Write + ?Sized>(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -268,9 +222,6 @@ pub(crate) fn write_runtime_query_toon<W: fmt::Write + ?Sized>(
     write_runtime_query_toon_inner(result, entity_types, capabilities, false, out)
 }
 
-/// Stream a [`RuntimeQueryResult`] directly as line-oriented TOONL
-/// (`application/toonl`) into `out` without building an intermediate
-/// `JsonValue` DOM.
 pub(crate) fn write_runtime_query_toonl<W: fmt::Write + ?Sized>(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -292,9 +243,6 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
         entity_types,
         capabilities,
     );
-
-    // Non-SELECT DML/DDL acknowledgements that return no rows emit a compact
-    // TOON key-value summary instead of an empty `[0]{}:` table.
     if result.statement_type != "select" && records.is_empty() && result.result.columns.is_empty() {
         out.write_str("ok: true\nstatement: ")?;
         write_toon_str(out, result.statement)?;
@@ -313,9 +261,6 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
         }
         return Ok(());
     }
-
-    // Resolve output column names: prefer explicit `result.columns`, falling
-    // back to the first record's fields if a query omitted column metadata.
     let inferred: Vec<Arc<str>> = if result.result.columns.is_empty() {
         records
             .first()
@@ -372,7 +317,6 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
     Ok(())
 }
 
-/// Write a TOON (`[N]{c1,c2}:\n`) or streaming TOONL (`[]{c1,c2}:\n`) header.
 pub(crate) fn write_toon_header<W: fmt::Write + ?Sized>(
     row_count: Option<usize>,
     columns: &[&str],
@@ -392,8 +336,6 @@ pub(crate) fn write_toon_header<W: fmt::Write + ?Sized>(
     out.write_str("}:\n")
 }
 
-/// Write one indented TOON row (`  v1,v2,...\n`) using direct O(1) columnar
-/// indexing whenever `record` carries a schema-shared [`ColumnarRow`].
 fn write_toon_record_row<W: fmt::Write + ?Sized>(
     record: &UnifiedRecord,
     columns: &[&str],
@@ -430,8 +372,6 @@ fn write_toon_record_row<W: fmt::Write + ?Sized>(
     out.write_char('\n')
 }
 
-/// Adapter that wraps a [`fmt::Write`] sink and escapes every written character
-/// as a TOON double-quoted string body on the fly (zero intermediate `String`).
 struct ToonQuotedBodyWriter<'a, W: fmt::Write + ?Sized> {
     out: &'a mut W,
 }
@@ -442,9 +382,6 @@ impl<W: fmt::Write + ?Sized> fmt::Write for ToonQuotedBodyWriter<'_, W> {
     }
 }
 
-/// Stream a [`StorageValue`] directly into `out` in TOON scalar syntax with
-/// zero per-cell heap allocations on primitive, text, UUID, IP, color, geo,
-/// and decimal values.
 pub(crate) fn write_storage_value_toon<W: fmt::Write + ?Sized>(
     out: &mut W,
     value: &StorageValue,
@@ -474,12 +411,10 @@ pub(crate) fn write_storage_value_toon<W: fmt::Write + ?Sized>(
         | StorageValue::NodeRef(s)
         | StorageValue::EdgeRef(s)
         | StorageValue::TableRef(s) => write_toon_str(out, s),
-        // Mask secrets and passwords identically to the JSON wire surface.
         StorageValue::Secret(_) | StorageValue::Password(_) => out.write_str("***"),
         StorageValue::Uuid(bytes) => {
             let mut hex_buf = [0u8; 32];
             encode_hex_to_slice(bytes, &mut hex_buf);
-            // SAFETY: `encode_hex_to_slice` emits strictly lowercase ASCII hex digits.
             let hex_str = std::str::from_utf8(&hex_buf).expect("ascii hex");
             write_toon_str(out, hex_str)
         }
@@ -545,8 +480,6 @@ pub(crate) fn write_storage_value_toon<W: fmt::Write + ?Sized>(
             out.write_str(&scaled)
         }
         StorageValue::DecimalText(s) => write_toon_str(out, s),
-        // Structured/composite values are serialized as compact JSON inside a
-        // TOON quoted scalar so commas/brackets/colons never split tabular rows.
         StorageValue::Array(_)
         | StorageValue::Vector(_)
         | StorageValue::Json(_)
@@ -600,8 +533,6 @@ fn write_toon_hex_bytes<W: fmt::Write + ?Sized>(out: &mut W, bytes: &[u8]) -> fm
     if bytes.is_empty() {
         return out.write_str("\"\"");
     }
-    // Quote if the hex string could parse as a decimal number (all digits 0-9,
-    // or digits with a single `e` exponent) so round-trip parsing keeps it string.
     let all_decimal_or_exp = bytes.iter().all(|&b| {
         let hi = b >> 4;
         let lo = b & 0x0F;
@@ -670,8 +601,6 @@ fn is_toon_bare_string(value: &str) -> bool {
     if matches!(value, "true" | "false" | "null") {
         return false;
     }
-    // Fast pre-filter: only invoke `f64::from_str` when the leading byte could
-    // start a Rust float literal (digits, `+`, `.`, `inf`/`infinity`, `nan`).
     if (first.is_ascii_digit() || matches!(first, b'+' | b'.' | b'i' | b'I' | b'n' | b'N'))
         && value.parse::<f64>().is_ok()
     {
@@ -767,8 +696,6 @@ mod tests {
             out,
             "[2]{id,name,note}:\n  1,Ada,\"quote \\\" comma ,\"\n  2,Linus,\"tab\\tline\\nend\"\n"
         );
-
-        // Edge-case scalar quoting parity with `reddb-client/src/row_format.rs`.
         let edge = make_select_result(
             vec![
                 "label", "empty", "dash", "truthy", "nullable", "count", "enabled",

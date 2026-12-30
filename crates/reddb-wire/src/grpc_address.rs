@@ -1,9 +1,3 @@
-//! The address of a gRPC server as a person writes it.
-
-/// `address` as the `http://` or `https://` address that the gRPC transport
-/// takes. `host:port` stands for a connection without encryption.
-///
-/// Any other scheme is an error, because the transport takes only these two.
 pub fn grpc_endpoint(address: &str) -> Result<String, String> {
     let address = address.trim();
     if address.is_empty() {
@@ -22,11 +16,6 @@ pub fn grpc_endpoint(address: &str) -> Result<String, String> {
     }
 }
 
-/// Largest gRPC message that RedDB's servers and clients accept, and that a
-/// server sends. Bulk inserts ride on this, so it is generous, but it is no
-/// longer 256 MiB: that let one request pin a quarter gigabyte of decoded
-/// protobuf per stream before any handler ran. Override with
-/// `REDDB_GRPC_MAX_MESSAGE_BYTES`; a malformed value keeps the default.
 pub fn grpc_max_message_bytes() -> usize {
     const DEFAULT: usize = 32 * 1024 * 1024;
     std::env::var("REDDB_GRPC_MAX_MESSAGE_BYTES")
@@ -69,7 +58,6 @@ mod tests {
         ] {
             assert!(grpc_endpoint(address).is_err(), "{address}");
         }
-        // The address can hold a password.
         let refusal = grpc_endpoint("reds://user:secret@db:5050").unwrap_err();
         assert!(!refusal.contains("secret"), "{refusal}");
     }

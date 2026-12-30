@@ -1,46 +1,3 @@
-//! Logical WAL spool file contract.
-//!
-//! This module owns the durable byte layout used by the primary-side
-//! replication spool. Runtime code may decide when to append, prune, or serve
-//! records, but the persisted framing, compatibility readers, checksums, and
-//! seek-index rebuilding rules live here.
-//!
-//! ## Version 3, current
-//!
-//! ```text
-//! [magic     4 bytes  = b"RDLW"]
-//! [version   1 byte   = 0x03]
-//! [term      8 bytes  little-endian u64]
-//! [ownership_epoch 8 bytes little-endian u64, 0 when absent]
-//! [lsn       8 bytes  little-endian u64]
-//! [timestamp 8 bytes  little-endian u64, wall-clock millis since UNIX epoch]
-//! [payload_len 4 bytes little-endian u32]
-//! [payload   payload_len bytes]
-//! [crc32     4 bytes  little-endian u32 over version, term, ownership_epoch, lsn, timestamp, len, payload]
-//! ```
-//!
-//! ## Version 2, legacy read-only
-//!
-//! ```text
-//! [magic     4 bytes  = b"RDLW"]
-//! [version   1 byte   = 0x02]
-//! [lsn       8 bytes  little-endian u64]
-//! [timestamp 8 bytes  little-endian u64, wall-clock millis since UNIX epoch]
-//! [payload_len 4 bytes little-endian u32]
-//! [payload   payload_len bytes]
-//! [crc32     4 bytes  little-endian u32 over version, lsn, timestamp, len, payload]
-//! ```
-//!
-//! ## Version 1, legacy read-only
-//!
-//! ```text
-//! [magic 4][version 1 = 0x01][lsn 8][payload_len 8][payload]
-//! ```
-//!
-//! Recovery accepts the longest valid prefix and truncates the file at the
-//! first torn header, short payload/checksum, or checksum mismatch. No partial
-//! record is returned to the replication subsystem.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -56,7 +13,6 @@ pub const LOGICAL_WAL_V3_HEADER_LEN: u64 = 4 + 1 + 8 + 8 + 8 + 8 + 4;
 pub const LOGICAL_WAL_CRC_LEN: u64 = 4;
 pub const LOGICAL_WAL_SEEK_INDEX_INTERVAL: u64 = 64;
 
-/// Above this, a length is compared with the file before memory is reserved.
 const RESERVED_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const BUFFER_BYTES: usize = 256 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
@@ -135,10 +91,8 @@ pub fn encode_logical_wal_v2_for_compat(
     Ok(frame)
 }
 
-/// What a primary has to know about its spool when it opens it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LogicalWalSpoolIndex {
-    /// LSN of the last record, 0 without one.
     pub last_lsn: u64,
     pub seek_index: Vec<(u64, u64)>,
     pub write_offset: u64,
@@ -159,8 +113,6 @@ impl LogicalWalSpoolIndex {
     }
 }
 
-/// A record has eight fields. Without a buffer each one is a system call, and
-/// so is each question for the position in the file.
 struct SpoolReader<R> {
     inner: BufReader<R>,
     position: u64,
@@ -176,8 +128,6 @@ impl<R: Read> SpoolReader<R> {
         }
     }
 
-    /// Give every whole record and its offset to `visit`, and return where the
-    /// last one ends.
     fn each(&mut self, mut visit: impl FnMut(u64, LogicalWalEntry)) -> io::Result<u64> {
         let mut end = self.position;
         while let Some(entry) = read_logical_wal_frame(self)? {
@@ -196,8 +146,6 @@ impl<R: Read> Read for SpoolReader<R> {
     }
 }
 
-/// Cut everything after the last whole record, also when only one to three
-/// bytes of the next record are there.
 fn cut_spool(file: &File, end: u64) -> io::Result<()> {
     if end < file.metadata()?.len() {
         file.set_len(end)?;
@@ -218,7 +166,6 @@ pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<Logica
     Ok(entries)
 }
 
-/// Repair the spool and build its seek index in one pass that keeps no record.
 pub fn repair_and_index_logical_wal(path: &Path) -> io::Result<LogicalWalSpoolIndex> {
     let mut index = LogicalWalSpoolIndex::default();
     if !path.exists() {
@@ -247,13 +194,6 @@ pub fn read_logical_wal_entries_from(
     Ok(entries)
 }
 
-/// Read a bounded suffix of a logical WAL spool.
-///
-/// The first matching entry is always returned, even when it exceeds
-/// `max_payload_bytes`, so the caller can reject an indivisible oversized
-/// record explicitly. Subsequent entries are included only while both limits
-/// remain satisfied. At most one record beyond the returned byte budget is
-/// decoded while determining the boundary.
 pub fn read_logical_wal_entries_from_bounded(
     path: &Path,
     start_offset: u64,
@@ -303,11 +243,6 @@ pub fn build_logical_wal_seek_index(path: &Path) -> io::Result<(Vec<(u64, u64)>,
     Ok((index.seek_index, end, index.record_count))
 }
 
-/// The new, shorter log of a cleanup: a copy of the records behind a position.
-///
-/// The copy is made while the log is still read and written. Only the last
-/// step, [`Self::replace_log`], needs the log for itself. A copy that is
-/// dropped before leaves the log as it is.
 pub struct LogicalWalCopy {
     log: PathBuf,
     temp_path: PathBuf,
@@ -319,15 +254,12 @@ pub struct LogicalWalCopy {
 }
 
 impl LogicalWalCopy {
-    /// Records up to `after_lsn` stay out. `start_offset` is the start of a
-    /// record that is not behind the first one to keep.
     pub fn begin(
         log: &Path,
         temp_path: &Path,
         start_offset: u64,
         after_lsn: u64,
     ) -> io::Result<Self> {
-        // One can be left from a cleanup that a crash has ended.
         let _ = fs::remove_file(temp_path);
         let temp = OpenOptions::new()
             .write(true)
@@ -344,17 +276,10 @@ impl LogicalWalCopy {
         })
     }
 
-    /// Offset in the log up to which the copy is complete.
     pub fn copied_to(&self) -> u64 {
         self.copied_to
     }
 
-    /// Copy on to `end_offset`, the end of a record, but stop after about
-    /// `max_bytes`. Records of older versions are written as version 3;
-    /// `complete` fills in what they don't have.
-    ///
-    /// Drop the copy after an error. A record that can't be read is one: its
-    /// followers would be lost.
     pub fn copy_until(
         &mut self,
         end_offset: u64,
@@ -401,8 +326,6 @@ impl LogicalWalCopy {
         Ok(())
     }
 
-    /// Put the copy in the place of the log. Nobody may write to the log since
-    /// the last [`Self::copy_until`], or have it open for writing.
     pub fn replace_log(mut self) -> io::Result<LogicalWalSpoolIndex> {
         if !self.synced {
             self.temp.sync_all()?;
@@ -412,8 +335,6 @@ impl LogicalWalCopy {
         fs::rename(&self.temp_path, &self.log)?;
         #[cfg(feature = "full")]
         crate::primary_replica::crash_inject("logical_wal_rewrite_after_rename");
-        // Later records go to the new file. Without this, a power failure could
-        // bring the old one back without them.
         fsync_parent_dir(&self.log);
         Ok(std::mem::take(&mut self.index))
     }
@@ -421,14 +342,10 @@ impl LogicalWalCopy {
 
 impl Drop for LogicalWalCopy {
     fn drop(&mut self) {
-        // After `replace_log` there is none.
         let _ = fs::remove_file(&self.temp_path);
     }
 }
 
-/// The next record, or `None` at the end of the longest valid prefix: a torn
-/// or damaged record is no record. A failed read is an error. It says nothing
-/// about the records, so nobody may cut the file because of it.
 fn read_logical_wal_frame(
     reader: &mut SpoolReader<impl Read>,
 ) -> io::Result<Option<LogicalWalEntry>> {
@@ -692,7 +609,6 @@ mod tests {
     fn one_pass_repairs_and_indexes_like_two() {
         let mut bytes = Vec::new();
         for lsn in 1..=200u64 {
-            // One record is longer than the buffer.
             let data = vec![lsn as u8; if lsn == 70 { BUFFER_BYTES + 5 } else { 9 }];
             bytes.extend(if lsn % 3 == 0 {
                 encode_logical_wal_v2_for_compat(lsn, 1, &data).expect("encode")
@@ -837,7 +753,6 @@ mod tests {
             copy.copy_until(end, 500, complete).unwrap();
             assert!(copy.copied_to() > before && copy.copied_to() < before + 700);
         }
-        // Written while the copy was made.
         for lsn in 101..=150u64 {
             bytes.extend_from_slice(&encode_logical_wal_v3(3, None, lsn, lsn, b"new").unwrap());
         }

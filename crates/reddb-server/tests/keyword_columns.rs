@@ -1,5 +1,5 @@
-//! A declared column whose name is a keyword gets the values that a statement
-//! writes to it without quotes, and its rules see them.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -13,10 +13,11 @@ use reddb_server::runtime::query_request::{
 };
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
         run(&runtime, sql);
     }
@@ -24,9 +25,7 @@ fn runtime(statements: &[&str]) -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
@@ -36,11 +35,8 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     }
 }
 
-/// The text of `field` in every record that the statement gives.
 fn texts(runtime: &RedDBRuntime, sql: &str, field: &str) -> Vec<Option<String>> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     result
         .result
         .records
@@ -194,12 +190,10 @@ fn returning_and_merge_use_the_declared_column() {
     assert_eq!(level(&rt, 2), stored("m"));
 }
 
-/// Only what the parser changed is put right. Everything else keeps its name.
 #[test]
 fn other_names_stay_as_they_are() {
     let rt = runtime(&[
         r#"CREATE TABLE t (id INT, "level" TEXT)"#,
-        // What the versions before stored.
         r#"INSERT INTO t (id, "LEVEL") VALUES (1, 'old')"#,
         "INSERT INTO t (id, level) VALUES (2, 'new') RETURNING id",
         r#"INSERT INTO t (id, level, "LEVEL") VALUES (3, 'a', 'b')"#,
@@ -298,8 +292,6 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
     );
 }
 
-/// A row without a tenant gets the tenant of its session in the declared
-/// column, where the policy of the table looks for it.
 #[test]
 fn a_tenant_column_has_its_declared_name() {
     let dir = tempfile::tempdir().expect("folder");
@@ -321,7 +313,6 @@ fn a_tenant_column_has_its_declared_name() {
     for table in tables {
         assert_eq!(saved(&rt, table), Some(Value::text("key")), "{table}");
     }
-    // What the versions before saved.
     rt.db()
         .store()
         .set_config_tree("tenant_tables.old.column", &reddb_server::json!("KEY"));

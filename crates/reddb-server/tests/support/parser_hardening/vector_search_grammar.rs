@@ -1,99 +1,34 @@
-//! Proptest strategies that emit syntactically valid vector-search
-//! statements (issue #100).
-//!
-//! Mirrors the layout of `sql_grammar.rs` (#87) and
-//! `migration_grammar.rs` (#88): each strategy returns a `String`
-//! that, when fed through `parser::parse`, must not panic; valid-shape
-//! strategies must additionally succeed.
-//!
-//! Surface covered:
-//!   - `SEARCH SIMILAR [floats…] COLLECTION col [LIMIT n] [MIN_SCORE f] [USING provider]`
-//!   - `SEARCH SIMILAR TEXT 'query' COLLECTION col [LIMIT n] [MIN_SCORE f] [USING provider]`
-//!   - `SEARCH HYBRID [SIMILAR [...]] [TEXT '...'] COLLECTION col [LIMIT n]`
-//!   - `VECTOR SEARCH collection SIMILAR TO ([...] | 'text') [WHERE …] [METRIC …] [LIMIT k]`
-//!   - `INSERT INTO t (...) VALUES (...) WITH AUTO EMBED (col[, col]) [USING provider] [MODEL '...']`
-//!   - `HYBRID FROM table VECTOR SEARCH col SIMILAR TO [...] FUSION strategy [LIMIT n]`
-//!
-//! Provider names + model identifiers are kept generic (`p_…`,
-//! `m_…`) so the snapshot secret-redactor (`secret_redactor.rs`,
-//! #98) never has to worry about a real OpenAI / Anthropic name
-//! getting pinned to disk.
-
 use proptest::prelude::*;
 
-/// A simple identifier: starts with `id_` to dodge SQL reserved
-/// words. Stays short to keep generated input well under
-/// `max_identifier_chars`.
 pub fn ident() -> impl Strategy<Value = String> {
     "id_[a-z0-9_]{0,10}".prop_map(|s| s)
 }
 
-/// A short collection name. Vector search collections are routinely
-/// tagged things like `embeddings`, `docs_v2`, `cve_vec`; the lexer
-/// treats these as `Token::Ident`, so the generic `ident()` shape is
-/// sufficient.
 pub fn collection_name() -> impl Strategy<Value = String> {
     "col_[a-z0-9_]{0,10}".prop_map(|s| s)
 }
 
-/// Generic "provider" identifier. Real providers are `openai`,
-/// `anthropic`, `ollama`, …; generated names dodge the secret-redactor
-/// by using a `p_` prefix.
 pub fn provider_name() -> impl Strategy<Value = String> {
     "p_[a-z0-9]{1,8}".prop_map(|s| s)
 }
 
-/// Generic "model" identifier — same redactor-safe shape as
-/// `provider_name`. Real model names like
-/// `text-embedding-3-small` aren't secrets, but we keep generated
-/// inputs synthetic so a future stricter redactor doesn't trip the
-/// snapshot lint.
 pub fn model_name() -> impl Strategy<Value = String> {
     "m_[a-z0-9]{1,10}".prop_map(|s| s)
 }
 
-/// A finite f32 rendered as a decimal, covering both positive and
-/// negative values now that `Parser::parse_float` accepts a leading
-/// unary `-` prefix (#107). The full `[-1000.0, 1000.0]` range
-/// exercises the minus-prefix path inside vector literals,
-/// `THRESHOLD`, `MIN_SCORE`, `RERANK(w)`, and `UNION(sw, vw)`.
-///
-/// Adversarial NaN / Infinity / oversized literals live in the
-/// corpus and the snapshot suite — *not* here, where every emitted
-/// string must parse cleanly.
 pub fn finite_float_lit() -> impl Strategy<Value = String> {
-    (-1000.0_f32..1000.0_f32).prop_map(|f| {
-        // Force a decimal point so the lexer always picks the
-        // `Token::Float` branch (some integers would otherwise
-        // tokenise as `Token::Integer`, which the vector-literal
-        // parser also accepts via `parse_float`).
-        format!("{:.4}", f)
-    })
+    (-1000.0_f32..1000.0_f32).prop_map(|f| format!("{:.4}", f))
 }
 
-/// A vector literal `[f1, f2, …, fn]` of `dim` floats. `dim` is
-/// constrained at the call site so each strategy gets a specific
-/// dimensional sweep (e.g. small-dim, mid-dim, dim-1).
 pub fn vector_literal(dim_range: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = String> {
     proptest::collection::vec(finite_float_lit(), dim_range)
         .prop_map(|floats| format!("[{}]", floats.join(", ")))
 }
 
-/// Quoted text query body. Escaping is sidestepped by restricting to
-/// safe ASCII alphanumerics + space so the lexer's string scanner
-/// never has to decide on a backslash.
 pub fn text_query_lit() -> impl Strategy<Value = String> {
     "[a-zA-Z0-9 ]{1,32}".prop_map(|s| format!("'{}'", s))
 }
 
-// ============================================================
-// Strategy 1: SEARCH SIMILAR [floats] (classic vector search)
-// ============================================================
-
-/// `SEARCH SIMILAR [v1, v2, …] COLLECTION col [LIMIT n] [MIN_SCORE f] [USING provider]`.
-/// Dimensional sweep covers 1..32 — enough to catch single-element
-/// degenerate cases, mid-sized embeddings, and the comma-loop edge
-/// without bloating shrinking time.
 pub fn search_similar_vector_stmt() -> impl Strategy<Value = String> {
     (
         vector_literal(1..=32),
@@ -117,11 +52,6 @@ pub fn search_similar_vector_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-// ============================================================
-// Strategy 2: SEARCH SIMILAR TEXT 'query' (semantic search)
-// ============================================================
-
-/// `SEARCH SIMILAR TEXT 'query' COLLECTION col [LIMIT n] [MIN_SCORE f] [USING provider]`.
 pub fn search_similar_text_stmt() -> impl Strategy<Value = String> {
     (
         text_query_lit(),
@@ -145,23 +75,10 @@ pub fn search_similar_text_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-// ============================================================
-// Strategy 3: INSERT … WITH AUTO EMBED USING <provider>
-// ============================================================
-
-/// `INSERT INTO t (col_0[, col_1]) VALUES ('a'[, 'b']) WITH AUTO EMBED (field…) [USING provider] [MODEL '…']`.
-///
-/// Generates 1..3 columns, matching values, 1..3 embed-target
-/// fields drawn from the same column pool. The `USING` / `MODEL`
-/// suffixes are independently optional so the proptest sweep
-/// exercises each combination.
 pub fn insert_auto_embed_stmt() -> impl Strategy<Value = String> {
     (
         ident(),
         1usize..=3,
-        // Embed-target subset count; the resulting fields are the
-        // first `n_embed` columns. Keeps the embed list always a
-        // valid subset of declared columns.
         1usize..=3,
         proptest::option::of(provider_name()),
         proptest::option::of(model_name()),
@@ -188,13 +105,6 @@ pub fn insert_auto_embed_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-// ============================================================
-// Strategy 4: VECTOR SEARCH (full-form vector query)
-// ============================================================
-
-/// Distance metric token. Generated uppercase so the parser's
-/// `Token::L2 / Cosine / InnerProduct` branches are exercised
-/// directly (not the `Token::Ident` fallback).
 pub fn metric_kw() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("L2".to_string()),
@@ -203,17 +113,9 @@ pub fn metric_kw() -> impl Strategy<Value = String> {
     ]
 }
 
-/// `VECTOR SEARCH col SIMILAR TO ([...] | 'text') [METRIC m] [THRESHOLD f] [LIMIT k]`.
-///
-/// Full-form vector query. Threshold + metric + limit + source kind
-/// are independent dimensions so the case space hits every
-/// combination over 256 cases. WHERE / INCLUDE clauses are covered
-/// in the snapshot + happy-path tests rather than here, where we
-/// want clean parses.
 pub fn vector_search_stmt() -> impl Strategy<Value = String> {
     (
         collection_name(),
-        // VectorSource: literal vec or text query
         prop_oneof![vector_literal(1..=16).prop_map(|v| v), text_query_lit(),],
         proptest::option::of(metric_kw()),
         proptest::option::of(finite_float_lit()),
@@ -234,19 +136,8 @@ pub fn vector_search_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-// ============================================================
-// Strategy 5: SEARCH HYBRID combinations
-// ============================================================
-
-/// `SEARCH HYBRID [SIMILAR [v…]] [TEXT 'q'] COLLECTION col [LIMIT n]`.
-///
-/// At least one of SIMILAR / TEXT must be present (parser enforces
-/// this as a runtime check). The strategy guarantees the constraint
-/// by always emitting at least one of the two and letting the other
-/// be optional.
 pub fn search_hybrid_stmt() -> impl Strategy<Value = String> {
     (
-        // 0=vector only, 1=text only, 2=both
         0u32..3,
         vector_literal(1..=16),
         text_query_lit(),
@@ -268,14 +159,6 @@ pub fn search_hybrid_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-// ============================================================
-// Strategy 6: HYBRID FROM table VECTOR SEARCH … FUSION strategy
-// ============================================================
-
-/// Fusion strategy keyword. `RERANK` + `RRF` accept optional
-/// parenthesised arguments; `INTERSECTION` is bare; `UNION` accepts
-/// optional `(sw, vw)`. Generator covers every shape independently
-/// so the proptest sweep visits each parser branch.
 pub fn fusion_strategy() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("RERANK".to_string()),
@@ -290,7 +173,6 @@ pub fn fusion_strategy() -> impl Strategy<Value = String> {
     ]
 }
 
-/// `HYBRID FROM table VECTOR SEARCH col SIMILAR TO [...] FUSION strategy [LIMIT n]`.
 pub fn hybrid_from_stmt() -> impl Strategy<Value = String> {
     (
         ident(),
@@ -311,12 +193,6 @@ pub fn hybrid_from_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-// ============================================================
-// Top-level union (mirrors `sql_grammar::any_stmt`)
-// ============================================================
-
-/// Any of the six vector-search shapes covered above. Useful for the
-/// arbitrary-bytes / no-panic property that wants a uniform mix.
 pub fn any_vector_stmt() -> impl Strategy<Value = String> {
     prop_oneof![
         search_similar_vector_stmt(),

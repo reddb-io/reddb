@@ -32,8 +32,6 @@ pub(crate) struct MemoryFile {
     pub(crate) failed_write_offset: Option<u64>,
     pub(crate) fail_len: Cell<bool>,
     pub(crate) max_len: Option<u64>,
-    /// Large allocator sweeps synchronize thousands of single-page rewrites.
-    /// Preserve the same durable image without cloning the whole file per sync.
     pub(crate) incremental_sync: bool,
     dirty_ranges: RefCell<Vec<std::ops::Range<usize>>>,
 }
@@ -587,7 +585,6 @@ pub fn pager_orchestration_wal_barrier() {
 
 pub fn pager_orchestration_checkpoint_recovery() {
     let file = MemoryFile::default();
-    // Borrowed fixture handle lets us inspect durable bytes after pager teardown.
     let mut file = file;
     orchestration_restart::create(BorrowedMemoryFile(&mut file))
         .expect("create shared pager fixture");
@@ -720,8 +717,6 @@ pub fn pager_orchestration_open_policy() {
 pub fn pager_orchestration_allocation_fence() {
     let initial = open_pager(MemoryFile::default(), true);
     let mut ids = Vec::new();
-    // Without a recovery journal, the trunk stays on disk until its last ID
-    // (the trunk itself) is consumed. Exercise that same two-superblock fence.
     for _ in 0..1 {
         ids.push(
             initial
@@ -736,10 +731,6 @@ pub fn pager_orchestration_allocation_fence() {
     }
     initial.sync().expect("persist freelist trunk");
     let baseline = pager_state(&initial);
-    // Each ownership fence writes a superblock and flushes it; the flush
-    // covers the file, so there are four operations to fail at. Neither copy
-    // may still own the trunk when its pages are reused. After such a failure
-    // the pager takes no more writes: only a new one knows what is on disk.
     let mut reused = 0;
     for fail_at in 1..=4 {
         let pager = open_pager(MemoryFile::from_bytes(baseline.clone()), false);
@@ -761,7 +752,6 @@ pub fn pager_orchestration_allocation_fence() {
             .allocate_page(PageType::BTreeLeaf)
             .expect("a new pager completes both fences before reuse");
         if page.page_id() != trunk {
-            // One copy was already published: it no longer names the trunk.
             continue;
         }
         reused += 1;

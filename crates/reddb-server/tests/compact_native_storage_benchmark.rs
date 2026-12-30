@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::{env, fs, path::Path, time::Instant};
 fn open(p: &Path) -> RedDBRuntime {
     if env::var_os("BENCH_EMBEDDED").is_some() {
@@ -27,8 +30,7 @@ fn compact_native_storage_benchmark() {
     let dir = tempfile::tempdir().expect("temporary database");
     let p = dir.path().join("data.rdb");
     let db = open(&p);
-    let query =
-        |db: &RedDBRuntime, s: &str| db.execute_query(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    let query = |db: &RedDBRuntime, s: &str| db.exec(s);
     let as_text = env::var_os("BENCH_AS_TEXT").is_some();
     let column_type = if as_text { "TEXT" } else { &ty };
     query(&db, &format!("CREATE TABLE items (v {column_type})"));
@@ -83,14 +85,12 @@ fn compact_native_storage_benchmark() {
             .map(|x| format!("(${x})"))
             .collect::<Vec<_>>()
             .join(",");
-        db.execute_query_with_params(&format!("INSERT INTO items (v) VALUES {args}"), &vals)
-            .expect("insert batch");
+        db.exec_params(&format!("INSERT INTO items (v) VALUES {args}"), &vals);
     }
     db.checkpoint().expect("flush");
     drop(db);
     let write = start.elapsed().as_micros();
     let bytes = fs::metadata(&p).expect("data file").len();
-    // Inspect the closed file. Both versions reopen with a warm OS file cache.
     let wal_bytes = fs::metadata(reddb_file::unified_wal_path(&p)).map_or(0, |m| m.len());
     let image = fs::read(&p).expect("page image");
     let snapshot = if env::var_os("BENCH_EMBEDDED").is_some() {
@@ -140,11 +140,10 @@ fn compact_native_storage_benchmark() {
         let needle = value(j);
         let start = Instant::now();
         let hits = db
-            .execute_query_with_params(
+            .exec_params(
                 "SELECT v FROM items WHERE v = $1",
                 std::slice::from_ref(&needle),
             )
-            .expect("filter")
             .result
             .records;
         filters.push(start.elapsed().as_micros());
@@ -159,8 +158,7 @@ fn compact_native_storage_benchmark() {
             .collect::<Vec<_>>()
             .join(",");
         let needles = (0..16).map(&value).collect::<Vec<_>>();
-        db.execute_query_with_params(&format!("INSERT INTO probes (p) VALUES {params}"), &needles)
-            .expect("probe rows");
+        db.exec_params(&format!("INSERT INTO probes (p) VALUES {params}"), &needles);
         for _ in 0..5 {
             let start = Instant::now();
             let joined = query(
@@ -197,8 +195,7 @@ fn embedded_checkpoint_restores_shared_names_and_large_integers() {
         .unwrap()
     };
     let db = open();
-    db.execute_query("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)")
-        .unwrap();
+    db.exec("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)");
     let refs = [
         Value::RowRef("users".into(), 1),
         Value::VectorRef("vectors".into(), u64::MAX),
@@ -206,8 +203,7 @@ fn embedded_checkpoint_restores_shared_names_and_large_integers() {
         Value::Array(vec![Value::Integer(i64::MIN), Value::Integer(1)]),
     ];
     for _ in 0..8 {
-        db.execute_query_with_params("INSERT INTO links (r,v,d,a) VALUES ($1,$2,$3,$4)", &refs)
-            .unwrap();
+        db.exec_params("INSERT INTO links (r,v,d,a) VALUES ($1,$2,$3,$4)", &refs);
     }
     db.checkpoint().unwrap();
     drop(db);
@@ -220,11 +216,7 @@ fn embedded_checkpoint_restores_shared_names_and_large_integers() {
         reddb_file::native_store::COMPACT_SNAPSHOT_VERSION
     );
     assert!(bytes.windows(4).filter(|w| *w == b"RER3").count() >= 7);
-    let rows = open()
-        .execute_query("SELECT * FROM links")
-        .unwrap()
-        .result
-        .records;
+    let rows = open().exec("SELECT * FROM links").result.records;
     assert_eq!(rows.len(), 8);
     for row in rows {
         for (col, value) in ["r", "v", "d", "a"].iter().zip(&refs) {
@@ -239,7 +231,7 @@ fn commit_and_rollback_reference_names_after_recovery() {
     const CHILD: &str = "REDDB_COMPACT_REF_CRASH_CHILD";
     if let Some(path) = env::var_os(CHILD) {
         let db = open(Path::new(&path));
-        let sql = |s: &str| db.execute_query(s).expect("transaction statement");
+        let sql = |s: &str| db.exec(s);
         sql("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)");
         db.checkpoint().expect("base schema");
         set_current_connection_id(7301);
@@ -252,7 +244,7 @@ fn commit_and_rollback_reference_names_after_recovery() {
         sql("BEGIN");
         sql("INSERT INTO links (r,v,d,a) VALUES ('pending#1','pending#2','pending#3',[4,5,6])");
         clear_current_connection_id();
-        std::process::exit(23); // Skip destructors: recover the committed logical WAL.
+        std::process::exit(23);
     }
     let dir = tempfile::tempdir().expect("isolated crash fixture");
     let path = dir.path().join("crash.rdb");
@@ -280,11 +272,7 @@ fn commit_and_rollback_reference_names_after_recovery() {
             );
         }
         let db = open(&path);
-        let rows = db
-            .execute_query("SELECT * FROM links")
-            .expect("recover")
-            .result
-            .records;
+        let rows = db.exec("SELECT * FROM links").result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("r"), Some(&Value::RowRef("kept".into(), 1)));
         assert_eq!(

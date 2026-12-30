@@ -1,4 +1,3 @@
-// Only requests from a page in this lab can read that page's selected RedDB file.
 const endpoint = new URL('api/latest-fare', self.registration.scope).href
 const prefix = 'reddb-fare-lab:' + self.registration.scope + ':'
 const cacheName = prefix + '__FARE_REVISION__'
@@ -8,11 +7,8 @@ self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(cacheName)
   const requests = [...assets].map(url => new Request(url, { cache: 'reload' }))
   try {
-    // Chromium can reject addAll for a binary the database worker is loading.
-    // Read each binary completely before handing it to CacheStorage.
     const binaries = requests.filter(request => /\.(wasm|gz)$/.test(request.url))
     for (const request of binaries) {
-      // Reuse the fingerprinted Wasm the database just loaded.
       const response = await fetch(request, { cache: 'force-cache' })
       if (!response.ok) throw new Error('Could not cache ' + request.url + ' (' + response.status + ')')
       const headers = new Headers(response.headers)
@@ -44,11 +40,8 @@ self.addEventListener('fetch', event => {
   else if (assets.has(target)) event.respondWith(readAsset(request, target))
 })
 
-// Keep the installed snapshot intact for offline sessions. While online, the stable
-// page and asset URLs must follow the current deployment, including under this scope.
 async function readAsset(request, target) {
   const cached = () => caches.match(target, { cacheName })
-  // Vite fingerprints every browser/assets URL, including the Wasm binaries.
   if (!self.navigator.onLine || new URL(target).pathname.includes('/browser/assets/')) {
     const snapshot = await cached()
     if (snapshot) return snapshot

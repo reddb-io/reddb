@@ -19,7 +19,6 @@ use reddb_types::Value;
 const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 const TREE_METADATA_PREFIX: &str = "red.tree.";
 
-/// Everything that can stand beside `fields` in the payload of a row.
 const ROW_ENVELOPE_KEYS: [&str; 9] = [
     "fields",
     "metadata",
@@ -32,10 +31,6 @@ const ROW_ENVELOPE_KEYS: [&str; 9] = [
     INTERNAL_EXPIRES_AT_KEY,
 ];
 
-/// A row as the client libraries send it: `{"fields": {...}}`, or only the columns.
-///
-/// A flat row can have columns such as `ttl` or `metadata`. They stay columns, as over
-/// RedWire. An object named `fields` always holds the row.
 pub(crate) fn parse_client_row_input(
     collection: String,
     payload: &JsonValue,
@@ -50,21 +45,16 @@ pub(crate) fn parse_client_row_input(
             Ok(CreateRowInput {
                 collection,
                 fields: row_values(row)?,
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
         }
         _ => parse_create_row_input(collection, payload),
     }
 }
 
-/// `value` of `{"key": ..., "value": ..., "tags": [...]}`. HTTP and gRPC both
-/// read it here, so they store the same.
 pub(crate) fn parse_kv_value(payload: &JsonValue) -> RedDBResult<Value> {
     match payload.get("value") {
         None => Ok(Value::Null),
-        // More digits than a whole number or a float can hold.
         Some(JsonValue::Decimal(digits)) => Ok(Value::Json(digits.clone().into_bytes())),
         Some(value) => json_to_storage_value(value),
     }
@@ -95,8 +85,6 @@ fn row_values(row: &Map<String, JsonValue>) -> RedDBResult<Vec<(String, Value)>>
         .collect()
 }
 
-/// The clients write values that JSON doesn't have as `{"$int": "..."}`, `{"$bytes": "..."}`
-/// and so on.
 fn row_value(value: &JsonValue) -> RedDBResult<Value> {
     match value {
         JsonValue::Object(object)
@@ -550,8 +538,6 @@ mod tests {
             .expect("flat row");
         assert_eq!(row.fields.len(), 4);
         assert!(row.metadata.is_empty());
-
-        // Only options, and no row.
         for json in [r#"{}"#, r#"{"ttl": 60}"#, r#"{"fields": 1}"#, r#"[1]"#] {
             let error = client_row(json).expect_err(json).to_string();
             assert!(error.contains("named 'fields'"), "{json}: {error}");
@@ -575,7 +561,6 @@ mod tests {
         }
     }
 
-    /// B-1076: the answer was OK, and the value was lost.
     #[test]
     fn an_insert_refuses_names_it_would_drop() {
         let read = |kind: &str, json: &str| {

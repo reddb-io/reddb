@@ -1,5 +1,5 @@
-//! Atomic TxCommitBatch WAL recovery for autocommit table mutations.
-
+use crate::runtime_ext::exec_ok as exec;
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -26,15 +26,8 @@ fn db_wal_path(db: &support::TempDbFile) -> PathBuf {
     reddb_file::unified_wal_path(db.path())
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
-    let result = rt
-        .execute_query(&format!("SELECT rid FROM {table} WHERE id = {id}"))
-        .expect("select rid");
+    let result = rt.exec(&format!("SELECT rid FROM {table} WHERE id = {id}"));
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
@@ -43,12 +36,8 @@ fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
 }
 
 fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SELECT rid, label FROM {table}"))
-        .expect("select label");
+    let result = rt.exec(&format!("SELECT rid, label FROM {table}"));
     result.result.records.iter().find_map(|record| {
-        // Full-scan SELECT projects `rid` under the `rid` key
-        // (the projection-only path keeps the `rid` alias).
         let row_id = match record.get("rid").or_else(|| record.get("rid")) {
             Some(Value::UnsignedInteger(id)) => *id,
             Some(Value::Integer(id)) => *id as u64,
@@ -65,9 +54,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
 }
 
 fn has_user_id(rt: &RedDBRuntime, table: &str, id: i64) -> bool {
-    let result = rt
-        .execute_query(&format!("SELECT id FROM {table}"))
-        .expect("select ids");
+    let result = rt.exec(&format!("SELECT id FROM {table}"));
     result.result.records.iter().any(|record| {
         matches!(
             record.get("id").or_else(|| record.get("c1")),
@@ -82,7 +69,6 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .write(true)
         .open(path)
         .expect("open wal");
-    // A preallocated WAL can have megabytes of zeros after the commit.
     let mut records = WalReader::open(path).expect("open wal").iter();
     let mut end = None;
     while let Some(record) = records.next() {

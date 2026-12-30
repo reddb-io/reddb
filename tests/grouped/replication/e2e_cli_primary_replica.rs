@@ -1,5 +1,6 @@
-//! Real CLI composition check for the documented no-auth primary/replica path.
-
+use crate::runtime_ext::red_binary;
+#[allow(unused_imports)]
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -13,10 +14,6 @@ use std::time::{Duration, Instant};
 
 const PROCESS_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const REPLICATION_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[path = "../../support/free_port.rs"]
 mod free_port;
@@ -391,11 +388,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-
-        // A local read remains available from the real replica after the
-        // primary process disappears. Strong reads and all ordinary queries
-        // stay pinned to the primary and therefore fail closed instead of
-        // silently serving stale data or mutating a replica.
         drop(primary);
         let local = runtime
             .block_on(client.query_with_options(
@@ -477,8 +469,6 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
         let result = query(port, "KV GET counters.hot", "local");
         assert_eq!(result["result"]["records"][0]["values"]["value"], 101);
     }
-    // Both replicas have acknowledged the old counter. This new collection
-    // can only reach them through logical replay, including while empty.
     let created = query(ports[0], "CREATE KV late", "ack_n=2");
     assert!(
         created["bookmark"].is_string(),
@@ -507,19 +497,15 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
         )
         .expect("open without a replication source");
         for (sql, expected) in [("KV GET late.hot", 7), ("KV INCR late.hot BY 4", 11)] {
-            let reply = runtime.execute_query(sql).expect("recovered late KV");
+            let reply = runtime.exec(sql);
             assert_eq!(
                 reply.result.records[0].get("value"),
                 Some(&reddb_types::Value::Integer(expected))
             );
         }
-        let rows = runtime
-            .execute_query("SELECT value FROM counters")
-            .expect("live counters");
+        let rows = runtime.exec("SELECT value FROM counters");
         assert_eq!(rows.result.len(), 1);
-        let next = runtime
-            .execute_query("KV INCR counters.hot BY 1")
-            .expect("recovered increment");
+        let next = runtime.exec("KV INCR counters.hot BY 1");
         assert_eq!(
             next.result.records[0].get("value"),
             Some(&reddb_types::Value::Integer(102))
@@ -592,8 +578,6 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
         snapshots.push((path, expected, lsn));
     }
     assert!(snapshots[1].2 > snapshots[0].2);
-    // Read the older image only after the live source has changed again.
-    // Both images must have valid native roots and their own MVCC/index state.
     for (path, expected, _) in snapshots {
         let reader = reddb::RedDBRuntime::with_options(
             reddb::RedDBOptions::persistent(&path)
@@ -602,9 +586,7 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
                 .with_read_only(true),
         )
         .expect("cold open transferred native generation");
-        let point = reader
-            .execute_query("SELECT name FROM snapshot_probe WHERE id = 1")
-            .expect("cold snapshot point before scan");
+        let point = reader.exec("SELECT name FROM snapshot_probe WHERE id = 1");
         assert_eq!(point.result.len(), 1);
         assert_eq!(
             point.result.records[0]
@@ -612,9 +594,7 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
                 .and_then(|value| value.as_text()),
             Some(expected)
         );
-        let scan = reader
-            .execute_query("SELECT name FROM snapshot_probe")
-            .expect("snapshot scan");
+        let scan = reader.exec("SELECT name FROM snapshot_probe");
         assert_eq!(scan.result.len(), 1);
         assert_eq!(
             scan.result.records[0]
@@ -725,10 +705,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-
-    // Stop another durable replica at the initial frontier. After failover it
-    // must recover the source update below the fork before it can consume new
-    // writes from the promoted primary.
     let follower_failover = FailoverConfig {
         holder_id: "follower-c",
         ..replica_failover
@@ -759,9 +735,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         assert!(!replica_id.is_empty(), "replica identity must be durable");
         replica_id
     };
-
-    // The candidate must advance beyond the canonical outbox in its initial
-    // snapshot. Promotion must restore this later, genuinely applied WAL LSN.
     let (status, update) = http_request(
         primary_http,
         "POST",
@@ -770,8 +743,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
     );
     assert_eq!(status, 200, "post-bootstrap source update: {update}");
     wait_for_follower_row(replica_http, 1, "before-promotion");
-
-    // Seed the negative upload sentinel after both fresh replicas bootstrap.
     let legacy_payload = backend_root.join("manual-promotion");
     let legacy_payload_bytes = b"a replica must not publish over this backend object";
     std::fs::write(&legacy_payload, legacy_payload_bytes).expect("backend payload sentinel");
@@ -783,8 +754,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
     );
 
     let _ = primary.stop_and_read_output();
-    // Older lease-only boots could leave serverless control objects behind.
-    // This profile must recover its local replica without consulting them.
     let foreign_head = backend_root.join("manual-promotion.serverless/HEAD.json");
     std::fs::create_dir_all(foreign_head.parent().expect("head directory"))
         .expect("create unrelated serverless directory");
@@ -885,7 +854,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         "before={before:?}"
     );
     assert!(contains_text(&after, "after-promotion"), "after={after:?}");
-    // The replica fetches a new copy and switches to it without a restart.
     wait_for_follower_row(follower_http, 1, "before-promotion");
     wait_for_follower_row(follower_http, 2, "after-promotion");
     let rebootstrap_marker = reddb_file::layout::rebootstrap_ready_marker_path(&follower_path);
@@ -1038,9 +1006,7 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         .primary_replica_wal_retention_plan()
         .expect("promoted backup retains a usable retention catalog")
         .expect("backup retention plan");
-    let restored = backup
-        .execute_query("SELECT id, name FROM failover_probe ORDER BY id")
-        .expect("read all acknowledged rows from the backup");
+    let restored = backup.exec("SELECT id, name FROM failover_probe ORDER BY id");
     assert_eq!(restored.result.records.len(), 3);
     let names: Vec<_> = restored
         .result

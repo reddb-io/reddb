@@ -1,8 +1,3 @@
-//! Spill file frame contract.
-//!
-//! Runtime cache policy lives in `reddb-server`; the durable spill frame lives
-//! here so the server does not define persisted bytes directly.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 

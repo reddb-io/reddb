@@ -1,3 +1,5 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, only_record, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -5,31 +7,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
 
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
@@ -79,9 +61,7 @@ fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {
 fn unquoted_namespaced_kv_dsl_key_suggests_quoting() {
     let rt = runtime();
 
-    let err = rt
-        .execute_query("KV GET characters:hansel")
-        .expect_err("unquoted colon key should fail");
+    let err = rt.exec_err("KV GET characters:hansel");
     let message = err.to_string();
     assert!(message.contains("quote"), "unexpected error: {message}");
     assert!(

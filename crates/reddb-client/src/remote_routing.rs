@@ -1,5 +1,3 @@
-//! One discovery and routing lifecycle for all remote transports.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,8 +24,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_MOVED_RETRIES: usize = 4;
 type SharedTransport = Arc<dyn Transport>;
 
-/// Replaying a transactional statement on a different node would lose its
-/// transaction context. Reject it before mutating either routing cache.
 pub(crate) fn check_moved_redirect(moved: &reddb_wire::MovedRedirect) -> Result<()> {
     if moved.reason.trim().eq_ignore_ascii_case("transaction") {
         return Err(ClientError::new(
@@ -38,15 +34,10 @@ pub(crate) fn check_moved_redirect(moved: &reddb_wire::MovedRedirect) -> Result<
     Ok(())
 }
 
-/// Per-connection access mode negotiated with the server (`B-118c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionMode {
-    /// Standard read-write session (default).
     #[default]
     ReadWrite,
-    /// Strict read-only session (`Hello.read_only = true` on RedWire,
-    /// `X-RedDB-Read-Only: true` on HTTP). Defaults `allow_primary_fallback`
-    /// to `false` so read traffic never silently hits the primary.
     ReadOnly,
 }
 
@@ -70,19 +61,11 @@ impl ConnectionMode {
     }
 }
 
-/// Client topology and endpoint routing mode (`B-118c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RoutingMode {
-    /// Probe topology once; use [`Self::Direct`] when advertised peers are
-    /// reachable and TLS-safe, otherwise degrade cleanly to
-    /// [`Self::SingleEndpoint`] with zero dial storms.
     #[default]
     Auto,
-    /// Discover topology (`primary-replica` and/or sharded `/cluster/topology`)
-    /// and route directly to replicas, range owners, or `hot_mirror_replicas`.
     Direct,
-    /// Never dial advertised peer addresses; pin every request to the seed
-    /// endpoint and let the server / LB / router handle internal routing.
     SingleEndpoint,
 }
 
@@ -126,8 +109,6 @@ impl RoutingMode {
     }
 }
 
-/// Unified client connection options across URI query parameters and
-/// programmatic builders (`B-118c`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClientConnectOptions {
     pub mode: Option<ConnectionMode>,
@@ -167,8 +148,6 @@ impl ClientConnectOptions {
         self
     }
 
-    /// Resolve effective primary-fallback policy: defaults to `false` when
-    /// `mode == ConnectionMode::ReadOnly` and `true` otherwise.
     pub fn effective_allow_primary_fallback(&self) -> bool {
         self.allow_primary_fallback
             .unwrap_or(self.mode.unwrap_or_default() != ConnectionMode::ReadOnly)
@@ -514,10 +493,7 @@ pub(crate) async fn connect_with_options(
         }),
     };
     match resolved.routing {
-        RoutingMode::SingleEndpoint => {
-            // Single-endpoint mode pins strictly to the seed and never dials
-            // advertised peer addresses.
-        }
+        RoutingMode::SingleEndpoint => {}
         RoutingMode::Direct => {
             let mut state = router.state.lock().await;
             router.refresh(&mut state).await;
@@ -703,10 +679,6 @@ impl RemoteRouter {
             pr_probe.reachable_remote_peers + cluster_probe.reachable_remote_peers;
 
         if !saw_any || (advertised_remote > 0 && reachable_remote == 0) {
-            // Degrade cleanly to SingleEndpoint when topology is unavailable or
-            // every advertised remote peer is unreachable / TLS-unsafe (e.g.
-            // private VPC IPs behind a load balancer) so subsequent queries
-            // pin to the seed with zero dial storms.
             self.effective_routing
                 .store(RoutingMode::SingleEndpoint.to_u8(), Ordering::Release);
             let seed = state.seed.clone();
@@ -731,8 +703,6 @@ impl RemoteRouter {
         while index < candidates.len().min(258) && tokio::time::Instant::now() < deadline {
             let address = candidates[index].clone();
             index += 1;
-            // Discovery owns a separate connection: a cancelled refresh must
-            // never leave a topology response queued ahead of a user query.
             let discovery = async {
                 let client = self.template.open(&address).await?;
                 client.topology(&self.template.protocol).await
@@ -772,7 +742,6 @@ impl RemoteRouter {
             if primary != address && !candidates.contains(&primary) {
                 candidates.push(primary.clone());
             }
-            // Connect the next writer before publishing its membership.
             if !matches!(
                 tokio::time::timeout_at(deadline, self.endpoint(state, &primary)).await,
                 Ok(Ok(_))
@@ -929,8 +898,6 @@ impl RemoteRouter {
                 continue;
             }
             let Some(owner_addr) = routing_endpoint(protocol, raw_owner) else {
-                // TLS downgrade or invalid endpoint advertised: count as
-                // unreachable remote peer so Auto mode degrades cleanly.
                 summary.advertised_remote_peers += 1;
                 continue;
             };
@@ -1006,8 +973,6 @@ impl RemoteRouter {
             let Ok(parsed_route) =
                 parse_topology_range_json(r, owner_addr, hot_mirror_replica_addrs)
             else {
-                // Fail closed on malformed/odd-length hex bounds rather than
-                // installing a partial or corrupted routing snapshot.
                 return ProbeSummary::default();
             };
             parsed_routes.push(parsed_route);
@@ -1107,9 +1072,6 @@ impl RemoteRouter {
                         replicas = preferred;
                     }
                 }
-                // Latency hint only: prefer replicas whose advertised frontier
-                // already covers the bookmark LSN, while the server still
-                // enforces exact `(term, commit_lsn)` on `QueryCausal`.
                 let caught_up: Vec<_> = state
                     .membership
                     .replicas
@@ -1323,12 +1285,9 @@ impl RemoteRouter {
                 if is_network {
                     state.clients.remove(&selected.address);
                 }
-                // Never auto-retry writes or non-replica-routed statements.
                 if route != SqlRoute::Replica {
                     return Err(error);
                 }
-                // Honor explicit fail-closed causal policy on deadline expiry,
-                // network loss, or replica re-bootstrap.
                 if causal_fail_closed {
                     return Err(error);
                 }
@@ -1338,7 +1297,6 @@ impl RemoteRouter {
                         .replicas
                         .retain(|replica| replica.addr != selected.address);
                 }
-                // Never fall back to primary when `allowPrimaryFallback=false`.
                 if !self.allow_primary_fallback {
                     if self.mode == ConnectionMode::ReadOnly {
                         return Err(ClientError::new(
@@ -1351,14 +1309,11 @@ impl RemoteRouter {
                     }
                     return Err(error);
                 }
-                // If we already fell back to primary, fail closed immediately.
                 if selected.fell_back {
                     return Err(error);
                 }
                 self.refresh(&mut state).await;
                 let primary = state.membership.primary.addr.clone();
-                // Do not re-issue on the exact same primary (e.g. a primary
-                // behind the causal token or rejecting a causal read).
                 if selected.is_primary && primary == selected.address {
                     return Err(error);
                 }
@@ -1491,7 +1446,6 @@ impl RemoteRouter {
                         let mut state = self.state.lock().await;
                         state.clients.remove(&target);
                     }
-                    // NEVER auto-retry ambiguous writes after a transport error.
                     if !is_safe_read || !is_network || attempts > MAX_MOVED_RETRIES {
                         return Err(error);
                     }
@@ -1701,8 +1655,6 @@ mod tests {
             ])
         );
         assert_eq!(ordered_route.logical_partition_id.as_deref(), Some("eu:h0"));
-
-        // Fail closed on odd-length or non-hex bounds.
         let bad_odd = serde_json::json!({
             "collection": "telemetry",
             "shard_key_mode": "ordered",

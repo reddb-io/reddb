@@ -1,6 +1,3 @@
-//! Seeded deterministic multi-region fault simulator and ADR 0089 Step 5
-//! qualification tests for [`super`].
-
 use super::super::failure_domain::FailureDomainMap;
 use super::super::manual_recovery::TailCopyDirective;
 use super::super::op_dedup::{
@@ -990,8 +987,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
 
     sim.write_ok("op-a1", "acct:1", "100", &[]);
     sim.write_ok("op-a2", "acct:2", "200", &["c1"]);
-
-    // Turn 1: Kill region-a -> promote b1 (epoch 2), resume strict writes under same guarantee.
     sim.kill_region("region-a");
     match sim
         .failover()
@@ -1012,8 +1007,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
     }
     assert_eq!(sim.active_spec.remote_write_regions_min, 1);
     sim.write_ok("op-b1", "acct:3", "300", &[]);
-
-    // Rejoin A (OriginalDisk) -> catches up, remains replica.
     let rejoin_a = sim.rejoin_region("region-a", ReturningDiskMode::OriginalDisk);
     assert!(rejoin_a[0].stale_epoch_fenced);
     assert_eq!(
@@ -1021,8 +1014,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
         ReturnAuthorityAction::RemainReplica
     );
     assert_eq!(sim.active_spec.owner_id, "b1");
-
-    // Turn 2: Delay a1 on op-b2 so c1 leads, kill region-b -> promote c1 (epoch 3).
     sim.write_ok("op-b2", "acct:4", "400", &["a1"]);
     sim.kill_region("region-b");
     assert!(matches!(
@@ -1040,8 +1031,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
         rejoin_b[0].authority_action,
         ReturnAuthorityAction::RemainReplica
     );
-
-    // Turn 3: Delay b1 on op-c2 so a1 leads, kill region-c -> promote a1 (epoch 4).
     sim.write_ok("op-c2", "acct:6", "600", &["b1"]);
     sim.kill_region("region-c");
     assert!(matches!(
@@ -1055,8 +1044,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
     assert_eq!(sim.active_spec.owner_region, "region-a");
     sim.write_ok("op-a3", "acct:7", "700", &[]);
     sim.rejoin_region("region-c", ReturningDiskMode::BlankDisk);
-
-    // Op-ID retry resolves via HitCompleted without duplicate execution.
     let retry_ts = sim.journal[0].ts_ms;
     let retry = sim
         .write_strict("op-a1", Some(retry_ts), "acct:1", "100", &no_delay, false)
@@ -1072,8 +1059,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
 #[test]
 fn regional_failover_two_region_plus_witness_halts_strict_writes_on_region_kill() {
     let no_delay = BTreeSet::new();
-
-    // Case A: Kill remote region B while owner A + witness W keep Supervisor quorum alive.
     let mut sim_remote = MultiRegionFailoverSim::two_region_plus_witness();
     sim_remote.write_ok("op-1", "bal:1", "50", &[]);
     sim_remote.kill_region("region-b");
@@ -1098,8 +1083,6 @@ fn regional_failover_two_region_plus_witness_halts_strict_writes_on_region_kill(
         .write_strict("op-2", None, "bal:2", "999", &no_delay, false)
         .is_err());
     assert!(!sim_remote.node("a1").kv.contains_key("bal:2"));
-
-    // Case B: Kill owner region A while B + witness W survive -> seal B read-only, halt!
     let mut sim_owner = MultiRegionFailoverSim::two_region_plus_witness();
     sim_owner.write_ok("op-10", "bal:10", "75", &[]);
     sim_owner.kill_region("region-a");
@@ -1144,8 +1127,6 @@ fn regional_failover_blocks_stale_candidate_and_fences_isolated_former_owner() {
         .is_err());
     assert_eq!(sim.node("b1").durable_lsn, 2);
     assert_eq!(sim.node("c1").durable_lsn, 1);
-
-    // Partition region-a and hide b1: stale candidate C (LSN 1) MUST be blocked!
     sim.partition_region("region-a");
     sim.permitted = rset(&["region-c"]);
     sim.node_mut("b1").partitioned = true;
@@ -1159,8 +1140,6 @@ fn regional_failover_blocks_stale_candidate_and_fences_isolated_former_owner() {
             }
         ))
     );
-
-    // Restore b1: C promotes ONLY by discovering LSN 2 from B and copying tail (1..=2].
     sim.node_mut("b1").partitioned = false;
     match sim
         .failover()
@@ -1183,8 +1162,6 @@ fn regional_failover_blocks_stale_candidate_and_fences_isolated_former_owner() {
         }
         other => panic!("expected PromoteAndResumeStrict, got {other:?}"),
     }
-
-    // Isolated former owner a1 rejects both pre-change in-flight and post-change writes.
     assert!(sim
         .write_to_isolated_owner(
             "a1",
@@ -1201,8 +1178,6 @@ fn regional_failover_blocks_stale_candidate_and_fences_isolated_former_owner() {
         .write_to_isolated_owner("a1", &old_spec, 2, "op-post", 150_600, "k:stale2", "bad2", false,)
         .is_err());
     assert!(check_owner_write_epoch_fence(1, 1, 2).is_err());
-
-    // Redirected retries against active c1 (epoch 2): op-42 deduplicated, op-inflight once!
     let r42 = sim
         .write_strict("op-42", Some(op42_ts), "k:42", "v42", &no_delay, false)
         .expect("invariant: op-42 resolves via dedup");
@@ -1240,8 +1215,6 @@ fn regional_failover_blocks_stale_candidate_and_fences_isolated_former_owner() {
             false
         )
         .is_err());
-
-    // Isolated a1 returning with uncommitted epoch-1 local tail triggers ReseedSnapshot!
     let rejoin_a = sim.rejoin_region("region-a", ReturningDiskMode::OriginalDisk);
     assert!(matches!(
         rejoin_a[0].sync_action,
@@ -1259,8 +1232,6 @@ fn regional_failover_preserves_quorum_intersection_across_membership_change_cras
     sim.write_ok("op-j1", "ord:1", "paid", &[]);
     sim.write_ok("op-j2", "ord:2", "shipped", &["c1"]);
     sim.kill_region("region-a");
-
-    // Missing d1 breaks new_spec recovery quorum -> fail closed.
     sim.node_mut("d1").partitioned = true;
     assert_eq!(
         sim.failover(),
@@ -1272,8 +1243,6 @@ fn regional_failover_preserves_quorum_intersection_across_membership_change_cras
             }
         ))
     );
-
-    // Missing b1 breaks old_spec recovery quorum -> fail closed.
     sim.node_mut("d1").partitioned = false;
     sim.node_mut("b1").partitioned = true;
     assert_eq!(
@@ -1286,8 +1255,6 @@ fn regional_failover_preserves_quorum_intersection_across_membership_change_cras
             }
         ))
     );
-
-    // Both quorums reachable: promote lagging c1 across joint intersection.
     sim.node_mut("b1").partitioned = false;
     sim.permitted = rset(&["region-c"]);
     match sim
@@ -1330,8 +1297,6 @@ fn regional_failover_returning_owner_rejoins_as_verified_replica_never_auto_fail
     assert_eq!(sim.active_spec.owner_id, "b1");
     sim.write_ok("op-2", "k:2", "v2", &[]);
     sim.write_ok("op-3", "k:3", "v3", &[]);
-
-    // OriginalDisk rejoin: CatchUpWal (1..=3], fenced, verified, NEVER steals authority.
     let orig = sim.rejoin_region("region-a", ReturningDiskMode::OriginalDisk);
     assert!(orig[0].stale_epoch_fenced);
     assert!(orig[0].require_parity_verification_before_quorum);
@@ -1349,8 +1314,6 @@ fn regional_failover_returning_owner_rejoins_as_verified_replica_never_auto_fail
         ReturnAuthorityAction::RemainReplica
     );
     assert_eq!(sim.active_spec.owner_id, "b1");
-
-    // Kill B -> successor promotes at epoch 3 -> rejoin B with BlankDisk!
     sim.kill_region("region-b");
     sim.failover()
         .expect("invariant: successor promotes at epoch 3");
@@ -1373,8 +1336,6 @@ fn regional_failover_returning_owner_rejoins_as_verified_replica_never_auto_fail
         ReturnAuthorityAction::RemainReplica
     );
     assert_eq!(sim.active_spec.owner_id, owner_e3);
-
-    // Negative controls: ahead uncommitted tail, equal epoch, non-zero blank LSN, hash drift.
     let active = ActiveSuccessorState {
         node_id: "c1".to_owned(),
         region: "region-c".to_owned(),

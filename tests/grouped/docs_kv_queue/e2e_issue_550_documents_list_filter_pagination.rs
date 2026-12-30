@@ -1,31 +1,15 @@
-// Regression coverage for issue #550 — Documents: list/filter with pagination.
-//
-// Each test maps to one bullet in the issue's `## Acceptance` list:
-//   - SQL list with WHERE + LIMIT/OFFSET returns the expected slice.
-//   - HTTP list endpoint supports the same filter + pagination.
-//   - Empty pages, beyond-end pages, and filtered pages all behave.
-//
-// User stories: PRD #449 #8 and #17. The SQL surface is
-// `SELECT ... FROM <doc_collection> WHERE ... LIMIT N OFFSET M` and the
-// HTTP surface is `GET /collections/<name>/scan?offset=&limit=` for cursor
-// pagination, with the same `/query` SQL endpoint for the filtered form.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{http_request, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::TcpListener;
 
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
@@ -52,75 +36,25 @@ fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     (db, rt, addr)
 }
 
-fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -> (u16, JsonValue) {
-    let body_text = body.map(|body| body.to_string());
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    if let Some(body_text) = &body_text {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body_text.len(),
-            body_text
-        ));
-    } else {
-        request.push_str("\r\n");
-    }
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    let status = response
-        .split_whitespace()
-        .nth(1)
-        .and_then(|part| part.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or_default();
-    let parsed = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
-    (status, parsed)
-}
-
-// Seed N documents into `collection`, half with kind="login", half with
-// kind="logout". `i` is encoded into the body so tests can assert which
-// rows landed in a given page.
 fn seed_documents(rt: &RedDBRuntime, collection: &str, count: usize) {
-    rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
-        .expect("CREATE DOCUMENT");
+    rt.exec(&format!("CREATE DOCUMENT {collection}"));
     for i in 0..count {
         let kind = if i % 2 == 0 { "login" } else { "logout" };
         let payload = format!(r#"{{"event_type":"{kind}","seq":{i},"meta":{{"i":{i}}}}}"#);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO {collection} DOCUMENT VALUES ({payload})"
-        ))
-        .expect("INSERT DOCUMENT");
+        ));
     }
 }
 
-// Acceptance: SQL list with WHERE + LIMIT/OFFSET returns the expected slice.
 #[test]
 fn sql_select_with_where_limit_offset_returns_expected_slice() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_basic", 10);
-
-    // 10 docs total. seq=0,2,4,6,8 are "login" (5 docs). With LIMIT 2
-    // OFFSET 1 ordered by seq we expect seq=2 and seq=4.
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_basic \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_basic \
              WHERE event_type = 'login' ORDER BY seq LIMIT 2 OFFSET 1",
-        )
-        .expect("filtered LIMIT/OFFSET page should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         2,
@@ -132,52 +66,42 @@ fn sql_select_with_where_limit_offset_returns_expected_slice() {
     assert_eq!(number_field(&page.result.records[1], "seq"), 4.0);
 }
 
-// Acceptance: document top-level body attributes can be indexed through
-// the SQL DDL surface and remain queryable via the same attribute filter.
 #[test]
 fn sql_create_index_on_document_attribute_registers_and_filters() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_indexed", 10);
 
-    rt.execute_query("CREATE INDEX idx_issue550_event_type ON issue550_sql_indexed (event_type)")
-        .expect("CREATE INDEX on document attribute should succeed");
+    rt.exec("CREATE INDEX idx_issue550_event_type ON issue550_sql_indexed (event_type)");
 
-    let indices = rt
-        .execute_query(
-            "SELECT name, collection, columns FROM red.indices \
+    let indices = rt.exec(
+        "SELECT name, collection, columns FROM red.indices \
              WHERE collection = 'issue550_sql_indexed'",
-        )
-        .expect("red.indices should expose document attribute index");
+    );
     assert_eq!(indices.result.records.len(), 1);
     assert_eq!(
         text_field(&indices.result.records[0], "name"),
         "idx_issue550_event_type"
     );
 
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_indexed \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_indexed \
              WHERE event_type = 'logout' ORDER BY seq LIMIT 2 OFFSET 1",
-        )
-        .expect("indexed document attribute filter should succeed");
+    );
     assert_eq!(page.result.records.len(), 2);
     assert_eq!(text_field(&page.result.records[0], "event_type"), "logout");
     assert_eq!(number_field(&page.result.records[0], "seq"), 3.0);
     assert_eq!(number_field(&page.result.records[1], "seq"), 5.0);
 }
 
-// Acceptance: empty filter (WHERE matches nothing) returns an empty page.
 #[test]
 fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_empty_filter", 4);
 
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_empty_filter \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_empty_filter \
              WHERE event_type = 'never_inserted' LIMIT 5 OFFSET 0",
-        )
-        .expect("non-matching WHERE should succeed");
+    );
     assert!(
         page.result.records.is_empty(),
         "non-matching filter should yield zero rows; got {:?}",
@@ -185,18 +109,15 @@ fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     );
 }
 
-// Acceptance: beyond-end OFFSET returns an empty page (not an error).
 #[test]
 fn sql_select_beyond_end_offset_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_beyond_end", 3);
 
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_beyond_end \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_beyond_end \
              ORDER BY seq LIMIT 10 OFFSET 100",
-        )
-        .expect("OFFSET past the end should succeed");
+    );
     assert!(
         page.result.records.is_empty(),
         "OFFSET past the end should return zero rows; got {:?}",
@@ -204,13 +125,10 @@ fn sql_select_beyond_end_offset_returns_empty_page() {
     );
 }
 
-// Acceptance: HTTP list endpoint supports pagination (offset + limit).
 #[test]
 fn http_scan_offset_and_limit_paginates_documents() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_scan", 5);
-
-    // First page: limit=2, offset=0.
     let (status, first) = http_request(
         &addr,
         "GET",
@@ -224,9 +142,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
         2,
         "first page should hold 2 items; got {first}"
     );
-
-    // Second page: limit=2, offset=2. Should give 2 more items, with a
-    // disjoint id set vs the first page.
     let (status, second) = http_request(
         &addr,
         "GET",
@@ -257,7 +172,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
     }
 }
 
-// Acceptance: HTTP list endpoint with beyond-end offset returns an empty page.
 #[test]
 fn http_scan_beyond_end_offset_returns_empty_page() {
     let (_db, rt, addr) = spawn_http_server();
@@ -277,16 +191,10 @@ fn http_scan_beyond_end_offset_returns_empty_page() {
     );
 }
 
-// Acceptance: HTTP list endpoint supports the same WHERE filter as SQL by
-// routing the query through POST /query. This is the documented HTTP form
-// of `SELECT ... WHERE ... LIMIT N OFFSET M` on a document collection.
 #[test]
 fn http_query_with_where_limit_offset_filters_and_paginates() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_filter", 8);
-
-    // seq=0,2,4,6 are "login" (4 docs). LIMIT 2 OFFSET 1 ORDER BY seq →
-    // seq=2 and seq=4.
     let (status, body) = http_request(
         &addr,
         "POST",
@@ -307,8 +215,6 @@ fn http_query_with_where_limit_offset_filters_and_paginates() {
         2,
         "filtered page should hold 2 rows; got {body}"
     );
-
-    // POST /query result records put projected fields under `values`.
     let field = |record: &JsonValue, name: &str| -> JsonValue {
         record
             .get("values")

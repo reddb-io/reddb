@@ -1,33 +1,14 @@
-//! Cuckoo Filter — Probabilistic Membership Testing with Deletion
-//!
-//! Like a Bloom Filter but supports deletion. Uses cuckoo hashing with
-//! fingerprints stored in buckets. Each bucket holds up to `BUCKET_SIZE`
-//! fingerprints.
-//!
-//! - `insert(key)` → true if inserted, false if filter is full
-//! - `contains(key)` → true if key might exist (small false positive rate)
-//! - `delete(key)` → true if removed
-
-/// Number of fingerprints per bucket
 const BUCKET_SIZE: usize = 4;
-/// Maximum number of relocations before declaring the filter full
 const MAX_KICKS: usize = 500;
 
-/// Cuckoo Filter for approximate set membership with deletion support
 pub struct CuckooFilter {
-    /// Buckets, each holding up to BUCKET_SIZE fingerprints (0 = empty)
     buckets: Vec<[u8; BUCKET_SIZE]>,
-    /// Number of buckets
     num_buckets: usize,
-    /// Number of items currently stored
     count: usize,
 }
 
 impl CuckooFilter {
-    /// Create a new cuckoo filter with the given capacity (approximate max items)
     pub fn new(capacity: usize) -> Self {
-        // Each bucket holds BUCKET_SIZE items, so we need capacity/BUCKET_SIZE buckets
-        // Use next power of 2 for efficient modulo via bitwise AND
         let num_buckets = ((capacity / BUCKET_SIZE) + 1).next_power_of_two();
         Self {
             buckets: vec![[0u8; BUCKET_SIZE]; num_buckets],
@@ -36,25 +17,18 @@ impl CuckooFilter {
         }
     }
 
-    /// Insert an element. Returns true if inserted, false if the filter is
-    /// full. A full filter is left as it was.
     pub fn insert(&mut self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
         let i2 = self.index2(i1, fp);
-
-        // Try bucket i1
         if self.bucket_insert(i1, fp) {
             self.count += 1;
             return true;
         }
-        // Try bucket i2
         if self.bucket_insert(i2, fp) {
             self.count += 1;
             return true;
         }
-
-        // Both full — kick out an existing entry
         let mut idx = if Self::simple_hash(key) & 1 == 0 {
             i1
         } else {
@@ -64,12 +38,9 @@ impl CuckooFilter {
         let mut moves = Vec::new();
 
         for _ in 0..MAX_KICKS {
-            // Pick a random slot to evict
             let slot = (evicted_fp as usize) % BUCKET_SIZE;
             std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
             moves.push((idx, slot));
-
-            // Find alternate bucket for evicted fingerprint
             idx = self.index2(idx, evicted_fp);
 
             if self.bucket_insert(idx, evicted_fp) {
@@ -77,15 +48,12 @@ impl CuckooFilter {
                 return true;
             }
         }
-
-        // Too full. Without this, an element added earlier would be missing.
         for (idx, slot) in moves.into_iter().rev() {
             std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
         }
         false
     }
 
-    /// Check if an element might exist in the filter
     pub fn contains(&self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
@@ -94,7 +62,6 @@ impl CuckooFilter {
         self.bucket_contains(i1, fp) || self.bucket_contains(i2, fp)
     }
 
-    /// Delete an element. Returns true if found and removed.
     pub fn delete(&mut self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
@@ -111,40 +78,31 @@ impl CuckooFilter {
         false
     }
 
-    /// Number of items currently stored
     pub fn count(&self) -> usize {
         self.count
     }
 
-    /// Maximum fingerprint slots across all buckets
     pub fn capacity(&self) -> usize {
         self.num_buckets * BUCKET_SIZE
     }
 
-    /// Whether the filter is empty
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    /// Approximate load factor (0.0 to 1.0)
     pub fn load_factor(&self) -> f64 {
         self.count as f64 / (self.num_buckets * BUCKET_SIZE) as f64
     }
 
-    /// Memory usage in bytes
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.num_buckets * BUCKET_SIZE
     }
 
-    /// Clear all entries
     pub fn clear(&mut self) {
-        for bucket in &mut self.buckets {
-            *bucket = [0u8; BUCKET_SIZE];
-        }
+        self.buckets.fill([0u8; BUCKET_SIZE]);
         self.count = 0;
     }
 
-    /// Serialize to bytes: [bucket_count:8][count:8][bucket fingerprints...]
     pub fn as_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(16 + self.num_buckets * BUCKET_SIZE);
         buf.extend_from_slice(&(self.num_buckets as u64).to_le_bytes());
@@ -155,7 +113,6 @@ impl CuckooFilter {
         buf
     }
 
-    /// Deserialize from bytes written by [`CuckooFilter::as_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 {
             return None;
@@ -190,32 +147,25 @@ impl CuckooFilter {
         })
     }
 
-    // ── Internal helpers ─────────────────────────────────────────
-
-    /// Generate a 1-byte fingerprint (non-zero) from key
     fn fingerprint(key: &[u8]) -> u8 {
         let mut h = 0x811c9dc5u32;
         for &byte in key {
             h ^= byte as u32;
             h = h.wrapping_mul(0x01000193);
         }
-        // 1-255, never 0
         (h % 255) as u8 + 1
     }
 
-    /// Primary index from key
     fn index1(&self, key: &[u8]) -> usize {
         let h = Self::simple_hash(key) as usize;
         h & (self.num_buckets - 1)
     }
 
-    /// Alternate index: i2 = i1 XOR hash(fingerprint)
     fn index2(&self, i1: usize, fp: u8) -> usize {
         let fp_hash = (fp as usize).wrapping_mul(0x5bd1e995);
         (i1 ^ fp_hash) & (self.num_buckets - 1)
     }
 
-    /// Simple 64-bit hash for key
     fn simple_hash(key: &[u8]) -> u64 {
         let mut h = 0xcbf29ce484222325u64;
         for &byte in key {
@@ -225,7 +175,6 @@ impl CuckooFilter {
         h
     }
 
-    /// Try to insert a fingerprint into a bucket. Returns true if successful.
     fn bucket_insert(&mut self, idx: usize, fp: u8) -> bool {
         for slot in &mut self.buckets[idx] {
             if *slot == 0 {
@@ -236,12 +185,10 @@ impl CuckooFilter {
         false
     }
 
-    /// Check if a bucket contains a fingerprint
     fn bucket_contains(&self, idx: usize, fp: u8) -> bool {
         self.buckets[idx].contains(&fp)
     }
 
-    /// Remove a fingerprint from a bucket. Returns true if found and removed.
     fn bucket_remove(&mut self, idx: usize, fp: u8) -> bool {
         for slot in &mut self.buckets[idx] {
             if *slot == fp {
@@ -305,11 +252,7 @@ mod tests {
                 inserted += 1;
             }
         }
-
-        // Should insert most items
         assert!(inserted > n * 9 / 10, "Only inserted {inserted}/{n}");
-
-        // All inserted items should be found
         let mut found = 0;
         for i in 0..n {
             let key = format!("item_{}", i);
@@ -344,13 +287,9 @@ mod tests {
     #[test]
     fn test_cuckoo_false_positive_rate() {
         let mut cf = CuckooFilter::new(10_000);
-
-        // Insert 5000 items
         for i in 0..5000 {
             cf.insert(format!("in_{}", i).as_bytes());
         }
-
-        // Check 5000 items that were NOT inserted
         let mut fps = 0;
         for i in 0..5000 {
             if cf.contains(format!("out_{}", i).as_bytes()) {
@@ -359,7 +298,6 @@ mod tests {
         }
 
         let fp_rate = fps as f64 / 5000.0;
-        // With 1-byte fingerprints, FP rate should be < 3%
         assert!(fp_rate < 0.05, "FP rate too high: {fp_rate:.4}");
     }
 
@@ -393,7 +331,6 @@ mod tests {
     fn test_cuckoo_memory() {
         let cf = CuckooFilter::new(100_000);
         let mem = cf.memory_bytes();
-        // ~100KB + overhead for 100K capacity
         assert!(mem > 0);
     }
 }

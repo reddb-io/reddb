@@ -1,13 +1,6 @@
-//! Concurrent multi-writer MVCC harness.
-//!
-//! The workload opens N independent SQL transactions on one in-memory runtime,
-//! maps them deterministically onto a bounded set of logical rows, then releases
-//! them to update concurrently before committing in a deterministic order. A row
-//! can have at most one successful first-committer-wins update from transactions
-//! that share the same snapshot.
-
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,15 +20,6 @@ struct WriterOutcome {
     row_id: usize,
     committed: bool,
     error: Option<String>,
-}
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn selected_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {

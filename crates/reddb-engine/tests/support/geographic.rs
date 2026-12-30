@@ -1,4 +1,3 @@
-//! Canonical native geographic shapes and arithmetic in native and browser WASM.
 use reddb_engine::geo::*;
 use reddb_types::Value;
 

@@ -1,10 +1,3 @@
-//! Standalone benchmark of the GROUP BY spill operator.
-//! Build reddb-io-server first. Use the dependency directory of that build:
-//! rustc --edition 2021 -O -L dependency=<deps> --extern reddb_file=<reddb_file.rlib>
-//!   --extern tempfile=<tempfile.rlib> bench/query/group_by_spill.rs -o group_by_spill
-//! To measure the baseline, point the module path at the baseline agg_spill.rs
-//! and compile with `--cfg legacy_spill`.
-
 #[path = "../../crates/reddb-server/src/storage/query/executors/agg_spill.rs"]
 pub mod agg_spill;
 
@@ -31,8 +24,6 @@ impl CountingAllocator {
     }
 }
 
-// SAFETY: every allocation and deallocation is forwarded to the same System
-// allocator with the pointer and layout given by the caller.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };

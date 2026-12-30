@@ -1,4 +1,3 @@
-//! Persisted row expressions. Parse once at DDL/reopen, share the AST on writes.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -8,10 +7,6 @@ use crate::parser::{Parser, ParserLimits};
 
 const VIRTUAL_PERSISTED_PREFIX: &str = "VIRTUAL:";
 
-/// Deterministic pure scalar functions allowed inside persisted schema
-/// expressions (`GENERATED ALWAYS AS (...) STORED|VIRTUAL` and `CHECK (...)`).
-/// Every name in this whitelist is verified `FunctionKind::Scalar` in
-/// `reddb_types::function_catalog` and implemented in `reddb_engine::query::evaluator`.
 pub fn is_schema_expression_pure_scalar(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
@@ -80,7 +75,6 @@ pub struct SchemaExpression {
     is_virtual: bool,
 }
 
-/// The rest follows from the source.
 impl PartialEq for SchemaExpression {
     fn eq(&self, other: &Self) -> bool {
         self.source == other.source && self.is_virtual == other.is_virtual
@@ -92,12 +86,10 @@ impl SchemaExpression {
         Self::parse_with_storage(source, false)
     }
 
-    /// Parse a zero-storage `GENERATED ALWAYS AS (...) VIRTUAL` expression.
     pub fn parse_virtual(source: String) -> Result<Self, String> {
         Self::parse_with_storage(source, true)
     }
 
-    /// Decode a persisted contract string (`"VIRTUAL:<sql>"` or legacy `"<sql>"`).
     pub fn parse_persisted(raw: String) -> Result<Self, String> {
         if let Some(rest) = raw.strip_prefix(VIRTUAL_PERSISTED_PREFIX) {
             Self::parse_virtual(rest.to_string())
@@ -117,8 +109,6 @@ impl SchemaExpression {
         if !matches!(parser.peek(), Token::Eof) {
             return Err("unexpected trailing input in schema expression".to_string());
         }
-        // Iterative validation also bounds left-deep trees: parser nesting limits
-        // alone do not bound a long chain of left-associative binary operators.
         let mut pending = vec![(&expression, 1usize)];
         let mut dependencies = BTreeSet::new();
         while let Some((node, depth)) = pending.pop() {

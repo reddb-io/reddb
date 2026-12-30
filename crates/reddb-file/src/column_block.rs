@@ -1,9 +1,3 @@
-//! Persisted `RDCC` column-block envelope.
-//!
-//! This module owns the byte frame: header, column directory, stream/index
-//! offsets, footer, and checksum. Runtime codec choice and query pruning stay
-//! outside this crate.
-
 use crate::{COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1};
 
 pub const COLUMN_BLOCK_HEADER_LEN: usize = 52;
@@ -81,7 +75,6 @@ pub struct ColumnBlockGranuleIndex {
     pub granules: Vec<ColumnBlockGranuleStats>,
 }
 
-/// Validated min/max entries borrowed directly from a granule-index blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnBlockGranuleIndexView<'a> {
     granule_size: u32,
@@ -465,8 +458,6 @@ pub fn decode_column_block_granule_bloom_blob(
         u32::from_le_bytes(bytes[0..4].try_into().expect("bloom header length checked"));
     let count =
         u32::from_le_bytes(bytes[4..8].try_into().expect("bloom header length checked")) as usize;
-    // Each bloom starts with a four-byte block count. Reject an impossible
-    // count before reserving attacker-controlled capacity.
     if count > (bytes.len() - 8) / 4 {
         return Err(ColumnBlockFrameError::BadDirectory);
     }

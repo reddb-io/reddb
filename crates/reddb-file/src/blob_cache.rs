@@ -155,7 +155,6 @@ pub fn decode_l2_v2_frame(bytes: &[u8]) -> io::Result<L2BlobFrame> {
     })
 }
 
-/// Validate the frame header and borrow its payload from the record.
 pub fn decode_l2_v2_frame_ref(bytes: &[u8]) -> io::Result<L2BlobFrameRef<'_>> {
     if bytes.is_empty() {
         return Err(invalid_data("empty blob-cache L2 v2 frame"));

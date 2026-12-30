@@ -1,13 +1,3 @@
-//! `body.note` in the `SET` list of a write to documents.
-//!
-//! A document is stored under the name `body`, so `body.note` is its field
-//! `note`, as in a `SELECT`. Taken as a path inside the document, `SET
-//! body.note = 'b'` made a field `body` in it, and every later read of `body`
-//! returned that field instead of the document.
-//!
-//! A document can have a field `body` of its own. `body.body` and
-//! `body.body.note` name that one and stay as they are here.
-
 use reddb_rql::ast::{visit_expr, Expr, FieldRef, OnConflictAction, QueryExpr};
 use reddb_rql::parser::for_each_column;
 
@@ -19,8 +9,6 @@ use crate::catalog::CollectionModel;
 const EXCLUDED: &str = "excluded";
 
 impl RedDBRuntime {
-    /// Write `note` for `body.note` in the `SET` list of an UPDATE and of `ON
-    /// CONFLICT DO UPDATE`, on both sides of the `=`.
     pub(super) fn resolve_body_fields(&self, expr: &mut QueryExpr) {
         let joined = matches!(expr, QueryExpr::Update(q) if q.source.is_some());
         let (table, target, taken, assignments, literals) = match expr {
@@ -92,9 +80,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse `SET body._ttl` and the two others. Such a field ends the
-    /// document as soon as a client sends it back with a `PATCH`, or copies it
-    /// into a table with `INSERT … SELECT`.
     pub(super) fn refuse_lifetime_fields(&self, expr: &QueryExpr) -> RedDBResult<()> {
         let (table, assignments) = match expr {
             QueryExpr::Update(q) => (&q.table, &q.assignment_exprs),
@@ -123,8 +108,6 @@ impl RedDBRuntime {
     }
 }
 
-/// `_ttl` alone sets how long the row lives, so `body._ttl` keeps its name until
-/// it is refused.
 fn rename(name: &mut String) {
     if let Some(field) = field_of_document(name) {
         if resolve_sql_ttl_metadata_key(field).is_none() {
@@ -133,14 +116,11 @@ fn rename(name: &mut String) {
     }
 }
 
-/// `note` for `body.note`.
 fn field_of_document(name: &str) -> Option<&str> {
     let field = name.strip_prefix("body.")?;
     (field != "body" && !field.starts_with("body.")).then_some(field)
 }
 
-/// The same field without `body`. `target` is the name of the changed table in
-/// the statement. `taken` says that another table is called `body`.
 fn resolved(field: &FieldRef, target: &str, taken: bool) -> Option<FieldRef> {
     let FieldRef::TableColumn { table, column } = field else {
         return None;
@@ -148,8 +128,6 @@ fn resolved(field: &FieldRef, target: &str, taken: bool) -> Option<FieldRef> {
     if table == target || table.eq_ignore_ascii_case(EXCLUDED) {
         return Some(FieldRef::column(table, field_of_document(column)?));
     }
-    // With the table name, because the first part of a path could be the name
-    // of a table too.
     (table == "body" && !taken && column != "body" && !column.starts_with("body."))
         .then(|| FieldRef::column(target, column))
 }

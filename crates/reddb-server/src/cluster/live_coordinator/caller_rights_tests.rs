@@ -1,6 +1,3 @@
-//! What a user may write or read counts for the rows of every node, not only
-//! for those of the node that the user is connected to.
-
 use super::*;
 use crate::auth::enforcement_mode::PolicyEnforcementMode;
 use crate::auth::policies::Policy;
@@ -18,7 +15,6 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::OwnedQueryResult;
 
-/// The tables, all placed by their first column.
 const TABLES: [(&str, &str); 7] = [
     (
         "people",
@@ -29,7 +25,6 @@ const TABLES: [(&str, &str); 7] = [
         "CREATE TABLE orders (n INT PRIMARY KEY, org TEXT, note TEXT) TENANT BY (org)",
     ),
     ("ruled", "CREATE TABLE ruled (n INT PRIMARY KEY, note TEXT)"),
-    // An `INSERT` on one server can leave out the first column of these.
     ("loose", "CREATE TABLE loose (n INT, note TEXT)"),
     (
         "preset",
@@ -44,7 +39,6 @@ const TABLES: [(&str, &str); 7] = [
         "CREATE TABLE of_org (org TEXT, note TEXT) TENANT BY (org)",
     ),
 ];
-/// Enough rows for both nodes.
 const ROWS: usize = 40;
 
 fn users() -> Arc<AuthStore> {
@@ -80,7 +74,6 @@ fn users() -> Arc<AuthStore> {
     auth
 }
 
-/// Servers without a login.
 fn nobody() -> Arc<AuthStore> {
     Arc::new(AuthStore::new(AuthConfig::default()))
 }
@@ -100,23 +93,21 @@ fn role(user: &str) -> Role {
     }
 }
 
-/// A server with the tables and these users.
 fn one_server(auth: &Arc<AuthStore>) -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().unwrap();
     for (_, create) in TABLES {
-        runtime.execute_query(create).unwrap();
+        runtime.exec(create);
     }
     for sql in [
         "CREATE POLICY own ON ruled FOR INSERT USING (note = 'mine')",
         "ALTER TABLE ruled ENABLE ROW LEVEL SECURITY",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     runtime.set_auth_store(Arc::clone(auth));
     runtime
 }
 
-/// Two nodes. Each owns half of every table and copies the other half.
 struct Nodes {
     runtimes: Vec<RedDBRuntime>,
     coords: Vec<Arc<LiveClusterCoordinator>>,
@@ -258,7 +249,6 @@ impl Nodes {
         tokio_rt.shutdown_timeout(Duration::from_secs(2));
     }
 
-    /// Run `f` as `user`, who is connected to the first node.
     fn as_user<R>(&self, user: &str, f: impl FnOnce() -> R) -> R {
         set_current_auth_principal(user_id(user), role(user));
         set_anonymous_request(false);
@@ -279,7 +269,6 @@ impl Nodes {
         })
     }
 
-    /// One `INSERT` of rows for both nodes, all with the same `value`.
     fn insert(&self, user: &str, table: &str, column: &str, value: &str) -> RedDBResult<u64> {
         let rows: Vec<_> = (0..ROWS).map(|n| format!("({n}, {value})")).collect();
         let sql = format!(
@@ -289,7 +278,6 @@ impl Nodes {
         self.sql(user, &sql).map(|result| result.affected_rows)
     }
 
-    /// The same rows as a prepared statement, with their numbers as parameters.
     fn prepared(&self, user: &str, table: &str, column: &str, value: &str) -> RedDBResult<u64> {
         let rows: Vec<_> = (1..=ROWS).map(|n| format!("(${n}, {value})")).collect();
         let sql = format!(
@@ -306,13 +294,11 @@ impl Nodes {
         })
     }
 
-    /// The numbers of the rows that `user` finds.
     fn found(&self, user: &str, table: &str, condition: &str) -> usize {
         let sql = format!("SELECT n FROM {table} WHERE {condition}");
         self.sql(user, &sql).unwrap().result.records.len()
     }
 
-    /// The same rows in the binary protocol.
     fn bulk(&self, user: &str, column: &str, value: &str) -> RedDBResult<u64> {
         let rows = (0..ROWS as i64)
             .map(|n| vec![WireValue::I64(n), WireValue::Text(value.into())])
@@ -328,7 +314,6 @@ impl Nodes {
         })
     }
 
-    /// The most rows of `table` that a node has.
     fn stored(&self, table: &str) -> usize {
         let count = |runtime: &RedDBRuntime| {
             let mut rows = 0;
@@ -360,7 +345,6 @@ fn an_insert_for_several_nodes_keeps_the_rights_of_its_user() {
             ("free", "ruled", "note", "'other'"),
             ("no_email", "people", "email", "'a@example.com'"),
             ("no_city", "people", "home", r#"{"city":"Rome"}"#),
-            // Administrators have the same limits.
             ("chief", "people", "email", "'a@example.com'"),
             ("boss", "orders", "org, note", "'globex', 'x'"),
         ];
@@ -369,7 +353,6 @@ fn an_insert_for_several_nodes_keeps_the_rights_of_its_user() {
             nodes.assert_refused(table, &format!("{user} {table}"), answer);
             let answer = nodes.prepared(user, table, columns, values);
             nodes.assert_refused(table, &format!("{user} {table} prepared"), answer);
-            // One row, for either node.
             for n in 0..6 {
                 let sql = format!("INSERT INTO {table} (n, {columns}) VALUES ({n}, {values})");
                 let answer = nodes.sql(user, &sql).map(|result| result.affected_rows);
@@ -377,7 +360,6 @@ fn an_insert_for_several_nodes_keeps_the_rights_of_its_user() {
             }
         }
         for (user, table, columns, values) in [
-            // The tenant comes from the session.
             ("ann", "orders", "note", "'x'"),
             ("free", "ruled", "note", "'mine'"),
             ("no_email", "people", "note", "'words'"),
@@ -413,7 +395,6 @@ fn a_bulk_insert_for_several_nodes_keeps_the_rights_of_its_user() {
     });
 }
 
-/// The other node then doesn't learn who asks, so it can't refuse anything.
 #[test]
 fn denied_columns_need_a_shared_secret_for_rows_of_another_node() {
     Nodes::run(None, |nodes| {
@@ -437,8 +418,6 @@ fn denied_columns_need_a_shared_secret_for_rows_of_another_node() {
     });
 }
 
-/// The parts of one `INSERT` go to their nodes at the same time, so a refused
-/// part doesn't take back the others. No refused row may stay.
 #[test]
 fn a_refused_part_of_an_insert_stores_none_of_its_rows() {
     Nodes::run(Some("caller-rights-secret-0123456789"), |nodes| {
@@ -455,7 +434,7 @@ fn a_refused_part_of_an_insert_stores_none_of_its_rows() {
         }
         for runtime in &nodes.runtimes {
             let _local = LocalExecGuard::enter();
-            let stored = runtime.execute_query("SELECT n, note FROM ruled").unwrap();
+            let stored = runtime.exec("SELECT n, note FROM ruled");
             let stored = format!("{:?}", stored.result.records);
             assert!(!stored.contains("other"), "{stored}");
         }
@@ -480,7 +459,6 @@ fn changes_on_several_nodes_keep_the_rights_of_their_user() {
         }
         let unchanged = "note = 'words' AND email IS NULL";
         assert_eq!(nodes.found("free", "people", unchanged), ROWS);
-        // Another tenant finds nothing to change.
         for sql in [
             "UPDATE orders SET note = 'x' WHERE note = 'words'",
             "DELETE FROM orders WHERE note = 'words'",
@@ -499,7 +477,6 @@ fn changes_on_several_nodes_keep_the_rights_of_their_user() {
     });
 }
 
-/// What `runtime` answers, as text that is the same on every server.
 fn answer(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(runtime, &registry);
@@ -525,7 +502,6 @@ fn answer(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
             rows.sort();
             Ok(format!("{} changed, {rows:?}", result.affected_rows))
         }
-        // The way to a refusal differs, and with it the words before it.
         Err(error) => {
             let mut text = error.to_string();
             for words in ["query error: ", "permission denied: "] {
@@ -625,7 +601,6 @@ fn a_statement_within_a_tenant_answers_as_on_one_server() {
             }
         }
         assert_eq!(nodes.stored("people"), 0);
-        // The next statement belongs to the tenant of the session again.
         assert_eq!(nodes.found("chief", "orders", "n >= 0"), 0);
         let named = within("'acme' USER 'ann'", all);
         let error = nodes.sql("chief", &named).unwrap_err().to_string();
@@ -633,7 +608,6 @@ fn a_statement_within_a_tenant_answers_as_on_one_server() {
     });
 }
 
-/// The same holds without a login.
 #[test]
 fn a_statement_within_a_tenant_reaches_every_node_without_a_login() {
     Nodes::run_for(nobody, Some("caller-rights-secret-0123456789"), |nodes| {
@@ -676,7 +650,6 @@ fn a_statement_within_a_tenant_reaches_every_node_without_a_login() {
     });
 }
 
-/// The value of this column decides which server keeps the row.
 #[test]
 fn an_insert_must_name_the_column_that_places_its_rows() {
     Nodes::run_for(nobody, Some("caller-rights-secret-0123456789"), |nodes| {
@@ -738,7 +711,6 @@ fn an_insert_must_name_the_column_that_places_its_rows() {
     });
 }
 
-/// One server fills in the tenant, also in the column that places the rows.
 #[test]
 fn an_insert_can_leave_out_the_tenant_that_places_its_rows() {
     let statements = [

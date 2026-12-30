@@ -37,15 +37,6 @@ pub fn parameterize_query_expr(expr: &QueryExpr) -> Option<ParameterizedQuery> {
     })
 }
 
-/// Bind user-supplied positional `$N` parameters into a freshly-parsed
-/// query expression. Unlike [`bind_parameterized_query`] — which is the
-/// other half of the auto-parameterized prepared-statement shape cache —
-/// this entry point assumes the parser already emitted `Expr::Parameter`
-/// nodes (one per `$N` reference) and just substitutes them in place.
-///
-/// Validation (arity, gaps) is performed by `user_params::validate`
-/// before this call; here we trust the slice indexes match the parser's
-/// 0-based slot numbering.
 pub fn bind_user_param_query(expr: &QueryExpr, params: &[Value]) -> Option<QueryExpr> {
     bind_query_expr_inner(expr, params)
 }
@@ -95,9 +86,6 @@ fn parameterize_query_expr_inner(expr: &QueryExpr, next_index: &mut usize) -> Op
 }
 
 fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Option<TableQuery> {
-    // DESCRIBE/SHOW CREATE carry the identifier as a synthetic filter literal.
-    // It has no matching SQL literal for the cache hit's lexer to rebind, and
-    // their catalog readers require that filter, not a parameterized WHERE.
     if [
         "red.describe",
         "__red_schema_describe",
@@ -114,17 +102,11 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         Some(other @ (TableSource::Values { .. } | TableSource::Recursive { .. })) => {
             Some(other.clone())
         }
-        // The parameters of a FROM expression follow the SELECT arguments
-        // in SQL, while this legacy shape walker visits the source first.
         Some(TableSource::Unnest { .. }) => return None,
         Some(TableSource::Subquery(inner)) => Some(TableSource::Subquery(Box::new(
             parameterize_query_expr_inner(inner, next_index)?,
         ))),
         Some(TableSource::SetOperation { .. }) => return None,
-        // Table-valued functions have no parameterizable subexpressions
-        // (identifier args only); preserve them verbatim (issue #795). The
-        // inline-graph form (issue #799) is likewise preserved verbatim — its
-        // subquery literals are not lifted into plan parameters.
         Some(other @ (TableSource::Function { .. } | TableSource::InlineGraphFunction { .. })) => {
             Some(other.clone())
         }
@@ -241,11 +223,6 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             let index = *next_index;
             *next_index += 1;
             let param = Expr::Parameter { index, span: *span };
-            // `normalize_cache_key` / `normalize_and_extract` keep unary `-` in
-            // the cache key (`-?`) and bind only the unsigned positive literal.
-            // Parsers that fold `-5` into `Expr::Literal(-5)` (such as
-            // `parse_filter` and `parse_between_bound`) would otherwise lose the
-            // minus sign on warm plan-cache hits and bind `+9` for `-9`.
             let folded_negative = matches!(
                 value,
                 Value::Integer(n) if *n < 0
@@ -267,9 +244,6 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             }
         }
         Expr::Column { .. } | Expr::Parameter { .. } => expr.clone(),
-        // The parser writes a condition such as `x IN (SELECT ...)` as
-        // `(x IN (SELECT ...)) = TRUE`. That TRUE is not in the statement's
-        // text, so it must not take one of the values from the text (B-353).
         Expr::BinaryOp {
             op: BinOp::Eq,
             lhs,
@@ -387,9 +361,6 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             span: *span,
         },
         Expr::Subquery { .. } => expr.clone(),
-        // Slice 7a (#589): preserve WindowFunctionCall shape unchanged
-        // for parameterization. The slice only ships parser/AST, so
-        // there are no parameter substitutions to thread through yet.
         Expr::WindowFunctionCall { .. } => expr.clone(),
     }
 }
@@ -449,10 +420,6 @@ fn bind_query_expr_inner(expr: &QueryExpr, binds: &[Value]) -> Option<QueryExpr>
 }
 
 fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Option<InsertQuery> {
-    // Only parameterize single-row INSERTs without extra literal-bearing
-    // clauses (SELECT source, ON CONFLICT, RETURNING, TTL, EXPIRES AT,
-    // METADATA, AUTO_EMBED) so lexical literal order matches
-    // `normalize_and_extract` 1:1.
     if query.source.is_some()
         || query.on_conflict.is_some()
         || query.returning.is_some()
@@ -497,16 +464,9 @@ fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Opt
         entity_type: query.entity_type,
         columns: query.columns.clone(),
         value_exprs: vec![parameterized_row],
-        values: Vec::new(),
-        source: None,
-        on_conflict: None,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        auto_embed: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -538,22 +498,13 @@ fn bind_insert_query(query: &InsertQuery, binds: &[Value]) -> Option<InsertQuery
         columns: query.columns.clone(),
         value_exprs: vec![bound_exprs],
         values,
-        source: None,
-        on_conflict: None,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        auto_embed: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
 fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Option<UpdateQuery> {
-    // Only parameterize simple single-table UPDATEs without extra literal-bearing
-    // clauses (FROM, TTL, EXPIRES AT, METADATA, RETURNING, CLAIM, ORDER BY, LIMIT)
-    // so lexical literal order matches `normalize_and_extract` 1:1.
     if query.source.is_some()
         || query.ttl_ms.is_some()
         || query.expires_at_ms.is_some()
@@ -583,23 +534,13 @@ fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Opt
         });
     Some(UpdateQuery {
         table: query.table.clone(),
-        source: None,
         target: query.target,
         assignment_exprs,
         compound_assignment_ops: query.compound_assignment_ops.clone(),
-        assignments: Vec::new(),
         where_expr,
-        filter: None,
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        claim_limit: None,
-        claim_exact: false,
-        order_by: Vec::new(),
-        limit: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -623,23 +564,15 @@ fn bind_update_query(query: &UpdateQuery, binds: &[Value]) -> Option<UpdateQuery
     let filter = where_expr.as_ref().map(expr_to_filter);
     Some(UpdateQuery {
         table: query.table.clone(),
-        source: None,
         target: query.target,
         assignment_exprs,
         compound_assignment_ops: query.compound_assignment_ops.clone(),
         assignments,
         where_expr,
         filter,
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        claim_limit: None,
-        claim_exact: false,
-        order_by: Vec::new(),
-        limit: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -659,12 +592,10 @@ fn parameterize_delete_query(query: &DeleteQuery, next_index: &mut usize) -> Opt
         });
     Some(DeleteQuery {
         table: query.table.clone(),
-        source: None,
         where_expr,
-        filter: None,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -673,12 +604,11 @@ fn bind_delete_query(query: &DeleteQuery, binds: &[Value]) -> Option<DeleteQuery
     let filter = where_expr.as_ref().map(expr_to_filter);
     Some(DeleteQuery {
         table: query.table.clone(),
-        source: None,
         where_expr,
         filter,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -1223,8 +1153,6 @@ fn parameterize_projection(projection: &Projection, next_index: &mut usize) -> O
             alias.clone(),
         )),
         Projection::Field(field, alias) => Some(Projection::Field(field.clone(), alias.clone())),
-        // Slice 7a (#589): window projections are preserved verbatim;
-        // they don't carry parameter slots yet.
         Projection::Window { .. } => Some(projection.clone()),
     }
 }
@@ -1650,17 +1578,11 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
             ordinality: ordinality.clone(),
             array: Box::new(bind_expr(array, binds)?),
         }),
-        // Table-valued functions take identifier args only — nothing to bind;
-        // preserve them verbatim (issue #795). The inline-graph form (issue
-        // #799) is preserved verbatim for the same reason (no plan params).
         Some(other @ (TableSource::Function { .. } | TableSource::InlineGraphFunction { .. })) => {
             Some(other.clone())
         }
         None => None,
     };
-
-    // Like the parser, fill both forms of the WHERE clause. Code that reads only
-    // `filter`, such as the view rewrite, would otherwise lose it (B-357).
     let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
     let filter = where_expr.as_ref().map(expr_to_filter);
     Some(TableQuery {
@@ -1793,8 +1715,6 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
                     }
                 }
             }
-            // `x NOT IN (1, NULL)` is never true. The parser keeps the NOT in
-            // the list for that, and does so only when it sees the NULL.
             if *op == UnaryOp::Not {
                 if let Expr::InList {
                     values, negated, ..
@@ -1894,8 +1814,6 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
         }),
         Expr::Subquery { query, span } => Some(Expr::Subquery {
             query: reddb_rql::ast::ExprSubquery {
-                // A scalar or IN subquery uses the parent statement's parameter
-                // numbers and may reference only a subset of that statement's binds.
                 query: Box::new(bind_available_parameters(&query.query, binds).ok()?),
             },
             span: *span,
@@ -1914,8 +1832,6 @@ mod tests {
     fn table_shape_round_trips_with_new_binds() {
         let query = QueryExpr::Table(TableQuery {
             table: "users".to_string(),
-            source: None,
-            alias: None,
             select_items: vec![SelectItem::Expr {
                 expr: Expr::Column {
                     field: FieldRef::TableColumn {
@@ -1926,7 +1842,6 @@ mod tests {
                 },
                 alias: None,
             }],
-            columns: Vec::new(),
             where_expr: Some(Expr::BinaryOp {
                 op: BinOp::Eq,
                 lhs: Box::new(Expr::Column {
@@ -1942,22 +1857,7 @@ mod tests {
                 }),
                 span: reddb_rql::ast::Span::synthetic(),
             }),
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         });
 
         let prepared = parameterize_query_expr(&query).unwrap();
@@ -2000,8 +1900,6 @@ mod tests {
         let update = parse_multi("UPDATE ledger SET delta = -5 WHERE amount = -10").unwrap();
         let prepared = parameterize_query_expr(&update).expect("parameterize update");
         assert_eq!(prepared.parameter_count, 2);
-        // `normalize_and_extract` leaves `-` in the cache key (`-?`) and binds
-        // positive magnitudes `[9, 25]`.
         let rebound = bind_parameterized_query(
             &prepared.shape,
             &[Value::Integer(9), Value::Integer(25)],

@@ -1,47 +1,27 @@
-//! Consumer Groups for Queue
-//!
-//! Multiple consumers can read from the same queue. Each consumer group
-//! tracks which messages have been delivered and acknowledged.
-
 use std::collections::{BTreeMap, HashMap};
 
-/// A pending message awaiting acknowledgment
 #[derive(Debug, Clone)]
 pub struct PendingEntry {
-    /// Message sequence number
     pub seq: u64,
-    /// Consumer that received it
     pub consumer: String,
-    /// When it was delivered (nanoseconds)
     pub delivered_at_ns: u64,
-    /// How many times this message has been delivered
     pub delivery_count: u32,
 }
 
-/// Consumer state within a group
 #[derive(Debug, Clone)]
 pub struct ConsumerState {
-    /// Consumer name
     pub name: String,
-    /// Number of pending (unacked) messages
     pub pending_count: usize,
 }
 
-/// A consumer group manages message delivery and acknowledgment
-/// for a set of consumers reading from the same queue.
 pub struct ConsumerGroup {
-    /// Group name
     pub name: String,
-    /// Pending messages: seq → PendingEntry
     pending: BTreeMap<u64, PendingEntry>,
-    /// Consumer states
     consumers: HashMap<String, ConsumerState>,
-    /// Last delivered sequence number
     last_delivered_seq: u64,
 }
 
 impl ConsumerGroup {
-    /// Create a new consumer group
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -51,7 +31,6 @@ impl ConsumerGroup {
         }
     }
 
-    /// Register a consumer (or return existing)
     pub fn add_consumer(&mut self, name: &str) {
         self.consumers
             .entry(name.to_string())
@@ -61,7 +40,6 @@ impl ConsumerGroup {
             });
     }
 
-    /// Record that a message was delivered to a consumer
     pub fn deliver(&mut self, seq: u64, consumer: &str) {
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -93,7 +71,6 @@ impl ConsumerGroup {
         }
     }
 
-    /// Acknowledge a message (remove from pending)
     pub fn ack(&mut self, seq: u64) -> bool {
         if let Some(entry) = self.pending.remove(&seq) {
             if let Some(state) = self.consumers.get_mut(&entry.consumer) {
@@ -105,12 +82,10 @@ impl ConsumerGroup {
         }
     }
 
-    /// Negative acknowledge: re-make the message available
     pub fn nack(&mut self, seq: u64) -> bool {
         self.pending.remove(&seq).is_some()
     }
 
-    /// Get all pending entries for a consumer
     pub fn pending_for_consumer(&self, consumer: &str) -> Vec<&PendingEntry> {
         self.pending
             .values()
@@ -118,22 +93,18 @@ impl ConsumerGroup {
             .collect()
     }
 
-    /// Get all pending entries
     pub fn all_pending(&self) -> Vec<&PendingEntry> {
         self.pending.values().collect()
     }
 
-    /// Number of pending messages
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
 
-    /// List consumers
     pub fn consumers(&self) -> Vec<&ConsumerState> {
         self.consumers.values().collect()
     }
 
-    /// Check if a message is pending
     pub fn is_pending(&self, seq: u64) -> bool {
         self.pending.contains_key(&seq)
     }

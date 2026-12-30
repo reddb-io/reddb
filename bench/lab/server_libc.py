@@ -13,7 +13,6 @@ import time
 PYTHON = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 CASES = [("insert", 1, 1000), ("read", 1, 4800), ("read4", 4, 9600), ("mixed4", 4, 4000)]
 
-
 def query(conn, sql):
     conn.request("POST", "/query", json.dumps({"query": sql}), {"Content-Type": "application/json"})
     with conn.getresponse() as response:
@@ -22,20 +21,16 @@ def query(conn, sql):
             raise RuntimeError(result)
         return result.get("result")
 
-
 def insert(conn, key):
     query(conn, f"INSERT INTO probe (id, value) VALUES ({key}, 'v{key}')")
-
 
 def lookup(conn, key):
     rows = query(conn, f"SELECT value FROM probe WHERE id = {key}")["records"]
     if len(rows) != 1 or rows[0]["values"] != {"value": f"v{key}"}:
         raise RuntimeError((key, rows))
 
-
 def connect():
     return http.client.HTTPConnection("127.0.0.1", 5000, timeout=15)
-
 
 def worker(case, worker_id, clients, count):
     conn = connect()
@@ -56,7 +51,6 @@ def worker(case, worker_id, clients, count):
     end = time.perf_counter_ns()
     conn.close()
     return start, end, times, time.process_time() - cpu
-
 
 def workload(mode):
     for _ in range(150):
@@ -93,10 +87,8 @@ def workload(mode):
             result[case][f"p{pct}_ms"] = samples[count * pct // 100 - 1] / 1e6
     print(json.dumps(result))
 
-
 def docker(*args, data=None):
     return subprocess.check_output(["docker", *args], input=data, timeout=180).decode().strip()
-
 
 def sample(image, server, client, crash):
     cid = docker("run", "-d", "--network=none", "--cpuset-cpus", server, "--memory=1g",
@@ -129,12 +121,10 @@ def sample(image, server, client, crash):
     finally:
         docker("rm", "-fv", cid)
 
-
 def main():
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) != 4:
         raise RuntimeError(f"expected four CPUs, got {cpus}")
-    # Keep sibling threads together so a server core is not shared with the client.
     def siblings(cpu):
         path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
         return path.read_text().strip()
@@ -150,7 +140,6 @@ def main():
             crash = block % 2 == 1
             data = sample(image, server, client, crash)
             print(json.dumps(dict(block=block, name=name, crash=crash, **data)), flush=True)
-
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:

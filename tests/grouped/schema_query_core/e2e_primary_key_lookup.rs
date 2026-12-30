@@ -1,11 +1,10 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn insert(runtime: &RedDBRuntime, key: i64) {
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO records (payload, id) VALUES ('value', {key})"
-        ))
-        .expect("distinct primary key");
+    runtime.exec(&format!(
+        "INSERT INTO records (payload, id) VALUES ('value', {key})"
+    ));
 }
 
 fn reject(runtime: &RedDBRuntime, key: i64) {
@@ -18,43 +17,29 @@ fn reject(runtime: &RedDBRuntime, key: i64) {
 
 #[test]
 fn primary_key_lookup_tracks_bulk_update_delete_and_rollback() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE records (payload TEXT, id INT PRIMARY KEY)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO records (payload,id) VALUES ('one',1),('two',2),('three',3)")
-        .expect("bulk insert");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    runtime.exec("CREATE TABLE records (payload TEXT, id INT PRIMARY KEY)");
+    runtime.exec("INSERT INTO records (payload,id) VALUES ('one',1),('two',2),('three',3)");
     reject(&runtime, 2);
     insert(&runtime, 4);
     reject(&runtime, 4);
-    runtime
-        .execute_query("UPDATE records SET id=20 WHERE id=2")
-        .expect("change key");
+    runtime.exec("UPDATE records SET id=20 WHERE id=2");
     reject(&runtime, 20);
-    runtime
-        .execute_query("DELETE FROM records WHERE id=3")
-        .expect("delete key");
+    runtime.exec("DELETE FROM records WHERE id=3");
     insert(&runtime, 30);
-    runtime.execute_query("BEGIN").expect("begin");
+    runtime.exec("BEGIN");
     insert(&runtime, 5);
     reject(&runtime, 5);
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     assert!(runtime
-        .execute_query("SELECT * FROM records WHERE id=5")
-        .expect("rolled back row hidden")
+        .exec("SELECT * FROM records WHERE id=5")
         .result
         .records
         .is_empty());
     insert(&runtime, 6);
     reject(&runtime, 6);
     assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM records")
-            .expect("readback")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT * FROM records").result.records.len(),
         5
     );
 }
@@ -65,9 +50,7 @@ fn primary_key_lookup_rebuilds_after_reopen() {
     let path = directory.path().join("keys.rdb");
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE records (payload TEXT, id INT PRIMARY KEY)")
-            .expect("table");
+        runtime.exec("CREATE TABLE records (payload TEXT, id INT PRIMARY KEY)");
         for key in 1..=64 {
             insert(&runtime, key);
         }
@@ -79,12 +62,7 @@ fn primary_key_lookup_rebuilds_after_reopen() {
     insert(&runtime, 65);
     reject(&runtime, 65);
     assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM records")
-            .expect("readback")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT * FROM records").result.records.len(),
         65
     );
 }

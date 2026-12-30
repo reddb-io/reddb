@@ -1,18 +1,12 @@
-//! CTE (Common Table Expression) parsing
-
 use super::error::{ParseError, SafeTokenDisplay};
 use super::Parser;
 use crate::ast::{CteDefinition, QueryExpr, QueryWithCte, TableQuery, TableSource, WithClause};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse a complete query with optional WITH clause
     pub fn parse_with_cte(&mut self) -> Result<QueryWithCte, ParseError> {
-        // Check for WITH clause
         if self.check(&Token::With) && !self.is_with_filter_context() {
             let with_clause = self.parse_with_clause()?;
-            // The binder walks the main query after inlining. CTE definitions
-            // may be removed or duplicated, so their slots cannot be used here.
             if let Some(searches) = &mut self.vector_bindings {
                 if searches.iter().any(|s| s.indices().next().is_some()) {
                     return Err(ParseError::new(
@@ -24,14 +18,8 @@ impl<'a> Parser<'a> {
                 searches.clear();
             }
             let query = self.parse_query_expr()?;
-
-            // Expect end of input
             if !self.check(&Token::Eof) {
                 return Err(ParseError::new(
-                    // F-05: route the offending token through
-                    // `SafeTokenDisplay` so user-controlled `Ident` /
-                    // `String` / `JsonLiteral` payloads are escaped before
-                    // the message reaches downstream serialization sinks.
                     format!(
                         "Unexpected token after query: {}",
                         SafeTokenDisplay(&self.current.token)
@@ -43,11 +31,8 @@ impl<'a> Parser<'a> {
             Ok(QueryWithCte::with_ctes(with_clause, query))
         } else {
             let query = self.parse_query_expr()?;
-
-            // Expect end of input
             if !self.check(&Token::Eof) {
                 return Err(ParseError::new(
-                    // F-05: same rationale as the CTE arm above.
                     format!(
                         "Unexpected token after query: {}",
                         SafeTokenDisplay(&self.current.token)
@@ -60,34 +45,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Check if WITH is part of a filter (STARTS WITH, ENDS WITH)
     fn is_with_filter_context(&self) -> bool {
-        // WITH at start of query is CTE, not filter
         false
     }
 
-    /// Parse WITH clause containing one or more CTEs
-    ///
-    /// Syntax:
-    /// ```text
-    /// WITH [RECURSIVE] cte_name [(columns)] AS (query) [, ...]
-    /// ```
     fn parse_with_clause(&mut self) -> Result<WithClause, ParseError> {
         self.expect(Token::With)?;
-
-        // Check for RECURSIVE keyword
         let is_recursive = self.consume(&Token::Recursive)?;
 
         let mut with_clause = WithClause::new();
-
-        // Parse CTEs (comma-separated)
         loop {
             let cte = self.parse_cte_definition(is_recursive)?;
-            // Filling in the parts counts each one where it is named.
             self.chained_joins = 0;
             with_clause = with_clause.add(cte);
-
-            // Check for more CTEs
             if !self.consume(&Token::Comma)? {
                 break;
             }
@@ -96,17 +66,8 @@ impl<'a> Parser<'a> {
         Ok(with_clause)
     }
 
-    /// Parse a single CTE definition
-    ///
-    /// Syntax:
-    /// ```text
-    /// cte_name [(column1, column2, ...)] AS [NOT] MATERIALIZED (query)
-    /// ```
     fn parse_cte_definition(&mut self, is_recursive: bool) -> Result<CteDefinition, ParseError> {
-        // CTE name
         let name = self.expect_ident()?;
-
-        // Optional column list
         let mut columns = if self.consume(&Token::LParen)? {
             let mut cols = Vec::new();
             loop {
@@ -120,17 +81,12 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-
-        // AS keyword followed by optional `[NOT] MATERIALIZED` planner hint
-        // (PostgreSQL & SQLite drop-in compatibility).
         self.expect(Token::As)?;
         if self.consume(&Token::Not)? {
             self.expect(Token::Materialized)?;
         } else {
             let _ = self.consume(&Token::Materialized)?;
         }
-
-        // CTE query in parentheses
         self.expect(Token::LParen)?;
         let query = if self.consume(&Token::Values)? {
             let mut rows = Vec::new();

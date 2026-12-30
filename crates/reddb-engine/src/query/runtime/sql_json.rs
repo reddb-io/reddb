@@ -1,5 +1,3 @@
-//! PostgreSQL JSON operators, separate from the native JSON path helpers.
-
 use super::json_functions::{value_as_json, value_to_json};
 use crate::json::Value as Json;
 use reddb_rql::ast::{Expr, FieldRef};
@@ -388,7 +386,6 @@ fn sql_contains(container: &Value, contents: &Value) -> Option<Value> {
     }
     let container = value_to_json(container)?;
     let contents = value_to_json(contents)?;
-    // Nested array containment can revisit a subtree. Count misses as well.
     let mut comparisons_left = 1_000_000;
     let matched = match (&container, &contents) {
         (Json::Array(items), candidate)

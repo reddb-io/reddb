@@ -1,13 +1,9 @@
-//! Native scalar argument resolution over an admitted record.
 use super::field_resolution::resolve_runtime_field;
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{Expr, Filter, Projection};
 pub use reddb_rql::projection_literal::decode_projection_literal;
 use reddb_types::Value;
 
-/// Unlike top-level projection, optional scalar arguments retain legacy fallback
-/// on *any* typed evaluation error. Hosts retain effects and secret input policy;
-/// the native adapter evaluates without database/table/alias context.
 pub trait ProjectionValueHost {
     fn try_expression(&self, expression: &Expr, source: &UnifiedRecord) -> Option<Value>;
     fn fallback_function(
@@ -27,8 +23,6 @@ pub fn eval_projection_value_with_host<H: ProjectionValueHost>(
 ) -> Option<Value> {
     let value = match projection {
         Projection::Column(column) => {
-            // Literal input returns before secret admission, as in the native
-            // dispatcher. Aliased literals still pass through the outer check.
             if column.starts_with("LIT:") {
                 return decode_projection_literal(column);
             }

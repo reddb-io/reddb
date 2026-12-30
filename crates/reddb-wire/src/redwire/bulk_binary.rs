@@ -1,10 +1,3 @@
-//! RedWire binary bulk payload codec.
-//!
-//! Layout:
-//! `[collection_len:u16][collection][column_count:u16]`
-//! `([column_len:u16][column_name])*`
-//! `[row_count:u32]([legacy WireValue])*(column_count * row_count)`.
-
 use crate::legacy::{encode_value, try_decode_value, WireValue};
 use std::fmt;
 
@@ -150,19 +143,12 @@ pub fn decode_bulk_binary_payload(
         )?);
     }
     let nrows = read_u32(payload, &mut pos, BulkBinaryError::MissingRowCount(flavor))? as usize;
-    // With `ncols` zero the value loop consumes nothing, so the truncation
-    // error that normally terminates decoding never fires and the row loop
-    // runs up to `u32::MAX` times pushing empty vectors. A zero-column bulk
-    // insert is meaningless anyway.
     if ncols == 0 {
         return Err(BulkBinaryError::RowWidthMismatch {
             got: 0,
             expected: 1,
         });
     }
-    // `nrows` is attacker-controlled. Reject a count the payload cannot hold
-    // (every value costs at least one byte) rather than only trimming the
-    // capacity hint — clamping the allocation still left the loop free to run.
     let remaining = payload.len().saturating_sub(pos);
     if nrows > remaining / ncols {
         return Err(BulkBinaryError::RowCountOverflow);

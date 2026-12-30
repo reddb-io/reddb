@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 #[path = "../../reddb-engine/tests/support/metadata_corpus.rs"]
 mod metadata_corpus;
 #[path = "../../reddb-engine/tests/support/snapshot.rs"]
@@ -86,9 +89,9 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
         .open(&path, OpenMode::create_keep())
         .expect("open local file");
     let mut local = LocalDatabase::create(file, &path, 1000).expect("create portable database");
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("native runtime");
+    let runtime = RedDBRuntime::in_memory().expect("native runtime");
     let create = "CREATE TABLE bindings (id INTEGER PRIMARY KEY, body TEXT)";
-    runtime.execute_query(create).expect("native schema");
+    runtime.exec(create);
     local.query(create, 1000).expect("portable schema");
     let text = "O'Reilly'); DELETE FROM bindings; --\0🦊";
     for (sql, values) in [
@@ -120,10 +123,7 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
         Value::Integer(10),
         Value::Integer(0),
     ];
-    let native = runtime
-        .execute_query_with_params(sql, &values)
-        .expect("native parameters")
-        .result;
+    let native = runtime.exec_params(sql, &values).result;
     let portable = local
         .query_with_params(sql, &values, 2000)
         .expect("portable parameters");
@@ -152,8 +152,7 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
 
 #[test]
 fn portable_scalar_corpus_matches_the_native_runtime() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
-        .expect("native in-memory runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("native in-memory runtime opens");
     let cases: json::Value =
         json::from_str(include_str!("../../reddb-engine/tests/scalar-cases.json"))
             .expect("checked-in corpus is valid JSON");
@@ -571,9 +570,7 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
                 "UPDATE entity_rows SET n = 8 WHERE id = 1",
                 "COMMIT",
             ] {
-                runtime
-                    .execute_query(sql)
-                    .expect("native fixture statement");
+                runtime.exec(sql);
             }
             runtime.checkpoint().expect("committed row checkpoint");
             let rows = runtime
@@ -624,9 +621,7 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
                 &entity
             ));
         }
-        let result = runtime
-            .execute_query("SELECT n FROM entity_rows WHERE id = 1")
-            .expect("native SQL reads same row");
+        let result = runtime.exec("SELECT n FROM entity_rows WHERE id = 1");
         assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(8)));
     }
 }
@@ -637,7 +632,7 @@ fn native_moderation_gate_stays_ahead_of_shared_mvcc_reads() {
     use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
     use std::collections::HashSet;
 
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("native runtime");
+    let runtime = RedDBRuntime::in_memory().expect("native runtime");
     let context = SnapshotContext {
         branch: None,
         snapshot: runtime.current_snapshot(),
@@ -681,7 +676,6 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
     store.set_aux_metadata(b"opaque catalog".to_vec());
     let mut expected = vec![];
     for mut entity in codec_corpus::entities() {
-        // The server stores a secret only encrypted and a password only hashed.
         if let EntityData::Row(row) = &mut entity.data {
             for value in &mut row.columns {
                 match value {
@@ -763,18 +757,13 @@ fn shared_records_materialize_native_persisted_query_rows() {
         }
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("native open");
-            runtime
-                .execute_query("CREATE TABLE portable_records (id INTEGER, answer INTEGER)")
-                .expect("DDL");
-            runtime
-                .execute_query("INSERT INTO portable_records (id,answer) VALUES (1,42)")
-                .expect("native insert");
+            runtime.exec("CREATE TABLE portable_records (id INTEGER, answer INTEGER)");
+            runtime.exec("INSERT INTO portable_records (id,answer) VALUES (1,42)");
             runtime.checkpoint().expect("native checkpoint");
         }
         let runtime = RedDBRuntime::with_options(options).expect("native reopen");
         let result: UnifiedResult = runtime
-            .execute_query("SELECT * FROM portable_records WHERE id = 1")
-            .expect("native stored-data query")
+            .exec("SELECT * FROM portable_records WHERE id = 1")
             .result;
         assert_eq!(result.records.len(), 1);
         let manager = runtime
@@ -836,7 +825,7 @@ fn native_store_read_indexes_keep_the_shared_types() {
 fn native_table_planning_keeps_catalog_estimates_and_shared_type_authority() {
     use reddb_engine::query::logical_plan::{CanonicalLogicalPlan, CardinalityEstimate};
     use reddb_server::storage::query::planner::build_canonical_plan;
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("native runtime");
+    let runtime = RedDBRuntime::in_memory().expect("native runtime");
     for sql in [
         "CREATE TABLE shared_plan (id INT, total INT)",
         "INSERT INTO shared_plan (id, total) VALUES (1, 10), (2, 20), (3, 30)",
@@ -880,12 +869,10 @@ fn native_table_planning_keeps_catalog_estimates_and_shared_type_authority() {
     let native: reddb_server::storage::query::planner::CardinalityEstimate =
         CardinalityEstimate::full_scan(3.0);
     assert_eq!(native.rows, 3.0);
-    // The generated plan also executes through the production native adapter.
     let result = runtime
-        .execute_query(
+        .exec(
             "SELECT total FROM shared_plan WHERE total >= 10 ORDER BY -CAST(JSON_EXTRACT_TEXT(JSON_OBJECT('total', total), '$.total') AS BIGINT) ASC LIMIT 1 OFFSET 1",
-        )
-        .expect("native shared plan and runtime expression execution");
+        );
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("total"),

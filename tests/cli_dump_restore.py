@@ -14,7 +14,6 @@ import unittest
 import urllib.error
 import urllib.request
 
-
 class DumpRestore(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="reddb-dump-test-")
@@ -88,7 +87,6 @@ class DumpRestore(unittest.TestCase):
                  "INSERT INTO batches (id, label, detail) VALUES "
                  "(3, 'same', NULL), (2, 'same', 'two'), (4, 'four', '')")
 
-        # Compare each stage to the input, so identical omissions cannot cancel.
         expected = [
             {"id": 1, "label": "single", "detail": "one"},
             {"id": 2, "label": "same", "detail": "two"},
@@ -152,8 +150,6 @@ class DumpRestore(unittest.TestCase):
                     else:
                         self.assertFalse(dest.exists())
 
-        # A current export has definitions. There, an empty row must not keep
-        # the others from coming back.
         source = self.root / "current.rdb"
         self.cli("query", "--path", source, "INSERT INTO saved (id) VALUES (99)")
         dump, records = self.dump(source, "current.jsonl")
@@ -362,7 +358,6 @@ class DumpRestore(unittest.TestCase):
             r.get("collection") == "red.config"
             and r["fields"].get("key", "").startswith("red.")
             for r in restored))
-
 
 if __name__ == "__main__":
     unittest.main()

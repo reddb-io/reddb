@@ -1,27 +1,13 @@
-//! Pure strict cross-region write-quorum and recovery-quorum intersection state
-//! machine (ADR 0089 Step 4 Increment 1).
-//!
-//! This module is intentionally free of filesystem, clock, and network I/O so
-//! strict cross-region durability rules, quorum intersection proofs, joint
-//! membership transitions, and write ACK progress are evaluated deterministically.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Maximum eligible remote replica count for which exhaustive bitmask subset
-/// verification runs alongside the analytical intersection proof.
 pub const EXHAUSTIVE_VERIFICATION_MAX_REPLICAS: usize = 16;
 
 const _: () = assert!(EXHAUSTIVE_VERIFICATION_MAX_REPLICAS == 16);
 const _: () = assert!(EXHAUSTIVE_VERIFICATION_MAX_REPLICAS < 31);
 
-/// Storage durability class of a cluster replica participating in a range.
-///
-/// Only [`ReplicaDurabilityClass::FullDurable`] may count toward strict
-/// cross-region write durability or recovery quorums. Witnesses, archives,
-/// relays, in-memory copies, and async-WAL replicas are explicitly disqualified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplicaDurabilityClass {
@@ -34,8 +20,6 @@ pub enum ReplicaDurabilityClass {
 }
 
 impl ReplicaDurabilityClass {
-    /// Returns `true` only for replicas that hold a full, gap-free, fsync-backed
-    /// copy eligible to satisfy strict cross-region write and recovery quorums.
     pub fn is_strict_data_eligible(self) -> bool {
         matches!(self, Self::FullDurable)
     }
@@ -58,7 +42,6 @@ impl fmt::Display for ReplicaDurabilityClass {
     }
 }
 
-/// Identity, failure-domain region, and durability class for one replica.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ReplicaDescriptor {
     pub node_id: String,
@@ -84,8 +67,6 @@ impl ReplicaDescriptor {
     }
 }
 
-/// Strict cross-region write and recovery quorum specification for a single
-/// range membership configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrictQuorumSpec {
     pub owner_id: String,
@@ -97,7 +78,6 @@ pub struct StrictQuorumSpec {
     pub remote_recovery_quorum_min: usize,
 }
 
-/// Typed validation failure for [`StrictQuorumSpec`] and [`JointQuorumSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StrictQuorumError {
     EmptyIdentifier {
@@ -236,7 +216,6 @@ impl fmt::Display for StrictQuorumError {
 impl std::error::Error for StrictQuorumError {}
 
 impl StrictQuorumSpec {
-    /// Returns only `FullDurable` local replicas in `owner_region`.
     pub fn eligible_local_replicas(&self) -> Vec<&ReplicaDescriptor> {
         self.local_replicas
             .iter()
@@ -248,7 +227,6 @@ impl StrictQuorumSpec {
             .collect()
     }
 
-    /// Returns only `FullDurable` remote replicas in regions distinct from `owner_region`.
     pub fn eligible_remote_replicas(&self) -> Vec<&ReplicaDescriptor> {
         self.remote_replicas
             .iter()
@@ -260,7 +238,6 @@ impl StrictQuorumSpec {
             .collect()
     }
 
-    /// Returns the distinct regions represented by eligible `FullDurable` remote replicas.
     pub fn eligible_remote_regions(&self) -> BTreeSet<&str> {
         self.eligible_remote_replicas()
             .into_iter()
@@ -268,8 +245,6 @@ impl StrictQuorumSpec {
             .collect()
     }
 
-    /// Computes the minimum `remote_recovery_quorum_min` guaranteed to intersect
-    /// every permitted remote write set satisfying `remote_write_regions_min`.
     pub fn minimum_safe_remote_recovery_quorum(&self) -> Result<usize, StrictQuorumError> {
         let eligible_remote = self.eligible_remote_replicas();
         let excluded_remote = self
@@ -287,11 +262,6 @@ impl StrictQuorumSpec {
                 excluded_ineligible_count: excluded_remote,
             });
         }
-        // Every allowed remote write set W touches at least `w` distinct regions,
-        // so |W| >= w, and any w-element choice of 1 replica from each of w
-        // distinct regions is a valid write set. A recovery set R of size r fails
-        // to intersect some valid W iff |complement(R)| = N - r >= w.
-        // Thus r >= N - w + 1 is necessary and sufficient.
         let min_r = (eligible_remote.len() - self.remote_write_regions_min) + 1;
         assert!(
             (1..=eligible_remote.len()).contains(&min_r),
@@ -300,18 +270,12 @@ impl StrictQuorumSpec {
         Ok(min_r)
     }
 
-    /// Validates identifiers, replica placement, durability-class eligibility,
-    /// quorum bounds, and the remote write/recovery quorum intersection invariant.
     pub fn validate(&self) -> Result<(), StrictQuorumError> {
         self.validate_identities_and_regions()?;
         self.validate_local_quorum()?;
         self.verify_quorum_intersection()
     }
 
-    /// Proves mathematically (and by exhaustive subset verification for up to
-    /// [`EXHAUSTIVE_VERIFICATION_MAX_REPLICAS`] eligible remote replicas) that
-    /// every remote recovery set of size `remote_recovery_quorum_min` intersects
-    /// every allowed remote write set satisfying `remote_write_regions_min`.
     pub fn verify_quorum_intersection(&self) -> Result<(), StrictQuorumError> {
         let mut eligible_remote = self.eligible_remote_replicas();
         eligible_remote.sort_by(|left, right| {
@@ -404,8 +368,6 @@ impl StrictQuorumSpec {
         })
     }
 
-    /// Returns `true` when `reachable_eligible_ids` covers at least
-    /// `remote_recovery_quorum_min` eligible `FullDurable` remote replicas.
     pub fn satisfies_remote_recovery_quorum(
         &self,
         reachable_eligible_ids: &BTreeSet<String>,
@@ -418,7 +380,6 @@ impl StrictQuorumSpec {
         reached >= self.remote_recovery_quorum_min
     }
 
-    /// Starts tracking per-replica durable ACKs for a strict write at `target_lsn`.
     pub fn track_write(&self, target_lsn: u64) -> Result<WriteAckProgress, StrictQuorumError> {
         WriteAckProgress::new(self.clone(), target_lsn)
     }
@@ -496,11 +457,6 @@ impl StrictQuorumSpec {
     }
 }
 
-/// Joint consensus membership quorum specification ($C_{old,new}$).
-///
-/// During membership transitions, a strict write succeeds only when **both**
-/// `old_spec` and `new_spec` write quorums are satisfied, and recovery succeeds
-/// only when **both** `old_spec` and `new_spec` recovery quorums are met.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JointQuorumSpec {
     pub old_spec: StrictQuorumSpec,
@@ -525,13 +481,11 @@ impl JointQuorumSpec {
                 .satisfies_remote_recovery_quorum(reachable_eligible_ids)
     }
 
-    /// Starts tracking per-replica durable ACKs for a joint-config strict write.
     pub fn track_write(&self, target_lsn: u64) -> Result<WriteAckProgress, StrictQuorumError> {
         WriteAckProgress::new_joint(self.clone(), target_lsn)
     }
 }
 
-/// Outcome of recording a durable ACK into [`WriteAckProgress`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AckRecordOutcome {
     Accepted,
@@ -553,10 +507,6 @@ pub enum AckRecordOutcome {
     },
 }
 
-/// Strict write durability evaluation state.
-///
-/// Strict writes never fall back to async mode and never confirm on a local
-/// region majority alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteDurabilityDecision {
     Pending,
@@ -564,9 +514,6 @@ pub enum WriteDurabilityDecision {
     Impossible { reason: String },
 }
 
-/// Tracks owner local fsync and per-replica gap-free durable ACKs for one strict
-/// cross-region write (under either a single [`StrictQuorumSpec`] or a
-/// [`JointQuorumSpec`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteAckProgress {
     target_lsn: u64,
@@ -579,7 +526,6 @@ pub struct WriteAckProgress {
 }
 
 impl WriteAckProgress {
-    /// Creates a write ACK tracker for a single [`StrictQuorumSpec`].
     pub fn new(spec: StrictQuorumSpec, target_lsn: u64) -> Result<Self, StrictQuorumError> {
         if target_lsn == 0 {
             return Err(StrictQuorumError::ZeroTargetLsn);
@@ -596,7 +542,6 @@ impl WriteAckProgress {
         })
     }
 
-    /// Creates a write ACK tracker for a joint membership [`JointQuorumSpec`].
     pub fn new_joint(joint: JointQuorumSpec, target_lsn: u64) -> Result<Self, StrictQuorumError> {
         if target_lsn == 0 {
             return Err(StrictQuorumError::ZeroTargetLsn);
@@ -617,7 +562,6 @@ impl WriteAckProgress {
         self.target_lsn
     }
 
-    /// Records the owner's local WAL fsync position.
     pub fn record_owner_local_durable(&mut self, gap_free_durable_lsn: u64) -> AckRecordOutcome {
         if gap_free_durable_lsn < self.target_lsn {
             return AckRecordOutcome::IgnoredBelowTargetLsn {
@@ -630,16 +574,10 @@ impl WriteAckProgress {
         AckRecordOutcome::Accepted
     }
 
-    /// Marks the owner's local fsync as permanently failed for this write attempt.
     pub fn record_owner_failure(&mut self, reason: impl Into<String>) {
         self.owner_failure_reason = Some(reason.into());
     }
 
-    /// Records a gap-free durable ACK from `node_id`.
-    ///
-    /// Non-`FullDurable` classes, unknown replicas, replicas configured as
-    /// non-`FullDurable` in every active spec, and ACKs below `target_lsn` are
-    /// explicitly rejected/ignored.
     pub fn record_ack(
         &mut self,
         node_id: &str,
@@ -705,7 +643,6 @@ impl WriteAckProgress {
         AckRecordOutcome::Accepted
     }
 
-    /// Marks `node_id` as failed/disconnected for this write attempt.
     pub fn record_replica_failure(&mut self, node_id: &str, reason: impl Into<String>) {
         if node_id == self.old_spec.owner_id {
             self.owner_failure_reason = Some(reason.into());
@@ -715,8 +652,6 @@ impl WriteAckProgress {
             .insert(node_id.to_owned(), reason.into());
     }
 
-    /// Evaluates whether the strict write is `Pending`, `ConfirmedStrict`, or
-    /// `Impossible` (fail-closed, never downgrading to local or async).
     pub fn evaluate(&self) -> WriteDurabilityDecision {
         let old_decision = self.evaluate_single(&self.old_spec, "active");
         let Some(new_spec) = &self.new_spec else {
@@ -1000,8 +935,6 @@ mod tests {
         let mut progress = spec
             .track_write(42)
             .expect("invariant: valid spec tracks write");
-
-        // All 3/3 copies in owner region-a become durable.
         assert_eq!(
             progress.record_owner_local_durable(42),
             AckRecordOutcome::Accepted
@@ -1014,11 +947,7 @@ mod tests {
             progress.record_ack("a3", ReplicaDurabilityClass::FullDurable, 42),
             AckRecordOutcome::Accepted
         );
-
-        // Zero remote FullDurable regions ACKed -> MUST stay Pending!
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
-        // A remote ACK below target_lsn (41 < 42) must be ignored.
         assert_eq!(
             progress.record_ack("b1", ReplicaDurabilityClass::FullDurable, 41),
             AckRecordOutcome::IgnoredBelowTargetLsn {
@@ -1028,8 +957,6 @@ mod tests {
             }
         );
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
-        // Once remote FullDurable b1 ACKs LSN 42, strict durability is confirmed.
         assert_eq!(
             progress.record_ack("b1", ReplicaDurabilityClass::FullDurable, 42),
             AckRecordOutcome::Accepted
@@ -1052,8 +979,6 @@ mod tests {
 
         for class in ineligible_classes {
             assert!(!class.is_strict_data_eligible());
-
-            // Spec whose only remote replica is ineligible must fail validation.
             let invalid_spec = StrictQuorumSpec {
                 owner_id: "a1".to_owned(),
                 owner_region: "region-a".to_owned(),
@@ -1075,9 +1000,6 @@ mod tests {
                     excluded_ineligible_count: 1,
                 })
             );
-
-            // Spec with one eligible remote plus one ineligible remote: ACKs from the
-            // ineligible remote (even if spoofed as FullDurable!) never confirm writes.
             let mixed_spec = StrictQuorumSpec {
                 owner_id: "a1".to_owned(),
                 owner_region: "region-a".to_owned(),
@@ -1107,7 +1029,6 @@ mod tests {
                 progress.record_ack("a2", ReplicaDurabilityClass::FullDurable, 10),
                 AckRecordOutcome::Accepted
             );
-            // Direct ACK with ineligible runtime class ignored.
             assert_eq!(
                 progress.record_ack("x1", class, 10),
                 AckRecordOutcome::IgnoredIneligibleClass {
@@ -1115,7 +1036,6 @@ mod tests {
                     durability_class: class,
                 }
             );
-            // Spoofed FullDurable ACK for a replica configured as ineligible ignored.
             assert_eq!(
                 progress.record_ack("x1", ReplicaDurabilityClass::FullDurable, 10),
                 AckRecordOutcome::IgnoredConfiguredIneligible {
@@ -1123,7 +1043,6 @@ mod tests {
                     configured_class: class,
                 }
             );
-            // Runtime downgrade on eligible b1 also ignored.
             assert_eq!(
                 progress.record_ack("b1", class, 10),
                 AckRecordOutcome::IgnoredIneligibleClass {
@@ -1137,7 +1056,6 @@ mod tests {
 
     #[test]
     fn exhaustive_quorum_intersection_catches_invalid_and_accepts_valid_pairs() {
-        // 2 remote replicas (B, C) with write=1, recovery=1 -> INVALID (C misses B's write 42).
         let mut bad_two = three_region_spec();
         bad_two.remote_recovery_quorum_min = 1;
         let err = bad_two
@@ -1162,15 +1080,9 @@ mod tests {
             }
             other => panic!("unexpected error variant: {other:?}"),
         }
-
-        // Fixing recovery=2 makes (N=2, w=1, r=2) VALID.
         let good_two = three_region_spec();
         assert_eq!(good_two.minimum_safe_remote_recovery_quorum(), Ok(2));
         assert_eq!(good_two.verify_quorum_intersection(), Ok(()));
-
-        // 3 remote regions (B, C, D) with 1 replica each:
-        // write=2, recovery=2 -> VALID (every pair intersects every pair).
-        // write=2, recovery=1 -> INVALID (D alone misses {B, C}).
         let valid_three_remote = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1199,9 +1111,6 @@ mod tests {
                 ..
             })
         ));
-
-        // Unbalanced regions: B has {b1, b2}, C has {c1}, D has {d1} (N=4), w=2.
-        // r=2 is INVALID because R={b1, c1} misses W={b2, d1}; r=3 is VALID!
         let mut unbalanced = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1229,8 +1138,6 @@ mod tests {
         ));
         unbalanced.remote_recovery_quorum_min = 3;
         assert_eq!(unbalanced.verify_quorum_intersection(), Ok(()));
-
-        // Large topology (> 16 remote replicas) exercises analytical proof path.
         let mut large_remotes = Vec::with_capacity(18);
         for idx in 1u32..=18u32 {
             large_remotes.push(replica(
@@ -1265,7 +1172,7 @@ mod tests {
 
     #[test]
     fn joint_membership_transition_requires_both_old_and_new_write_and_recovery_quorums() {
-        let old_spec = three_region_spec(); // remote: {b1, c1}, w=1, r=2
+        let old_spec = three_region_spec();
         let new_spec = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1283,8 +1190,6 @@ mod tests {
         };
         let joint = JointQuorumSpec { old_spec, new_spec };
         assert_eq!(joint.validate(), Ok(()));
-
-        // Write progress: b1 alone satisfies old_spec but NOT new_spec -> Pending.
         let mut progress = joint
             .track_write(77)
             .expect("invariant: valid joint spec tracks write");
@@ -1301,8 +1206,6 @@ mod tests {
             AckRecordOutcome::Accepted
         );
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
-        // Once d1 also ACKs, BOTH old_spec (b1) and new_spec (d1) are satisfied.
         assert_eq!(
             progress.record_ack("d1", ReplicaDurabilityClass::FullDurable, 77),
             AckRecordOutcome::Accepted
@@ -1311,8 +1214,6 @@ mod tests {
             progress.evaluate(),
             WriteDurabilityDecision::ConfirmedStrict
         );
-
-        // Recovery quorum during C_old,new requires BOTH {b1, c1} AND {c1, d1} -> {b1, c1, d1}.
         let only_old: BTreeSet<String> = ["b1".to_owned(), "c1".to_owned()].into_iter().collect();
         let only_new: BTreeSet<String> = ["c1".to_owned(), "d1".to_owned()].into_iter().collect();
         let both: BTreeSet<String> = ["b1".to_owned(), "c1".to_owned(), "d1".to_owned()]
@@ -1329,8 +1230,6 @@ mod tests {
         let mut progress = spec
             .track_write(99)
             .expect("invariant: valid spec tracks write");
-
-        // All 3/3 local copies in region-a fsync cleanly.
         assert_eq!(
             progress.record_owner_local_durable(99),
             AckRecordOutcome::Accepted
@@ -1343,13 +1242,8 @@ mod tests {
             progress.record_ack("a3", ReplicaDurabilityClass::FullDurable, 99),
             AckRecordOutcome::Accepted
         );
-
-        // Kill remote region-b: region-c is still reachable, so still Pending.
         progress.record_replica_failure("b1", "region-b killed");
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
-        // Kill remote region-c as well: zero FullDurable remote regions remain.
-        // Must fail closed with Impossible — never confirm on 3/3 local majority!
         progress.record_replica_failure("c1", "region-c killed");
         assert!(matches!(
             progress.evaluate(),

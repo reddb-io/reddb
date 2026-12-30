@@ -1,35 +1,3 @@
-//! Built-in `red.topology.cluster` graph collection (issue #803).
-//!
-//! Exposes live cluster topology as a graph collection declared
-//! `WITH ANALYTICS (communities, components, centrality)` and serves it through
-//! `GET /v1/topology/graph`. The collection is bootstrapped once at server boot
-//! (idempotent) and materialised from the live replica registry on demand.
-//!
-//! ## Why scoped analytics, not the `<graph>.<output>` SQL view
-//!
-//! The #800/#801 analytics-view resolver runs its algorithms over the *whole*
-//! graph store (the documented v0 TVF limitation, #795-#800): a `SELECT FROM
-//! red.topology.cluster.components` would fold in every other graph collection's
-//! nodes. The topology endpoint instead computes communities + connected
-//! components **scoped to this collection's own nodes and edges** via the same
-//! pure [`graph_algorithms`](crate::storage::engine::graph_algorithms) the view
-//! resolver dispatches to. That keeps `island_id` correct even in a server that
-//! hosts other graphs, which is the whole point of closing the loop with the
-//! degraded-cluster legibility bug (#793). The `WITH ANALYTICS` declaration
-//! still lives on the collection, so the SQL views remain available for
-//! single-graph deployments.
-//!
-//! ## Materialisation contract
-//!
-//! [`refresh`] writes one node per cluster member (primary + replicas) and one
-//! `replicates_to` edge from the primary to every *reachable* replica. An
-//! unreachable replica gets a node but no edge, so connected-components places
-//! it on its own island — a degraded cluster stays legible. A topology
-//! fingerprint guards the write: when nothing changed, the materialisation and
-//! its `graph_version` / `computed_at` are left untouched and the result cache
-//! is preserved (a cache *hit*); a real change rewrites the graph, advances the
-//! version + timestamp, and invalidates the result cache (a *cold* compute).
-
 use std::collections::HashMap;
 
 use crate::api::{RedDBError, RedDBResult};
@@ -40,35 +8,22 @@ use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use crate::RedDBRuntime;
 use reddb_types::Value;
 
-/// Built-in graph collection name. Dotted on purpose so it reads as a
-/// namespaced system object; the `red.` prefix routes creation through
-/// [`RedDBRuntime::ensure_system_graph_with_analytics`] rather than SQL DDL.
 pub const CLUSTER: &str = "red.topology.cluster";
 
-/// Sidecar collection holding the single materialisation-metadata row
-/// (`graph_version`, `computed_at`, `fingerprint`). Kept out of the graph so it
-/// never pollutes the analytics computation.
 pub const META: &str = "red.topology.meta";
 
-/// Analytics outputs declared on the topology graph.
 pub const OUTPUTS: &[AnalyticsOutput] = &[
     AnalyticsOutput::Communities,
     AnalyticsOutput::Components,
     AnalyticsOutput::Centrality,
 ];
 
-/// Edge label for the primary → replica replication link.
 const EDGE_KIND: &str = "replicates_to";
 
-/// Power-iteration cap for the Tier-3 spectral layout hint (#804). The topology
-/// graph is tiny (cluster cardinality), so convergence is fast; this is a safety
-/// bound, not a tuning knob.
 const SPECTRAL_MAX_ITERATIONS: usize = 200;
 
-/// L1 convergence threshold for the spectral layout hint power iteration.
 const SPECTRAL_TOLERANCE: f64 = 1e-9;
 
-/// Role of a cluster member in the topology graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberRole {
     Primary,
@@ -84,34 +39,23 @@ impl MemberRole {
     }
 }
 
-/// One cluster member to render into the topology graph. Decoupled from
-/// [`crate::replication::primary::ReplicaState`] so callers (and tests) can
-/// describe a synthetic cluster without booting replication.
 #[derive(Debug, Clone)]
 pub struct ClusterMember {
-    /// Dial address — doubles as the stable node id consumers route on.
     pub addr: String,
     pub region: String,
     pub role: MemberRole,
-    /// Reachable from the primary right now. An unreachable replica is
-    /// rendered as a disconnected node (its own island).
     pub healthy: bool,
-    /// Last WAL LSN this member has applied. Drives per-edge `lag_lsn`.
     pub last_applied_lsn: u64,
 }
 
-/// Outcome of a [`refresh`] call.
 #[derive(Debug, Clone, Copy)]
 pub struct RefreshOutcome {
-    /// `true` when the topology changed and the graph was rewritten.
     pub changed: bool,
     pub graph_version: u64,
     pub computed_at: u64,
 }
 
 impl RefreshOutcome {
-    /// `red.metrics`-style cache-status: `cold` after a recompute, `hit` when
-    /// the cached materialisation was reused.
     pub fn cache_status(&self) -> &'static str {
         if self.changed {
             "cold"
@@ -121,16 +65,6 @@ impl RefreshOutcome {
     }
 }
 
-// ---------------------------------------------------------------
-// Aggregated document (PRD #794 schema)
-// ---------------------------------------------------------------
-
-/// Non-authoritative 2D positional hint for a node (issue #804). Both
-/// coordinates are normalised to `[0, 1]`. The contract is advisory: a client
-/// may seed its own force-directed layout from this hint for faster, stable
-/// convergence, or ignore it entirely. Derived deterministically from the graph
-/// Laplacian via [`graph_algorithms::spectral_embedding`], so identical
-/// topology across reloads yields identical hints.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NodeHint {
     pub x: f64,
@@ -146,8 +80,6 @@ pub struct TopologyNode {
     pub lsn: u64,
     pub island_id: u64,
     pub community_id: u64,
-    /// Optional layout seed. `Some` when the spectral-embedding hint is enabled
-    /// for this document; serialised as `hint: { x, y }` and omitted otherwise.
     pub hint: Option<NodeHint>,
 }
 
@@ -185,8 +117,6 @@ pub struct TopologyGraphDoc {
 }
 
 impl TopologyGraphDoc {
-    /// Serialize to the PRD #794 JSON document. Single source of truth shared
-    /// by the HTTP handler and the schema snapshot test (AC3, ADR-0011).
     pub fn to_json(&self) -> crate::json::Value {
         let nodes: Vec<crate::json::Value> = self
             .nodes
@@ -201,9 +131,6 @@ impl TopologyGraphDoc {
                     "island_id": n.island_id,
                     "community_id": n.community_id,
                 });
-                // The hint is optional and non-authoritative (issue #804): emit
-                // `hint: { x, y }` only when the embedding is enabled, so a
-                // client that ignores it sees no shape change.
                 if let (Some(hint), crate::json::Value::Object(map)) = (n.hint, &mut node) {
                     map.insert(
                         "hint".to_string(),
@@ -253,24 +180,12 @@ impl TopologyGraphDoc {
     }
 }
 
-// ---------------------------------------------------------------
-// Bootstrap
-// ---------------------------------------------------------------
-
-/// Ensure both the graph collection and its metadata sidecar exist. Idempotent;
-/// safe to call on every boot.
 pub fn ensure(rt: &RedDBRuntime) -> RedDBResult<()> {
     rt.ensure_system_graph_with_analytics(CLUSTER, OUTPUTS)?;
     rt.db().store().get_or_create_collection(META);
     Ok(())
 }
 
-// ---------------------------------------------------------------
-// Materialisation
-// ---------------------------------------------------------------
-
-/// Materialise `members` into the topology graph. Returns whether the topology
-/// changed (and, either way, the current `graph_version` / `computed_at`).
 pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<RefreshOutcome> {
     let edges = derive_edges(members);
     let fingerprint = fingerprint(members, &edges);
@@ -294,9 +209,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     }
 
     let store = rt.db().store();
-    // Replace the whole materialisation atomically enough for a read-only
-    // endpoint: clear, then re-insert. Topology is tiny (cluster cardinality),
-    // so a full rewrite is cheaper than a diff.
     if let Some(manager) = store.get_collection(CLUSTER) {
         let ids: Vec<EntityId> = manager
             .query_all(|_| true)
@@ -325,9 +237,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     store
         .bulk_insert(CLUSTER, node_entities)
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
-    // Map addr → assigned node id for edge endpoints. Re-read rather than trust
-    // insert order so the edges always reference the persisted ids.
     let addr_to_id = node_id_by_addr(rt);
     let edge_entities: Vec<UnifiedEntity> = edges
         .iter()
@@ -356,9 +265,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     let graph_version = prev.map(|p| p.graph_version).unwrap_or(0) + 1;
     let computed_at = crate::utils::now_unix_millis();
     write_meta(rt, graph_version, computed_at, &fingerprint);
-
-    // A topology change invalidates any cached analytics-view results so the
-    // next read re-resolves against the fresh graph (AC5).
     rt.invalidate_result_cache();
 
     Ok(RefreshOutcome {
@@ -368,7 +274,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     })
 }
 
-/// Pull the live cluster state off the runtime and materialise it.
 pub fn refresh_from_runtime(rt: &RedDBRuntime) -> RedDBResult<RefreshOutcome> {
     let db = rt.db();
     let primary_addr = rt.config_string("grpc.advertise_addr", "");
@@ -409,17 +314,6 @@ pub fn refresh_from_runtime(rt: &RedDBRuntime) -> RedDBResult<RefreshOutcome> {
     refresh(rt, &members)
 }
 
-// ---------------------------------------------------------------
-// Aggregation
-// ---------------------------------------------------------------
-
-/// Read the materialised graph and assemble the PRD #794 document, computing
-/// communities + connected components scoped to this collection's own subgraph.
-/// `cache_status` is supplied by the caller from the preceding [`refresh`].
-///
-/// When `include_hint` is set (the Tier-3 enhancement, issue #804), each node
-/// also carries a deterministic `hint: { x, y }` spectral-layout seed; when
-/// clear, nodes carry no hint and the JSON field is omitted entirely.
 pub fn build_graph_doc(
     rt: &RedDBRuntime,
     cache_status: &str,
@@ -430,8 +324,6 @@ pub fn build_graph_doc(
         .get_collection(CLUSTER)
         .ok_or_else(|| RedDBError::Internal(format!("{CLUSTER} collection missing")))?;
     let entities = manager.query_all(|_| true);
-
-    // node id (string) → (addr, kind, region, healthy, lsn)
     let mut raw_nodes: Vec<(String, String, String, String, bool, u64)> = Vec::new();
     let mut id_to_addr: HashMap<String, String> = HashMap::new();
     let mut raw_edges: Vec<(String, String, f64, u64)> = Vec::new();
@@ -475,8 +367,6 @@ pub fn build_graph_doc(
             _ => {}
         }
     }
-
-    // Build addr-keyed inputs for the scoped algorithms.
     let node_addrs: Vec<String> = raw_nodes.iter().map(|n| n.1.clone()).collect();
     let algo_edges: Vec<(String, String, Weight)> = raw_edges
         .iter()
@@ -497,9 +387,6 @@ pub fn build_graph_doc(
             .into_iter()
             .map(|(addr, community)| (addr, community as u64))
             .collect();
-
-    // Tier-3 (issue #804): a deterministic 2D layout seed per node from the
-    // graph Laplacian. Non-authoritative — only attached when requested.
     let hints: HashMap<String, NodeHint> = if include_hint {
         graph_algorithms::spectral_embedding(
             &node_addrs,
@@ -550,8 +437,6 @@ pub fn build_graph_doc(
     edges.sort_by(|a, b| {
         (a.source.clone(), a.target.clone()).cmp(&(b.source.clone(), b.target.clone()))
     });
-
-    // Groups reflect communities — one entry per distinct community id.
     let mut grouped: HashMap<u64, Vec<String>> = HashMap::new();
     for node in &nodes {
         grouped
@@ -594,10 +479,6 @@ pub fn build_graph_doc(
     })
 }
 
-// ---------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct DerivedEdge {
     source: String,
@@ -606,7 +487,6 @@ struct DerivedEdge {
     lag_lsn: u64,
 }
 
-/// One `replicates_to` edge from the primary to every reachable replica.
 fn derive_edges(members: &[ClusterMember]) -> Vec<DerivedEdge> {
     let Some(primary) = members.iter().find(|m| m.role == MemberRole::Primary) else {
         return Vec::new();
@@ -625,9 +505,6 @@ fn derive_edges(members: &[ClusterMember]) -> Vec<DerivedEdge> {
         .collect()
 }
 
-/// Canonical, order-independent fingerprint of the topology. Any change to a
-/// member's identity, role, health, or applied LSN — or to the derived edge set
-/// — flips it, which is what gates a rewrite + version bump.
 fn fingerprint(members: &[ClusterMember], edges: &[DerivedEdge]) -> String {
     let mut node_lines: Vec<String> = members
         .iter()
@@ -651,7 +528,6 @@ fn fingerprint(members: &[ClusterMember], edges: &[DerivedEdge]) -> String {
     format!("N[{}]E[{}]", node_lines.join(","), edge_lines.join(","))
 }
 
-/// Build addr → node-id-string map from the persisted graph nodes.
 fn node_id_by_addr(rt: &RedDBRuntime) -> HashMap<String, String> {
     let store = rt.db().store();
     let Some(manager) = store.get_collection(CLUSTER) else {
@@ -691,8 +567,6 @@ fn read_meta(rt: &RedDBRuntime) -> Option<MetaRow> {
 
 fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerprint: &str) {
     let store = rt.db().store();
-    // Single-row collection: clear then insert so the latest state always wins
-    // (set_config_tree appends and would accumulate stale rows).
     if let Some(manager) = store.get_collection(META) {
         let ids: Vec<EntityId> = manager
             .query_all(|_| true)
@@ -720,9 +594,8 @@ fn write_meta(rt: &RedDBRuntime, graph_version: u64, computed_at: u64, fingerpri
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(named)),
-            schema: None,
+            ..Default::default()
         }),
     );
     let _ = store.insert_auto(META, entity);

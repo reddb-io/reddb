@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, MergeInput,
     MergeOpts,
@@ -17,9 +18,8 @@ fn commit(rt: &RedDBRuntime) -> String {
         connection_id: 9201,
         message: "queue state".into(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     })
     .expect("commit")
     .hash
@@ -31,10 +31,6 @@ fn checkout(rt: &RedDBRuntime, branch: &str) {
         force: false,
     })
     .expect("checkout");
-}
-fn exec(rt: &RedDBRuntime, query: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"))
 }
 fn text(result: &reddb::runtime::RuntimeQueryResult, field: &str) -> String {
     assert_eq!(result.result.records.len(), 1, "{result:?}");

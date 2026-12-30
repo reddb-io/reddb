@@ -1,38 +1,3 @@
-//! Zero-copy leaf-batched and resident borrowed scan, filter, projection, and
-//! morsel-parallel aggregate executor for `CollectionModel::Document` (`RDOC`)
-//! collections (`B-42` / `B-42b`).
-//!
-//! ## Architecture
-//! - **Paged collections (`manager.has_backing()`):** Walks immutable published B-tree
-//!   leaves through `SegmentManager::try_scan_borrowed_documents` and
-//!   `try_scan_borrowed_documents_parallel` (`with_read_page`, zero 16 KiB `Page::clone`s),
-//!   borrowing each V14 entity envelope and `RDOC` `body` slice directly from the pinned
-//!   leaf page, and also borrows resident WAL overlay rows in place.
-//! - **Resident collections (`!manager.has_backing()`, `B-42b`):** Pins the active
-//!   `GrowingSegment` (or multi-segment resident store) and borrows each canonical
-//!   single-source `RDOC` `body` slice directly from `&UnifiedEntity` with zero JSON
-//!   re-serialization, fanning out dynamic work-stealing morsels (`512` rows/morsel)
-//!   across `effective_vcpus` via `HardwareEnvelope` + `HardwareGovernor`.
-//! - Resolves all referenced top-level `RDOC` fields in a **single** zero-allocation directory
-//!   walk (`resolve_field_offsets_last_wins`) with exact **last-wins** duplicate-key precedence,
-//!   guarded direct primitive numeric/string loads, and lazy single-field `decode_value_at_offset`
-//!   fallback (never falling back to full entity decoding for unsigned or mixed numeric types).
-//! - Resolves nested dotted document paths (e.g. `meta.org`, `body.meta.tier`) by decoding only
-//!   the single referenced nested field instead of expanding the whole document.
-//! - Fans out leaf / resident morsels across `effective_vcpus` via `HardwareEnvelope` +
-//!   `HardwareGovernor` when safe (non-WASM, non-Yielding, non-SSI, non-`LIMIT` scans).
-//!
-//! ## Hard Security & Correctness Guardrails
-//! Always falls back to the ordinary full-entity / full-record engine path whenever:
-//! - `REDDB_DISABLE_BORROWED_DOC_SCAN=1|true|yes|on` is set (independent rollback switch)
-//! - Row-Level Security (`is_rls_enabled`) or multi-tenant context (`current_tenant`) is active
-//! - Dynamic PII column masking (`MASKED WITH`, `active_table_has_masking`) is active
-//! - Any queried field holds `Value::Secret(_)`
-//! - TTL / timed visibility, `AS OF`, `EXPAND`, `SESSIONIZE`, or stored-function execution is active
-//! - A row carries extra non-body envelope fields (body/envelope collisions), plain UTF-8 JSON
-//!   body, frame metadata, sealed-series compression, or V14 branch provenance (seamlessly
-//!   handled per-row via `BorrowedDocumentScanItem::Entity`).
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
@@ -83,31 +48,20 @@ use crate::runtime::join_filter::{
 use crate::runtime::runtime_table_record_from_entity_ref;
 use crate::RedDB;
 
-/// Environment variable disabling the B-42 zero-copy borrowed paged `RDOC` scan
-/// fast path (`1` / `true` / `yes` / `on` forces ordinary full-entity scans).
 pub const DISABLE_BORROWED_DOC_SCAN_ENV: &str = "REDDB_DISABLE_BORROWED_DOC_SCAN";
 
-/// Maximum distinct top-level `RDOC` root keys resolved in a single stack-resident
-/// directory pass (`[Option<u32>; MAX_DOC_ROOT_FIELDS]`).
 const MAX_DOC_ROOT_FIELDS: usize = 24;
 
-/// Maximum `GROUP BY` expressions handled by the borrowed document aggregate path.
 const MAX_DOC_GROUP_COLS: usize = 4;
 
-/// Default leaf pages per dynamic work-stealing morsel chunk on paged trees.
 const DOC_MORSEL_LEAVES: usize = 4;
 
-/// Default resident entities per dynamic work-stealing morsel chunk (`B-42b`).
-/// Sized so 10k–100k resident document collections expose abundant balanced
-/// work-stealing chunks across 2–32 cores with minimal atomic contention.
 const RESIDENT_DOC_MORSEL_ROWS: usize = 512;
 
 static BORROWED_DOC_SCAN_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
-/// Override state: `0` = follow env, `1` = force disabled, `2` = force enabled.
 static BORROWED_DOC_SCAN_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(test)]
-/// Test-only worker count override for resident morsel scaling benchmarks (`0` = use morsel plan).
 static RESIDENT_DOC_WORKERS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
@@ -195,7 +149,6 @@ pub(crate) fn take_last_borrowed_doc_scan_metrics() -> Option<BorrowedDocumentSc
     LAST_DOC_SCAN_METRICS.with(|cell| cell.take())
 }
 
-/// Returns `true` when the B-42 borrowed paged document scan fast path is active.
 #[inline]
 pub fn borrowed_doc_scan_enabled() -> bool {
     match BORROWED_DOC_SCAN_OVERRIDE.load(AtomicOrdering::Relaxed) {
@@ -264,11 +217,6 @@ impl Drop for ScopedResidentDocWorkersOverride {
     }
 }
 
-// ── Zero-Copy Resident Document Envelope Borrowing (`B-42b`) ────────────────
-
-/// Outcome of attempting to borrow a canonical single-source `RDOC` document
-/// directly out of an in-memory [`UnifiedEntity`] without cloning `body` bytes
-/// or re-serializing JSON.
 #[derive(Debug)]
 enum ResidentDocBorrow<'a> {
     Document(BorrowedDocumentEnvelope<'a>),
@@ -276,18 +224,6 @@ enum ResidentDocBorrow<'a> {
     NeedFullDecode,
 }
 
-/// Borrow a canonical single-source `RDOC` document envelope directly from a
-/// resident [`UnifiedEntity`] (`B-42b`).
-///
-/// Mirrors `entity_codec::project_document_row_borrowed` with exact parity:
-/// - Accepts ONLY `EntityKind::TableRow` + `EntityData::Row` with no embeddings,
-///   cross-refs, or VCS branch provenance.
-/// - Accepts BOTH `row.named` and columnar `row.schema` + `row.columns` shapes
-///   containing a `"body"` `Value::Json` field starting with `document_body_codec::MAGIC`,
-///   and optionally a `"__moderation_status"` hidden marker (`"pending"` / `"rejected"`).
-/// - Any extra envelope field (body/envelope collision), cleared moderation marker,
-///   or plain UTF-8 JSON body returns [`ResidentDocBorrow::NeedFullDecode`] so the
-///   caller falls back per-row to `runtime_table_record_from_entity_ref` with 100% parity.
 #[inline]
 fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorrow<'_> {
     let EntityKind::TableRow { row_id, .. } = &entity.kind else {
@@ -386,13 +322,6 @@ fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorro
     })
 }
 
-/// O(1) first-entity probe for resident collections that lack a local
-/// `CollectionContract` (e.g., replicated `CREATE DOCUMENT` collections on a
-/// read replica before DDL contract replication, `B-42c`).
-///
-/// Only invoked when `db.collection_contract(table_name)` is `None` AND
-/// `!manager.has_backing()`. Regular SQL tables with a contract never hit this,
-/// and contractless SQL tables return `false` on the very first entity in ~5 ns.
 fn resident_contractless_sample_is_rdoc_document(manager: &SegmentManager) -> bool {
     if let Some(Some(is_doc)) = manager.with_growing_read(|seg| {
         let mut sample = None;
@@ -418,14 +347,6 @@ fn resident_contractless_sample_is_rdoc_document(manager: &SegmentManager) -> bo
     is_doc
 }
 
-// ── Security & Eligibility Gate ─────────────────────────────────────────────
-
-/// Hard guardrail checking whether a paged or resident `CollectionModel::Document`
-/// query is eligible for zero-copy borrowed scanning (`B-42` / `B-42b`).
-///
-/// Forces ordinary full record handling whenever RLS, `MASKED WITH`, tenant
-/// isolation, TTL / timed visibility, `AS OF`, `EXPAND`, `SESSIONIZE`, or stored
-/// functions are active.
 pub(super) fn can_use_borrowed_document_scan(
     db: &RedDB,
     manager: &SegmentManager,
@@ -456,7 +377,6 @@ pub(super) fn can_use_borrowed_document_scan(
         if contract.declared_model != CollectionModel::Document {
             return false;
         }
-        // Reject if any declared column carries SECRET or a column masking rule.
         if contract
             .declared_columns
             .iter()
@@ -466,19 +386,11 @@ pub(super) fn can_use_borrowed_document_scan(
         }
         return true;
     }
-    // `B-42c`: On a read replica whose WAL stream replicated document entities
-    // without replicating the `CREATE DOCUMENT` contract, safely activate the
-    // resident borrowed scan when the collection is unbacked, non-system, and
-    // stores canonical `RDOC` documents. Any non-RDOC row still falls back
-    // per-row with 100% parity (`records.rs` derives `kind="document"` and
-    // expands `RDOC` bodies solely from the `RDOC` magic, independent of contract).
     !manager.has_backing()
         && !table_name.starts_with("red_")
         && !table_name.starts_with("red.")
         && resident_contractless_sample_is_rdoc_document(manager)
 }
-
-// ── Root-Field Registry & Field Classification ──────────────────────────────
 
 #[derive(Debug, Default)]
 struct DocRootRegistry {
@@ -522,16 +434,10 @@ enum DocFieldSource {
     SystemSequenceId,
     SystemCollection,
     SystemKind,
-    /// Top-level field inside `RDOC` `body`, with optional envelope fallback
-    /// when absent from `body` (`id`, `created_at`, `updated_at`, `collection`,
-    /// `kind`, `tenant`).
     TopLevel {
         root_slot: usize,
         fallback: DocFieldFallback,
     },
-    /// Nested dotted document path (`meta.org`, `body.meta.org`, `items.0.sku`).
-    /// Checks `literal_slot` first (if a document literally has a top-level
-    /// dotted key like `"meta.org"`), then resolves `root_slot` -> `tail`.
     NestedPath {
         literal_slot: usize,
         root_slot: usize,
@@ -552,9 +458,6 @@ fn classify_doc_field(
     if column.is_empty() {
         return None;
     }
-
-    // Determine whether this is a dotted document path (either `meta.org` parsed
-    // as `table="meta", column="org"`, or `docs.meta.org` where `column` contains `.`).
     let dotted_path: Option<String> = if !table.is_empty()
         && !runtime_table_context_matches(table.as_str(), Some(table_name), Some(table_alias))
     {
@@ -592,8 +495,6 @@ fn classify_doc_field(
             tail: segments.map(CompiledDocumentSegment::from).collect(),
         });
     }
-
-    // Plain column name (unqualified or qualified to this document collection).
     match column.as_str() {
         "body" | "metadata" => return None,
         "rid" | "entity_id" => return Some(DocFieldSource::SystemEntityId),
@@ -629,15 +530,12 @@ fn classify_doc_field(
     })
 }
 
-/// Exact numeric input extracted from a borrowed or owned document field for `SUM` / `AVG`.
 #[derive(Debug, Clone, Copy)]
 enum DocSumInput {
     Int(i128),
     Float(f64),
 }
 
-/// Zero-copy value produced by resolving a [`DocFieldSource`] against a borrowed
-/// V14 document envelope and single-pass `RDOC` offset array.
 #[derive(Debug)]
 enum ResolvedDocValue<'a> {
     Absent,
@@ -719,10 +617,6 @@ fn take_compact_json_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     None
 }
 
-/// Compare a single string member without building a JSON tree. Accept only
-/// compact, unescaped ASCII objects with string, boolean, null or object values.
-/// Any uncertainty (including a malformed suffix) leaves the normal resolver
-/// in charge. Bounds keep both stack use and duplicate checks small.
 fn compact_json_text_eq(raw: &[u8], key: &str, expected: &str) -> Option<bool> {
     fn object<'a>(
         input: &mut &'a [u8],
@@ -957,8 +851,6 @@ fn resolve_doc_field<'a>(
     }
 }
 
-// ── Short-Circuiting Zero-Allocation Document Filter Evaluator ──────────────
-
 #[derive(Debug, Clone)]
 enum DocFilterNode {
     And(Box<DocFilterNode>, Box<DocFilterNode>),
@@ -1167,7 +1059,6 @@ impl DocFilterNode {
                     Value::Text(expected),
                 ) = (field, op, value)
                 {
-                    // A literal dotted field always wins over path traversal.
                     if let ([key], None, Some(off)) =
                         (tail.as_slice(), offsets[*literal_slot], offsets[*root_slot])
                     {
@@ -1474,9 +1365,6 @@ fn compare_u64_i64(a: u64, b: i64) -> Ordering {
     }
 }
 
-/// Guarded direct primitive comparison against `rhs` with lazy single-field
-/// borrowed generic fallback (`decode_value_at_offset`) — never falling back to
-/// full entity decoding on unsigned, float, decimal, or mixed types.
 #[inline]
 fn compare_resolved_value(
     lhs: &ResolvedDocValue<'_>,
@@ -1524,7 +1412,6 @@ fn compare_resolved_value(
                     *a != *b
                 }
             }
-            // Borrowed generic fallback: decodes ONLY this single field at its offset.
             (other, _) => {
                 let owned = other.to_owned_value(body)?;
                 compare_runtime_values(&owned, rhs, op, &|_| None)
@@ -1565,16 +1452,6 @@ fn doc_json_value_contains(value: &JsonValue, needle: &str) -> bool {
     }
 }
 
-// ── Materializing Surviving Borrowed Documents into UnifiedRecord ───────────
-
-/// Build a `UnifiedRecord` from a surviving borrowed V14 `RDOC` document.
-///
-/// - When `projected_roots` is `Some(cols)` (and `"body"` is not requested),
-///   resolves ONLY those top-level fields in one single-pass last-wins walk and
-///   skips decoding unselected fields and re-serializing `body` to JSON.
-/// - When `projected_roots` is `None` (e.g. `SELECT *` or `"body"` requested),
-///   expands all top-level fields with exact last-wins semantics and attaches
-///   JSON-decoded `"body"` identically to `fill_document_body_fields`.
 fn materialize_borrowed_document_record(
     doc: &BorrowedDocumentEnvelope<'_>,
     table_name: &str,
@@ -1611,8 +1488,6 @@ fn materialize_borrowed_document_record(
     }
     let mut record =
         UnifiedRecord::with_capacity(12 + projected_roots.map_or(8, |cols| cols.len()));
-    // Apply canonical r* envelope and default legacy aliases BEFORE body fields
-    // so body fields overwrite legacy aliases identically to `fill_document_body_fields`.
     let col_val = Value::text(table_name);
     let kind_val = Value::text("document");
     record.set_arc(sys_key_rid(), Value::UnsignedInteger(doc.logical_id.raw()));
@@ -1648,9 +1523,6 @@ fn materialize_borrowed_document_record(
     Ok(Some(record))
 }
 
-/// Every field of a document (`SELECT *`, or more than `MAX_DOC_ROOT_FIELDS`
-/// names): one pass in the order of the body, where the last value of a name
-/// counts.
 fn whole_document_record(
     doc: &BorrowedDocumentEnvelope<'_>,
     table_name: &str,
@@ -1711,8 +1583,6 @@ fn entity_record_contains_secret_on_cols(record: &UnifiedRecord, cols: Option<&[
             .any(|(_, v)| matches!(v, Value::Secret(_))),
     }
 }
-
-// ── Path 1: Paged Document SELECT (Filtered, Unfiltered, & Nested Dotted) ───
 
 struct DirectDocField {
     literal: usize,
@@ -1835,10 +1705,6 @@ struct DocSelectRoots {
     projection: Option<DirectDocProjection>,
 }
 
-/// Collect top-level root names needed by `projections` + `order_by` so
-/// materialized `UnifiedRecord`s only decode required RDOC fields.
-/// Returns `None` when `SELECT *` or `"body"` or an unanalyzable expression
-/// requires full document expansion.
 fn collect_needed_select_roots(
     projections: &[Projection],
     order_by: &[OrderByClause],
@@ -1909,12 +1775,6 @@ fn collect_needed_select_roots(
     })
 }
 
-/// Zero-copy leaf-batched borrowed scan for paged `CollectionModel::Document`
-/// `SELECT` queries (used both after `doc_bitmap_cache` declines a plain filter
-/// and for unfiltered projected scans).
-///
-/// Returns `Ok(Some(records))` when handled, or `Ok(None)` when ineligible /
-/// bailed (caller seamlessly executes stock full-entity scan).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_scan_paged_document_records(
     db: &RedDB,
@@ -1968,10 +1828,6 @@ pub(super) fn try_scan_paged_document_records(
     Ok(records)
 }
 
-/// Complete fast path for paged `CollectionModel::Document` queries that use
-/// nested dotted document paths in `WHERE` or `SELECT` (e.g., `WHERE meta.org = 'acme'`,
-/// `SELECT id, meta.org FROM docs WHERE meta.tier >= 2 ORDER BY id LIMIT 20`),
-/// bypassing full-collection `scan_runtime_table_source_records_limited` materialization.
 pub(super) fn try_execute_paged_document_path_select(
     db: &RedDB,
     query: &TableQuery,
@@ -2189,9 +2045,6 @@ fn execute_borrowed_document_select_core(
         && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
-
-    // Evaluate one canonical borrowed `RDOC` document without JSON re-serialization.
-    // Returns `Ok(Some(rec))` on match, `Ok(None)` when filtered out, or `Err(())` to bail.
     let eval_borrowed_select =
         |doc: &BorrowedDocumentEnvelope<'_>| -> Result<Option<UnifiedRecord>, ()> {
             if let Some(cf) = compiled_filter {
@@ -2229,10 +2082,6 @@ fn execute_borrowed_document_select_core(
                 Ok(None) | Err(_) => Err(()),
             }
         };
-
-    // Full-entity fallback for rows with extra envelope fields, plain JSON bodies, etc.
-    // Returns `Ok(Some(rec))` on match, `Ok(None)` on filter miss, `Err(None)` to bail,
-    // or `Err(Some(err))` on runtime error.
     let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let eval_entity_fallback =
         |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
@@ -2242,7 +2091,6 @@ fn execute_borrowed_document_select_core(
             let prepared = stored.read(entity);
             let entity = prepared.as_ref();
             if matches!(prepared, std::borrow::Cow::Owned(_)) {
-                // Its body was JSON text. Now it reads like any other document.
                 match borrow_resident_document_envelope(entity) {
                     ResidentDocBorrow::Document(doc) => {
                         return eval_borrowed_select(&doc).map_err(|()| None);
@@ -2287,8 +2135,6 @@ fn execute_borrowed_document_select_core(
             };
             Ok(Some(out_rec))
         };
-
-    // Borrow a resident entity in place before falling back to full record decode.
     let eval_resident_entity = |entity: &UnifiedEntity,
                                 metrics: &mut BorrowedDocumentScanMetrics|
      -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
@@ -2309,15 +2155,10 @@ fn execute_borrowed_document_select_core(
             }
         }
     };
-
-    // ── Resident Path (`!manager.has_backing()`, `B-42b`) ───────────────────
     if !manager.has_backing() {
         #[cfg(not(target_family = "wasm"))]
         if use_parallel {
             let seg_ids = manager.segment_ids();
-            // Path R1: Single active `GrowingSegment` (0..100k docs) — pin once,
-            // collect flat `&UnifiedEntity` pointers, and fan out dynamic
-            // work-stealing morsels across `active_workers` (caller + scoped helpers).
             if seg_ids.len() == 1 {
                 let only_seg_id = seg_ids[0];
                 let bail_flag = AtomicBool::new(false);
@@ -2435,8 +2276,6 @@ fn execute_borrowed_document_select_core(
                     }
                 }
             } else if !seg_ids.is_empty() {
-                // Path R2: Multi-segment resident collection — parallelize across
-                // sealed segments with zero-copy RDOC borrowing.
                 let bail_flag = AtomicBool::new(false);
                 let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
                     parking_lot::Mutex::new(None);
@@ -2503,9 +2342,6 @@ fn execute_borrowed_document_select_core(
                 }
             }
         }
-
-        // Path R3: Single-threaded resident borrowed scan (LIMIT, small collections,
-        // Yielding mode, budget, SSI, or WASM).
         if !manager.has_backing() {
             let mut records: Vec<UnifiedRecord> = Vec::new();
             let mut metrics = BorrowedDocumentScanMetrics {
@@ -2569,7 +2405,6 @@ fn execute_borrowed_document_select_core(
         }
     }
 
-    // ── Paged Path (`manager.has_backing()`, `B-42`) ────────────────────────
     #[cfg(not(target_family = "wasm"))]
     if use_parallel {
         let bail_flag = AtomicBool::new(false);
@@ -2673,9 +2508,6 @@ fn execute_borrowed_document_select_core(
         record_completed_scan(metrics, observed.as_ref());
         return Ok(Some(flatten_worker_select_chunks(worker_accs)));
     }
-
-    // Single-threaded leaf-batched borrowed scan (used for LIMIT, small trees,
-    // Yielding mode, SSI, or WASM).
     let mut records: Vec<UnifiedRecord> = Vec::new();
     let mut bail = false;
     let mut abort_err: Option<RedDBError> = None;
@@ -2763,8 +2595,6 @@ fn execute_borrowed_document_select_core(
     Ok(Some(records))
 }
 
-// ── Path 2: Paged Document Scalar & GROUP BY Aggregates (Morsel-Parallel) ───
-
 #[derive(Debug, Clone)]
 enum DocAggOp {
     CountOnly {
@@ -2785,7 +2615,6 @@ enum DocAggOp {
     },
 }
 
-/// Result of attempting zero-copy borrowed paged document aggregation.
 pub(super) enum PagedDocumentAggOutcome {
     Handled {
         groups: Vec<(Vec<Value>, SlottedAggState)>,
@@ -2794,9 +2623,6 @@ pub(super) enum PagedDocumentAggOutcome {
     Fallback,
 }
 
-/// Per-worker group table optimized for zero-allocation single-column `GROUP BY`
-/// (`&str` / `i64` / `u64` / `bool` / `Null` hits allocate 0 bytes!) while also
-/// supporting multi-column `GROUP BY` and scalar (`0`-column) aggregation.
 struct WorkerDocAggTable<'p> {
     agg_plan: &'p CompiledAggPlan,
     scalar_count: bool,
@@ -2805,13 +2631,11 @@ struct WorkerDocAggTable<'p> {
     matched_count: u64,
     scalar_state: SlottedAggState,
     groups: Vec<(Vec<Value>, SlottedAggState)>,
-    // Zero-alloc single-column indexes into `self.groups`:
     null_idx: Option<usize>,
     bool_idx: [Option<usize>; 2],
     int_idx: FastHashMap<i64, usize>,
     uint_idx: FastHashMap<u64, usize>,
     str_idx: FastHashMap<Arc<str>, usize>,
-    // Fallback index for multi-column GROUP BY or complex single-column keys:
     key_idx: HashMap<AggregateGroupKey, usize>,
     scanned: u32,
 }
@@ -2977,12 +2801,6 @@ impl<'p> WorkerDocAggTable<'p> {
     }
 }
 
-/// Leaf-batched, single-pass, morsel-parallel zero-copy aggregate accumulator
-/// for paged `CollectionModel::Document` collections (`B-42`).
-///
-/// Supports scalar and `GROUP BY` (1..=4 columns/nested paths) queries with
-/// `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`,
-/// `STDDEV`/`VARIANCE` over any `CompiledDocFilter` (or unfiltered).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_accumulate_paged_document_aggregate(
     db: &RedDB,
@@ -3008,9 +2826,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
     if aggregate_filters.iter().any(Option::is_some) {
         return Ok(PagedDocumentAggOutcome::Fallback);
     }
-
-    // Compile filter, GROUP BY sources, and aggregate input sources into ONE
-    // shared root registry so every row walks the RDOC directory AT MOST ONCE!
     let mut all_roots = DocRootRegistry::default();
     let compiled_filter = match effective_filter {
         Some(f) => match DocFilterNode::compile(f, table_name, table_alias, &mut all_roots, 0) {
@@ -3049,7 +2864,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
             continue;
         }
-        // Only simple column / dotted path arguments (no complex arithmetic or DISTINCT).
         let arg_field = match args.first() {
             Some(Projection::Field(field, _)) => field.clone(),
             Some(Projection::Column(col)) if !col.starts_with("LIT:") && col != "*" => {
@@ -3137,8 +2951,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             acc.matched_count += 1;
             return Ok(true);
         }
-
-        // Resolve target group state (zero-alloc for scalar & single-col GROUP BY!).
         let state: &mut SlottedAggState = if group_count == 0 {
             &mut acc.scalar_state
         } else if group_count == 1 {
@@ -3232,7 +3044,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         acc.matched_count += 1;
         Ok(true)
     };
-
     let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
                                    entity: &UnifiedEntity|
@@ -3243,7 +3054,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         let prepared = stored.read(entity);
         let entity = prepared.as_ref();
         if matches!(prepared, std::borrow::Cow::Owned(_)) {
-            // Its body was JSON text. Now it reads like any other document.
             match borrow_resident_document_envelope(entity) {
                 ResidentDocBorrow::Document(doc) => return process_borrowed_doc(acc, &doc),
                 ResidentDocBorrow::ModerationHidden => return Ok(true),
@@ -3418,8 +3228,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
-
-    // ── Resident Path (`!manager.has_backing()`, `B-42b`) ───────────────────
     if !manager.has_backing() {
         #[cfg(not(target_family = "wasm"))]
         if use_parallel && !budget_active {
@@ -3613,7 +3421,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                 }
             }
         }
-
         if !manager.has_backing() {
             let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
             let mut metrics = BorrowedDocumentScanMetrics {
@@ -3673,7 +3480,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         }
     }
 
-    // ── Paged Path (`manager.has_backing()`, `B-42`) ────────────────────────
     #[cfg(not(target_family = "wasm"))]
     if use_parallel
         && group_count == 0
@@ -3738,8 +3544,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         record_completed_scan(metrics, observed.as_ref());
         return Ok(merge_worker_agg_tables(worker_accs));
     }
-
-    // Single-threaded leaf-batched borrowed document aggregate path.
     let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
     let mut bail = false;
     let mut abort_err: Option<RedDBError> = None;
@@ -3824,10 +3628,6 @@ mod tests {
         for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
             let a_map = record_to_map(a);
             let mut e_map = record_to_map(e);
-            // When B-42 projects explicit document columns without requesting `body`,
-            // it intentionally skips re-serializing `body` back to JSON (the exact
-            // waste B-42 eliminates). Stock `fill_document_body_fields` still attaches
-            // `body` on projected records; compare every projected + envelope field.
             if !a_map.contains_key("body") && e_map.contains_key("body") {
                 e_map.remove("body");
             }
@@ -3852,16 +3652,14 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("create paged runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         (dir, runtime)
     }
 
     #[test]
     fn b159_plain_document_projection_respects_contract_and_body_precedence() {
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT declared_docs").unwrap();
+        rt.exec("CREATE DOCUMENT declared_docs");
         let db = rt.db();
         db.store().create_collection("untyped_rows").unwrap();
         for table in ["declared_docs", "untyped_rows"] {
@@ -4009,8 +3807,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let _enabled = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let padding = Value::text("d".repeat(320));
         for i in 1..=1024 {
             insert_scan_fixture(
@@ -4078,8 +3875,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let _enabled = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let padding = Value::text("z".repeat(320));
         for i in 1..=1024 {
             let mut body = Vec::new();
@@ -4142,11 +3938,10 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
-        rt.execute_query(
+        rt.exec("CREATE DOCUMENT orders");
+        rt.exec(
             r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"kind":"purchase","tags":["premium"]})"#,
-        )
-        .unwrap();
+        );
         for paged in [false, true] {
             if paged {
                 rt.checkpoint().unwrap();
@@ -4166,11 +3961,8 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
-        rt.execute_query(
-            r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#,
-        )
-        .unwrap();
+        rt.exec("CREATE DOCUMENT orders");
+        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#);
         for paged in [false, true] {
             if paged {
                 rt.checkpoint().unwrap();
@@ -4192,7 +3984,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        rt.exec("CREATE DOCUMENT orders");
         for json in [
             r#"{"n":1,"rank_key":5,"items":[{"sku":"B"},{"sku":"x"}]}"#,
             r#"{"n":2,"rank_key":1,"items":[{"sku":"A"}]}"#,
@@ -4201,8 +3993,7 @@ mod tests {
             r#"{"n":5,"rank_key":2,"items":[{"sku":null}]}"#,
             r#"{"n":6,"rank_key":4,"items":[{"sku":"A"}]}"#,
         ] {
-            rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"));
         }
         for paged in [false, true] {
             if paged {
@@ -4246,11 +4037,11 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        rt.exec("CREATE DOCUMENT orders");
         for (n, sort_code, owner) in [(3, 10, "M"), (2, 20, "M"), (4, 40, "R"), (1, 30, "M")] {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"sort_code":{sort_code},"owner":{{"name":"{owner}"}},"items":[{{"sku":"A{n}"}}]}})"#
-            )).unwrap();
+            ));
         }
         for paged in [false, true] {
             if paged {
@@ -4307,8 +4098,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (i, org) in ["acme", "other", "other"].iter().enumerate() {
             let profile = format!(r#"{{"org":"{org}"}}"#);
             insert_scan_fixture(
@@ -4359,8 +4149,7 @@ mod tests {
             );
             assert_eq!(rows[0].get("documents_fully_decoded"), Some(&Value::Null));
         }
-        rt.execute_query("CREATE TABLE ordinary_rows (n INT)")
-            .unwrap();
+        rt.exec("CREATE TABLE ordinary_rows (n INT)");
         let rows = query_records(&rt, "EXPLAIN ANALYZE SELECT n FROM ordinary_rows");
         assert!(rows[0].get("documents_scanned").is_none());
     }
@@ -4372,8 +4161,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (id, tag) in [(1, "premium"), (2, "basic")] {
             insert_scan_fixture(&rt, id, &[("tags", &Value::Array(vec![Value::text(tag)]))]);
             let rows = query_records(
@@ -4397,8 +4185,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let mut body = Vec::new();
         document_body_codec::encode(&[("score", &Value::Integer(2))], &mut body).unwrap();
         insert_raw_document_entity(
@@ -4433,9 +4220,8 @@ mod tests {
     #[test]
     fn explain_analyze_document_metrics_respect_row_level_security() {
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT private_docs").unwrap();
-        rt.execute_query("ALTER COLLECTION private_docs ENABLE ROW LEVEL SECURITY")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT private_docs");
+        rt.exec("ALTER COLLECTION private_docs ENABLE ROW LEVEL SECURITY");
         for sql in [
             "EXPLAIN ANALYZE SELECT * FROM private_docs",
             "EXPLAIN ANALYZE SELECT COUNT(*) AS n FROM private_docs",
@@ -4459,8 +4245,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (i, raw) in [
             r#"{"org":"org_7","active":true}"#,
             r#"{"org":"other"}"#,
@@ -4507,9 +4292,6 @@ mod tests {
         }
     }
 
-    /// A bitmap knows the numbers 0 to 255. For a range above them it leaves
-    /// every larger number open: 744 of these 1,000 documents, just below the
-    /// 75% at which it gives up. All of them were decoded to return ten.
     #[test]
     fn b725_a_range_of_large_numbers_does_not_decode_the_undecided_documents() {
         use crate::storage::doc_bitmap_cache::{
@@ -4521,8 +4303,7 @@ mod tests {
         let _btc = ScopedDocBitmapCacheOverride::force(true);
         let _on = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for i in 0..1000i64 {
             insert_scan_fixture(
                 &rt,
@@ -4576,10 +4357,7 @@ mod tests {
             probe(300, true),
             (DocBitmapScanOutcome::FallbackToRowScan, 0)
         );
-        // Without another scan to go to, the bitmap still saves a quarter.
         assert_eq!(probe(300, false), (DocBitmapScanOutcome::Handled, 744));
-
-        // A changed document stays in memory and has to be found as well.
         let mut body = Vec::new();
         document_body_codec::encode(
             &[
@@ -4613,7 +4391,6 @@ mod tests {
                 (by_name(&sql), query_records(&rt, &count))
             };
             assert_eq!(expected.len(), rows, "{condition}");
-            // The first questions can still teach the bitmap.
             for _ in 0..3 {
                 assert_records_eq(&by_name(&sql), &expected, &sql);
             }
@@ -4636,8 +4413,7 @@ mod tests {
         let _btc = ScopedDocBitmapCacheOverride::force(true);
         let _on = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for i in 0..1000i64 {
             let other = if i < 600 {
                 Value::Float(7.5)
@@ -4685,7 +4461,6 @@ mod tests {
         }
         let mut counters = CountScan::default();
         assert_eq!(probe("score", &mut counters), DocBitmapScanOutcome::Handled);
-        // The byte-only mask also decoded every score in 256..1000.
         assert_eq!(counters.decoded, 10);
         let sql = "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE other < 10";
         let expected = {
@@ -4706,8 +4481,6 @@ mod tests {
         );
     }
 
-    /// 1. Duplicate keys (`score=10` then `score=90` with `score >= 50`):
-    ///    single-pass last-wins MUST match full entity decode (`score=90` wins!).
     #[test]
     fn duplicate_keys_preserve_last_wins_precedence_for_filter_and_aggregate() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -4715,14 +4488,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT dup_docs")
-            .expect("create doc collection");
-
-        // Build RDOC bodies with duplicate `score` keys:
-        // Doc 1: score=10 then score=90 -> last wins = 90 (MUST match score >= 50)
-        // Doc 2: score=90 then score=10 -> last wins = 10 (MUST NOT match score >= 50)
-        // Doc 3: score=60 (single) -> 60 (MUST match score >= 50)
+        runtime.exec("CREATE DOCUMENT dup_docs");
         let fixtures: [(u64, &[(&str, Value)]); 3] = [
             (
                 1,
@@ -4760,10 +4526,6 @@ mod tests {
 
         let sql_select = "SELECT rid, score, tenant FROM dup_docs WHERE score >= 50 ORDER BY rid";
         let sql_agg = "SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM dup_docs WHERE score >= 50 GROUP BY tenant ORDER BY tenant";
-
-        // Canonical full-document decode (`SELECT *` without a compiled body-field
-        // shortcut) applies RDOC fields in encode order into UnifiedRecord, so the
-        // last duplicate key wins (`rid=1 -> 90`, `rid=2 -> 10`, `rid=3 -> 60`).
         let canonical_rows = {
             let _off = ScopedBorrowedDocScanOverride::force(false);
             query_records(&runtime, "SELECT * FROM dup_docs ORDER BY rid")
@@ -4832,10 +4594,6 @@ mod tests {
         assert_eq!(m_agg.owned_hot_page_clones, 0);
     }
 
-    /// 2. Body vs envelope field collisions:
-    ///    a row with BOTH envelope columns (`score=10`, `env_only=7`) AND an
-    ///    RDOC body (`score=90`) must fall back per-row to full decode so body
-    ///    wins on `score=90` and `env_only=7` remains visible with 100% parity.
     #[test]
     fn body_vs_envelope_field_collision_falls_back_cleanly_with_exact_precedence() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -4843,11 +4601,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT collide_docs")
-            .expect("create doc collection");
-
-        // Row 1: canonical single-source RDOC (borrowed fast path)
+        runtime.exec("CREATE DOCUMENT collide_docs");
         let mut body1 = Vec::new();
         document_body_codec::encode(
             &[
@@ -4860,8 +4614,6 @@ mod tests {
         let mut map1 = StdHashMap::new();
         map1.insert("body".to_string(), Value::Json(body1));
         insert_raw_document_entity(&runtime, "collide_docs", 1, map1);
-
-        // Row 2: extra envelope columns colliding with body (`score=10` in envelope, `score=90` in body, `env_only=7`)
         let mut body2 = Vec::new();
         document_body_codec::encode(
             &[
@@ -4925,10 +4677,6 @@ mod tests {
         );
     }
 
-    /// 3. Dictionary-encoded bodies (`VERSION_DICT` 0x04):
-    ///    verifies single-pass last-wins codec resolution over dict+inline keys
-    ///    AND verifies paged scan cleanly handles a `VERSION_DICT` body without
-    ///    dropping rows or panicking.
     #[test]
     fn dictionary_encoded_bodies_work_end_to_end_and_preserve_last_wins() {
         let mut dict = KeyDictionary::new();
@@ -4967,16 +4715,11 @@ mod tests {
             decode_borrowed_value_at_offset(&dict_body, offsets[2].unwrap()),
             Ok(BorrowedDocValue::Text("second"))
         );
-
-        // In a paged collection without a collection dictionary attached, encountering
-        // a VERSION_DICT body must bail cleanly to the stock path (no panic, exact parity).
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT dict_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT dict_docs");
         let mut map = StdHashMap::new();
         map.insert("body".to_string(), Value::Json(dict_body));
         insert_raw_document_entity(&runtime, "dict_docs", 1, map);
@@ -4999,9 +4742,6 @@ mod tests {
         assert_records_eq(&actual, &expected, "dict_docs fallback");
     }
 
-    /// 4. Nested dotted paths (`meta.org`, `meta.tier`, `body.meta.org`) +
-    ///    mixed numeric types (signed, unsigned, float, NULL, missing) +
-    ///    overlay inserts/updates/deletes.
     #[test]
     fn nested_dotted_paths_mixed_numerics_and_overlay_match_stock_with_zero_page_clones() {
         if crate::runtime::ran_page_counter_test_in_child() {
@@ -5012,9 +4752,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT nested_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT nested_docs");
 
         for i in 1u64..=300 {
             let org = format!("org_{}", i % 6);
@@ -5053,8 +4791,6 @@ mod tests {
             insert_raw_document_entity(&runtime, "nested_docs", i, map);
         }
         runtime.checkpoint().expect("checkpoint");
-
-        // Add live resident overlay mutations (update row 5 + insert row 301).
         let mut upd_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -5128,7 +4864,6 @@ mod tests {
         }
     }
 
-    /// 5. Hard security guardrail: RLS policy MUST force ordinary full record handling.
     #[test]
     fn rls_policy_forces_ordinary_full_record_handling() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -5136,26 +4871,18 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT rls_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT rls_docs");
         for i in 1u64..=40 {
             let owner = if i % 2 == 0 { "alice" } else { "bob" };
             let sql = format!(
                 r#"INSERT INTO rls_docs DOCUMENT VALUES ({{"owner":"{owner}","score":{i}}})"#
             );
-            runtime.execute_query(&sql).expect("insert");
+            runtime.exec(&sql);
         }
         runtime.checkpoint().expect("checkpoint");
 
-        runtime
-            .execute_query("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
-        runtime
-            .execute_query(
-                "CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')",
-            )
-            .expect("create policy");
+        runtime.exec("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY");
+        runtime.exec("CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')");
 
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         auth.bootstrap("admin", "admin-pw").expect("bootstrap");
@@ -5183,8 +4910,6 @@ mod tests {
         assert_eq!(rows[0].get("cnt"), Some(&Value::Integer(20)));
     }
 
-    /// 6. Hard security guardrail: `MASKED WITH` dynamic PII masking MUST force
-    ///    ordinary full record handling and never leak unmasked values.
     #[test]
     fn masked_with_policy_forces_ordinary_full_record_handling() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -5192,9 +4917,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT masked_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT masked_docs");
         for i in 1u64..=20 {
             let email = format!("user{i}@secret.io");
             let mut body = Vec::new();
@@ -5207,8 +4930,6 @@ mod tests {
             insert_raw_document_entity(&runtime, "masked_docs", i, map);
         }
         runtime.checkpoint().expect("checkpoint");
-
-        // Attach a MASKED WITH column contract on `email` and refresh masking registry.
         let mut contract = runtime
             .db()
             .collection_contract("masked_docs")
@@ -5217,21 +4938,9 @@ mod tests {
             .declared_columns
             .push(reddb_engine::catalog::DeclaredColumnContract {
                 name: "email".to_string(),
-                description: None,
-                description_generated: false,
                 data_type: "TEXT".to_string(),
-                sql_type: None,
-                not_null: false,
-                default: None,
-                generated: None,
-                check: None,
                 masking: Some(reddb_types::catalog::ColumnMaskingFunction::Email),
-                compress: None,
-                unique: false,
-                primary_key: false,
-                enum_variants: Vec::new(),
-                array_element: None,
-                decimal_precision: None,
+                ..Default::default()
             });
         runtime
             .db()
@@ -5266,9 +4975,6 @@ mod tests {
         }
     }
 
-    /// 7. Multi-leaf morsel-parallel parity + exact resident `Page::clone`
-    ///    telemetry & internal microbenchmark comparing borrowed zero-copy vs
-    ///    legacy full-entity scan on identical resident pages.
     #[test]
     fn morsel_parallel_paged_document_scan_eliminates_page_clones_and_matches_stock() {
         if crate::runtime::ran_page_counter_test_in_child() {
@@ -5279,9 +4985,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT wide_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT wide_docs");
 
         const ROWS: u64 = 2_400;
         let pad_a = "a".repeat(28);
@@ -5321,11 +5025,7 @@ mod tests {
         let sql_group = "SELECT tenant, COUNT(*) AS cnt, COUNT(balance) AS nn, SUM(balance) AS total FROM wide_docs WHERE score >= 22 AND score < 162 AND risk < 191 GROUP BY tenant ORDER BY tenant";
         let sql_nested =
             "SELECT rid, id, tenant, score FROM wide_docs WHERE meta.org = 'org_3' ORDER BY rid";
-
-        // Warm resident page cache once before measuring both arms on identical warm pages.
         let _ = query_records(&runtime, sql_group);
-
-        // Baseline: stock full-entity scan (B-42 disabled).
         let (stock_group, stock_group_ms, stock_group_clones) = {
             let _off = ScopedBorrowedDocScanOverride::force(false);
             let clones_before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
@@ -5346,8 +5046,6 @@ mod tests {
                 .saturating_sub(clones_before);
             (res, elapsed, clones)
         };
-
-        // B-42: zero-copy borrowed leaf-batched + morsel-parallel scan.
         let (fast_group, fast_group_ms, m_group) = {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _ = take_last_borrowed_doc_scan_metrics();
@@ -5382,8 +5080,6 @@ mod tests {
             stock_group_clones > 0,
             "stock cursor scan clones resident pages"
         );
-
-        // Directly verify 4-worker parallel morsel fan-out over the same multi-leaf tree.
         let manager = runtime
             .db()
             .store()
@@ -5476,25 +5172,16 @@ mod tests {
     fn make_resident_runtime() -> (tempfile::TempDir, RedDBRuntime) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b42b-resident-doc-scan.rdb");
-        // Mirrors HA / Cluster / Serverless / unbacked profiles (`!manager.has_backing()`).
         let opts = RedDBOptions::persistent(&path)
             .with_memory_budget(256 * 1024 * 1024)
             .with_bounded_disk_residency(false)
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("create resident runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         (dir, runtime)
     }
 
-    /// 8. `B-42b`: Full parity on unbacked resident `CollectionModel::Document`
-    ///    collections (`!manager.has_backing()`): filtered/unfiltered SELECT,
-    ///    scalar + GROUP BY aggregates, nested dotted paths, LIMIT/OFFSET,
-    ///    duplicate-key last-wins, extra envelope collisions, moderation-hidden
-    ///    + cleared markers, `Value::Secret` bailout, RLS & MASKED WITH bypass,
-    ///    MVCC snapshot visibility, and multi-segment (`force_seal`) collections.
     #[test]
     fn b42b_resident_document_parity_filters_aggregates_nested_mvcc_and_fallbacks() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -5502,9 +5189,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_resident_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT res_docs")
-            .expect("create res_docs");
+        runtime.exec("CREATE DOCUMENT res_docs");
 
         for i in 1u64..=320 {
             let region = format!("reg_{}", i % 6);
@@ -5535,26 +5220,22 @@ mod tests {
             document_body_codec::encode(&pairs, &mut body).expect("encode resident RDOC");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
-            // Row 19: extra envelope collision (`score=1` in envelope, body wins!)
             if i == 19 {
                 map.insert("score".to_string(), Value::Integer(1));
                 map.insert("env_tag".to_string(), Value::text("envelope"));
             }
-            // Row 23: moderation-pending (MUST be hidden)
             if i == 23 {
                 map.insert(
                     MODERATION_STATUS_FIELD.to_string(),
                     Value::text(MODERATION_STATUS_PENDING),
                 );
             }
-            // Row 29: moderation-rejected (MUST be hidden)
             if i == 29 {
                 map.insert(
                     MODERATION_STATUS_FIELD.to_string(),
                     Value::text(MODERATION_STATUS_REJECTED),
                 );
             }
-            // Row 31: cleared moderation marker (MUST stay visible with full parity)
             if i == 31 {
                 map.insert(MODERATION_STATUS_FIELD.to_string(), Value::text(""));
             }
@@ -5585,8 +5266,6 @@ mod tests {
             "SELECT doc_id FROM res_docs WHERE doc_id IN (23, 29, 31) ORDER BY doc_id",
             "SELECT * FROM res_docs WHERE doc_id = 31",
         ];
-
-        // Verify both single-worker and forced 4-worker parallel morsel parity!
         for forced_workers in [1usize, 4usize] {
             let _w = ScopedResidentDocWorkersOverride::force(forced_workers);
             for sql in queries {
@@ -5617,27 +5296,21 @@ mod tests {
                 );
             }
         }
-
-        // Verify MVCC transaction isolation on resident documents (uncommitted row invisible to autocommit; rolled-back invisible).
         {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(2);
             let before = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
-            runtime.execute_query("BEGIN").expect("begin");
+            runtime.exec("BEGIN");
             runtime
-                .execute_query(
+                .exec(
                     r#"INSERT INTO res_docs DOCUMENT VALUES ({"doc_id":999,"region":"reg_0","score":99,"amount":100})"#,
-                )
-                .expect("tx insert");
+                );
             let during = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
             assert_ne!(during[0].get("cnt"), before[0].get("cnt"));
-            runtime.execute_query("ROLLBACK").expect("rollback");
+            runtime.exec("ROLLBACK");
             let after = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
             assert_eq!(after[0].get("cnt"), before[0].get("cnt"));
         }
-
-        // Verify multi-segment resident collection (`force_seal` across 3 segments: 2 sealed + 1 growing)
-        // matches stock identically in both 1-worker and multi-worker modes!
         mgr.force_seal().expect("seal seg 1");
         for i in 321u64..=420 {
             let mut body = Vec::new();
@@ -5705,12 +5378,7 @@ mod tests {
             assert!(metrics.borrowed_rows >= 450);
             assert_eq!(metrics.owned_hot_page_clones, 0);
         }
-
-        // Verify resident duplicate-key last-wins matches canonical `SELECT *`
-        // (`score=5` then `score=88` -> `88` wins!).
-        runtime
-            .execute_query("CREATE DOCUMENT dup_res_docs")
-            .expect("create dup_res_docs");
+        runtime.exec("CREATE DOCUMENT dup_res_docs");
         let mut dup_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -5741,11 +5409,7 @@ mod tests {
             assert_eq!(gt50.len(), 1);
             assert_eq!(gt50[0].get("score"), Some(&Value::Integer(88)));
         }
-
-        // Verify Value::Secret inside a resident RDOC body cleanly bails out without leaking.
-        runtime
-            .execute_query("CREATE DOCUMENT secret_res_docs")
-            .expect("create secret_res_docs");
+        runtime.exec("CREATE DOCUMENT secret_res_docs");
         let mut sec_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -5762,7 +5426,6 @@ mod tests {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _ = take_last_borrowed_doc_scan_metrics();
             let res = runtime.execute_query("SELECT token FROM secret_res_docs WHERE score = 42");
-            // Either returns stock result or policy error — MUST NOT emit borrowed metrics!
             let _ = res;
             assert!(
                 take_last_borrowed_doc_scan_metrics().is_none(),
@@ -5771,9 +5434,6 @@ mod tests {
         }
     }
 
-    /// 9. `B-42c`: Replicated resident collections lacking a local `CollectionContract`
-    ///    safely activate the resident borrowed scan when storing canonical `RDOC`
-    ///    documents, while contractless non-document SQL tables never activate it.
     #[test]
     fn b42c_contractless_replica_resident_document_uses_borrowed_scan_safely() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -5782,8 +5442,6 @@ mod tests {
 
         let (_dir, runtime) = make_resident_runtime();
         let store = runtime.db().store();
-
-        // Simulate replicated document collection with NO `CollectionContract`.
         let doc_mgr = store.get_or_create_collection("replica_docs");
         assert!(
             runtime.db().collection_contract("replica_docs").is_none(),
@@ -5819,7 +5477,6 @@ mod tests {
                 ))
                 .expect("insert replica doc");
         }
-
         for sql in [
             "SELECT COUNT(*) AS cnt FROM replica_docs WHERE score < 10",
             "SELECT doc_id, region, score FROM replica_docs WHERE score < 10 ORDER BY doc_id",
@@ -5843,8 +5500,6 @@ mod tests {
             assert_eq!(metrics.borrowed_rows, 120);
             assert_eq!(metrics.fallback_entity_rows, 0);
         }
-
-        // Simulate replicated regular SQL table with NO `CollectionContract`: MUST NOT activate borrowed doc scan!
         let tbl_mgr = store.get_or_create_collection("replica_tbl");
         for i in 1u64..=40 {
             let mut map = StdHashMap::new();
@@ -5878,10 +5533,6 @@ mod tests {
         }
     }
 
-    /// 10. `B-42b` Multi-Core Scaling & Speedup Microbenchmark (24,500 resident
-    ///     wide documents in a single `GrowingSegment`): proves exact parity vs
-    ///     stock, massive zero-JSON speedup, clean `1t -> 2t -> 4t -> 8t` parallel
-    ///     morsel fan-out, and `HardwareGreedMode::Yielding` 1-worker throttle.
     #[test]
     fn b42b_resident_morsel_parallel_scaling_and_speedup_24500_docs() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -5889,9 +5540,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_resident_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT scale_docs")
-            .expect("create scale_docs");
+        runtime.exec("CREATE DOCUMENT scale_docs");
 
         const ROWS: u64 = 24_500;
         let pad_a = "a".repeat(32);
@@ -5971,8 +5620,6 @@ mod tests {
         for workers in [1usize, 2, 4, 8] {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(workers);
-
-            // Warm once, then time 3 iterations and take median.
             let _ = query_records(&runtime, sql_group);
             let mut g_runs = Vec::with_capacity(3);
             let mut g_res = Vec::new();
@@ -6024,8 +5671,6 @@ mod tests {
             assert_eq!(n_m.workers_used, workers);
             nested_timings.push((workers, n_runs[1]));
         }
-
-        // Verify HardwareGreedMode::Yielding forces 1-worker execution automatically!
         {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(0);
@@ -6092,59 +5737,34 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .unwrap();
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt
         };
 
         let (alpha_rid, first_rid, null_id_rid) = {
             let rt = open();
-            // Collection 1: documents without an explicit JSON `id` field.
-            rt.execute_query("CREATE DOCUMENT docs_no_id").unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"alpha","score":10})"#,
-            )
-            .unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"beta","score":20})"#,
-            )
-            .unwrap();
-            let alpha_row = rt
-                .execute_query("SELECT rid FROM docs_no_id WHERE name = 'alpha'")
-                .unwrap();
+            rt.exec("CREATE DOCUMENT docs_no_id");
+            rt.exec(r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"alpha","score":10})"#);
+            rt.exec(r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"beta","score":20})"#);
+            let alpha_row = rt.exec("SELECT rid FROM docs_no_id WHERE name = 'alpha'");
             let alpha_rid = match alpha_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
                 other => panic!("expected alpha rid, got {other:?}"),
             };
-
-            // Collection 2: documents WITH an explicit JSON `id` field, including
-            // a deliberate collision with the first document's physical `rid`
-            // and an explicit `"id": null`.
-            rt.execute_query("CREATE DOCUMENT docs_with_id").unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#,
-            )
-            .unwrap();
-            let first_row = rt
-                .execute_query("SELECT rid FROM docs_with_id WHERE name = 'first'")
-                .unwrap();
+            rt.exec("CREATE DOCUMENT docs_with_id");
+            rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#);
+            let first_row = rt.exec("SELECT rid FROM docs_with_id WHERE name = 'first'");
             let first_rid = match first_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
                 other => panic!("expected first rid, got {other:?}"),
             };
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 r#"INSERT INTO docs_with_id DOCUMENT VALUES ({{"id":{first_rid},"name":"second"}})"#
-            ))
-            .unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
-            )
-            .unwrap();
-            let null_row = rt
-                .execute_query("SELECT rid FROM docs_with_id WHERE name = 'null_id'")
-                .unwrap();
+            ));
+            rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":null,"name":"null_id"})"#);
+            let null_row = rt.exec("SELECT rid FROM docs_with_id WHERE name = 'null_id'");
             let null_id_rid = match null_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
@@ -6152,27 +5772,19 @@ mod tests {
             };
 
             let verify = |rt: &RedDBRuntime, phase: &str| {
-                // 1a. Plain `WHERE id = <rid>` resolves via logical_id fallback.
-                let hit_plain = rt
-                    .execute_query(&format!(
-                        "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
-                    ))
-                    .unwrap();
+                let hit_plain = rt.exec(&format!(
+                    "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
+                ));
                 assert_eq!(hit_plain.result.records.len(), 1, "{phase}: plain id hit");
                 assert_eq!(
                     hit_plain.result.records[0].get("name"),
                     Some(&Value::text("alpha")),
                     "{phase}: plain id name"
                 );
-
-                // 1b. Range filter forces borrowed document scan directly and proves
-                //     `DocFieldFallback::LogicalId` executes inside `document_scan.rs`.
                 let _ = take_last_borrowed_doc_scan_metrics();
-                let hit_borrowed = rt
-                    .execute_query(&format!(
-                        "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
-                    ))
-                    .unwrap();
+                let hit_borrowed = rt.exec(&format!(
+                    "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
+                ));
                 assert_eq!(
                     hit_borrowed.result.records.len(),
                     1,
@@ -6188,38 +5800,27 @@ mod tests {
                     m.borrowed_rows >= 2,
                     "{phase}: expected borrowed scan, got {m:?}"
                 );
-
-                // 2. Explicit `body.id` must NOT fall back to logical_id.
-                let body_miss = rt
-                    .execute_query(&format!(
-                        "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
-                    ))
-                    .unwrap();
+                let body_miss = rt.exec(&format!(
+                    "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
+                ));
                 assert_eq!(
                     body_miss.result.records.len(),
                     0,
                     "{phase}: body.id must not fall back to logical_id"
                 );
-
-                // 3. Explicit JSON `"id": 50` wins over logical_id.
-                let by_50 = rt
-                    .execute_query("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50")
-                    .unwrap();
+                let by_50 = rt.exec("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50");
                 assert_eq!(by_50.result.records.len(), 1, "{phase}: explicit id=50");
                 assert_eq!(
                     by_50.result.records[0].get("name"),
                     Some(&Value::text("first"))
                 );
-
-                // 4. Collision check on BOTH plain & borrowed scan: `WHERE id = <first_rid>`
-                //    matches ONLY `"second"` (explicit body `"id": <first_rid>`), NEVER `"first"`!
                 for sql in [
                     format!("SELECT name FROM docs_with_id WHERE id = {first_rid}"),
                     format!(
                         "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
                     ),
                 ] {
-                    let by_collision = rt.execute_query(&sql).unwrap();
+                    let by_collision = rt.exec(&sql);
                     assert_eq!(
                         by_collision.result.records.len(),
                         1,
@@ -6230,15 +5831,13 @@ mod tests {
                         Some(&Value::text("second"))
                     );
                 }
-
-                // 5. Explicit JSON `"id": null` must NOT fall back to logical_id.
                 for sql in [
                     format!("SELECT name FROM docs_with_id WHERE id = {null_id_rid}"),
                     format!(
                         "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
                     ),
                 ] {
-                    let by_null_rid = rt.execute_query(&sql).unwrap();
+                    let by_null_rid = rt.exec(&sql);
                     assert_eq!(
                         by_null_rid.result.records.len(),
                         0,
@@ -6252,15 +5851,11 @@ mod tests {
             verify(&rt, "post_checkpoint");
             (alpha_rid, first_rid, null_id_rid)
         };
-
-        // Cold reopen (paged backing active).
         let reopened = open();
         let _ = take_last_borrowed_doc_scan_metrics();
-        let hit = reopened
-            .execute_query(&format!(
-                "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
-            ))
-            .unwrap();
+        let hit = reopened.exec(&format!(
+            "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
+        ));
         assert_eq!(hit.result.records.len(), 1, "cold_reopen: id fallback hit");
         assert_eq!(
             hit.result.records[0].get("name"),
@@ -6272,22 +5867,18 @@ mod tests {
             "cold_reopen: expected borrowed scan, got {m:?}"
         );
 
-        let by_collision = reopened
-            .execute_query(&format!(
-                "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
-            ))
-            .unwrap();
+        let by_collision = reopened.exec(&format!(
+            "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
+        ));
         assert_eq!(by_collision.result.records.len(), 1);
         assert_eq!(
             by_collision.result.records[0].get("name"),
             Some(&Value::text("second"))
         );
 
-        let by_null_rid = reopened
-            .execute_query(&format!(
-                "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
-            ))
-            .unwrap();
+        let by_null_rid = reopened.exec(&format!(
+            "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
+        ));
         assert_eq!(by_null_rid.result.records.len(), 0);
     }
 
@@ -6297,8 +5888,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let item = |price| Value::Json(format!(r#"{{"price":{price}}}"#).into_bytes());
         for (index, (tags, items)) in [
             (
@@ -6439,8 +6029,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (index, tags) in [
             r#"["cor10"]"#,
             r#"["cor1","cor1"]"#,
@@ -6486,8 +6075,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let hit = Value::Array(vec![Value::text("premium")]);
         let miss = Value::Array(vec![Value::text("regular")]);
         for (index, mut fields) in [

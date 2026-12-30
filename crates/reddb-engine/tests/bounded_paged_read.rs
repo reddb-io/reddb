@@ -102,7 +102,6 @@ fn the_newest_base_rows_come_first_also_when_ids_have_large_gaps() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
     let manager = SegmentManager::new("sample");
     let row = |id: u64| UnifiedEntity::table_row(EntityId::new(id), "sample", id, vec![]);
-    // Other collections have taken the IDs in between.
     let ids: Vec<u64> = (1..=50).chain([5_000, 5_001, 5_002, 5_003]).collect();
     for id in &ids {
         tree.insert(
@@ -132,7 +131,6 @@ fn the_newest_base_rows_come_first_also_when_ids_have_large_gaps() {
     );
     assert!(newest(0).is_empty());
     assert_eq!(newest(2), [5_002, 5_003]);
-    // One is deleted, and one that is only in memory isn't a base row.
     assert!(manager.delete(EntityId::new(5_001)).expect("delete"));
     manager.insert(row(6_000)).expect("insert");
     let found = newest(10);
@@ -788,7 +786,6 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
         tree.insert(&id.to_be_bytes(), &noise(1000))
             .expect("base record");
     }
-    // Removing an oversized cold record must not materialize its payload.
     tree.insert(&41_u64.to_be_bytes(), &noise(256 * 1024))
         .expect("base overflow");
     let base = PagedCollection::new(tree);
@@ -1254,7 +1251,6 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
             &serialize_entity_record(&entity, None, 11),
         )
         .expect("record");
-        // ID 5 simulates a fingerprint collision: it must not become a key match.
         let fingerprint = if id == 5 {
             wanted
         } else {
@@ -1306,7 +1302,6 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
             .expect("historical candidate"),
         Some(EntityId::new(3))
     );
-    // A candidate referencing a missing physical row is corruption, not absence.
     data.delete(&4_u64.to_be_bytes())
         .expect("injected broken index reference");
     assert!(matches!(
@@ -1353,7 +1348,6 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
         }
         data.insert(&id.to_be_bytes(), &serialize_entity_record(&row, None, 11))
             .expect("base");
-        // Include a deliberately colliding fingerprint for a different key.
         let fingerprint =
             reddb_file::native_key_index::fingerprint(if id == 4 { "wanted" } else { key });
         keys.insert(
@@ -1493,8 +1487,6 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
     }
     let root = tree.root_page_id();
     manager.install_paged_backing(PagedCollection::new(tree), root, 11, 128 * 1024, 100);
-    // The first and the last base row are gone, one comes back changed, one is
-    // only changed, and new rows are before, between and after those of the base.
     for id in [10, 500, 1_000] {
         assert!(manager.delete(EntityId::new(id)).expect("delete"));
     }
@@ -1511,7 +1503,6 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
         .visit_base_and_changes(
             usize::MAX,
             |entity, metadata| {
-                // Left out: the base row stays, and a new one isn't copied.
                 if [15, 30].contains(&entity.id.raw()) {
                     return None;
                 }

@@ -10,13 +10,6 @@ use reddb_rql::ast::PolicyAction;
 
 const COLLECTIONS_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
 
-// Collections / entities data-plane routes. The legacy dispatcher served
-// these from the untyped `/collections/*`, `/entities/*` and top-level
-// (`/export`, `/exports`, `/checkpoint`, `/indexes/rebuild`) arms —
-// authenticated user, public listener only, quota-gated, no ops policy;
-// per-collection IAM is enforced inline in the id dispatch exactly as the
-// legacy arms did via `check_collection_http_policy`. The discovered group
-// reproduces that surface/auth/middleware shape.
 const COLLECTIONS_USER: RouteGroupDefaults = RouteGroupDefaults {
     family: "collections",
     audience: RouteAudience::Client,
@@ -87,7 +80,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         collections_aliases!(RouteMethod::Any, "/v1/rest/*"),
         rest_collections,
     ),
-    // Collection-level DDL / listing.
     RouteEntry::with_aliases(
         "collections.list",
         RouteMethod::Get,
@@ -109,11 +101,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         collections_aliases!(RouteMethod::Delete, "/v1/collections/:collection"),
         collections_drop,
     ),
-    // Per-collection reads. (`/exports`, `/export`, `/checkpoint`,
-    // `/indexes/rebuild`, `/collections/:collection/indexes` and
-    // `/collections/:collection/indexes/rebuild` are already owned by the
-    // physical route family — see physical.route.rs — so they are not
-    // re-declared here.)
     RouteEntry::with_aliases(
         "collections.schema",
         RouteMethod::Get,
@@ -135,7 +122,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         collections_aliases!(RouteMethod::Get, "/v1/collections/:collection/chain-tip"),
         collections_chain_tip,
     ),
-    // Entity CRUD (`/collections/:collection/entities/:id`).
     RouteEntry::with_aliases(
         "collections.entities.get",
         RouteMethod::Get,
@@ -170,7 +156,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         ),
         collections_entities_delete,
     ),
-    // Integrity / chain admin actions (admin-token gated inside the handler).
     RouteEntry::with_aliases(
         "collections.verify_chain",
         RouteMethod::Post,
@@ -191,7 +176,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         ),
         collections_clear_integrity_flag,
     ),
-    // Tree endpoints.
     RouteEntry::with_aliases(
         "collections.trees.create",
         RouteMethod::Post,
@@ -259,7 +243,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         ),
         collections_trees_drop,
     ),
-    // Bulk create endpoints.
     RouteEntry::with_aliases(
         "collections.bulk.documents",
         RouteMethod::Post,
@@ -301,7 +284,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         ),
         collections_bulk_vectors,
     ),
-    // Single-item create endpoints.
     RouteEntry::with_aliases(
         "collections.rows.create",
         RouteMethod::Post,
@@ -344,7 +326,6 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = &[
         collections_aliases!(RouteMethod::Post, "/v1/collections/:collection/documents"),
         collections_documents_create,
     ),
-    // Vector search endpoints.
     RouteEntry::with_aliases(
         "collections.similar",
         RouteMethod::Post,
@@ -372,9 +353,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     );
     registry.routes(COLLECTIONS_USER, COLLECTIONS_ROUTES);
 }
-
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
 
 fn admin_rest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.manage_rest_publication(req.matched.params.get("collection")?, req))
@@ -479,7 +457,6 @@ fn collections_verify_chain(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     if !admin_token_ok(req.headers) {
         return Some(json_error(401, "verify-chain requires admin token"));
     }
-    // Without that token, a caller needs the right to read the ledger.
     if read_admin_token().is_none() {
         if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
             return Some(deny);

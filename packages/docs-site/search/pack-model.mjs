@@ -1,5 +1,3 @@
-// Regenerate only when deliberately updating the vendored docs model.
-// Usage: node packages/docs-site/search/pack-model.mjs [download-directory]
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'

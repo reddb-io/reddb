@@ -1,12 +1,9 @@
-//! Five-field cron rules evaluated against a bundled IANA time zone database.
 use jiff::{civil::Date, tz::TimeZone, Timestamp};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
-// Gregorian dates and weekdays repeat every 400 years. The extra days cover
-// offset changes between the endpoints of that civil calendar cycle.
 const SEARCH_MS: i64 = (146_097 + 2) * DAY_MS;
 const MAX_EXPRESSION_LEN: usize = 256;
 const MAX_ZONE_LEN: usize = 64;
@@ -46,7 +43,6 @@ impl fmt::Display for CronSchedule {
 }
 
 impl CronSchedule {
-    /// Parse a bare five-field expression with an explicit IANA zone.
     pub fn new(expression: &str, timezone: &str) -> Result<Self, String> {
         if expression.len() > MAX_EXPRESSION_LEN {
             return Err("cron expression is too long".into());
@@ -60,7 +56,6 @@ impl CronSchedule {
         let zone = timezone_from_name(timezone)?;
         let name = zone.iana_name().unwrap_or("UTC");
         let weekday_mask = parse_field(weekday, 0, 7, WEEKDAYS)?;
-        // Sunday may be written as either 0 or 7.
         let sunday = (weekday_mask >> 7) & 1;
         let encoded = format!("{minute} {hour} {day} {month} {weekday} [{name}]");
         let day_and_weekday = day.starts_with('*') || weekday.starts_with('*');
@@ -83,7 +78,6 @@ impl CronSchedule {
         })
     }
 
-    /// Accept the lossless text representation or a bare expression.
     pub fn parse(input: &str, default_timezone: &str) -> Result<Self, String> {
         if let Some((expression, zone)) = input.strip_suffix(']').and_then(|s| s.rsplit_once(" ["))
         {
@@ -92,7 +86,6 @@ impl CronSchedule {
         Self::new(input, default_timezone)
     }
 
-    /// Decode a persisted rule. Its effective time zone is mandatory.
     pub fn from_encoded(input: &str) -> Result<Self, String> {
         let (expression, zone) = input
             .strip_suffix(']')
@@ -105,8 +98,6 @@ impl CronSchedule {
         &self.encoded
     }
 
-    /// Calendar axes used by the inverted index, in minute, hour, month,
-    /// day-of-month and weekday order. The flag selects Vixie day conjunction.
     pub fn index_fields(&self) -> (&str, [u64; 5], bool) {
         (
             self.zone.iana_name().unwrap_or("UTC"),
@@ -115,12 +106,10 @@ impl CronSchedule {
         )
     }
 
-    /// Find the first scheduled instant at or after the supplied instant.
     pub fn next(&self, start_ms: i64) -> Result<Option<i64>, String> {
         self.first_in_window(start_ms, None)
     }
 
-    /// Test the half-open interval [start, end).
     pub fn overlaps(&self, start_ms: i64, end_ms: i64) -> Result<bool, String> {
         if end_ms < start_ms {
             return Err("cron window end precedes its start".into());
@@ -128,7 +117,6 @@ impl CronSchedule {
         Ok(self.first_in_window(start_ms, Some(end_ms))?.is_some())
     }
 
-    /// Scheduled instants in [start_ms, end_ms), in absolute time order.
     pub fn occurrences(
         &self,
         start_ms: i64,
@@ -142,8 +130,6 @@ impl CronSchedule {
             let start = cursor.take()?;
             match self.first_in_window(start, Some(end_ms)) {
                 Ok(Some(instant)) => {
-                    // Offsets can change by sub-minute amounts in historical
-                    // IANA data. Resume one millisecond after the match.
                     cursor = Some(instant + 1);
                     Some(Ok(instant))
                 }
@@ -164,9 +150,6 @@ impl CronSchedule {
         if end_ms <= start_ms || !self.possible_date {
             return Ok(None);
         }
-
-        // Search each constant-offset segment in instant order. This naturally
-        // skips local gaps and visits each side of a local fold independently.
         let mut segment_start = start;
         for transition in self.zone.following(start) {
             let boundary = transition.timestamp();
@@ -229,9 +212,6 @@ impl CronSchedule {
     }
 }
 
-/// Union of local field values at minute boundaries in [start, end).
-/// Combining fields from different hours or dates is conservative. Callers
-/// must recheck the schedule. Bound work for long windows by declining the probe.
 pub fn index_window_fields(timezone: &str, start_ms: i64, end_ms: i64) -> Option<[u64; 5]> {
     let span = end_ms.checked_sub(start_ms)?;
     if !(0..=31 * DAY_MS).contains(&span) {
@@ -248,7 +228,6 @@ pub fn index_window_fields(timezone: &str, start_ms: i64, end_ms: i64) -> Option
         let until = boundary.map_or(end_ms, |t| end_ms.min(t.as_millisecond()));
         let offset = i64::from(zone.to_offset(from).seconds()) * 1000;
         let local = from.as_millisecond() + offset;
-        // First whole civil minute on or after the segment start.
         let mut first = local.div_euclid(MINUTE_MS) + i64::from(local.rem_euclid(MINUTE_MS) != 0);
         let last = (until + offset - 1).div_euclid(MINUTE_MS);
         while first <= last {
@@ -272,7 +251,6 @@ pub fn index_window_fields(timezone: &str, start_ms: i64, end_ms: i64) -> Option
     Some(masks)
 }
 
-/// Resolve the optional type modifier before writing a column declaration.
 pub fn column_timezone(sql_type: &crate::SqlTypeName) -> Result<&str, String> {
     match sql_type.modifiers.as_slice() {
         [] => Ok("UTC"),
@@ -297,7 +275,6 @@ fn timezone_from_name(name: &str) -> Result<TimeZone, String> {
     TZDB.get(name).map_err(|error| error.to_string())
 }
 
-/// SQL constructor shared by value evaluation and literal folding.
 pub fn construct(args: &[crate::Value]) -> Result<crate::Value, String> {
     use crate::Value;
     let schedule = match args {

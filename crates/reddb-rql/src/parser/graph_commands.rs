@@ -1,12 +1,9 @@
-//! Graph Command Parser: GRAPH NEIGHBORHOOD | SHORTEST_PATH | TRAVERSE | CENTRALITY | ...
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{GraphCommand, GraphCommandOrderBy, QueryExpr};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse: GRAPH subcommand ...
     pub fn parse_graph_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Graph)?;
         match self.peek().clone() {
@@ -39,9 +36,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse: GRAPH NEIGHBORHOOD 'source' [DEPTH n] [DIRECTION outgoing|incoming|both] [EDGES IN ('label', ...)]
     fn parse_graph_neighborhood(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume NEIGHBORHOOD
+        self.advance()?;
         let source = self.parse_string()?;
         let mut depth = 3;
         let mut direction = "outgoing".to_string();
@@ -67,10 +63,9 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: GRAPH SHORTEST_PATH [FROM] 'source' TO 'target' [ALGORITHM bfs|dijkstra] [DIRECTION dir] [ORDER BY metric [ASC|DESC]] [LIMIT n]
     fn parse_graph_shortest_path(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume SHORTEST_PATH
-        let _ = self.consume(&Token::From)?; // optional FROM (docs syntax)
+        self.advance()?;
+        let _ = self.consume(&Token::From)?;
         let source = self.parse_string()?;
         self.expect(Token::To)?;
         let target = self.parse_string()?;
@@ -102,10 +97,9 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: GRAPH TRAVERSE [FROM] 'source' [STRATEGY bfs|dfs] [DEPTH n | MAX_DEPTH n] [DIRECTION dir] [EDGES IN ('label', ...)]
     fn parse_graph_traverse(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume TRAVERSE
-        let _ = self.consume(&Token::From)?; // optional FROM (docs syntax)
+        self.advance()?;
+        let _ = self.consume(&Token::From)?;
         let source = self.parse_string()?;
         let mut strategy = "bfs".to_string();
         let mut depth: u32 = 5;
@@ -147,9 +141,8 @@ impl<'a> Parser<'a> {
         Ok(labels)
     }
 
-    /// Parse: GRAPH CENTRALITY [ALGORITHM degree|closeness|betweenness|eigenvector|pagerank] [ORDER BY metric [ASC|DESC]] [LIMIT n]
     fn parse_graph_centrality(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume CENTRALITY
+        self.advance()?;
         let mut algorithm: Option<String> = None;
         let mut limit: Option<u32> = None;
         let mut order_by: Option<GraphCommandOrderBy> = None;
@@ -159,8 +152,6 @@ impl<'a> Parser<'a> {
             } else if order_by.is_none() && self.consume(&Token::Order)? {
                 order_by = Some(self.parse_graph_order_by_tail()?);
             } else if limit.is_none() && self.consume(&Token::Limit)? {
-                // `parse_integer` already rejects a leading `-` at the
-                // integer slot, so the value is always non-negative here.
                 let n = self.parse_integer()?;
                 limit = Some(n as u32);
             } else {
@@ -174,9 +165,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: GRAPH COMMUNITY [ALGORITHM label_propagation|louvain] [MAX_ITERATIONS n] [ORDER BY metric [ASC|DESC]] [LIMIT n] [RETURN ASSIGNMENTS]
     fn parse_graph_community(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume COMMUNITY
+        self.advance()?;
         let mut algorithm: Option<String> = None;
         let mut max_iterations: Option<u32> = None;
         let mut limit: Option<u32> = None;
@@ -193,7 +183,6 @@ impl<'a> Parser<'a> {
                 let n = self.parse_integer()?;
                 limit = Some(n as u32);
             } else if !return_assignments && self.consume(&Token::Return)? {
-                // RETURN ASSIGNMENTS — emit per-node node→community rows (#660)
                 let target = self.expect_ident_or_keyword()?;
                 if !target.eq_ignore_ascii_case("assignments") {
                     return Err(ParseError::expected(
@@ -216,9 +205,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: GRAPH COMPONENTS [MODE connected|weak|strong] [ORDER BY metric [ASC|DESC]] [LIMIT n]
     fn parse_graph_components(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume COMPONENTS
+        self.advance()?;
         let mut mode: Option<String> = None;
         let mut limit: Option<u32> = None;
         let mut order_by: Option<GraphCommandOrderBy> = None;
@@ -253,9 +241,8 @@ impl<'a> Parser<'a> {
         Ok(GraphCommandOrderBy { metric, ascending })
     }
 
-    /// Parse: GRAPH CYCLES [MAX_LENGTH n]
     fn parse_graph_cycles(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume CYCLES
+        self.advance()?;
         let max_length = if self.consume(&Token::MaxLength)? {
             self.parse_integer()? as u32
         } else {
@@ -264,21 +251,18 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::GraphCommand(GraphCommand::Cycles { max_length }))
     }
 
-    /// Parse: GRAPH CLUSTERING
     fn parse_graph_clustering(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume CLUSTERING
+        self.advance()?;
         Ok(QueryExpr::GraphCommand(GraphCommand::Clustering))
     }
 
-    /// Parse: GRAPH TOPOLOGICAL_SORT
     fn parse_graph_topological_sort(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume TOPOLOGICAL_SORT
+        self.advance()?;
         Ok(QueryExpr::GraphCommand(GraphCommand::TopologicalSort))
     }
 
-    /// Parse: GRAPH PROPERTIES ['<id-or-label>']
     fn parse_graph_properties(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume PROPERTIES
+        self.advance()?;
         let source = if matches!(self.peek(), Token::String(_)) {
             Some(self.parse_string()?)
         } else {

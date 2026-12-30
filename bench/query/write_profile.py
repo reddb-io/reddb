@@ -12,7 +12,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from local_matrix import command, inspect
 
-
 def parse_trace(text):
     pending = {}
     calls = []
@@ -42,9 +41,7 @@ def parse_trace(text):
                           "returned": int(returned), "seconds": float(duration)})
         elif "fsync(" in body or "fdatasync(" in body or "resumed>" in body:
             unmatched.append(line)
-        # Signal and process-exit annotations are retained in the raw trace.
     return {"calls": calls, "pending": pending, "unmatched": unmatched}
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -139,7 +136,6 @@ def main():
         result["finished_unix_ms"] = int(time.time() * 1000)
         filename = "write-profile-stacks.json" if args.stack_traces else "write-profile.json"
         (args.out / filename).write_bytes((json.dumps(result, indent=2) + "\n").encode())
-
 
 if __name__ == "__main__":
     main()

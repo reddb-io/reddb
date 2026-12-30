@@ -1,25 +1,7 @@
+use crate::runtime_ext::{exec, only_record, rt as runtime};
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "{:?}",
-        result.result.records
-    );
-    &result.result.records[0]
-}
 
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
@@ -53,10 +35,6 @@ fn err_string(rt: &RedDBRuntime, sql: &str) -> String {
 
 #[test]
 fn unmarked_updates_resolve_row_document_and_kv_models_from_catalog() {
-    // ADR 0067 (#1711): the DOCUMENTS/ROWS/KV markers are gone. An unmarked
-    // UPDATE resolves the collection's model from the catalog — a table gets
-    // row semantics, a document collection gets document semantics, a KV
-    // collection gets KV semantics — without any marker.
     let rt = runtime();
     exec(&rt, "CREATE TABLE accounts (id INT, status TEXT)");
     exec(&rt, "INSERT INTO accounts (id, status) VALUES (1, 'new')");
@@ -187,11 +165,6 @@ fn implicit_dynamic_collections_accept_supported_explicit_targets() {
 
 #[test]
 fn removed_document_marker_is_rejected_and_graph_marker_still_gated_by_model() {
-    // ADR 0067 (#1711): the DOCUMENTS/ROWS/KV markers are removed, so a
-    // `DOCUMENTS` marker on any collection is a didactic parse rejection — it
-    // no longer reaches the model-contract gate. NODES/EDGES survive, so a
-    // graph marker on a non-graph collection still surfaces the model-contract
-    // error before any mutation.
     let rt = runtime();
     exec(&rt, "CREATE TABLE accounts (id INT, status TEXT)");
     exec(&rt, "INSERT INTO accounts (id, status) VALUES (1, 'new')");
@@ -214,9 +187,6 @@ fn removed_document_marker_is_rejected_and_graph_marker_still_gated_by_model() {
 
 #[test]
 fn dotted_set_target_is_rejected_off_a_document_collection() {
-    // ADR 0067 (#1711): dotted assignment targets parse for every collection
-    // but are legal only on a document collection; off-model the analyzer
-    // rejects them before any mutation.
     let rt = runtime();
     exec(&rt, "CREATE TABLE ledger (id INT, status TEXT)");
     exec(&rt, "INSERT INTO ledger (id, status) VALUES (1, 'new')");

@@ -1,33 +1,3 @@
-//! Frozen RDOC / Document Bitmap-Cache Pilot.
-//!
-//! Accelerates repeated filtered scans over immutable paged V14 Document
-//! collections (and their live resident / `FrozenOverlay` mutations) using a
-//! three-tier, memory-budgeted side index bound to an immutable published
-//! `PagedCollection` generation (`Weak<dyn CollectionRead>` + cryptographic
-//! `sealed_primary_image()` + `backing_revision` + `total_entities`):
-//!
-//! - **Level 3 (`BitSlice`)**: Page-OR bloom unions + exact 64-row field
-//!   presence/non-null bitmaps + 8-bitplane numeric bit-slices (`0..=255` +
-//!   `valid` mask) for integer range/equality comparisons.
-//! - **Level 2 (`ExactMask`)**: Page-OR bloom unions + exact 64-row field
-//!   presence/non-null bitmaps (eliminates Bloom collisions and disjoint-field
-//!   false positives).
-//! - **Level 1 (`PageOr`)**: 24-byte per-leaf Bloom union summary (skips whole
-//!   leaves for absent fields even when the exact field set differs).
-//! - **Level 0 (`Dropped`)**: Shed cleanly under tight memory limits.
-//!
-//! Safety invariants:
-//! - Every scan candidate and every overlay row is rechecked by the
-//!   authoritative RDOC filter, MVCC snapshot visibility, RLS/policy, and TTL.
-//! - Corrupt touched leaves still fail integrity verification cleanly; a
-//!   skipped leaf is never substituted for integrity scrubbing.
-//! - Passive repeat/churn admission avoids learning overhead on one-off queries
-//!   or churning generations, and dense predicates (`>= 75%` surviving rows)
-//!   fall back to sequential scans unless a complete count is proven.
-//! - Charged into `MemoryPool::IndexMemory`, sheds gracefully (`Level 3 -> 2 ->
-//!   1 -> 0`) under memory pressure, and can be disabled independently via
-//!   `REDDB_DISABLE_DOC_BITMAP_CACHE=1`.
-
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -51,33 +21,21 @@ use crate::storage::geo_envelope::{
     record_hollow_fallback, GeoPageEnvelope, GeoQueryRegion, H3CellLeafBloom,
 };
 
-/// Environment variable disabling the Frozen RDOC Document Bitmap-Cache pilot
-/// (`1` / `true` / `yes` / `on` forces stock row scans on all Document queries).
 pub const DISABLE_DOC_BITMAP_CACHE_ENV: &str = "REDDB_DISABLE_DOC_BITMAP_CACHE";
 
-/// Minimum physical base row count required before caching a document bitmap
-/// index (keeps tiny collections at zero cache overhead).
 pub const MIN_DOC_BITMAP_ROWS: u64 = 64;
 
-/// Maximum distinct top-level document field names indexed per cached query.
 const MAX_BITMAP_FIELDS: usize = 8;
 
-/// Maximum top-level document field name length eligible for bitmap indexing.
 const MAX_FIELD_NAME_BYTES: usize = 256;
 
-/// Short gap threshold (in empty leaves) below which `skip_record()` beats a
-/// fresh B-tree root seek (`cursor_from_id`), matching `bitmap-lab/src/scan.rs`.
 const SHORT_EMPTY_LEAF_GAP: usize = 3;
 
-/// Default hard ceiling for global retained document bitmap payload when a
-/// runtime memory budget is not explicitly narrowed (16 MiB).
 const DEFAULT_GLOBAL_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-/// Minimum budget retained for a single collection when global budget allows.
 const MIN_COLLECTION_BUDGET_BYTES: usize = 4 * 1024;
 
 static DOC_BITMAP_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
-/// Test-only runtime override (`0` = follow env, `1` = force disabled, `2` = force enabled).
 static DOC_BITMAP_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static DOC_BITMAP_LEARNS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DOC_BITMAP_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -86,8 +44,6 @@ static DOC_BITMAP_PAGES_SKIPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DOC_BITMAP_ROWS_SKIPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DOC_BITMAP_EVICTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Returns whether the Frozen RDOC Document Bitmap-Cache pilot is enabled
-/// (defaults to `true`; set `REDDB_DISABLE_DOC_BITMAP_CACHE=1` to roll back).
 #[inline]
 pub fn doc_bitmap_cache_enabled() -> bool {
     match DOC_BITMAP_OVERRIDE.load(Ordering::Relaxed) {
@@ -107,8 +63,6 @@ pub fn doc_bitmap_cache_enabled() -> bool {
     })
 }
 
-/// Cumulative telemetry snapshot for the Frozen RDOC Document Bitmap-Cache
-/// exported on `GET /metrics`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DocBitmapCacheStatsSnapshot {
     pub enabled: bool,
@@ -120,7 +74,6 @@ pub struct DocBitmapCacheStatsSnapshot {
     pub evictions_total: u64,
 }
 
-/// Read cumulative Frozen RDOC Document Bitmap-Cache process counters.
 pub fn doc_bitmap_cache_stats_snapshot() -> DocBitmapCacheStatsSnapshot {
     DocBitmapCacheStatsSnapshot {
         enabled: doc_bitmap_cache_enabled(),
@@ -273,7 +226,6 @@ fn parse_geo_compare_expr_ordered<'a>(
     op: CompareOp,
     rhs: &'a Expr,
 ) -> Option<ParsedGeoExpr<'a>> {
-    // 1. `GEO_WITHIN(col, POLYGON(...)) = TRUE`
     if let Some(pred) = reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs) {
         let table = match lhs {
             Expr::FunctionCall { args, .. } => match args.first() {
@@ -292,8 +244,6 @@ fn parse_geo_compare_expr_ordered<'a>(
             region,
         });
     }
-
-    // 2. `GEO_DISTANCE(col, lat, lon) < r` / `<= r` or `HAVERSINE(col, lat, lon) < r` / `<= r`
     if !matches!(op, CompareOp::Lt | CompareOp::Le) {
         return None;
     }
@@ -323,29 +273,18 @@ fn parse_geo_compare_expr_ordered<'a>(
     })
 }
 
-/// Two-sided conservative bitmask over a 64-row word.
-///
-/// A row bit may be set in both `yes` and `no` when the index cannot decide
-/// that row (e.g., an unindexed predicate, Bloom collision, or numeric value
-/// outside `0..=255`). Negation swaps `yes` and `no` so an uncertain row
-/// always survives to authoritative RDOC evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MaybeMask {
     pub yes: u64,
     pub no: u64,
 }
 
-/// Exact per-field presence and non-null 64-row word masks.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct FieldBits {
     pub present: u64,
     pub nonnull: u64,
 }
 
-/// 8-bitplane bit-slice over `0..=255` integer values in one 64-row word.
-///
-/// For invalid bytes only, plane 7 marks integers known to be at least 256.
-/// Negative and non-integer values carry neither flag. No extra plane is stored.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct NumericPlanes {
     pub valid: u64,
@@ -355,8 +294,6 @@ pub(crate) struct NumericPlanes {
 impl NumericPlanes {
     #[inline]
     pub(crate) fn add(&mut self, value: &Value, bit: u64) {
-        // Each bit is populated once in a zeroed word of an immutable image.
-        // The high plane is free when the value is outside the byte domain.
         let byte = match value {
             Value::Integer(256..) | Value::BigInt(256..) | Value::UnsignedInteger(256..) => {
                 self.bits[7] |= bit;
@@ -437,55 +374,36 @@ impl NumericPlanes {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BitmapExpr {
-    /// SQL `field IS NULL` (true when missing OR explicit `Value::Null`).
     IsNull(usize),
-    /// SQL `field IS NOT NULL` (true when present AND `!= Value::Null`).
     IsNotNull(usize),
-    /// Exact explicit `Value::Null` equality (`field = NULL` under RedDB runtime equality).
     EqNull(usize),
-    /// Integer comparison (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`) against an exact `i64` bound.
     CompareInt {
         field: usize,
         op: CompareOp,
         bound: i64,
     },
-    /// Integer `BETWEEN low AND high` (inclusive).
     BetweenInt {
         field: usize,
         low: i64,
         high: i64,
     },
-    /// Predicate that can only match when `field` exists with a non-null value
-    /// (e.g. non-integer `=`, `<`, `LIKE`, `IN` without `NULL`).
     RequiresNonNull(usize),
-    /// Predicate that can only match when `field` exists (including explicit `Value::Null`,
-    /// e.g. non-integer `!=` or `IN` containing `NULL`).
     RequiresPresent(usize),
-    /// Spatial predicate (`GEO_WITHIN` / `GEO_DISTANCE` / `HAVERSINE` / `SEARCH SPATIAL`)
-    /// pruned conservatively by a 32-byte 8-sided convex `GeoPageEnvelope`.
     GeoWithinRegion {
         field: usize,
         region: GeoQueryRegion,
     },
-    /// Equality / `IN` over already-stored H3 cell IDs pruned conservatively by a
-    /// 32-byte 256-bit `H3CellLeafBloom` without re-encoding coordinates.
     H3CellMatch {
         field: usize,
         cells: Vec<u64>,
     },
-    /// Provably false predicate (e.g. empty `IN ()`, `x < NULL`).
     AlwaysFalse,
-    /// Predicate the bitmap cannot constrain; conservatively survives both
-    /// positive and negated evaluation (`yes = live, no = live`).
     Uncertain,
     Not(Box<BitmapExpr>),
     And(Box<BitmapExpr>, Box<BitmapExpr>),
     Or(Box<BitmapExpr>, Box<BitmapExpr>),
 }
 
-/// Canonical field + summary-tier signature used by the passive repeat/churn
-/// admission gate to match equivalent query shapes across threshold changes,
-/// moving spatial query windows, and reordered predicates.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FieldSignature {
     pub names: Vec<String>,
@@ -494,7 +412,6 @@ pub(crate) struct FieldSignature {
     pub h3_flags: Vec<bool>,
 }
 
-/// Compiled bitmap-candidate query derived from a SQL `Filter` or spatial search.
 #[derive(Debug, Clone)]
 pub struct DocBitmapQuery {
     pub(crate) names: Vec<String>,
@@ -507,8 +424,6 @@ pub struct DocBitmapQuery {
 }
 
 impl DocBitmapQuery {
-    /// Compile a direct spatial region query (`SEARCH SPATIAL BBOX / RADIUS /
-    /// WITHIN POLYGON`) over a single top-level document geo field.
     pub fn for_geo_region(column: &str, region: GeoQueryRegion) -> Option<Self> {
         if !geo_envelope_enabled() || !is_indexable_doc_field_name(column) {
             return None;
@@ -524,9 +439,6 @@ impl DocBitmapQuery {
         })
     }
 
-    /// Compile a SQL `Filter` for a `CollectionModel::Document` table into a
-    /// sound candidate-pruning bitmap query. Returns `None` when the filter
-    /// contains no prunable top-level document field predicates.
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Option<Self> {
         let mut raw_names: Vec<String> = Vec::new();
         let mut raw_numeric: Vec<bool> = Vec::new();
@@ -950,9 +862,6 @@ impl DocBitmapQuery {
         if raw_names.is_empty() || matches!(raw_expr, BitmapExpr::Uncertain) {
             return None;
         }
-
-        // Canonicalize field order alphabetically so reordered predicates
-        // (`a = 1 AND b = 2` vs `b = 3 AND a = 4`) share one index and signature.
         let mut order: Vec<usize> = (0..raw_names.len()).collect();
         order.sort_by(|&a, &b| raw_names[a].cmp(&raw_names[b]));
         let mut remap = vec![0usize; raw_names.len()];
@@ -1081,21 +990,13 @@ struct WordEvalCtx<'a> {
     live: u64,
     union: u64,
     query: &'a DocBitmapQuery,
-    /// Present when `level >= 2`: row masks slice for this 64-row word.
     exact_word: Option<&'a [FieldBits]>,
-    /// Present when `level >= 3`: numeric planes slice for this 64-row word.
     plane_word: Option<&'a [NumericPlanes]>,
-    /// Present when `level >= 2` and `geo_stride > 0`: 32-byte 8-sided envelopes for this leaf.
     geo_leaf: Option<&'a [GeoPageEnvelope]>,
-    /// Present when `level >= 2` and `h3_stride > 0`: 32-byte H3 cell Blooms for this leaf.
     h3_leaf: Option<&'a [H3CellLeafBloom]>,
-    /// Maps query field index -> index column slot.
     field_slots: [usize; MAX_BITMAP_FIELDS],
-    /// Maps query field index -> index plane slot (if present).
     plane_slots: [Option<usize>; MAX_BITMAP_FIELDS],
-    /// Maps query field index -> index geo envelope slot (if present).
     geo_slots: [Option<usize>; MAX_BITMAP_FIELDS],
-    /// Maps query field index -> index H3 Bloom slot (if present).
     h3_slots: [Option<usize>; MAX_BITMAP_FIELDS],
 }
 
@@ -1157,8 +1058,6 @@ impl WordEvalCtx<'_> {
 }
 
 impl BitmapExpr {
-    /// Whether the numeric planes alone decide this condition. A row that they
-    /// leave open then holds a number outside `0..=255`.
     fn compares_only_integers(&self) -> bool {
         match self {
             Self::CompareInt { .. } | Self::BetweenInt { .. } => true,
@@ -1227,8 +1126,6 @@ impl BitmapExpr {
                 if geo_envelope_enabled() {
                     if let Some(env) = w.geo_envelope(*field) {
                         if !env.intersects(region) {
-                            // Leaf envelope proves zero points intersect the query region;
-                            // `no = w.live` guarantees `NOT GEO_WITHIN(...)` stays conservative.
                             return MaybeMask { yes: 0, no: w.live };
                         }
                     }
@@ -1278,8 +1175,6 @@ impl BitmapExpr {
                         CompareOp::Ne => unreachable!(),
                     } & w.live;
                     let mut uncertain = bits.nonnull & !p.valid & w.live;
-                    // Outside the byte domain, bit 7 proves an integer >= 256.
-                    // Resolve both polarities so negation remains conservative.
                     if *bound <= 256 {
                         let wide = uncertain & p.bits[7];
                         match op {
@@ -1360,15 +1255,12 @@ struct ResolvedQueryPlan {
     all_h3_present: bool,
 }
 
-/// Learned only on a complete, decoded image without superseded, moderated
-/// or branch-specific rows. A reader still has to prove every creator visible.
 #[derive(Clone, Copy)]
 struct CountCoverage {
     writer_range: Option<(u64, u64)>,
     read_limit: usize,
 }
 
-/// Immutable, generation-pinned Frozen RDOC Document Bitmap Index.
 pub struct DocBitmapIndex {
     source: Weak<dyn CollectionRead + Send + Sync>,
     image: (u32, [u8; 32]),
@@ -1463,8 +1355,6 @@ impl DocBitmapIndex {
         n
     }
 
-    /// Gracefully shed tiers (`Level 3 -> Level 2 -> Level 1 -> Level 0`) so
-    /// retained payload stays within `budget`.
     pub(crate) fn trim_to_budget(&mut self, budget: usize) {
         if self.level >= 3 && (self.plane_stride == 0 || self.bytes_at_level(3) > budget) {
             self.planes.clear();
@@ -1498,9 +1388,6 @@ impl DocBitmapIndex {
         }
     }
 
-    /// Explicitly shed this index down to at most `max_level` (used under
-    /// memory pressure: `3 -> 2` drops planes, `2 -> 1` drops masks & leaf envelopes,
-    /// `0` drops all).
     fn shed_to_level(&self, max_level: u8) -> Option<Self> {
         if max_level == 0 || self.level == 0 {
             return None;
@@ -1741,9 +1628,6 @@ impl DocBitmapIndex {
         }
     }
 
-    /// Returns `true` when this index covers `query` at the richest tier
-    /// applicable to `query` (exact masks, plus numeric planes, 8-sided geo
-    /// envelopes, and stored H3 leaf Blooms if requested).
     pub(crate) fn covers(&self, query: &DocBitmapQuery) -> bool {
         let plan = self.resolve_query(query);
         let base_ok = if query.plane_count() > 0 {
@@ -1790,8 +1674,6 @@ impl DocBitmapIndex {
         query.expr.eval_mask(&ctx)
     }
 
-    /// Compute per-leaf candidate word masks and summary counts in one pure
-    /// bitwise pass (zero I/O).
     fn compute_candidates(
         &self,
         query: &DocBitmapQuery,
@@ -1864,9 +1746,6 @@ struct CacheInner {
     pressure_quarters: u8,
 }
 
-/// Process-local registry of Frozen RDOC Document Bitmap Indexes attached to
-/// a `RedDB` instance, governed by `MemoryPool::IndexMemory` and passive
-/// repeat/churn admission.
 pub struct DocBitmapCache {
     inner: Mutex<CacheInner>,
     bytes_in_use: AtomicU64,
@@ -1914,7 +1793,6 @@ impl DocBitmapCache {
         self.entries_count.load(Ordering::Relaxed)
     }
 
-    /// Current cached index level for a collection (test & diagnostics helper).
     pub fn cached_level(&self, collection: &str) -> Option<u8> {
         let guard = self.inner.lock();
         guard
@@ -1923,7 +1801,6 @@ impl DocBitmapCache {
             .and_then(|slot| slot.index.as_ref().map(|idx| idx.level()))
     }
 
-    /// Remove and reclaim any cached bitmap index for `collection`.
     pub fn evict_collection(&self, collection: &str) -> usize {
         let mut guard = self.inner.lock();
         let Some(slot) = guard.slots.remove(collection) else {
@@ -1937,14 +1814,6 @@ impl DocBitmapCache {
         freed
     }
 
-    /// Gracefully shed retained document bitmap structures under memory
-    /// pressure (`quarters` in `1..=4`, matching `AllocatorPressure`):
-    /// - `4`: normal (no shed)
-    /// - `3`: shed Level 3 numeric bitplanes -> Level 2 exact masks
-    /// - `2`: shed Level 2 exact masks -> Level 1 Page-OR unions
-    /// - `<= 1`: drop all cached document bitmaps (`0 B`)
-    ///
-    /// Returns total reclaimed payload bytes.
     pub fn shed_under_pressure(&self, quarters: u64) -> usize {
         let q = quarters.min(4) as u8;
         let mut guard = self.inner.lock();
@@ -1997,8 +1866,6 @@ impl DocBitmapCache {
         self.entries_count.store(entries, Ordering::Relaxed);
     }
 
-    /// Decide the execution action for this collection + query under the
-    /// passive repeat/churn admission gate.
     fn decide_action(
         &self,
         collection: &str,
@@ -2011,10 +1878,6 @@ impl DocBitmapCache {
     ) -> AdmissionDecision {
         let mut guard = self.inner.lock();
         let pressure_q = guard.pressure_quarters;
-
-        // Check whether existing cached index is stale (root, image, revision,
-        // or physical count changed) before borrowing the entry mutably across
-        // counter recomputation.
         let mut evicted_stale = false;
         if let Some(slot) = guard.slots.get_mut(collection) {
             if let Some(existing) = slot.index.as_ref() {
@@ -2036,8 +1899,6 @@ impl DocBitmapCache {
 
         let current_bytes = self.bytes_in_use.load(Ordering::Relaxed) as usize;
         let slot = guard.slots.entry(collection.to_owned()).or_default();
-
-        // If generation changed while pending, reset pending state and record churn.
         if slot.last_backing_revision != backing_revision {
             if slot.pending_hits > 0 {
                 slot.churn_strikes = slot.churn_strikes.saturating_add(1).min(4);
@@ -2046,8 +1907,6 @@ impl DocBitmapCache {
             slot.pending_signature = None;
             slot.pending_hits = 0;
         }
-
-        // Fast path: valid index exists for this exact generation!
         if let Some(existing) = slot.index.as_ref() {
             let sig = query.signature();
             let covered = existing.covers(query);
@@ -2075,10 +1934,6 @@ impl DocBitmapCache {
                 covered,
             };
         }
-
-        // No valid index yet: require a repeated query on this stable
-        // generation before paying the single-pass learn cost (more repeats
-        // required if the collection recently churned).
         if !allow_learn || pressure_q <= 1 || global_budget == 0 {
             return AdmissionDecision::SkipToRowScan;
         }
@@ -2125,8 +1980,6 @@ impl DocBitmapCache {
             return;
         }
         if covered || eligible == 0 {
-            // Covered queries and zero-eligible Page-OR hits leave the active
-            // field set undisturbed and clear any unrelated pending switch.
             slot.pending_signature = None;
             slot.pending_hits = 0;
         } else {
@@ -2153,7 +2006,6 @@ impl DocBitmapCache {
         if pressure_q <= 1 || global_budget == 0 {
             return;
         }
-        // Apply current pressure tier cap before storing.
         let max_level = match pressure_q {
             3 => 2,
             2 => 1,
@@ -2229,19 +2081,12 @@ enum AdmissionDecision {
     SkipToRowScan,
 }
 
-/// Outcome of attempting a Frozen RDOC Document Bitmap-Cache scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocBitmapScanOutcome {
-    /// Scan completed using the bitmap cache (learned, probed, or skipped leaves).
     Handled,
-    /// Caller should execute the standard stock row scan.
     FallbackToRowScan,
 }
 
-/// Extract RDOC binary container bytes plus row bloom and queried field values
-/// for one physical base row during `Learn`. Returns `None` if the row is not
-/// a clean RDOC document row (e.g., legacy JSON body, non-Row entity, or
-/// secret value), causing `Learn` to abort safely without publishing an index.
 fn extract_rdoc_row_fields(
     entity: &UnifiedEntity,
     query: &DocBitmapQuery,
@@ -2257,8 +2102,6 @@ fn extract_rdoc_row_fields(
     let row_bloom = if entity.field_bloom != 0 {
         entity.field_bloom
     } else {
-        // Reopened schema-restored rows may have `field_bloom == 0`; derive
-        // exact RDOC field-name bloom directly from the container keys table.
         let mut bloom = 0u64;
         if let Some(names) = crate::document_body::container_field_names(body) {
             for name in names {
@@ -2274,9 +2117,6 @@ fn extract_rdoc_row_fields(
         }
         bloom
     };
-
-    // The row evaluator and borrowed scans can resolve duplicate keys
-    // differently. Never use an ambiguous or unreadable field as a proof.
     let mut offsets = [None; MAX_BITMAP_FIELDS];
     let mut duplicate = false;
     reddb_types::document_body_codec::visit_field_offsets_with_dict(body, None, |name, offset| {
@@ -2304,8 +2144,6 @@ fn extract_rdoc_row_fields(
     Some((row_bloom, values))
 }
 
-/// Compute the default global budget for `DocBitmapCache` from the runtime's
-/// `MemoryPool::IndexMemory` share (capped at 16 MiB).
 pub fn default_doc_bitmap_budget_bytes(index_pool_share_bytes: u64) -> usize {
     if index_pool_share_bytes == 0 {
         return DEFAULT_GLOBAL_BUDGET_BYTES;
@@ -2315,9 +2153,6 @@ pub fn default_doc_bitmap_budget_bytes(index_pool_share_bytes: u64) -> usize {
         .min(DEFAULT_GLOBAL_BUDGET_BYTES)
 }
 
-/// Visit only the sorted `candidate_ids` from a pinned backing view (checking
-/// resident overlay first, then seeking the immutable base), preserving strict
-/// ascending `EntityId` order and MVCC snapshot visibility.
 #[allow(clippy::too_many_arguments)]
 fn visit_sorted_candidate_ids(
     view: &PinnedBackingView<'_>,
@@ -2329,7 +2164,6 @@ fn visit_sorted_candidate_ids(
 ) -> Result<(), StoreError> {
     let source = view.source();
     let effective_limit = limit_bytes.min(view.read_bytes_max());
-    // Neighbours in the index are often in the same page.
     let mut probe = source.sorted_record_probe();
     for &id in candidate_ids {
         if let Some(keep) = view.visit_resident(id, effective_limit, |entity| {
@@ -2367,9 +2201,6 @@ fn visit_sorted_candidate_ids(
     Ok(())
 }
 
-/// High-level entry point for `SEARCH SPATIAL BBOX / RADIUS / WITHIN POLYGON`
-/// on paged `CollectionModel::Document` collections when no H3 index is present,
-/// reusing the same Lazy 32-Byte 8-Sided Convex Geo Page-Envelope cache.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_scan_document_collection_with_geo_region(
     db: &crate::storage::unified::RedDB,
@@ -2431,8 +2262,6 @@ pub(crate) fn try_scan_document_collection_with_geo_region(
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
 }
 
-/// Count only proven matches, before candidate density can force a row scan.
-/// A mask's live bits describe physical positions, never MVCC visibility.
 pub(crate) fn try_count_document_ge(
     db: &crate::storage::unified::RedDB,
     manager: &crate::storage::unified::SegmentManager,
@@ -2472,9 +2301,6 @@ pub(crate) fn try_count_document_ge(
     if plan.level != 3 {
         return None;
     }
-
-    // Pin the immutable source at the same cut as the no-overlay and revision
-    // checks. Release the publication fence before doing the bitwise pass.
     let store = db.store();
     let fence = store.vault_publication_lock.try_lock()?;
     if !std::ptr::eq(manager, store.get_collection(table)?.as_ref()) {
@@ -2503,8 +2329,6 @@ pub(crate) fn try_count_document_ge(
             let word = leaf.word_start + off / 64;
             let bits = index.masks[word * index.names.len() + plan.field_slots[field]];
             let mask = index.evaluate_word(leaf_idx, leaf, off, &plan, &query);
-            // Do not decide mixed types, negative values or absent fields by
-            // subtraction. Let the canonical predicate evaluate the whole scan.
             if bits.nonnull != live_word_mask(leaf.slots - off) || mask.yes & mask.no != 0 {
                 return None;
             }
@@ -2518,13 +2342,6 @@ pub(crate) fn try_count_document_ge(
     Some(count)
 }
 
-/// High-level entry point for SQL `SELECT` and aggregate scans over paged
-/// `CollectionModel::Document` collections.
-///
-/// Enforces all pilot eligibility guards (rollback switch, paged backing,
-/// `CollectionModel::Document`, non-serializable snapshot, no active tenant or
-/// RLS policy, prunable top-level document filter, and `MemoryPool::IndexMemory`
-/// budget) before delegating to [`SegmentManager::try_with_pinned_backing`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_scan_document_collection_with_bitmap(
     db: &crate::storage::unified::RedDB,
@@ -2566,18 +2383,10 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     } else {
         DEFAULT_GLOBAL_BUDGET_BYTES
     };
-
-    // Existing-H3 Index Reuse: when the user already created an H3 secondary
-    // index on the spatial column and MVCC permits index lookup, reuse those
-    // pre-indexed H3 cells directly (covers Document aggregates too without
-    // recomputing H3 per row or building duplicate summaries).
     if geo_envelope_enabled()
         && !crate::runtime::impl_core::current_snapshot_requires_index_fallback()
     {
         if let Some(ref rt) = runtime {
-            // A writer that began since the snapshot was taken can have removed
-            // entries that the snapshot still needs. Ask after the lookup: it
-            // reports itself before it changes the index.
             if let Some(candidate_ids) = rt
                 .existing_h3_filter_candidate_ids(table_name, table_alias, filter)
                 .filter(|_| snapshot.is_none_or(|ctx| !ctx.writer_began_after(table_name)))
@@ -2634,12 +2443,6 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
 }
 
-/// Attempt a bitmap-cached scan over a pinned paged Document collection,
-/// merging live resident overlay rows in strict ascending `EntityId` order.
-///
-/// Every surviving candidate (and every resident overlay row) is handed to
-/// `visit`, which MUST still enforce MVCC visibility, RLS/policy, TTL, and
-/// authoritative filter evaluation.
 #[allow(clippy::too_many_arguments)]
 pub fn try_scan_pinned_document_backing(
     cache: &DocBitmapCache,
@@ -2702,11 +2505,6 @@ pub fn try_scan_pinned_document_backing(
                 covered,
                 candidates.eligible,
             );
-            // Dense-scan / hollow-ring guard: fall back gracefully to stock
-            // sequential scan when >= 75% of physical base rows survive.
-            // A numeric probe with at least half the rows unresolved pays for
-            // full record decoding just to recheck them. Let the caller try
-            // its guarded borrowed scan before visiting any rows.
             if candidates.eligible.saturating_mul(4) >= (total_entities as usize).saturating_mul(3)
                 || candidates.unknown.saturating_mul(2) >= total_entities as usize
             {
@@ -2762,7 +2560,6 @@ fn execute_learn_scan(
     let mut stopped_early = false;
 
     while let Some(base_id) = cursor.peek_id()? {
-        // Interleave any resident overlay rows strictly preceding `base_id`.
         while let Some(&res_id) = resident_iter.peek() {
             if res_id >= base_id {
                 break;
@@ -2783,8 +2580,6 @@ fn execute_learn_scan(
         if stopped_early {
             break;
         }
-
-        // Capture trusted leaf boundary BEFORE advancing cursor.
         if learn_valid {
             match cursor.immutable_leaf_position()? {
                 Some((leaf_page, cells, slot_idx)) if cells > 0 => {
@@ -2838,10 +2633,6 @@ fn execute_learn_scan(
             }
         }
         seen_base += 1;
-
-        // Handle shadowing: if resident overlay replaces `base_id`, emit the
-        // resident row instead of the shadowed base row (still learned the
-        // physical base row above!).
         if resident_iter.peek() == Some(&base_id) {
             resident_iter.next();
             if let Some(keep) = view.visit_resident(base_id, limit_bytes, |res_entity| {
@@ -2876,8 +2667,6 @@ fn execute_learn_scan(
             }
         }
     }
-
-    // Completeness + immutability proof before publishing.
     let complete = !stopped_early
         && learn_valid
         && current_leaf_left == 0
@@ -2910,8 +2699,6 @@ fn execute_probe_scan(
     let mut stopped = false;
 
     if candidates.eligible == 0 {
-        // Zero base candidates survived: skip 100% of base leaves (0 B-tree
-        // reads, 0 V14 decodes) and visit only resident overlay rows.
         pages_skipped = index.pages.len() as u64;
         rows_skipped = index.total_entities;
         for res_id in resident_iter {
@@ -2939,8 +2726,6 @@ fn execute_probe_scan(
             rows_skipped += leaf.slots as u64;
             continue;
         }
-
-        // Emit any resident overlay rows preceding this leaf's first key.
         let leaf_first_id = EntityId::new(leaf.first);
         while let Some(&res_id) = resident_iter.peek() {
             if res_id >= leaf_first_id {
@@ -2959,9 +2744,6 @@ fn execute_probe_scan(
                 }
             }
         }
-
-        // Position cursor at `leaf_idx`: walk short gaps (<= 3 leaves) with
-        // `skip_record`, and seek over longer gaps with `cursor_from_id`.
         let gap = last_visited_leaf.map_or(usize::MAX, |prev| leaf_idx - prev - 1);
         if leaf_idx == 0 {
             cursor = Some(source.cursor()?);
@@ -3025,9 +2807,6 @@ fn execute_probe_scan(
                     "truncated leaf before candidate bitmap slot",
                 ))
             })?;
-
-            // Emit any resident overlay rows strictly preceding `base_id`
-            // (including inserts/updates on skipped slots or skipped leaves!).
             while let Some(&res_id) = resident_iter.peek() {
                 if res_id >= base_id {
                     break;
@@ -3045,8 +2824,6 @@ fn execute_probe_scan(
                     }
                 }
             }
-
-            // Shadowed by resident overlay or physically removed?
             if resident_iter.peek() == Some(&base_id) {
                 resident_iter.next();
                 c.skip_record()?;
@@ -3106,9 +2883,6 @@ fn execute_probe_scan(
     Ok((pages_skipped, rows_skipped))
 }
 
-/// Standalone FrozenOverlay learn + probe helper operating directly over an
-/// immutable `CollectionRead` + `FrozenOverlay`, matching `bitmap-lab` for
-/// direct differential & corruption verification.
 #[cfg(test)]
 pub(crate) fn learn_from_frozen_source(
     source: &Arc<dyn CollectionRead + Send + Sync>,
@@ -3349,8 +3123,6 @@ mod tests {
         }
     }
 
-    /// Minimal in-memory `PageStore` for deterministic frozen B-tree & leaf
-    /// corruption tests.
     struct MemPageStore {
         pages: parking_lot::RwLock<BTreeMap<u32, Page>>,
         next_id: AtomicU64,
@@ -3410,7 +3182,6 @@ mod tests {
         }
 
         fn free_page(&self, _page_id: u32) -> Result<(), PagerError> {
-            // Defer reclamation so sealed proof paths remain readable.
             Ok(())
         }
 
@@ -3676,8 +3447,6 @@ mod tests {
     #[test]
     fn frozen_rdoc_collision_disjoint_null_exceptions_overlay_and_corruption() {
         assert_eq!(field_name_bloom("coupon"), field_name_bloom("xpx"));
-
-        // 1. Bloom collision (`xpx` vs `coupon`) + disjoint fields + wide/untyped numeric exceptions.
         let mut docs: Vec<(u64, Vec<(&str, Value)>)> = Vec::new();
         for i in 0..320u64 {
             let id = (i + 1) * 3;
@@ -3705,8 +3474,6 @@ mod tests {
 
         let (store, source) = build_sealed_paged_docs(&docs);
         let empty_overlay = Arc::new(FrozenOverlay::new());
-
-        // Collision query: Page-OR sees `xpx` bloom bit and scans, ExactMask skips 100% (0 reads!).
         let f_coupon = Filter::IsNotNull(col("coupon"));
         let q_coupon = DocBitmapQuery::compile(&f_coupon, "docs", "docs").unwrap();
         let idx_coupon = learn_from_frozen_source(
@@ -3746,8 +3513,6 @@ mod tests {
             "exact mask must read 0 pages on bloom collision"
         );
         assert!(mask_hits.is_empty());
-
-        // Disjoint conjunction: `left_only IS NOT NULL AND right_only IS NOT NULL` -> 0 decodes!
         let f_disjoint = Filter::And(
             Box::new(Filter::IsNotNull(col("left_only"))),
             Box::new(Filter::IsNotNull(col("right_only"))),
@@ -3777,8 +3542,6 @@ mod tests {
         .expect("probe disjoint");
         assert_eq!(decoded_disjoint, 0);
         assert_eq!(store.read_count(), 0);
-
-        // Numeric bit-slice parity with wide/negative/float/null/missing exceptions + NOT + budget shedding!
         let f_score_seed = Filter::Compare {
             field: col("score"),
             op: CompareOp::Lt,
@@ -3853,10 +3616,8 @@ mod tests {
                 );
             }
         }
-
-        // FrozenOverlay: delete matching row, shadow another to non-match, insert into skipped/negative page!
         let mut overlay = FrozenOverlay::new();
-        overlay.insert(EntityId::new(3), None); // physical delete of score=0
+        overlay.insert(EntityId::new(3), None);
         overlay.insert(
             EntityId::new(6),
             Some(Arc::from(encode_rdoc_record(
@@ -3872,8 +3633,6 @@ mod tests {
             ))),
         );
         let overlay = Arc::new(overlay);
-
-        // Coupon index saw 0 base matches, yet overlay inserted id=500 with coupon=1!
         let mut coupon_with_ov = Vec::new();
         probe_frozen_source(
             &source,
@@ -3895,8 +3654,6 @@ mod tests {
             coupon_with_ov,
             scan_oracle_ids(&source, &overlay, &f_coupon)
         );
-
-        // Score index with overlay deletions & updates matches MergedCollection oracle in exact ID order!
         let idx_score = learn_from_frozen_source(
             &source,
             &empty_overlay,
@@ -3927,8 +3684,6 @@ mod tests {
             score_with_ov,
             scan_oracle_ids(&source, &overlay, &f_score_seed)
         );
-
-        // Corrupted touched leaf MUST fail integrity verification on BOTH probe and learn!
         store.corrupt_first_leaf();
         let probe_res = probe_frozen_source(
             &source,
@@ -3973,8 +3728,7 @@ mod tests {
 
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            rt.execute_query("CREATE DOCUMENT orders")
-                .expect("create document collection");
+            rt.exec("CREATE DOCUMENT orders");
             for i in 0..TOTAL_DOCS {
                 let score = match i {
                     236 => -5,
@@ -3990,33 +3744,23 @@ mod tests {
                 } else {
                     format!(r#"{{"score":{score},"xpx":1,"region":"rj"}}"#)
                 };
-                rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({body})"))
-                    .expect("insert document");
+                rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({body})"));
             }
             rt.checkpoint().expect("checkpoint paged document base");
         }
 
         let rt = RedDBRuntime::with_options(opts).expect("reopen runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let count_query = |sql: &str| -> i64 {
-            let res = rt.execute_query(sql).expect("count sql");
+            let res = rt.exec(sql);
             match res.result.records[0].get("n") {
                 Some(Value::Integer(n)) => *n,
                 other => panic!("unexpected count result for `{sql}`: {other:?}"),
             }
         };
-
-        // Ground truth for `score < 8`:
-        // - i in 0..8 -> 8 rows (scores 0..7)
-        // - i in 200..208 -> 8 rows (scores 0..7)
-        // - i == 236 -> score = -5 (< 8!) -> 1 row
-        // Total = 17 rows!
         let before = doc_bitmap_cache_stats_snapshot();
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), None);
-
-        // 1. Passive repeat admission gate: first query runs stock scan (0 learn overhead).
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 8"),
             17
@@ -4026,8 +3770,6 @@ mod tests {
             before.learns_total,
             "first one-off query must not pay learn cost"
         );
-
-        // 2. Second query on the same stable generation admits single-pass Learn (Level 3 bit-slice).
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 8"),
             17
@@ -4045,24 +3787,16 @@ mod tests {
             rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= cached_bytes,
             "document bitmap payload must be charged into MemoryPool::IndexMemory"
         );
-
-        // 3. Reusing Level 3 bit-slice across a different threshold (`score < 5` -> 5 + 5 + 1 = 11)
-        //    AND full SELECT projection skips base rows and increments live counters.
         let pre_hit = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             11
         );
-        let sel = rt
-            .execute_query("SELECT score, region FROM orders WHERE score < 5")
-            .expect("select score < 5");
+        let sel = rt.exec("SELECT score, region FROM orders WHERE score < 5");
         assert_eq!(sel.result.records.len(), 11);
         let post_hit = doc_bitmap_cache_stats_snapshot();
         assert!(post_hit.hits_total >= pre_hit.hits_total + 2);
         assert!(post_hit.rows_skipped_total > pre_hit.rows_skipped_total);
-
-        // 4. Absent field (`zzz`) answered via Level 1 Page-OR with 0 base decodes,
-        //    without displacing the cached `score` Level 3 index!
         let pre_absent = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
@@ -4072,8 +3806,6 @@ mod tests {
         assert!(post_absent.hits_total > pre_absent.hits_total);
         assert!(post_absent.pages_skipped_total > pre_absent.pages_skipped_total);
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), Some(3));
-
-        // 5. Dense query (`score >= 0` matches 237/240 >= 75%) falls back to row scan.
         let pre_dense = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score >= 0"),
@@ -4083,10 +3815,7 @@ mod tests {
             doc_bitmap_cache_stats_snapshot().dense_fallbacks_total
                 > pre_dense.dense_fallbacks_total
         );
-
-        // 6. Live overlay mutations after learning are always reflected cleanly.
-        rt.execute_query(r#"INSERT INTO orders DOCUMENT VALUES ({"score":2,"region":"ba"})"#)
-            .expect("insert live overlay match");
+        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"score":2,"region":"ba"})"#);
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
@@ -4095,14 +3824,11 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
             0
         );
-        rt.execute_query(r#"INSERT INTO orders DOCUMENT VALUES ({"zzz":"absent"})"#)
-            .expect("insert live overlay match for absent base field");
+        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"zzz":"absent"})"#);
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
             1
         );
-
-        // 7. Graceful memory-pressure shedding: Level 3 -> Level 2 -> Level 1 -> Level 0!
         let bytes_l3 = rt.db().doc_bitmap_cache_bytes_in_use();
         let freed_q3 = rt.db().shed_doc_bitmap_cache_under_pressure(3);
         assert!(freed_q3 > 0);
@@ -4131,8 +3857,6 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
         );
-
-        // Restore normal pressure, re-learn, then verify stale-root invalidation on checkpoint!
         rt.db().shed_doc_bitmap_cache_under_pressure(4);
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
@@ -4154,8 +3878,6 @@ mod tests {
             doc_bitmap_cache_stats_snapshot().evictions_total > pre_ckpt_evict,
             "checkpoint publishing a new root/revision must invalidate stale bitmap index"
         );
-
-        // 8. Rollback switch (`REDDB_DISABLE_DOC_BITMAP_CACHE=1`) bypasses cache completely.
         {
             let _disabled = ScopedDocBitmapCacheOverride::force(false);
             let snap_pre = doc_bitmap_cache_stats_snapshot();
@@ -4201,8 +3923,7 @@ mod tests {
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE DOCUMENT places")
-                .expect("create places");
+            seed.exec("CREATE DOCUMENT places");
             for i in 0..360usize {
                 let ((lat, lon), h3_cell) = if i < 170 {
                     (sp_nw, cell_nw)
@@ -4214,15 +3935,13 @@ mod tests {
                 let body = format!(
                     r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"h3_r7":{h3_cell},"pad":"{pad}_{i}"}}"#
                 );
-                seed.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({body})"))
-                    .expect("insert place");
+                seed.exec(&format!("INSERT INTO places DOCUMENT VALUES ({body})"));
             }
             seed.checkpoint().expect("checkpoint places");
         }
 
         let rt = RedDBRuntime::with_options(opts).expect("reopen places");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let count_query = |sql: &str| -> i64 {
             let res = rt.execute_query(sql).expect(sql);
@@ -4234,7 +3953,6 @@ mod tests {
 
         let poly_ne_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-23.44 -46.49), (-23.41 -46.49), (-23.41 -46.46), (-23.44 -46.46)))";
         let before = geo_envelope_stats_snapshot();
-        // 1st query: passive repeat gate; 2nd: lazy learn (32 B/leaf 8-sided envelopes); 3rd: pruned probe!
         for _ in 0..3 {
             assert_eq!(count_query(poly_ne_sql), 20);
         }
@@ -4255,9 +3973,6 @@ mod tests {
             after_poly.rows_pruned_total > before.rows_pruned_total,
             "expected off-region rows skipped by 8-sided convex envelope"
         );
-
-        // 2. Moving-window reuse: a DIFFERENT spatial query (GEO_DISTANCE radius)
-        //    reuses the exact same cached 8-sided envelope with ZERO rebuild!
         let learns_before_move = doc_bitmap_cache_stats_snapshot().learns_total;
         let pruned_before_move = after_poly.pages_pruned_total;
         assert_eq!(
@@ -4275,28 +3990,18 @@ mod tests {
             geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_move,
             "radius query must also prune non-intersecting leaves"
         );
-
-        // 3. SEARCH SPATIAL BBOX and WITHIN POLYGON on paged Document without H3 index
-        //    also reuse the cached 8-sided envelope and return exact 20 hits!
         let pruned_before_search = geo_envelope_stats_snapshot().pages_pruned_total;
-        let bbox_res = rt
-            .execute_query(
-                "SEARCH SPATIAL BBOX -23.44 -46.49 -23.41 -46.46 COLLECTION places COLUMN loc LIMIT 50",
-            )
-            .expect("spatial bbox");
+        let bbox_res = rt.exec(
+            "SEARCH SPATIAL BBOX -23.44 -46.49 -23.41 -46.46 COLLECTION places COLUMN loc LIMIT 50",
+        );
         assert_eq!(bbox_res.result.records.len(), 20);
         assert!(geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_search);
-
-        // 4. Live resident overlay mutation inside a previously pruned region is NEVER missed!
         let live_body = format!(
             r#"{{"loc":{{"lat":{},"lon":{}}},"h3_r7":{cell_ne},"pad":"live_overlay"}}"#,
             sp_ne.0, sp_ne.1
         );
-        rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({live_body})"))
-            .expect("insert live overlay point");
+        rt.exec(&format!("INSERT INTO places DOCUMENT VALUES ({live_body})"));
         assert_eq!(count_query(poly_ne_sql), 21);
-
-        // 5. Hollow-ring / non-selective query covering all clusters gracefully falls back.
         let before_hollow = geo_envelope_stats_snapshot().hollow_fallbacks_total;
         let all_box_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))";
         assert_eq!(count_query(all_box_sql), 361);
@@ -4304,8 +4009,6 @@ mod tests {
             geo_envelope_stats_snapshot().hollow_fallbacks_total > before_hollow,
             "non-selective spatial scan must increment hollow_fallbacks_total"
         );
-
-        // 6. Existing-H3 Reuse on already-stored H3 cell column (`WHERE h3_r7 = <cell>`).
         let before_h3 = geo_envelope_stats_snapshot();
         let h3_sql = format!("SELECT COUNT(*) AS n FROM places WHERE h3_r7 = {cell_ne}");
         for _ in 0..3 {
@@ -4320,18 +4023,13 @@ mod tests {
             after_h3.h3_pages_pruned_total > before_h3.h3_pages_pruned_total,
             "expected non-matching leaves skipped via stored H3 cell Bloom"
         );
-
-        // 7. Existing-H3 Reuse via pre-existing `IndexStore` H3 index on Document aggregate!
-        rt.execute_query("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)")
-            .expect("create H3 index");
+        rt.exec("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)");
         let before_idx_h3 = geo_envelope_stats_snapshot().h3_reuses_total;
         assert_eq!(count_query(poly_ne_sql), 21);
         assert!(
             geo_envelope_stats_snapshot().h3_reuses_total > before_idx_h3,
             "Document aggregate with existing H3 index must reuse IndexStore H3 cover"
         );
-
-        // 8. Independent rollback switch (`REDDB_DISABLE_GEO_ENVELOPE=1`) disables geo & H3 reuse cleanly.
         {
             let _off = ScopedGeoEnvelopeOverride::force(false);
             let pre_off = geo_envelope_stats_snapshot();

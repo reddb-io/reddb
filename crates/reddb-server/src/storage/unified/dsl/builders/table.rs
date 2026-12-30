@@ -1,7 +1,3 @@
-//! Table and scan query builders
-//!
-//! Builders for table/collection queries and full scans.
-
 use std::sync::Arc;
 
 use crate::storage::query::unified::ExecutionError;
@@ -11,7 +7,6 @@ use super::super::execution::{execute_scan_query, execute_table_query};
 use super::super::filters::{Filter, FilterAcceptor, WhereClause};
 use super::super::types::QueryResult;
 
-/// Builder for table/collection queries
 #[derive(Debug, Clone)]
 pub struct TableQueryBuilder {
     pub(crate) collection: String,
@@ -40,46 +35,38 @@ impl TableQueryBuilder {
         }
     }
 
-    /// Add a filter condition
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
 
-    /// Order results by field
     pub fn order_by(mut self, field: impl Into<String>, order: SortOrder) -> Self {
         self.order_by = Some((field.into(), order));
         self
     }
 
-    /// Shorthand for ascending order
     pub fn order_by_asc(self, field: impl Into<String>) -> Self {
         self.order_by(field, SortOrder::Asc)
     }
 
-    /// Shorthand for descending order
     pub fn order_by_desc(self, field: impl Into<String>) -> Self {
         self.order_by(field, SortOrder::Desc)
     }
 
-    /// Limit results
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
 
-    /// Skip first N results
     pub fn offset(mut self, n: usize) -> Self {
         self.offset = n;
         self
     }
 
-    /// Include embeddings in results
     pub fn with_embeddings(mut self) -> Self {
         self.with_embeddings = true;
         self
     }
 
-    /// Execute the query
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_table_query(self, store)
     }
@@ -91,7 +78,6 @@ impl FilterAcceptor for TableQueryBuilder {
     }
 }
 
-/// Builder for full collection scans
 #[derive(Debug, Clone)]
 pub struct ScanQueryBuilder {
     pub(crate) collection: String,
@@ -108,18 +94,15 @@ impl ScanQueryBuilder {
         }
     }
 
-    /// Add a filter condition
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
 
-    /// Limit results
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
 
-    /// Execute the query
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_scan_query(self, store)
     }

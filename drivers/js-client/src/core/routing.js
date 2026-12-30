@@ -80,10 +80,6 @@ function parseMaxLagMs(raw) {
   return num
 }
 
-/**
- * Resolve unified `B-118d` connection & routing options from programmatic
- * `options` (highest precedence) and URI query parameters.
- */
 export function resolveRoutingOptions(params, options = {}, protocol = 'red') {
   const getParam = (a, b) => {
     if (!params || typeof params.get !== 'function') return undefined
@@ -175,12 +171,9 @@ function normalizeEndpointForProtocol(raw, protocol) {
   if (trimmed.includes('://')) {
     try {
       const parsed = new URL(trimmed)
-      // Enforce strict TLS no-downgrade: a TLS connection NEVER dials a plaintext peer.
       if (TLS_PROTOCOLS.has(protocol) && !TLS_PROTOCOLS.has(parsed.protocol.slice(0, -1))) {
         return null
       }
-      // Rewrite compatible scheme when peer advertises host/port via http vs red only if same security tier?
-      // `topologyAddress` enforces exact protocol match; for bare `host:port` below we attach `protocol://`.
       return topologyAddress(trimmed, protocol)
     } catch {
       return null
@@ -189,13 +182,8 @@ function normalizeEndpointForProtocol(raw, protocol) {
   return topologyAddress(`${protocol}://${trimmed}`, protocol)
 }
 
-/**
- * Pure-JS 16,384-slot routing cache for sharded `/cluster/topology` snapshots
- * and `0x31` `MovedRedirect` frames (`B-118d`).
- */
 export class ClusterRoutingCache {
   constructor() {
-    /** @type {Map<string, Array<{ collection: string, rangeId: number, slotStart: number, slotEnd: number, ownerId: string, ownerAddr: string, hotMirrorReplicaAddrs: string[], ownershipEpoch: number, catalogVersion: number, shardColumn: string }>>} */
     this.slotRanges = new Map()
     this.hasUnsafePeer = false
   }
@@ -324,12 +312,6 @@ export class ClusterRoutingCache {
   }
 }
 
-/**
- * `hooks` ({ now, random, login, fetch }) are test seams; `connect()` passes none.
- * Every transport of the connection authenticates through one credential
- * pool: the password is exchanged for a session token once and that token
- * is reused by discovery, endpoints, replicas and streams until near expiry.
- */
 export async function connectRouted(uri, options, connectDirect, hooks = {}) {
   rejectEmbeddedUri(uri)
   const parsed = parseUri(uri, Boolean(options.tls))
@@ -362,8 +344,6 @@ export async function connectRouted(uri, options, connectDirect, hooks = {}) {
   })
   try {
     db.client = await router.initialize()
-    // Helper clients retain the low-level transport supplied at construction.
-    // Build a fresh facade so every helper shares the routing lifecycle.
     return new db.constructor(db.client)
   } catch (error) {
     await router.close().catch(() => {})
@@ -371,14 +351,6 @@ export async function connectRouted(uri, options, connectDirect, hooks = {}) {
   }
 }
 
-/** Same routing lifecycle for TCP/TLS, HTTP(S), gRPC(S), and WS(S).
- * Refresh runs before the next operation after 30 seconds or an I/O error.
- * A failed refresh backs off exponentially (full jitter, 1 s doubling to a
- * 30 s cap) before the next attempt; a successful one resets the backoff.
- * Discovery asks the already-open client for an address when there is one
- * and only dials when there is no live connection.
- * Writes are never replayed after transport errors, including after a primary change.
- */
 export class RoutingClient {
   constructor(
     seed,
@@ -472,27 +444,17 @@ export class RoutingClient {
     return this.clients.get(address)
   }
 
-  /** An open client for `address` that discovery may borrow, or null. */
   liveClient(address) {
     const client = this.clients.get(address)?.resolved
     if (!client || client.closed === true) return null
-    // RedWire answers in order on one socket: never queue discovery behind
-    // an in-flight call (e.g. a long queue wait); use a side connection.
     if (client.binaryQueryParams && this.active.get(address)) return null
     return client
   }
 
-  /** Requests a refresh before the next operation, honouring the backoff window. */
   requestRefresh() {
     this.refreshAt = Math.min(this.refreshAt, this.refreshNotBefore)
   }
 
-  /**
-   * Run `run()` with the client's session token current. HTTP and gRPC send
-   * the token on every request, so follow renewals; an auth failure renews
-   * the token once (shared by concurrent failures) and retries once. The
-   * request was rejected before execution, so even writes are safe to retry.
-   */
   async authed(client, run, signal) {
     signal?.throwIfAborted()
     const credentials = credentialsOf(client)
@@ -517,7 +479,6 @@ export class RoutingClient {
     return result
   }
 
-  /** RedWire clients take one request at a time; others multiplex. */
   serial(address, client, run) {
     if (!client.binaryQueryParams) return run()
     const previous = this.queues.get(address) ?? Promise.resolve()
@@ -587,7 +548,6 @@ export class RoutingClient {
     this.refreshAt = this.refreshNotBefore
   }
 
-  /** True when some node answered (including "no discovery RPC"). */
   async discoverMembership() {
     let answered = false
     let sawUnreachableOrUnsafePrimary = false
@@ -604,8 +564,6 @@ export class RoutingClient {
           if (rawPrimary) sawUnreachableOrUnsafePrimary = true
           continue
         }
-        // A replica bootstrap tells us where the primary is. Ask that primary
-        // for its full authenticated advertisement in the same refresh.
         if (primary !== address && !candidates.includes(primary)) candidates.push(primary)
         try {
           await this.endpoint(primary)
@@ -634,18 +592,12 @@ export class RoutingClient {
           return true
         }
       } catch (error) {
-        // Old servers have no discovery RPC. Keep the seed usable; the next
-        // refresh also probes known replicas if the writer is unavailable.
         if (error?.code === 'HTTP_401' || error?.code === 'GRPC_16') throw error
-        // Anything but I/O, auth and login rate limiting proves the node answered.
         if (!connectionError(error) && !isAuthFailure(error) && error?.code !== LOGIN_RATE_LIMITED
           && error?.status !== 429) answered = true
       }
     }
     if (this.requestedRouting === 'auto' && sawUnreachableOrUnsafePrimary) {
-      // Seed advertised a primary peer that is unreachable or TLS-downgraded
-      // (e.g. private pod IP behind an LB). Degrade cleanly to single-endpoint
-      // with zero dial storms.
       this.primary = this.seed
       this.replicas = []
       this.replicaLagMs = new Map()
@@ -722,7 +674,6 @@ export class RoutingClient {
               reachable++
               break
             } catch {
-              // continue probing remaining advertised cluster peers
             }
           }
           if (reachable === 0) {
@@ -746,7 +697,6 @@ export class RoutingClient {
           return live.call('topology', { transport: this.protocol, signal })
         })), 'topology refresh timed out')
       } catch (error) {
-        // A slow server is not helped by another connection.
         if (error?.code === 'ETIMEDOUT' || !connectionError(error)) throw error
         if (!this.active.get(address)) await this.forget(address, live)
       }
@@ -754,7 +704,6 @@ export class RoutingClient {
     return this.discoverByDial(address)
   }
 
-  /** Drop a dead client so the next dial for `address` replaces it. */
   async forget(address, client) {
     if (this.clients.get(address)?.resolved !== client) return
     this.clients.delete(address)
@@ -787,8 +736,6 @@ export class RoutingClient {
       client = transport
       if (finished) { await client.close(); return null }
       const topology = await this.authed(client, () => client.call('topology', { transport: this.protocol, signal: controller.signal }))
-      // Keep the connection as this address's endpoint instead of dialing
-      // (and authenticating) a second one right after.
       if (!finished && !this.closed && !this.clients.has(address)) {
         this.clients.set(address, settled(client))
         adopted = true
@@ -861,15 +808,6 @@ export class RoutingClient {
     return this.call('query', { sql, params, readOptions: options ?? { consistency: 'strong' } })
   }
 
-  /**
-   * Execute a single-key sharded query routed by 16,384-slot BLAKE3 hash of
-   * `(collection, shardKey)`:
-   * - `single-endpoint`: pins strictly to seed endpoint (zero peer dials).
-   * - `direct`: routes directly to range owner (or `hot_mirror_replicas` when
-   *   `mode === 'read-only'`), handles `0x31` `MovedRedirect` / HTTP `421` with
-   *   cache update + bounded retry, and NEVER auto-retries ambiguous writes
-   *   after transport errors.
-   */
   async queryForKey(collection, shardKey, sql, params) {
     if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
     if (this.sessionError) throw this.sessionError
@@ -927,9 +865,6 @@ export class RoutingClient {
         return await this.invoke(addr, 'query', queryParams)
       } catch (error) {
         if (error?.code === 'MOVED' && attempt < MAX_MOVED_RETRIES) {
-          // NEVER auto-retry a MOVED redirect whose reason is "transaction":
-          // replaying a transactional query on another node outside its active
-          // transaction would violate atomicity. Treat as terminal!
           const movedReason = String(error.data?.reason ?? error.message ?? '').trim().toLowerCase()
           if (movedReason === 'transaction') {
             throw error
@@ -961,7 +896,6 @@ export class RoutingClient {
           this.queues.delete(addr)
           await failed?.then((client) => client.close()).catch(() => {})
         }
-        // NEVER auto-retry ambiguous writes after transport errors!
         if (!isRead || attempt >= 1) throw error
         attempt++
         if (isReplica && route.hotMirrorReplicaAddrs.length > 1) {
@@ -1033,7 +967,6 @@ export class RoutingClient {
       if (!connectionError(error)) throw error
       this.requestRefresh()
       if (this.transactionEndpoint || this.sessionEndpoint) throw error
-      // Only proven reads can be retried. A write may already be committed.
       if (!this.active.get(address)) {
         const failed = this.clients.get(address)
         this.clients.delete(address)
@@ -1086,8 +1019,6 @@ export class RoutingClient {
         let completed = false
         try {
           for await (const frame of session) {
-            // The public Node/Web wrappers stop consuming at the terminal
-            // frame; release before yielding rather than waiting for next().
             if (frame.type === 'end') { completed = true; await finish() }
             yield frame
             if (frame.type === 'end') return
@@ -1156,8 +1087,6 @@ export class RoutingClient {
     } else {
       address = this.primary
     }
-    // Independent streams own a connection until completion. Session streams
-    // must share their pinned connection and hold its binary request queue.
     let client
     let unlock
     let session
@@ -1175,8 +1104,6 @@ export class RoutingClient {
       this.active.set(address, this.active.get(address) - 1)
       try {
         if (pinned && client?.binaryQueryParams && (error || aborted)) {
-          // StreamCancel does not drain terminal frames. Retire this session
-          // rather than let its next query consume a stale stream reply.
           this.sessionError = new RedDBError('SESSION_CLOSED', 'binary session closed after an interrupted stream')
           await client.close()
         } else if (!pinned) await client?.close()

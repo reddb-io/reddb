@@ -1,84 +1,50 @@
-//! Op Tree Transformations
-//!
-//! Visitor and transformer patterns for query algebra trees.
-//!
-//! # Patterns
-//!
-//! - **OpVisitor**: Read-only traversal for analysis
-//! - **OpTransform**: Transform tree nodes (returns new tree)
-//! - **TransformCopy**: Default copy transform (base for custom transforms)
-//! - **TransformPushFilter**: Push filters down for early evaluation
-
 use super::binding::Var;
 use super::op::*;
 
-/// Visitor trait for walking Op trees (read-only)
 pub trait OpVisitor {
-    /// Visit BGP
     fn visit_bgp(&mut self, _op: &OpBGP) {}
 
-    /// Visit triple
     fn visit_triple(&mut self, _op: &OpTriple) {}
 
-    /// Visit join
     fn visit_join(&mut self, _op: &OpJoin) {}
 
-    /// Visit left join
     fn visit_left_join(&mut self, _op: &OpLeftJoin) {}
 
-    /// Visit filter
     fn visit_filter(&mut self, _op: &OpFilter) {}
 
-    /// Visit union
     fn visit_union(&mut self, _op: &OpUnion) {}
 
-    /// Visit project
     fn visit_project(&mut self, _op: &OpProject) {}
 
-    /// Visit distinct
     fn visit_distinct(&mut self, _op: &OpDistinct) {}
 
-    /// Visit reduced
     fn visit_reduced(&mut self, _op: &OpReduced) {}
 
-    /// Visit slice
     fn visit_slice(&mut self, _op: &OpSlice) {}
 
-    /// Visit order
     fn visit_order(&mut self, _op: &OpOrder) {}
 
-    /// Visit group
     fn visit_group(&mut self, _op: &OpGroup) {}
 
-    /// Visit extend
     fn visit_extend(&mut self, _op: &OpExtend) {}
 
-    /// Visit minus
     fn visit_minus(&mut self, _op: &OpMinus) {}
 
-    /// Visit right join
     fn visit_right_join(&mut self, _op: &OpRightJoin) {}
 
-    /// Visit cross join
     fn visit_cross_join(&mut self, _op: &OpCrossJoin) {}
 
-    /// Visit intersect
     fn visit_intersect(&mut self, _op: &OpIntersect) {}
 
-    /// Visit table
     fn visit_table(&mut self, _op: &OpTable) {}
 
-    /// Visit sequence
     fn visit_sequence(&mut self, _op: &OpSequence) {}
 
-    /// Visit disjunction
     fn visit_disjunction(&mut self, _op: &OpDisjunction) {}
 
-    /// Visit null
     fn visit_null(&mut self, _op: &OpNull) {}
 }
 
-/// Walk an Op tree with a visitor
 pub fn walk_op<V: OpVisitor>(visitor: &mut V, op: &Op) {
     match op {
         Op::BGP(o) => {
@@ -175,24 +141,19 @@ pub fn walk_op<V: OpVisitor>(visitor: &mut V, op: &Op) {
     }
 }
 
-/// Transformer trait for transforming Op trees
 pub trait OpTransform {
-    /// Transform BGP
     fn transform_bgp(&mut self, op: OpBGP) -> Op {
         Op::BGP(op)
     }
 
-    /// Transform triple
     fn transform_triple(&mut self, op: OpTriple) -> Op {
         Op::Triple(op)
     }
 
-    /// Transform join
     fn transform_join(&mut self, left: Op, right: Op, _original: &OpJoin) -> Op {
         Op::Join(OpJoin::new(left, right))
     }
 
-    /// Transform left join
     fn transform_left_join(&mut self, left: Op, right: Op, original: &OpLeftJoin) -> Op {
         Op::LeftJoin(OpLeftJoin {
             left: Box::new(left),
@@ -201,7 +162,6 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform right join
     fn transform_right_join(&mut self, left: Op, right: Op, original: &OpRightJoin) -> Op {
         Op::RightJoin(OpRightJoin {
             left: Box::new(left),
@@ -210,7 +170,6 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform cross join
     fn transform_cross_join(&mut self, left: Op, right: Op, _original: &OpCrossJoin) -> Op {
         Op::CrossJoin(OpCrossJoin {
             left: Box::new(left),
@@ -218,7 +177,6 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform intersect
     fn transform_intersect(&mut self, left: Op, right: Op, _original: &OpIntersect) -> Op {
         Op::Intersect(OpIntersect {
             left: Box::new(left),
@@ -226,7 +184,6 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform filter
     fn transform_filter(&mut self, sub_op: Op, original: &OpFilter) -> Op {
         Op::Filter(OpFilter {
             filter: original.filter.clone(),
@@ -234,12 +191,10 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform union
     fn transform_union(&mut self, left: Op, right: Op, _original: &OpUnion) -> Op {
         Op::Union(OpUnion::new(left, right))
     }
 
-    /// Transform project
     fn transform_project(&mut self, sub_op: Op, original: &OpProject) -> Op {
         Op::Project(OpProject {
             vars: original.vars.clone(),
@@ -247,22 +202,18 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform distinct
     fn transform_distinct(&mut self, sub_op: Op, _original: &OpDistinct) -> Op {
         Op::Distinct(OpDistinct::new(sub_op))
     }
 
-    /// Transform reduced
     fn transform_reduced(&mut self, sub_op: Op, _original: &OpReduced) -> Op {
         Op::Reduced(OpReduced::new(sub_op))
     }
 
-    /// Transform slice
     fn transform_slice(&mut self, sub_op: Op, original: &OpSlice) -> Op {
         Op::Slice(OpSlice::new(sub_op, original.offset, original.limit))
     }
 
-    /// Transform order
     fn transform_order(&mut self, sub_op: Op, original: &OpOrder) -> Op {
         Op::Order(OpOrder {
             sub_op: Box::new(sub_op),
@@ -270,7 +221,6 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform group
     fn transform_group(&mut self, sub_op: Op, original: &OpGroup) -> Op {
         Op::Group(OpGroup {
             sub_op: Box::new(sub_op),
@@ -279,7 +229,6 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform extend
     fn transform_extend(&mut self, sub_op: Op, original: &OpExtend) -> Op {
         Op::Extend(OpExtend {
             sub_op: Box::new(sub_op),
@@ -288,33 +237,27 @@ pub trait OpTransform {
         })
     }
 
-    /// Transform minus
     fn transform_minus(&mut self, left: Op, right: Op, _original: &OpMinus) -> Op {
         Op::Minus(OpMinus::new(left, right))
     }
 
-    /// Transform table
     fn transform_table(&mut self, op: OpTable) -> Op {
         Op::Table(op)
     }
 
-    /// Transform sequence
     fn transform_sequence(&mut self, ops: Vec<Op>, _original: &OpSequence) -> Op {
         Op::Sequence(OpSequence::new(ops))
     }
 
-    /// Transform disjunction
     fn transform_disjunction(&mut self, ops: Vec<Op>, _original: &OpDisjunction) -> Op {
         Op::Disjunction(OpDisjunction::new(ops))
     }
 
-    /// Transform null
     fn transform_null(&mut self, op: OpNull) -> Op {
         Op::Null(op)
     }
 }
 
-/// Apply a transform to an Op tree (bottom-up)
 pub fn transform_op<T: OpTransform>(transformer: &mut T, op: Op) -> Op {
     match op {
         Op::BGP(o) => transformer.transform_bgp(o),
@@ -422,12 +365,10 @@ pub fn transform_op<T: OpTransform>(transformer: &mut T, op: Op) -> Op {
     }
 }
 
-/// Default copy transform (identity transformation)
 #[derive(Debug, Default)]
 pub struct TransformCopy;
 
 impl TransformCopy {
-    /// Create new copy transform
     pub fn new() -> Self {
         Self
     }
@@ -435,31 +376,23 @@ impl TransformCopy {
 
 impl OpTransform for TransformCopy {}
 
-/// Filter pushdown transform
-///
-/// Pushes filters down the tree to evaluate them as early as possible.
-/// This reduces intermediate result sizes.
 #[derive(Debug, Default)]
 pub struct TransformPushFilter {
-    /// Filters to push down
     pending_filters: Vec<FilterExpr>,
 }
 
 impl TransformPushFilter {
-    /// Create new pushdown transform
     pub fn new() -> Self {
         Self {
             pending_filters: Vec::new(),
         }
     }
 
-    /// Check if filter uses only variables from the given set
     fn filter_uses_only(&self, filter: &FilterExpr, vars: &[Var]) -> bool {
         let filter_vars = self.extract_filter_vars(filter);
         filter_vars.iter().all(|v| vars.contains(v))
     }
 
-    /// Extract variables used in a filter
     fn extract_filter_vars(&self, filter: &FilterExpr) -> Vec<Var> {
         let mut vars = Vec::new();
         Self::collect_filter_vars(filter, &mut vars);
@@ -530,7 +463,6 @@ impl TransformPushFilter {
         }
     }
 
-    /// Wrap op with pending filters that apply to it
     fn apply_pending_filters(&mut self, op: Op) -> Op {
         if self.pending_filters.is_empty() {
             return op;
@@ -539,9 +471,7 @@ impl TransformPushFilter {
         let op_vars = op.vars();
         let mut applicable = Vec::new();
         let mut remaining = Vec::new();
-
-        // Collect filters first to avoid borrow conflict
-        let filters: Vec<_> = self.pending_filters.drain(..).collect();
+        let filters = std::mem::take(&mut self.pending_filters);
         for filter in filters {
             if self.filter_uses_only(&filter, &op_vars) {
                 applicable.push(filter);
@@ -562,13 +492,11 @@ impl TransformPushFilter {
 
 impl OpTransform for TransformPushFilter {
     fn transform_filter(&mut self, sub_op: Op, original: &OpFilter) -> Op {
-        // Collect filter and continue transformation
         self.pending_filters.push(original.filter.clone());
         self.apply_pending_filters(sub_op)
     }
 
     fn transform_join(&mut self, left: Op, right: Op, _original: &OpJoin) -> Op {
-        // Try to push filters to either side
         let left = self.apply_pending_filters(left);
         let right = self.apply_pending_filters(right);
 
@@ -589,19 +517,16 @@ impl OpTransform for TransformPushFilter {
     }
 }
 
-/// Variable collector visitor
 #[derive(Debug, Default)]
 pub struct VarCollector {
     pub vars: Vec<Var>,
 }
 
 impl VarCollector {
-    /// Create new collector
     pub fn new() -> Self {
         Self { vars: Vec::new() }
     }
 
-    /// Collect vars from op
     pub fn collect(op: &Op) -> Vec<Var> {
         let mut collector = Self::new();
         walk_op(&mut collector, op);
@@ -656,7 +581,6 @@ impl OpVisitor for VarCollector {
     }
 }
 
-/// Op tree printer visitor
 #[derive(Debug)]
 pub struct OpPrinter {
     indent: usize,
@@ -664,7 +588,6 @@ pub struct OpPrinter {
 }
 
 impl OpPrinter {
-    /// Create new printer
     pub fn new() -> Self {
         Self {
             indent: 0,
@@ -672,7 +595,6 @@ impl OpPrinter {
         }
     }
 
-    /// Print op tree to string
     pub fn print(op: &Op) -> String {
         let mut printer = Self::new();
         printer.print_op(op);
@@ -839,7 +761,6 @@ impl Default for OpPrinter {
     }
 }
 
-/// Op statistics visitor
 #[derive(Debug, Default)]
 pub struct OpStats {
     pub bgp_count: usize,
@@ -851,12 +772,10 @@ pub struct OpStats {
 }
 
 impl OpStats {
-    /// Create new stats collector
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Collect stats from op
     pub fn collect(op: &Op) -> Self {
         let mut stats = Self::new();
         walk_op(&mut stats, op);
@@ -979,8 +898,6 @@ mod tests {
 
         let mut copy = TransformCopy::new();
         let result = transform_op(&mut copy, op.clone());
-
-        // Should produce equivalent tree
         assert!(matches!(result, Op::BGP(_)));
     }
 
@@ -1024,8 +941,6 @@ mod tests {
 
     #[test]
     fn test_push_filter_transform() {
-        // Filter(Join(BGP1, BGP2))
-        // Should push applicable filters down
         let mut bgp1 = OpBGP::new();
         bgp1.add(Triple::new(
             Pattern::Var(Var::new("s")),
@@ -1039,8 +954,6 @@ mod tests {
             Pattern::Uri("age".to_string()),
             Pattern::Var(Var::new("age")),
         ));
-
-        // Filter on "age" variable (only in bgp2)
         let filter = FilterExpr::Gt(
             ExprTerm::Var(Var::new("age")),
             ExprTerm::Const(Value::Integer(18)),
@@ -1053,8 +966,6 @@ mod tests {
 
         let mut transform = TransformPushFilter::new();
         let result = transform_op(&mut transform, op);
-
-        // The filter should still be in the tree
         let stats = OpStats::collect(&result);
         assert_eq!(stats.filter_count, 1);
     }

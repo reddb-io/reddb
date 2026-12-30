@@ -16,8 +16,6 @@ impl RedDB {
             .transpose()
     }
 
-    /// Add a value to a field via eventual consistency.
-    /// In Sync mode, consolidates immediately. In Async mode, queues for background consolidation.
     pub fn ec_add(
         &self,
         collection: &str,
@@ -28,7 +26,6 @@ impl RedDB {
         self.ec_mutate(collection, field, target_id, value, EcOperation::Add)
     }
 
-    /// Subtract a value from a field via eventual consistency.
     pub fn ec_sub(
         &self,
         collection: &str,
@@ -39,7 +36,6 @@ impl RedDB {
         self.ec_mutate(collection, field, target_id, value, EcOperation::Sub)
     }
 
-    /// Set a field to a specific value via eventual consistency (overrides previous adds/subs).
     pub fn ec_set(
         &self,
         collection: &str,
@@ -95,7 +91,6 @@ impl RedDB {
         Ok(id)
     }
 
-    /// Consolidate all pending transactions for a field (or a specific entity).
     pub fn ec_consolidate(
         &self,
         collection: &str,
@@ -110,8 +105,6 @@ impl RedDB {
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
     }
 
-    /// Consolidate ALL registered EC fields. Useful before flush().
-    /// An error means that some amounts are still pending.
     pub fn ec_consolidate_all(&self) -> Result<u64, Box<dyn std::error::Error>> {
         if let Some(runtime) = self.counter_runtime()? {
             return Ok(runtime.ec_consolidate_all()?);
@@ -122,7 +115,6 @@ impl RedDB {
         )?)
     }
 
-    /// Get the consolidation status for a specific entity's field.
     pub fn ec_status(&self, collection: &str, field: &str, target_id: u64) -> EcStatus {
         if let Some(runtime) = self.runtime.get().and_then(|owner| owner.upgrade()) {
             return runtime.ec_status(collection, field, target_id);
@@ -131,7 +123,6 @@ impl RedDB {
         consolidation::get_ec_status(&self.store, &config, target_id)
     }
 
-    /// Register a field for eventual consistency.
     pub fn ec_register(&self, config: EcFieldConfig) {
         if let Some(owner) = self.runtime.get() {
             if let Some(runtime) = owner.upgrade() {

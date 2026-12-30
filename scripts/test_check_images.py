@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 
 import check_images
 
-
 def save_image(path, arch):
     """Write the metadata of a docker-format image archive."""
     files = {"manifest.json": [{"Config": "blobs/sha256/c", "Layers": []}],
@@ -21,7 +20,6 @@ def save_image(path, arch):
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     return path.resolve()
-
 
 class PublishedImages(unittest.TestCase):
     def test_scan_immutable_linux_manifests_and_continue_after_findings(self):
@@ -36,7 +34,6 @@ class PublishedImages(unittest.TestCase):
             docker.side_effect = [json.dumps(index)] + [manifest, "", "2097152"] * 2
             scan.side_effect = [Mock(returncode=1), Mock(returncode=0)]
             self.assertEqual(check_images.check(["ghcr.io/org/db@sha256:index"]), 1)
-            # The complete command, so changes for local files cannot alter the release scan.
             self.assertEqual([c.args[0] for c in scan.call_args_list], [[
                 "docker", "run", "--rm", "-v", "reddb-trivy-cache:/root/.cache/trivy", check_images.TRIVY,
                 "image", "--timeout", "15m", "--image-src", "remote", "--platform", platform,
@@ -72,7 +69,6 @@ class PublishedImages(unittest.TestCase):
                     check_images.TRIVY, "image", "--timeout", "15m", "--input", "/image.tar",
                     "--cache-backend", "memory", "--no-progress", "--scanners", "vuln",
                     "--severity", "HIGH,CRITICAL", "--exit-code", "1"])
-            # 1 is a finding or a scan error, 125 is Docker failing to start Trivy.
             for exits in ([1, 0], [0, 1], [125, 0]):
                 status, commands = self.scan_files(*targets, exits=exits)
                 self.assertEqual((status, len(commands)), (1, 2), exits)

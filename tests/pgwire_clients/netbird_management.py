@@ -24,10 +24,8 @@ PYTHON = "python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f
 POSTGRES = "postgres:17.12-trixie"
 ISSUER = "http://127.0.0.1:19100"
 
-
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
-
 
 def start(stack, *args):
     cid = docker("run", "-d", *args)
@@ -35,18 +33,14 @@ def start(stack, *args):
                    stdout=subprocess.DEVNULL, check=False)
     return cid
 
-
 def mount(source, target):
     return f"type=bind,src={source},dst={target},readonly"
-
 
 def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
-
 def number(n):
     return b64(n.to_bytes((n.bit_length() + 7) // 8, "big"))
-
 
 def identity(root):
     public = root / "jwks"
@@ -65,7 +59,6 @@ def identity(root):
     unsigned = b64(json.dumps(header).encode()) + "." + b64(json.dumps(claims).encode())
     signature = key.sign(unsigned.encode(), padding.PKCS1v15(), hashes.SHA256())
     (root / "token").write_text(unsigned + "." + b64(signature))
-
 
 API = """
 import json, time, urllib.error, urllib.request
@@ -99,7 +92,6 @@ request("DELETE", network_path)
 print("Management API passed: account read, group CRUD, network listing, creation and read-back")
 """
 
-
 def tls_credentials(root):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
@@ -116,7 +108,6 @@ def tls_credentials(root):
     (root / "database.env").write_text(f"REDDB_USERNAME=wiretest\nREDDB_PASSWORD={password}\n")
     dsn = f"postgres://wiretest:{password}@127.0.0.1:15432/reddb?sslmode=verify-full&sslrootcert=/root.crt&default_query_exec_mode=describe_exec"
     (root / "management.env").write_text(f"NETBIRD_STORE_ENGINE_POSTGRES_DSN={dsn}\n")
-
 
 def qualify(red, tls=False, *, exercise=API, query_log=None):
     if tls and query_log:
@@ -152,7 +143,6 @@ def qualify(red, tls=False, *, exercise=API, query_log=None):
             app_options = ["--env-file", root / "management.env",
                            "--mount", mount(root / "root.crt", "/root.crt")]
         if red:
-            # Give the Management query fan-out room to queue on small CI runners.
             db = start(stack, "--network", "none", "--tmpfs", "/data", "-w", "/data",
                        "--mount", mount(red.resolve(strict=True), "/red"), *server_options, "--entrypoint", "/red",
                        POSTGRES, "server", "--pg-bind", "127.0.0.1:15432",
@@ -184,8 +174,6 @@ def qualify(red, tls=False, *, exercise=API, query_log=None):
         issuer = start(stack, "--network", network, "--mount", mount(root / "jwks", "/jwks"),
                        "--entrypoint", "python", PYTHON, "-m", "http.server", "19100",
                        "--bind", "127.0.0.1", "--directory", "/jwks")
-        # Management reads the signing keys on startup. Its HTTP listener
-        # can be ready even if that initial fetch failed.
         check_keys = "from urllib.request import urlopen; urlopen('http://127.0.0.1:19100/keys', timeout=1).read()"
         for _ in range(40):
             ready = subprocess.run(["docker", "exec", issuer, "python", "-c", check_keys],
@@ -240,7 +228,6 @@ def qualify(red, tls=False, *, exercise=API, query_log=None):
                                   stderr=subprocess.STDOUT, check=True, text=True).stdout
             errors = [line for line in logs.splitlines() if "SQLSTATE" in line]
     return observations, errors
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

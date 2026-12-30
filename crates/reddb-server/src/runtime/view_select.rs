@@ -1,10 +1,3 @@
-//! Turns `SELECT ... FROM view` into the SELECT that runs (B-350).
-//!
-//! A view that only filters and picks columns is merged: the outer SELECT reads
-//! the view's table with both conditions, so indexes, limits and policies work
-//! as they do without the view. Any other view is read like
-//! `FROM (body) AS view`.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reddb_engine::query::parameters::{visit_expr, visit_query_expr};
@@ -18,11 +11,8 @@ use super::having_exists::{rewrite_expr, visit_table_exists};
 use super::impl_core_outer_scope::{relation_scopes_for_query, table_scopes, SelectReads};
 use super::query_exec::table_query_is_storage_free;
 
-/// The names without a table that a nested SELECT may take from the row around
-/// it.
 pub(super) type NamesFromAround<'a> = &'a dyn Fn(&QueryExpr) -> BTreeSet<String>;
 
-/// `body` is the SELECT of the view, with the views it reads already replaced.
 pub(super) fn select_from_view(
     mut outer: TableQuery,
     body: QueryExpr,
@@ -66,9 +56,6 @@ pub(super) fn select_from_view(
     }
 }
 
-/// A view as one side of a join, which knows it by its alias or its name.
-/// `statement` is the whole join, and `may_have` tells whether a table can have
-/// a column with a name.
 pub(super) fn join_view(
     side: TableQuery,
     body: QueryExpr,
@@ -78,8 +65,6 @@ pub(super) fn join_view(
 ) -> QueryExpr {
     let mut body = body;
     if let QueryExpr::Table(body) = &mut body {
-        // A policy on the table is a condition of the join, so LIMIT would
-        // count rows that it hides.
         let mut same_rows = selects_all(&side)
             && outer_filter(&side).is_none()
             && !has_window(&side)
@@ -87,8 +72,6 @@ pub(super) fn join_view(
             && !changes_rows(body)
             && !has_window_function(body);
         visit_table_exists(body, |_| same_rows = false);
-        // The join reads every column of the table, also one that a view with a
-        // list leaves out.
         let same_columns = || {
             selects_all(body)
                 || lists_own_columns(body)
@@ -115,8 +98,6 @@ pub(super) fn join_view(
     derived(side, body)
 }
 
-/// Whether the list of `body` has only columns of its table, each under its own
-/// name.
 fn lists_own_columns(body: &TableQuery) -> bool {
     !body.select_items.is_empty()
         && body.select_items.iter().all(|item| {
@@ -149,17 +130,14 @@ fn selects_all(query: &TableQuery) -> bool {
     }
 }
 
-/// More than a filter, a projection and LIMIT.
 fn has_own_steps(query: &TableQuery) -> bool {
     !query.order_by.is_empty() || query.expand.is_some() || changes_rows(query)
 }
 
-/// Steps that need all rows of the source before the first row of the result.
 pub(super) fn needs_all_rows(query: &TableQuery) -> bool {
     changes_rows(query) || has_window_function(query)
 }
 
-/// Steps whose result depends on which rows they get.
 fn changes_rows(query: &TableQuery) -> bool {
     query.distinct
         || !query.distinct_on.is_empty()
@@ -179,7 +157,6 @@ fn has_window(query: &TableQuery) -> bool {
         || query.offset_param.is_some()
 }
 
-/// Whether filtering the rows of the view is the same as filtering its table.
 fn only_filters_and_projects(body: &TableQuery) -> bool {
     !changes_rows(body)
         && !has_window(body)
@@ -193,7 +170,6 @@ fn has_window_function(query: &TableQuery) -> bool {
         .any(|item| matches!(item, Projection::Window { .. }))
 }
 
-/// Applies the LIMIT and OFFSET of `outer` to the rows of `body`.
 fn move_window(outer: &mut TableQuery, body: &mut TableQuery) -> bool {
     if !has_window(outer) {
         return true;
@@ -216,17 +192,11 @@ fn move_window(outer: &mut TableQuery, body: &mut TableQuery) -> bool {
     true
 }
 
-/// The columns a view gives, and where each one comes from.
 struct ViewColumns<'a> {
-    /// The names the outer SELECT may put before a column.
     relation: [String; 2],
-    /// The names of the table behind the view, which the outer SELECT may not
-    /// use.
     behind: Vec<String>,
     from_around: NamesFromAround<'a>,
-    /// The table column behind a name. `None`: the view computes it.
     named: HashMap<String, Option<FieldRef>>,
-    /// The view has every other column of its table too.
     rest: bool,
 }
 
@@ -275,7 +245,6 @@ impl<'a> ViewColumns<'a> {
         self.relation.iter().any(|name| name == table)
     }
 
-    /// `field` without the name of the view.
     fn unqualified(&self, field: &FieldRef) -> FieldRef {
         match field {
             FieldRef::TableColumn { table, column } if self.is_relation(table) => {
@@ -285,14 +254,12 @@ impl<'a> ViewColumns<'a> {
         }
     }
 
-    /// The column of the table that `field` of the outer SELECT reads.
     fn source(&self, field: &FieldRef) -> Option<FieldRef> {
         let field = self.unqualified(field);
         let name = name_of(&field);
         if let Some(source) = self.named.get(&name) {
             return source.clone();
         }
-        // A path into a JSON column, such as `data.city`.
         let root = name.split('.').next().unwrap_or(&name);
         match self.named.get(root) {
             Some(Some(source)) if *source == FieldRef::column("", root) => Some(field),
@@ -301,15 +268,11 @@ impl<'a> ViewColumns<'a> {
         }
     }
 
-    /// Every row of the view has the `rid` of its table row, also when the
-    /// list of the view leaves it out.
     fn row_id(&self, field: &FieldRef) -> Option<FieldRef> {
         let rid = FieldRef::column("", "rid");
         (!self.named.contains_key("rid") && self.unqualified(field) == rid).then_some(rid)
     }
 
-    /// Whether `statement` reads the `rid` of the view's rows. In a join it
-    /// must say of which side.
     fn reads_row_id(&self, statement: &QueryExpr) -> bool {
         let is_join = matches!(statement, QueryExpr::Join(_));
         let reads = SelectReads::of(statement);
@@ -324,29 +287,23 @@ impl<'a> ViewColumns<'a> {
             })
     }
 
-    /// Whether `field` has the same name in the table. The `*` of `COUNT(*)`
-    /// stands for the row.
     fn is_unchanged(&self, field: &FieldRef) -> bool {
         *field == FieldRef::column("", "*")
             || self.source(field).as_ref() == Some(&self.unqualified(field))
     }
 
-    /// Whether the join `statement`, which has the view as one side, reads no
-    /// column that only the table of the view has.
     fn cover(&self, statement: &QueryExpr, may_have: &dyn Fn(&str) -> bool) -> bool {
         let scopes = relation_scopes_for_query(statement);
         let covers = |field: &FieldRef| {
             let FieldRef::TableColumn { table, column } = field else {
                 return false;
             };
-            // The join also finds the table of the view by its own name.
             if self.behind.contains(table) {
                 return false;
             }
             if !self.is_relation(table) && scopes.contains(table) {
                 return true;
             }
-            // `data.city` can be a path into the column `data`.
             let name = if table.is_empty() { column } else { table };
             let root = name.split('.').next().unwrap_or(name);
             self.is_unchanged(field) || !self.is_relation(table) && !may_have(root)
@@ -381,8 +338,6 @@ impl<'a> ViewColumns<'a> {
         true
     }
 
-    /// `filter` on the table of the view. A nested SELECT may read the view by
-    /// its name, so a filter that has one is not moved.
     fn on_table(&self, filter: &Expr) -> Option<Expr> {
         let mut filter = filter.clone();
         let mut known = true;
@@ -398,8 +353,6 @@ impl<'a> ViewColumns<'a> {
         (known && moved.is_ok()).then_some(filter)
     }
 
-    /// Whether every column in `expr` has the same name in the table. `outputs`
-    /// are the names the outer SELECT gives to its own columns.
     fn all_unchanged(&self, expr: &Expr, outputs: &HashSet<&str>) -> bool {
         let mut unchanged = true;
         visit_expr(expr, &mut |part| match part {
@@ -414,10 +367,6 @@ impl<'a> ViewColumns<'a> {
         unchanged
     }
 
-    /// A nested SELECT has columns of its own, so only names that mean another
-    /// column of the table count, and those that only the table has: the row
-    /// around it must not give a column that the view leaves out. `around` are
-    /// the tables of the SELECTs between this one and the view.
     fn nested_unchanged(&self, query: &QueryExpr, around: &[String]) -> bool {
         let mut scopes = relation_scopes_for_query(query);
         scopes.extend_from_slice(around);
@@ -446,15 +395,12 @@ fn name_of(field: &FieldRef) -> String {
     super::join_filter::field_ref_name(field)
 }
 
-/// The outer SELECT on the table of the view, when each column it reads is a
-/// plain column of that table.
 fn merged(outer: &TableQuery, body: &TableQuery, columns: &ViewColumns) -> Option<TableQuery> {
     let whole = selects_all(outer);
     let keeps_order = whole && !changes_rows(outer);
     if !body.order_by.is_empty() && !keeps_order {
         return None;
     }
-    // UNION sorts by the names of its own columns only.
     if body.expand.is_some() || matches!(body.source, Some(TableSource::SetOperation { .. })) {
         return None;
     }
@@ -466,7 +412,6 @@ fn merged(outer: &TableQuery, body: &TableQuery, columns: &ViewColumns) -> Optio
     let mut merged = outer.clone();
     merged.alias = body.alias.clone();
     if names_relation(outer, &columns.relation) {
-        // The columns of the body lose their table name to the view.
         if let Some(alias) = body.alias.take() {
             drop_qualifier(&mut body, &alias)?;
         } else if nested_selects_name(&body, &body.table) {
@@ -492,7 +437,6 @@ fn merged(outer: &TableQuery, body: &TableQuery, columns: &ViewColumns) -> Optio
     Some(merged)
 }
 
-/// Whether `query` writes one of `names` before a column.
 fn names_relation(query: &TableQuery, names: &[String]) -> bool {
     let is_named = |field: &FieldRef| matches!(field, FieldRef::TableColumn { table, .. } if names.contains(table));
     query.order_by.iter().any(|clause| is_named(&clause.field))
@@ -512,7 +456,6 @@ fn expr_names_relation(query: &QueryExpr, names: &[String]) -> bool {
     found
 }
 
-/// Whether a nested SELECT in the WHERE of `query` reads its row as `name`.
 fn nested_selects_name(query: &TableQuery, name: &str) -> bool {
     let names = [name.to_string()];
     let mut found = false;
@@ -536,7 +479,6 @@ fn columns_unchanged(outer: &TableQuery, columns: &ViewColumns) -> bool {
             SelectItem::Wildcard => None,
         })
         .collect();
-    // Only a statement built in code has these without the expressions.
     if outer.select_items.is_empty() && !selects_all(outer)
         || outer.group_by_exprs.is_empty() && !outer.group_by.is_empty()
     {
@@ -573,7 +515,6 @@ fn columns_unchanged(outer: &TableQuery, columns: &ViewColumns) -> bool {
         })
 }
 
-/// Removes `alias` from the columns of `body`. A nested SELECT may need it.
 fn drop_qualifier(body: &mut TableQuery, alias: &str) -> Option<()> {
     let drop_from = |field: &mut FieldRef| {
         if let FieldRef::TableColumn { table, .. } = field {
@@ -613,8 +554,6 @@ fn drop_qualifier(body: &mut TableQuery, alias: &str) -> Option<()> {
     Some(())
 }
 
-/// Lets each row of `body` keep its `rid`. A computed or renamed column makes a
-/// new row, which has only what the list names. A group is no row of a table.
 fn add_row_id(body: &mut TableQuery) -> bool {
     if changes_rows(body) || table_query_is_storage_free(body) {
         return false;
@@ -645,7 +584,6 @@ fn add_row_id(body: &mut TableQuery) -> bool {
     has_rid
 }
 
-/// `SELECT ... FROM (body) AS view`.
 fn derived(mut outer: TableQuery, body: QueryExpr) -> QueryExpr {
     let view = std::mem::take(&mut outer.table);
     outer.table = format!("__subq_{view}");
@@ -654,9 +592,6 @@ fn derived(mut outer: TableQuery, body: QueryExpr) -> QueryExpr {
     QueryExpr::Table(outer)
 }
 
-/// A join and GROUP BY give `SELECT b.n` the name `b.n`, but the query on
-/// `FROM (SELECT b.n ...) AS q` reads it as `n` or `q.n`. `SELECT *` keeps the
-/// names, except as one side of a join.
 pub(super) fn name_columns(outer: &mut TableQuery, is_join_side: bool) {
     if !matches!(outer.source, Some(TableSource::Subquery(_))) {
         return;
@@ -671,7 +606,6 @@ pub(super) fn name_columns(outer: &mut TableQuery, is_join_side: bool) {
     };
     let body = body.as_mut();
     let relations = relation_scopes_for_query(body);
-    // Without GROUP BY, a table gives its own columns their short names.
     let short = match body {
         QueryExpr::Table(body) if body.group_by_exprs.is_empty() && body.group_by.is_empty() => {
             Some(body.alias.clone().unwrap_or_else(|| body.table.clone()))
@@ -741,7 +675,6 @@ pub(super) fn name_columns(outer: &mut TableQuery, is_join_side: bool) {
         }
     };
     let rename_in = |expr: &mut Expr| {
-        // A nested SELECT stays as it is.
         let _ = rewrite_expr(expr, &mut |part| {
             if let Expr::Column { field, .. } = part {
                 rename(field);

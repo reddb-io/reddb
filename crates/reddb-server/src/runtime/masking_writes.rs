@@ -1,20 +1,3 @@
-//! Statements that would show a masked column without reading it.
-//!
-//! Reads are masked in [`super::masking`]. A write is evaluated against the
-//! stored row, so `SET note = email` would copy the real value of a masked
-//! `email` to a column its author can read. Storing the masked text instead
-//! would damage the data without a word, so the statement is refused. The same
-//! goes for events that carry the column and for an `ALTER` that lifts its mask.
-//!
-//! A write also chooses its rows by the stored value, and the number of rows it
-//! changes would confirm a guess. By the masked text it would choose the wrong
-//! ones, so a masked column in its condition is refused too. A subquery reads
-//! the masked text, like every query.
-//!
-//! A materialized view keeps the values its owner could read, under names of
-//! its own. Who may not see them all is refused, as told by the definition of
-//! the view at the time of the read.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -35,7 +18,6 @@ use super::virtual_columns::expand_with_marks;
 use super::RedDBRuntime;
 use crate::api::{RedDBError, RedDBResult};
 
-/// A relation the expressions of a statement can name.
 struct Relation<'a> {
     runtime: &'a RedDBRuntime,
     table: &'a str,
@@ -56,7 +38,6 @@ impl Relation<'_> {
         self.plan.as_ref().is_some_and(|plan| plan.covers(column))
     }
 
-    /// [`Self::masks`] for every field that `name` can read.
     fn masks_any(&self, name: &str) -> bool {
         self.plan.as_ref().is_some_and(|plan| {
             let mut names = readable_names(name, plan.holds_documents()).into_iter();
@@ -85,12 +66,8 @@ fn strip_qualifier<'a>(name: &'a str, qualifier: &str) -> Option<&'a str> {
     first.eq_ignore_ascii_case(qualifier).then_some(rest)
 }
 
-/// Whether `name` reads a masked value. It may be qualified with a relation,
-/// in any case, or be a path inside a column. With anything else in front the
-/// executor can still find the column, so then every ending counts.
 fn reads_masked(name: &str, relations: &[Relation<'_>]) -> bool {
     let name = strip_qualifier(name, "public").unwrap_or(name);
-    // A column can have the name of its table, so both readings count.
     if relations.iter().any(|relation| relation.masks(name)) {
         return true;
     }
@@ -114,7 +91,6 @@ fn reads_masked(name: &str, relations: &[Relation<'_>]) -> bool {
     relations.iter().any(|relation| relation.masks_any(name))
 }
 
-/// The first column of `expr` that `masked` accepts.
 fn find_column(expr: &Expr, masked: impl Fn(&str) -> bool) -> Option<String> {
     let mut found = None;
     visit_expr(expr, &mut |node| {
@@ -125,8 +101,6 @@ fn find_column(expr: &Expr, masked: impl Fn(&str) -> bool) -> Option<String> {
     found
 }
 
-/// What an event of a collection with `plan` would show of its masked columns.
-/// In a document, a field and its place in the body are redacted together.
 fn unredacted<'a>(plan: &'a TableMaskingPlan, redact: &[String]) -> Vec<&'a str> {
     let redacts = |column: &str| {
         redact.iter().any(|field| {
@@ -175,10 +149,7 @@ fn check_events(
 }
 
 impl RedDBRuntime {
-    /// Refuse a statement that would show the current caller, or let it copy,
-    /// a value that is masked for it.
     pub(crate) fn check_masked_columns(&self, expr: &QueryExpr) -> Result<(), String> {
-        // A new table is not in the registry yet, only in its own statement.
         if let QueryExpr::CreateTable(create) = expr {
             if !create.subscriptions.is_empty() {
                 let plan = self.masking_plan_of_new_table(create);
@@ -192,7 +163,6 @@ impl RedDBRuntime {
             return Ok(());
         }
         if !self.inner.views.read().is_empty() {
-            // Neither gives its author the rows of the view.
             let read = match expr {
                 QueryExpr::DropView(_) | QueryExpr::RefreshMaterializedView(_) => Vec::new(),
                 QueryExpr::CreateView(create) => tables_of(&create.query),
@@ -236,9 +206,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse to drop or rename a masked column, whoever asks. Only the
-    /// declaration would change: the rows keep the value under the old name,
-    /// where no mask covers it any more.
     pub(crate) fn check_masked_column_stays(&self, alter: &AlterTableQuery) -> RedDBResult<()> {
         for (index, operation) in alter.operations.iter().enumerate() {
             let (AlterOperation::DropColumn(column)
@@ -268,7 +235,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The relations that a write can name: its target, then its source.
     fn written_relations<'a>(
         &'a self,
         table: &'a str,
@@ -282,9 +248,6 @@ impl RedDBRuntime {
         relations
     }
 
-    /// Refuse a write that chooses its rows by a masked column: in `WHERE`, in
-    /// the `ON` of `MERGE`, or in `ORDER BY` with a limit. The policies of a
-    /// table are not in `expr`, so they may use one.
     fn check_masked_condition(&self, expr: &QueryExpr) -> Result<(), String> {
         let (table, source, filter, condition, order_by) = match expr {
             QueryExpr::Update(update) => (
@@ -334,8 +297,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The same rule for the columns of the row to delete that an `EXISTS`
-    /// reads. Any other subquery cannot name that row.
     pub(crate) fn check_masked_outer_columns(
         &self,
         table: &str,
@@ -351,11 +312,9 @@ impl RedDBRuntime {
         }
     }
 
-    /// `UPDATE`, with or without `FROM`, and the `UPDATE` arm of `MERGE`.
     fn check_masked_update(&self, update: &UpdateQuery) -> Result<(), String> {
         let relations = self.written_relations(&update.table, update.source.as_ref());
         for (index, (column, value)) in update.assignment_exprs.iter().enumerate() {
-            // `SET a += 1` reads `a` too.
             let compound = matches!(update.compound_assignment_ops.get(index), Some(Some(_)));
             let read = find_column(value, |name| reads_masked(name, &relations))
                 .or_else(|| (compound && relations[0].masks(column)).then(|| column.clone()));
@@ -366,7 +325,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// `INSERT ... ON CONFLICT DO UPDATE`.
     fn check_masked_upsert(&self, insert: &InsertQuery) -> Result<(), String> {
         let Some(OnConflictAction::DoUpdate { assignments, .. }) =
             insert.on_conflict.as_ref().map(|clause| &clause.action)
@@ -375,8 +333,6 @@ impl RedDBRuntime {
         };
         let target = [self.relation(&insert.table, None)];
         for (_, value) in assignments {
-            // `EXCLUDED.email` is what the caller just sent, unless a SELECT
-            // supplied it: masked text would then replace the stored value.
             let read = find_column(value, |name| match strip_qualifier(name, "excluded") {
                 Some(column) => insert.source.as_deref().is_some_and(|source| {
                     let position = insert
@@ -394,11 +350,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Whether the rows of `body` can hold a value that is masked for the
-    /// current caller, in any column or in the one at `position`. Anything but
-    /// a plain list of expressions over one table counts as such.
     fn selects_masked(&self, body: &QueryExpr, position: Option<usize>) -> bool {
-        // Views nested too deep to read can hide anything too.
         let Ok(mut body) = self.rewrite_view_refs(body.clone()) else {
             return true;
         };
@@ -408,7 +360,6 @@ impl RedDBRuntime {
         let tables = tables_of(&body);
         let mut masked = false;
         for table in &tables {
-            // A view dropped since, or not known here, can hide anything.
             if !self.is_known_relation(table) {
                 return true;
             }
@@ -458,10 +409,6 @@ impl RedDBRuntime {
             || self.inner.foreign_tables.is_foreign_table(name)
     }
 
-    /// The materialized views among `names`, or among all of them, that can
-    /// hold a value masked for the current caller. Their rows were computed
-    /// with the rights of the owner of the view, and nothing in them tells
-    /// where a value came from.
     pub(crate) fn masked_views(&self, names: Option<&[&str]>) -> Vec<String> {
         if !self.has_masked_tables() || current_caller_is_privileged() {
             return Vec::new();
@@ -489,7 +436,6 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// Refuse a read of a materialized view that can hold a masked value.
     pub(crate) fn check_masked_views(&self, names: &[&str]) -> Result<(), String> {
         match self.masked_views(Some(names)).first() {
             None => Ok(()),
@@ -499,9 +445,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse to drop or replace `name`, whoever asks, while a materialized
-    /// view made from it can hold values that its masks cover: with `name`
-    /// gone, nothing would tell that the view needs them.
     pub(crate) fn check_masked_source_stays(&self, name: &str) -> RedDBResult<()> {
         if !self.has_masked_tables() {
             return Ok(());
@@ -543,7 +486,6 @@ fn same_table(left: &str, right: &str) -> bool {
     canonical_masking_table_key(left) == canonical_masking_table_key(right)
 }
 
-/// Whether two views have the same body, wherever it stood in its statement.
 pub(super) fn same_body(left: &QueryExpr, right: &QueryExpr) -> bool {
     let text = |body: &QueryExpr| {
         let text = format!("{body:?}");
@@ -557,15 +499,12 @@ pub(super) fn same_body(left: &QueryExpr, right: &QueryExpr) -> bool {
     text(left) == text(right)
 }
 
-/// Every table and view that `body` names, in expressions too.
 fn tables_of(body: &QueryExpr) -> Vec<String> {
     let mut tables = collect_table_refs(body);
     collect_nested_read_tables(body, &mut tables);
     tables
 }
 
-/// Whether `found` accepts `body` or the body of a view that it reads, at any
-/// depth.
 fn reaches(views: &Views, body: &QueryExpr, found: &mut dyn FnMut(&QueryExpr) -> bool) -> bool {
     let mut seen = HashSet::new();
     let mut pending = vec![body];

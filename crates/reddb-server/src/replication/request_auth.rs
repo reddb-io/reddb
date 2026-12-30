@@ -1,6 +1,3 @@
-//! Credentials for the replica's outbound snapshot, WAL and acknowledgement RPCs.
-//! These are distinct from the credentials used by clients of the local replica.
-
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::Request;
 

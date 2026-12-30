@@ -1,4 +1,3 @@
-//! Test-only policy host for the shared native aggregate reference planner.
 use super::*;
 use reddb_engine::query::{
     planning::aggregation::*,
@@ -147,7 +146,6 @@ pub(super) fn hidden_parameters_and_pagination() {
         "parameters remain part of native signatures"
     );
     assert_eq!(plan.aggregate_projections.len(), 3);
-    // Materialize both percentile results as the native executor does.
     let visible = reddb_rql::sql_lowering::effective_table_projections(&query);
     let mut rows = Vec::new();
     for (tenant, input) in [("red", [10, 10, 20, 90]), ("blue", [10, 10, 50, 60])] {
@@ -162,7 +160,6 @@ pub(super) fn hidden_parameters_and_pagination() {
         }
         rows.push(row);
     }
-    // Both groups have a lower quartile of 10; the upper quartile orders blue first.
     let rows = finish(&query, &plan, rows);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("tenant"), Some(&Value::text("red")));

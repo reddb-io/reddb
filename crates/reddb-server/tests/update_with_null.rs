@@ -1,8 +1,8 @@
-//! An expression with a `NULL` operand is `NULL`. An `UPDATE` stores that, and
-//! doesn't fail for the other rows (B-731).
-
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 const NUMERIC: &[&str] = &[
     "a + 1",
@@ -35,13 +35,11 @@ const TEXT: &[&str] = &[
 ];
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    RedDBRuntime::in_memory().expect("runtime")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     let mut rows: Vec<_> = result
         .result
         .records
@@ -55,14 +53,11 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {
     rows
 }
 
-/// Without quotes: the table keeps every result in a `TEXT` column.
 fn text(rows: &[(Value, Value)]) -> Vec<String> {
     let line = |(id, v): &(Value, Value)| format!("{id} {v}").replace("'", "");
     rows.iter().map(line).collect()
 }
 
-/// Row 1 has every value, row 2 has `NULL`, and row 3 lacks the fields where a
-/// collection allows that.
 fn fill(runtime: &RedDBRuntime, kind: &str) {
     let sql: &[&str] = match kind {
         "table" => &[
@@ -107,7 +102,6 @@ fn an_update_stores_what_a_select_shows() {
             assert_eq!(text(&stored), text(&shown), "{case}");
             assert_eq!(text(&returned), text(&shown), "{case}");
             for (id, value) in &stored[1..] {
-                // `CONCAT` leaves out what is `NULL`.
                 let null = !expr.contains("COALESCE") && !expr.contains("CONCAT(");
                 assert_eq!(value.is_null(), null, "{case}, row {id}: {value:?}");
             }
@@ -166,7 +160,6 @@ fn insert_select_and_on_conflict_store_null_too() {
     assert_eq!(text(&run(&runtime, all)), ["1 NULL", "2 NULL", "3 NULL"]);
 }
 
-/// Everything else without a value is still an error, and changes no row.
 #[test]
 fn other_errors_and_not_null_still_refuse_the_update() {
     let runtime = runtime();
@@ -177,8 +170,7 @@ fn other_errors_and_not_null_still_refuse_the_update() {
         run(&runtime, sql);
     }
     let plain = runtime
-        .execute_query("UPDATE t SET must = NULL WHERE id = 2")
-        .expect_err("NOT NULL")
+        .exec_err("UPDATE t SET must = NULL WHERE id = 2")
         .to_string();
     for (set, expected) in [
         ("must = a + 1", plain.as_str()),
@@ -212,10 +204,7 @@ fn a_short_assignment_says_what_to_write_for_null() {
     ] {
         run(&runtime, sql);
     }
-    let error = runtime
-        .execute_query("UPDATE t SET a -= 1")
-        .expect_err("NULL")
-        .to_string();
+    let error = runtime.exec_err("UPDATE t SET a -= 1").to_string();
     assert!(error.contains("a = COALESCE(a, 0) - ..."), "{error}");
     run(&runtime, "UPDATE t SET a = COALESCE(a, 0) - 1");
     let rows = text(&run(&runtime, "SELECT id, a AS v FROM t"));

@@ -1,5 +1,3 @@
-//! Opt-in collection resources. Every data statement runs synchronously inside
-//! the HTTP request's identity guard, including both hops of a relationship.
 use super::*;
 #[cfg(not(target_os = "wasi"))]
 use crate::runtime::execution_context::{current_auth_identity, current_auth_principal};
@@ -30,7 +28,6 @@ type Row = BTreeMap<String, JsonValue>;
 type Args = BTreeMap<String, String>;
 pub(super) const MAX_BODY_BYTES: usize = 8192;
 
-// Used before the route catalog normalizes aliases at dispatch.
 #[cfg(not(target_os = "wasi"))]
 pub(super) fn is_collection_path(path: &str) -> bool {
     path.starts_with("/rest/v1/") || path.starts_with("/v1/rest/")
@@ -85,8 +82,6 @@ fn header(response: HttpResponse, k: &'static str, v: &str) -> Result<HttpRespon
 struct Resource {
     fields: Vec<String>,
     key: Option<String>,
-    // Published series use (time, rid) for ties. A document without a public key
-    // uses rid only as its internal bookmark.
     time: Option<String>,
     nested_only: bool,
     relations: BTreeMap<String, Relation>,
@@ -108,7 +103,6 @@ struct Relation {
     foreign: String,
     #[serde(default)]
     one: bool,
-    // (collection, source reference, destination reference)
     via: Option<[String; 3]>,
 }
 
@@ -225,7 +219,6 @@ fn integer(rt: &RedDBRuntime, key: &str, default: i64) -> Result<i64> {
         None => Ok(default),
         Some(Value::Integer(n)) => Ok(n),
         Some(Value::UnsignedInteger(n)) => i64::try_from(n).map_err(|_| config_error()),
-        // SET CONFIG persists its numeric literals through the JSON tree as f64.
         Some(Value::Float(n)) if n.fract() == 0.0 && n.abs() < (1_u64 << 53) as f64 => Ok(n as i64),
         _ => Err(config_error()),
     }

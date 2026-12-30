@@ -1,6 +1,3 @@
-//! Online member drain, safe removal, and audited force-remove orchestration
-//! (Wave 2 — Step 2 PR 2, ADR 0037 / ADR 0089).
-
 use super::*;
 use crate::cluster::drain::{
     commit_drain_removal, drain_status, plan_drain, plan_force_remove, DrainBlock,
@@ -15,7 +12,6 @@ use crate::cluster::supervisor::{ClusterSignals, MemberSignals};
 const MAX_DRAIN_CONSECUTIVE_STALLS: usize = 32;
 const MAX_FORCE_REMOVE_RETRIES: usize = 3;
 
-/// Outcome of an online cluster member drain pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveDrainReport {
     pub node_id: String,
@@ -196,8 +192,6 @@ impl LiveClusterCoordinator {
             .unwrap_or(self.config.replication_factor)
     }
 
-    /// Snapshot the current drain posture of `node_id` against the live
-    /// ownership catalog and catch-up watermark signals.
     pub fn member_drain_status(&self, node_id: &str) -> DrainStatus {
         self.sync_from_supervisor_log();
         let membership = self.membership_catalog_snapshot();
@@ -208,9 +202,6 @@ impl LiveClusterCoordinator {
         };
         let member_id = node_identity_for_id(node_id);
         let mut status = drain_status(&member_id, &membership, &catalog, &signals);
-
-        // Reflect strict `spread_key` replacement infeasibility in `blocked`
-        // when pure `plan_drain` lacks failure-domain awareness.
         if self.config.spread_key.is_some() {
             for (coll, rid) in &status.replicated_ranges {
                 let already_blocked = status
@@ -241,10 +232,6 @@ impl LiveClusterCoordinator {
         status
     }
 
-    /// Mark `node_id` as draining through the Supervisor control-plane log.
-    /// Idempotent when `node_id` is already draining; fails closed via
-    /// [`validate_drain_feasibility`] when draining would violate placed RF,
-    /// distinct `spread_key` domains, or minimum control-plane voter quorum.
     pub async fn begin_drain_member(self: &Arc<Self>, node_id: &str) -> RedDBResult<()> {
         let node_id = node_id.trim();
         if node_id.is_empty() {
@@ -261,9 +248,6 @@ impl LiveClusterCoordinator {
         if self.is_member_draining(node_id) {
             return Ok(());
         }
-
-        // Local fail-closed pre-check before proposing; the control leader
-        // enforces the same invariant authoritatively under `placement_proposal`.
         let views = self.member_layout_views();
         let spread_key = self.config.spread_key.as_ref().map(SpreadLevel::as_key);
         let max_placed_rf = self.max_placed_replication_factor();
@@ -290,15 +274,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    /// Online planned drain of `node_id`:
-    /// 1. Commits `BeginDrainMember` (fail-closed via `validate_drain_feasibility`).
-    /// 2. Drives `drain::plan_drain` against live catalog & watermark signals:
-    ///    - Owned ranges are handed off via `rebalance_range_online` to a caught-up
-    ///      non-draining mirror (retaining `node_id` transiently as a mirror during
-    ///      the epoch bump so RF never drops).
-    ///    - Replicated ranges drop `node_id` outright when copies exceed RF, or
-    ///      atomically swap `node_id` with a strict-spread non-draining replacement
-    ///      via `replace_hot_mirror` (`state.pending` joint-write cutover).
     pub async fn drain_member(self: &Arc<Self>, node_id: &str) -> RedDBResult<LiveDrainReport> {
         let node_id = node_id.trim();
         self.begin_drain_member(node_id).await?;
@@ -333,9 +308,6 @@ impl LiveClusterCoordinator {
 
             let mut made_progress = false;
             let mut saw_transient_retry = false;
-
-            // 1. Hand off owned ranges first so write authority leaves `node_id`
-            //    while keeping `node_id` transiently as a mirror (zero RF drop).
             for handoff in handoffs {
                 let coll = handoff.collection.as_str();
                 let rid = handoff.range_id.value();
@@ -359,11 +331,6 @@ impl LiveClusterCoordinator {
                     }
                 }
             }
-
-            // If live writes advance owner LSN faster than heartbeat intervals
-            // (or caller is a follower without remote peer watermarks), refresh
-            // heartbeats and hand off via `rebalance_range_online`, which verifies
-            // catch-up or streams a fenced snapshot under `range_write_lock`.
             if !made_progress {
                 let no_target_blocks: Vec<(CollectionId, RangeId)> = plan
                     .blocked
@@ -410,9 +377,6 @@ impl LiveClusterCoordinator {
                     }
                 }
             }
-
-            // 2. Evacuate replicated ranges while maintaining RF via joint-write
-            //    `replace_hot_mirror` cutover (or dropping over-replicated copies).
             for evac in evacuations {
                 let coll = &evac.collection;
                 let rid = evac.range_id;
@@ -453,9 +417,6 @@ impl LiveClusterCoordinator {
                         }
                     }
                 } else if range.hot_mirror_replicas().len() + 1 < rf {
-                    // Range is currently under-replicated; fill a vacant slot in
-                    // a distinct domain first so `replace_hot_mirror` can then
-                    // swap out `node_id` at full RF.
                     let Some(target_id) = self.select_evacuation_replacement(&range, node_id, true)
                     else {
                         continue;
@@ -533,9 +494,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    /// Commit planned removal of a fully drained member. Fails closed if
-    /// `node_id` is not a member, is not draining, or still owns/replicates any
-    /// range.
     pub async fn remove_drained_member(self: &Arc<Self>, node_id: &str) -> RedDBResult<()> {
         let node_id = node_id.trim();
         if node_id.is_empty() {
@@ -571,11 +529,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    /// Audited unplanned removal of a dead or unrecoverable member under ADR 0037
-    /// forced-ownership rules. Validates a non-empty operator reason via
-    /// [`ForceRemoveOrder::new`], force-promotes surviving replicas (bumping
-    /// ownership epoch to fence the dead member), drops stale replica copies,
-    /// commits `ForceRemoveMember` atomically, and returns [`ForceRemoveAudit`].
     pub async fn force_remove_member(
         self: &Arc<Self>,
         node_id: &str,
@@ -774,10 +727,6 @@ impl LiveClusterCoordinator {
                 id != &owner_id && id != draining_node_id && !retained_mirrors.contains(id)
             });
         }
-
-        // Unconstrained (`spread_key == None`) fallback: pick an active,
-        // non-draining data member not already holding the range, preferring
-        // distinct host/disk and lowest copy load.
         let draining = self.draining_peers.read().clone();
         let mut copy_load: BTreeMap<String, usize> = BTreeMap::new();
         {
@@ -1074,12 +1023,8 @@ mod tests {
             .apply_update(range.clone())
             .expect("place");
         coord.draining_peers.write().insert("node-3".to_owned());
-
-        // Must pick node-5 (z3), never node-4 (z2 which collides with node-2).
         let replacement = coord.select_evacuation_replacement(&range, "node-3", false);
         assert_eq!(replacement.as_deref(), Some("node-5"));
-
-        // If node-5 is also draining, must fail closed (None), never co-locate on node-4.
         coord.draining_peers.write().insert("node-5".to_owned());
         assert_eq!(
             coord.select_evacuation_replacement(&range, "node-3", false),
@@ -1108,8 +1053,6 @@ mod tests {
             PlacementMetadata::with_replication_factor(3),
         );
         coord.catalog.write().apply_update(range).expect("place");
-
-        // 3-node RF=3 drain must be rejected by guard_placement_proposal.
         let begin_payload = serde_json::to_vec(&ClusterCatalogEvent::BeginDrainMember {
             node_id: "node-3".to_owned(),
         })
@@ -1119,8 +1062,6 @@ mod tests {
             .await
             .expect_err("3-node RF=3 drain must fail closed");
         assert!(err.contains("below required RF 3"), "unexpected err: {err}");
-
-        // Join wrong-zone node-4 (z2) -> still rejected for zone spread.
         let peer4 = ClusterPeerInfo::data("node-4", "http://127.0.0.1:57004", "", "")
             .with_failure_domains(
                 FailureDomainMap::parse_member_spec("zone=z2,host=h4,disk=d4")
@@ -1136,8 +1077,6 @@ mod tests {
             err.contains("distinct \"zone\" domains"),
             "unexpected err: {err}"
         );
-
-        // Join valid-zone node-5 (z3) -> BeginDrainMember guard now accepts!
         let peer5 = ClusterPeerInfo::data("node-5", "http://127.0.0.1:57005", "", "")
             .with_failure_domains(
                 FailureDomainMap::parse_member_spec("zone=z3,host=h5,disk=d5")
@@ -1150,8 +1089,6 @@ mod tests {
             .await
             .expect("valid drain guard")
             .is_some());
-
-        // RemoveMember before BeginDrainMember rejected (NotDraining).
         let remove_payload = serde_json::to_vec(&ClusterCatalogEvent::RemoveMember {
             node_id: "node-3".to_owned(),
         })
@@ -1164,8 +1101,6 @@ mod tests {
             err.contains("must be marked draining"),
             "unexpected err: {err}"
         );
-
-        // Mark draining while still owning range -> RemoveMember still rejected (StillOwnsRanges).
         coord.apply_catalog_event(ClusterCatalogEvent::BeginDrainMember {
             node_id: "node-3".to_owned(),
         });
@@ -1174,8 +1109,6 @@ mod tests {
             .await
             .expect_err("removal with owned range must fail closed");
         assert!(err.contains("still owns"), "unexpected err: {err}");
-
-        // Blank force-remove reason rejected fail-closed.
         let force_blank = serde_json::to_vec(&ClusterCatalogEvent::ForceRemoveMember {
             node_id: "node-3".to_owned(),
             operator: "ops:admin".to_owned(),

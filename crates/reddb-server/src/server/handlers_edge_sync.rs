@@ -1,16 +1,3 @@
-//! HTTP handlers for ADR 0089 Step 8 live edge synchronization endpoints
-//! mounted under `/v1/edge/...`.
-//!
-//! Enforces:
-//! - Persistent Ed25519 cloud custody key discovery (`GET /v1/edge/custody-key`).
-//! - Tenant-isolated read-only stream status and committed sample inspection
-//!   (`GET /v1/edge/streams/:device/:stream/status` and `.../samples`).
-//! - Atomic batch ingest and peer-relay ingest with cloud-signed Ed25519
-//!   [`reddb_wire::edge_sync::CustodyReceipt`] replies
-//!   (`POST /v1/edge/streams/:device/:stream/batches` and `.../relay`).
-//! - Fail-closed `403 Forbidden` rejection on cloud `PUT` / `DELETE` mutation
-//!   attempts against device-owned streams.
-
 use ::serde_json::{Map as SerdeMap, Value as SerdeValue};
 use reddb_types::encoding::hex;
 use reddb_wire::edge_sync::{
@@ -31,9 +18,6 @@ const _: () = {
 };
 
 impl RedDBServer {
-    /// `GET /v1/edge/custody-key` — expose the server's durable Ed25519 public
-    /// verifying key so edge uploaders can pin cloud custody trust across
-    /// restarts.
     pub(crate) fn handle_edge_custody_key(&self) -> HttpResponse {
         let receiver = match self.edge_custody_authority() {
             Ok(receiver) => receiver,
@@ -67,7 +51,6 @@ impl RedDBServer {
         serde_json_response(200, SerdeValue::Object(body))
     }
 
-    /// `GET /v1/edge/streams/:device/:stream/status?generation=<u64>`
     pub(crate) fn handle_edge_stream_status(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -102,8 +85,6 @@ impl RedDBServer {
         }
     }
 
-    /// `GET /v1/edge/streams/:device/:stream/samples` with optional
-    /// `generation`, `after_seq`, and `limit` query parameters.
     pub(crate) fn handle_edge_stream_samples(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -186,7 +167,6 @@ impl RedDBServer {
         serde_json_response(200, SerdeValue::Object(body))
     }
 
-    /// `POST /v1/edge/streams/:device/:stream/batches`
     pub(crate) fn handle_edge_ingest_batch(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -217,7 +197,6 @@ impl RedDBServer {
         encode_ingest_response(&batch.stream, &outcome, None)
     }
 
-    /// `POST /v1/edge/streams/:device/:stream/relay`
     pub(crate) fn handle_edge_ingest_relay(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -258,8 +237,6 @@ impl RedDBServer {
         )
     }
 
-    /// `PUT` / `DELETE /v1/edge/streams/:device/:stream/samples` — fail closed
-    /// enforcing ADR 0089's cloud read-only guarantee for device-owned streams.
     pub(crate) fn handle_edge_reject_cloud_mutation(&self) -> HttpResponse {
         json_error_code(
             403,

@@ -1,72 +1,16 @@
-//! Ephemeral notification primitive (issue #720, PRD #718).
-//!
-//! Tenant-scoped pub/sub signals with no replay, ACK, consumer
-//! offset, pending delivery, or DLQ. Offline listeners miss
-//! notifications by design — applications that need durability
-//! should use queues or streams instead. ADR 0028 pins this
-//! boundary: queue wait, notification, and stream are separate
-//! primitives because their state machines are incompatible.
-//!
-//! ## Contract surface
-//!
-//! - `NotificationRegistry::publish_authorized` — capability-gated
-//!   publish that records whether the principal is allowed to
-//!   target the requested scope. Same-tenant publishes succeed
-//!   without an explicit capability; cross-tenant or global
-//!   publishes require the caller to assert
-//!   `has_cross_tenant_cap`, which is supplied by the calling
-//!   transport after evaluating the `notify:cross-tenant` action
-//!   against the principal's effective policies.
-//! - `NotificationRegistry::subscribe_authorized` — same capability
-//!   gate, but for the read side: subscribing to another tenant's
-//!   channel (or to the global namespace) requires the cross-tenant
-//!   capability.
-//! - `NotificationRegistry::publish` /
-//!   `NotificationRegistry::subscribe` — unauthenticated entry
-//!   points used by tests and by callers that have already proven
-//!   they sit above the authorization boundary. Transports should
-//!   prefer the `_authorized` variants.
-//!
-//! ## No-replay semantics
-//!
-//! The registry stores one Tokio broadcast channel per
-//! `(scope, channel)` key. A late subscriber's
-//! `broadcast::Sender::subscribe` cursor starts at the channel's
-//! current tail, so notifications published before the subscriber
-//! connected are not delivered — that is the no-replay guarantee.
-//! Offline listeners that reconnect therefore start with an empty
-//! queue and observe only future notifications, which is the
-//! deliberate trade-off: ephemeral channels do not buffer for
-//! disconnected consumers. Channels with no active receivers
-//! drop the underlying sender, so memory cost is bounded by the
-//! number of *connected* listeners.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
-/// Scope of a notification channel.
-///
-/// `Tenant(id)` is the default and matches RedDB's tenancy model —
-/// channels live inside a tenant and are invisible to other
-/// tenants. `Global` is the cross-tenant / platform namespace and
-/// requires the `notify:cross-tenant` capability to address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NotificationScope {
-    /// Tenant-scoped channel.
     Tenant(String),
-    /// Cross-tenant / platform-global channel.
     Global,
 }
 
 impl NotificationScope {
-    /// Construct a scope from a principal's tenant binding.
-    ///
-    /// `Some("acme")` becomes `Tenant("acme")`; `None` becomes
-    /// `Global` (the platform tenant — matches
-    /// `auth::UserId::platform`).
     pub fn from_principal_tenant(tenant: Option<&str>) -> Self {
         match tenant {
             Some(t) => NotificationScope::Tenant(t.to_string()),
@@ -74,7 +18,6 @@ impl NotificationScope {
         }
     }
 
-    /// Stable string identifier used in audit events.
     pub fn label(&self) -> String {
         match self {
             NotificationScope::Tenant(t) => format!("tenant:{t}"),
@@ -83,12 +26,6 @@ impl NotificationScope {
     }
 }
 
-/// A single notification delivered to one connected listener.
-///
-/// Carries the routing tuple (scope + channel) plus an opaque
-/// UTF-8 payload. `published_at_ms` is monotonically meaningful
-/// only within the running process; offline-replay use cases
-/// should be modelled as queues or streams, not notifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationEvent {
     pub scope: NotificationScope,
@@ -97,14 +34,8 @@ pub struct NotificationEvent {
     pub published_at_ms: u128,
 }
 
-/// Errors returned by the notification authorization gate.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotificationError {
-    /// The principal tried to address a channel outside their own
-    /// tenant without the `notify:cross-tenant` capability. The
-    /// caller knows the principal's tenant and the requested
-    /// scope; the error preserves both so audit can reconstruct
-    /// the denial.
     CrossTenantDenied {
         principal_tenant: Option<String>,
         target: NotificationScope,
@@ -135,18 +66,8 @@ impl std::fmt::Display for NotificationError {
 
 impl std::error::Error for NotificationError {}
 
-/// Per-channel broadcast capacity. Tuned for low-fanout signals;
-/// callers that need higher throughput should batch into a single
-/// notification or graduate to a durable stream.
 const CHANNEL_CAPACITY: usize = 256;
 
-/// In-memory registry of ephemeral notification channels.
-///
-/// The registry is `Send + Sync` and intended to live behind an
-/// `Arc` on the runtime — typically one per server process. It
-/// owns no on-disk state, no WAL entries, and no audit-event tail:
-/// a process restart drops every channel and every connected
-/// listener, which is the intended ephemeral contract.
 #[derive(Default, Clone)]
 pub struct NotificationRegistry {
     inner: Arc<Mutex<HashMap<ChannelKey, broadcast::Sender<NotificationEvent>>>>,
@@ -163,12 +84,6 @@ impl NotificationRegistry {
         Self::default()
     }
 
-    /// Subscribe to `(scope, channel)`.
-    ///
-    /// The returned receiver only observes notifications published
-    /// AFTER `subscribe` returns. Drop the receiver to unsubscribe;
-    /// the underlying channel is reaped from the registry when its
-    /// last receiver is dropped and no senders remain outstanding.
     pub fn subscribe(
         &self,
         scope: NotificationScope,
@@ -185,10 +100,6 @@ impl NotificationRegistry {
         sender.subscribe()
     }
 
-    /// Publish a payload on `(scope, channel)` and return the
-    /// number of currently connected listeners that received the
-    /// event. Returns `0` if no listeners are connected — the
-    /// notification is dropped (no buffering, no replay).
     pub fn publish(
         &self,
         scope: NotificationScope,
@@ -215,10 +126,6 @@ impl NotificationRegistry {
         let Some(sender) = sender else {
             return 0;
         };
-
-        // If no live receivers, drop the event and reap the
-        // channel so future publishes on a dead channel don't
-        // accumulate buffered messages — ephemeral semantics.
         if sender.receiver_count() == 0 {
             self.inner.lock().remove(&key);
             return 0;
@@ -226,16 +133,6 @@ impl NotificationRegistry {
         sender.send(event).unwrap_or(0)
     }
 
-    /// Authorization-gated publish.
-    ///
-    /// `principal_tenant` is the publisher's tenant binding
-    /// (`None` = platform/global). `target` is the channel scope
-    /// the publisher asked for. `has_cross_tenant_cap` must be
-    /// `true` if the calling transport's policy evaluator
-    /// previously granted the principal the `notify:cross-tenant`
-    /// action; the registry does not consult policies directly,
-    /// keeping the authorization boundary on the transport side
-    /// (mirrors the AiProviderGate pattern from #711).
     pub fn publish_authorized(
         &self,
         principal_tenant: Option<&str>,
@@ -250,8 +147,6 @@ impl NotificationRegistry {
         Ok(self.publish(target, channel, payload, now_ms))
     }
 
-    /// Authorization-gated subscribe — mirror of
-    /// [`Self::publish_authorized`] for the read side.
     pub fn subscribe_authorized(
         &self,
         principal_tenant: Option<&str>,
@@ -272,9 +167,6 @@ impl NotificationRegistry {
     ) -> Result<(), NotificationError> {
         let same_scope = match (principal_tenant, target) {
             (Some(pt), NotificationScope::Tenant(tt)) => pt == tt,
-            // A platform/system principal (tenant=None) addressing
-            // the Global namespace is operating inside its own scope
-            // and needs no extra capability.
             (None, NotificationScope::Global) => true,
             _ => false,
         };
@@ -288,8 +180,6 @@ impl NotificationRegistry {
         })
     }
 
-    /// Number of channels currently registered. Test/diagnostic
-    /// helper — operators should not depend on this value.
     pub fn channel_count(&self) -> usize {
         self.inner.lock().len()
     }
@@ -300,9 +190,6 @@ mod tests {
     use super::*;
 
     fn now() -> u128 {
-        // Deterministic-enough counter for tests; the actual value
-        // isn't asserted on, only that publishes carry *some*
-        // timestamp.
         1
     }
 
@@ -328,9 +215,6 @@ mod tests {
         let reg = NotificationRegistry::new();
         let mut rx_acme = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
         let mut rx_globex = reg.subscribe(NotificationScope::Tenant("globex".into()), "deploys");
-
-        // Publish to acme only — globex must not see it. Same
-        // channel name, different tenant scope.
         reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -360,13 +244,9 @@ mod tests {
     #[test]
     fn offline_listeners_miss_notifications_no_replay() {
         let reg = NotificationRegistry::new();
-
-        // Phase 1: a subscriber connects, then disconnects.
         {
             let _rx = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
         }
-
-        // Phase 2: publish while no one is listening — dropped.
         let delivered = reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -374,17 +254,11 @@ mod tests {
             now(),
         );
         assert_eq!(delivered, 0, "publish with no listeners delivers 0");
-
-        // Phase 3: subscriber reconnects — must NOT see the
-        // pre-reconnect notification.
         let mut rx = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
         assert!(
             rx.try_recv().is_err(),
             "reconnected listener must not receive pre-reconnect notifications",
         );
-
-        // Phase 4: publish after reconnect — listener gets the
-        // new notification.
         reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -421,7 +295,7 @@ mod tests {
                 Some("acme"),
                 NotificationScope::Tenant("acme".into()),
                 "deploys",
-                false, // no cross-tenant cap
+                false,
             )
             .expect("same-tenant subscribe must succeed without cross-tenant cap");
 
@@ -511,9 +385,6 @@ mod tests {
             )
             .expect_err("targeting Global from a tenant must require cap");
         assert!(matches!(err, NotificationError::CrossTenantDenied { .. }));
-
-        // Platform principals (tenant=None) addressing Global is
-        // same-scope and requires no extra cap.
         let _ = reg
             .publish_authorized(
                 None,
@@ -533,8 +404,6 @@ mod tests {
             let _rx = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
             assert_eq!(reg.channel_count(), 1);
         }
-        // Receiver dropped. The channel record itself is reaped
-        // on the next publish to that key.
         reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",

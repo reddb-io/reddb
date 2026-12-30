@@ -94,8 +94,6 @@ func TestNetBirdStorePredicates(t *testing.T) {
 				t.Fatal(err)
 			}
 			ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
-				// NetBird maps columns by name. Keep the exact wildcard query
-				// while allowing the system columns RedDB includes in its rows.
 				fields, err := pgx.RowToMap(row)
 				if err != nil {
 					return "", err

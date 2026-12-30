@@ -1,24 +1,3 @@
-//! Multi-Mode Query Parser
-//!
-//! Supports multiple query languages with automatic mode detection:
-//! - SQL: `SELECT ... FROM ... WHERE`
-//! - Gremlin: `g.V().out().has(...)`
-//! - Cypher: `MATCH (a)-[r]->(b) RETURN`
-//! - SPARQL: `SELECT ?var WHERE { ... }`
-//! - Path: `PATH FROM ... TO ... VIA`
-//! - Natural: Natural language queries
-//!
-//! # Example
-//! ```rust
-//! use reddb_rql::modes::{detect_mode, QueryMode, parse_multi};
-//!
-//! let query = "g.V().has('name', 'alice').out('knows')";
-//! let mode = detect_mode(query);
-//! assert_eq!(mode, QueryMode::Gremlin);
-//!
-//! let result = parse_multi(query).unwrap();
-//! ```
-
 pub mod detect;
 pub mod gremlin;
 pub mod natural;
@@ -31,13 +10,10 @@ pub use sparql::{SparqlParser, SparqlQuery, TriplePattern};
 
 use crate::ast::QueryExpr;
 
-/// Parse a query string in any supported mode
 pub fn parse_multi(input: &str) -> Result<QueryExpr, MultiParseError> {
     parse_mode(input, detect_mode(input))
 }
 
-/// Use the usual language selection while retaining unbound vector operands.
-/// As in parse_multi, the runtime handles CTE expansion separately.
 pub fn parse_multi_for_binding(
     input: &str,
 ) -> Result<(QueryExpr, crate::parser::VectorBindings), MultiParseError> {
@@ -53,16 +29,9 @@ pub fn parse_multi_for_binding(
 
 fn parse_mode(input: &str, mode: QueryMode) -> Result<QueryExpr, MultiParseError> {
     match mode {
-        QueryMode::Sql | QueryMode::Cypher | QueryMode::Path => {
-            // Use existing RQL parser for SQL, Cypher, and Path modes.
-            // CTE preludes are discarded here — multi-mode dispatch
-            // doesn't execute CTEs (the CTE-aware path lives in
-            // `runtime::execute_query`). Inner query is the legacy
-            // shape callers expect.
-            crate::parser::parse(input)
-                .map(|q| q.query)
-                .map_err(|e| MultiParseError::Parse(e.to_string()))
-        }
+        QueryMode::Sql | QueryMode::Cypher | QueryMode::Path => crate::parser::parse(input)
+            .map(|q| q.query)
+            .map_err(|e| MultiParseError::Parse(e.to_string())),
         QueryMode::Gremlin => {
             let traversal = GremlinParser::parse(crate::Lexer::after_trivia(input))?;
             Ok(traversal.to_query_expr())
@@ -79,7 +48,6 @@ fn parse_mode(input: &str, mode: QueryMode) -> Result<QueryExpr, MultiParseError
     }
 }
 
-/// Error type for multi-mode parsing
 #[derive(Debug, Clone)]
 pub enum MultiParseError {
     Parse(String),

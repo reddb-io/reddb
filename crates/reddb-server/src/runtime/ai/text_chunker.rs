@@ -1,21 +1,11 @@
-//! Text chunker — issue #277.
-//!
-//! Splits text into chunks using strategy: paragraph > sentence > character.
-//! Approximate tokenisation: 1 token ≈ 4 bytes (ASCII-biased heuristic).
-//!
-//! Single mode (default): returns only the first chunk (preserves 1:1 mapping
-//! to embeddings). Multi mode: returns all chunks.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const CONFIG_CHUNK_MODE: &str = "runtime.ai.embedding_chunk_mode";
 pub const CONFIG_MAX_TOKENS: &str = "runtime.ai.embedding_max_tokens";
 pub const DEFAULT_MAX_TOKENS: usize = 8192;
 
-/// Approximate bytes per token (ASCII-biased heuristic).
 const BYTES_PER_TOKEN: usize = 4;
 
-/// Global counter: how many texts were chunked (i.e. exceeded max_tokens).
 static CHUNKED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn chunked_total() -> u64 {
@@ -24,10 +14,8 @@ pub fn chunked_total() -> u64 {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ChunkMode {
-    /// Return only the first chunk — preserves 1:1 input→embedding mapping.
     #[default]
     Single,
-    /// Return all chunks — downstream decides how to merge embeddings.
     Multi,
 }
 
@@ -40,15 +28,6 @@ impl ChunkMode {
     }
 }
 
-/// Chunk `text` into pieces where each piece is ≤ `max_tokens` tokens.
-/// Strategy (greedy, in priority order):
-///   1. Split on blank lines (paragraphs)
-///   2. Split on sentence boundaries (`. `, `! `, `? `)
-///   3. Hard-split on character boundary
-///
-/// Returns a `Vec<String>`. The caller applies `ChunkMode`:
-/// - `Single`: take `chunks[0]`
-/// - `Multi`: use all chunks
 pub fn chunk(text: &str, max_tokens: usize) -> Vec<String> {
     let max_bytes = max_tokens * BYTES_PER_TOKEN;
     if text.len() <= max_bytes {
@@ -58,8 +37,6 @@ pub fn chunk(text: &str, max_tokens: usize) -> Vec<String> {
     split_into_chunks(text, max_bytes)
 }
 
-/// Apply chunk mode to pre-chunked `Vec<String>`.
-/// Single → first element only. Multi → all.
 pub fn apply_mode(chunks: Vec<String>, mode: ChunkMode) -> Vec<String> {
     match mode {
         ChunkMode::Single => chunks.into_iter().take(1).collect(),
@@ -86,7 +63,6 @@ fn split_into_chunks(text: &str, max_bytes: usize) -> Vec<String> {
             }
             current = paragraph;
         } else {
-            // Paragraph itself is too large — split by sentence
             if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
             }
@@ -102,7 +78,6 @@ fn split_into_chunks(text: &str, max_bytes: usize) -> Vec<String> {
                     }
                     current = sentence;
                 } else {
-                    // Sentence too large — hard split by bytes
                     if !current.is_empty() {
                         chunks.push(std::mem::take(&mut current));
                     }
@@ -144,7 +119,7 @@ fn split_sentences(text: &str) -> Vec<String> {
         {
             result.push(current.trim().to_string());
             current = String::new();
-            i += 2; // skip the space
+            i += 2;
             continue;
         }
         i += 1;
@@ -164,12 +139,11 @@ fn hard_split(text: &str, max_bytes: usize) -> Vec<String> {
     let mut start = 0;
     while start < bytes.len() {
         let mut end = (start + max_bytes).min(bytes.len());
-        // walk back to a valid UTF-8 boundary
         while end > start && !text.is_char_boundary(end) {
             end -= 1;
         }
         if end == start {
-            end = start + 1; // safety: advance at least one byte
+            end = start + 1;
         }
         chunks.push(text[start..end].to_string());
         start = end;
@@ -191,13 +165,12 @@ mod tests {
 
     #[test]
     fn long_text_chunked_single_mode() {
-        // 8K tokens * 4 bytes = 32768 bytes threshold
-        let long_text = "word ".repeat(10_000); // ~50000 bytes
+        let long_text = "word ".repeat(10_000);
         let chunks = chunk(&long_text, 8192);
         assert!(chunks.len() > 1, "long text should produce multiple chunks");
         let first = apply_mode(chunks, ChunkMode::Single);
         assert_eq!(first.len(), 1);
-        assert!(first[0].len() <= 8192 * 4 + 1); // within token limit
+        assert!(first[0].len() <= 8192 * 4 + 1);
     }
 
     #[test]
@@ -212,10 +185,8 @@ mod tests {
     #[test]
     fn paragraph_split_preference() {
         let text = "First paragraph with some content.\n\nSecond paragraph with more text.";
-        let chunks = chunk(text, 8); // 8 tokens = 32 bytes — small to force split
-                                     // Both paragraphs have ~35-40 bytes, so they split
+        let chunks = chunk(text, 8);
         assert!(chunks.len() >= 1);
-        // Each chunk fits within 32 bytes
         for c in &chunks {
             assert!(c.len() <= 8 * 4 + 10, "chunk too large: {}", c.len());
         }
@@ -230,10 +201,8 @@ mod tests {
 
     #[test]
     fn hard_split_handles_multibyte_utf8() {
-        // "café" repeated — ensure no split in middle of multi-byte char
-        let text = "café ".repeat(2000); // each "café " is 6 bytes
+        let text = "café ".repeat(2000);
         let chunks = hard_split(&text, 32);
-        // All chunks should be valid UTF-8
         for c in &chunks {
             assert!(std::str::from_utf8(c.as_bytes()).is_ok());
         }

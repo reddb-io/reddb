@@ -1,5 +1,3 @@
-//! Queue payloads participate in VCS. Delivery leases belong to one writer
-//! epoch and are never copied by merge or replayed when moving HEAD.
 use super::execution_context::{capture_current_snapshot, CurrentSnapshotGuard};
 use super::RedDBRuntime;
 use crate::replication::cdc::ChangeOperation;
@@ -13,23 +11,18 @@ use std::sync::atomic::Ordering;
 const EPOCH: &str = "_vcs_queue_epoch";
 const META: &str = super::queue_storage_index::META_COLLECTION;
 
-/// What an operation does with the messages of a queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
     Read,
     Write,
-    /// Takes messages for the caller. They are taken once the operation is
-    /// stored, so the caller gets them also when the replicas must wait.
     Deliver,
 }
 
-/// Rows that an operation stored (`Insert`) or removed (`Delete`).
 pub(super) type Changes = Vec<(ChangeOperation, String, EntityId)>;
 
 struct Scope {
     runtime: RedDBRuntime,
     error: Option<String>,
-    /// Replicas follow the default branch only.
     default_branch: bool,
     changes: Changes,
 }
@@ -54,9 +47,6 @@ pub(super) fn runtime(store: &UnifiedStore) -> Option<RedDBRuntime> {
     })
 }
 
-/// QueueLifecycle has legacy Option/Vec read methods. An I/O failure in those
-/// methods must fail the enclosing versioned operation, never publish a partial
-/// result or a successful no-op.
 pub(super) fn record_error(error: impl std::fmt::Display) {
     SCOPE.with(|slot| {
         if let Some(scope) = slot.borrow_mut().as_mut() {
@@ -65,9 +55,6 @@ pub(super) fn record_error(error: impl std::fmt::Display) {
     });
 }
 
-/// Notes a stored or removed row for the replicas. The records of all rows of an
-/// operation are logged together with the rows, so a refused one sends nothing.
-/// Returns false outside a versioned operation: there the caller sends the row.
 pub(super) fn record_change(
     store: &UnifiedStore,
     operation: ChangeOperation,
@@ -82,8 +69,6 @@ pub(super) fn record_change(
         else {
             return false;
         };
-        // A message that was pushed on another branch is still sent, because a
-        // later MERGE sends nothing. Leases and removals stay on their branch.
         if scope.default_branch || (operation == ChangeOperation::Insert && collection != META) {
             scope.changes.push((operation, collection.to_owned(), id));
         }
@@ -140,13 +125,9 @@ pub(super) fn with_operation<T>(
             return Err(RedDBError::Internal(error));
         }
         let value = result?;
-        // Logged after the rows, a crash between the two left a change that no
-        // replica ever got (B-452). In a transaction, COMMIT logs both.
         done = Some((value, runtime.stage_queue_changes(stored)?));
         Ok(())
     };
-    // The publication lock is still held when the records are sent, so that a
-    // later operation cannot reach the replicas before this one.
     let sent = if write {
         runtime.with_versioned_graph_insert(execute)
     } else {
@@ -167,15 +148,12 @@ pub(super) fn with_operation<T>(
     Ok(value)
 }
 
-/// Changes of an operation whose records are staged. Until this is dropped, the
-/// event number that a restart continues from includes them.
 pub(super) struct StagedChanges<'a> {
     pub(super) runtime: &'a RedDBRuntime,
     pub(super) changes: Vec<(ChangeOperation, String, EntityId, &'static str)>,
 }
 
 impl StagedChanges<'_> {
-    /// Announces the changes. They must be stored.
     fn announce(self) {
         for (operation, collection, id, kind) in &self.changes {
             let cdc = &self.runtime.inner.cdc;
@@ -196,8 +174,6 @@ pub(super) fn operational(row: &crate::storage::unified::entity::RowData) -> boo
     matches!(row.get_field("kind"), Some(Value::Text(kind)) if !matches!(kind.as_ref(), "queue_config" | "queue_group"))
 }
 
-/// Push keys follow the snapshot of the reader: two transactions with the same
-/// key conflict at COMMIT.
 fn is_delivery(entity: &UnifiedEntity) -> bool {
     entity.data.as_row().is_some_and(|row| {
         operational(row)
@@ -290,8 +266,6 @@ pub(super) fn stamp_entity(
     Ok(())
 }
 
-/// Returns false outside a versioned queue operation, preserving the ordinary
-/// queue's existing deletion path. Versioned operations retain physical rows.
 pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> RedDBResult<bool> {
     let Some(runtime) = runtime(store) else {
         return Ok(false);

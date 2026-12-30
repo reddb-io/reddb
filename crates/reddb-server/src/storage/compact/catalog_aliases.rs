@@ -1,7 +1,3 @@
-//! Reconcile duplicate legacy/canonical runtime catalogs on an isolated
-//! recovery copy (`red recover-paged-wal --reconcile-legacy-runtime-catalogs`).
-//! No arbitrary collection, queue delivery state or conflicting definition is
-//! discarded. The retired `red_config` pair is not handled here.
 use super::*;
 use crate::storage::wal::{WalReader, WalRecord};
 use crate::storage::{unified::UnifiedStore, EntityId, EntityKind, UnifiedEntity};
@@ -174,13 +170,11 @@ impl CanonicalCatalogPlan {
             for (key, row) in old {
                 if legacy == "red_stats" {
                     continue;
-                } // Recomputed planner observations, not definitions.
+                }
                 if let Some(other) = current.get(&key) {
                     let mut previous = row.fields;
                     let mut selected = other.fields.clone();
                     if legacy == "red_queue_meta" {
-                        // Group identity is (queue, group). Its creation observation
-                        // is not delivery state; pending/ack/config rows are refused.
                         previous.remove("created_at_ns");
                         selected.remove("created_at_ns");
                     }
@@ -264,8 +258,6 @@ impl CanonicalCatalogPlan {
     }
 
     pub(super) fn restore(&self, store: &UnifiedStore) -> Result<()> {
-        // Reserve every retired identity before importing any definition.
-        // An old row_id may already belong to another canonical descriptor.
         for alias in &self.aliases {
             let manager = store
                 .get_collection(alias.canonical)
@@ -356,8 +348,6 @@ fn read_rows(
             .iter_fields()
             .map(|(k, v)| (k.to_owned(), v.clone()))
             .collect::<Fields>();
-        // Canonical queue config and delivery rows remain intact. Only legacy
-        // group declarations are eligible for reconciliation.
         if is_canonical
             && legacy == "red_queue_meta"
             && fields.get("kind") != Some(&Value::text("queue_group"))

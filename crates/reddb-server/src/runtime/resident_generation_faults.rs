@@ -1,4 +1,3 @@
-//! The native resident API must retain its sealed base until WAL publication.
 use super::*;
 use crate::storage::{EntityId, UnifiedEntity, UnifiedStore};
 use std::process::{Command, Stdio};

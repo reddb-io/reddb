@@ -1,20 +1,3 @@
-//! Ed25519 custody receipt signing and eviction trust policy (ADR 0089).
-//!
-//! Cloud receivers and explicitly allowlisted redundant gateways sign
-//! [`CustodyReceiptPayload::canonical_signing_bytes`] with Ed25519. Devices
-//! verify receipts through [`CustodyTrustPolicy::verify_for_eviction`] before
-//! persisting a receipt floor or reclaiming local [`reddb_file::edge_journal::EdgeJournal`]
-//! segments.
-//!
-//! Security invariants:
-//! - Cloud custody is the default (`allow_gateway_custody == false`).
-//! - Redundant-gateway custody requires explicit opt-in, a key in the
-//!   gateway-tier allowlist, AND `durable_replica_count >= 2`.
-//! - Cloud keys and gateway keys live in separate allowlists so neither tier
-//!   can forge receipts for the other.
-//! - Forwarding mesh peers hold no trusted key and can never authorize
-//!   eviction.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -24,15 +7,12 @@ use reddb_wire::edge_sync::{
     EDGE_ID_LEN_MAX, EDGE_SYNC_PROTOCOL_VERSION,
 };
 
-/// Exact raw byte length of an Ed25519 signature.
 pub const ED25519_SIGNATURE_BYTES: usize = 64;
 
 const _: () = {
     assert!(ED25519_SIGNATURE_BYTES == 64);
 };
 
-/// Errors produced while constructing custody authorities, signing receipts,
-/// or verifying receipts against a device's eviction trust policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeCustodyError {
     Wire(EdgeSyncError),
@@ -111,7 +91,6 @@ impl From<EdgeSyncError> for EdgeCustodyError {
     }
 }
 
-/// Validate a non-empty bounded edge identifier without control characters.
 pub(crate) fn validate_edge_identifier(
     field: &'static str,
     value: &str,
@@ -137,7 +116,6 @@ pub(crate) fn validate_edge_identifier(
     Ok(())
 }
 
-/// Ed25519 signing authority held by a cloud receiver or redundant gateway.
 pub struct CustodyAuthority {
     authority_id: String,
     key_id: String,
@@ -157,7 +135,6 @@ impl fmt::Debug for CustodyAuthority {
 }
 
 impl CustodyAuthority {
-    /// Construct a validated [`CustodyAuthority`] from an Ed25519 [`SigningKey`].
     pub fn new(
         authority_id: impl Into<String>,
         key_id: impl Into<String>,
@@ -176,7 +153,6 @@ impl CustodyAuthority {
         })
     }
 
-    /// Construct a validated [`CustodyAuthority`] from a 32-byte Ed25519 seed.
     pub fn from_seed(
         authority_id: impl Into<String>,
         key_id: impl Into<String>,
@@ -191,30 +167,22 @@ impl CustodyAuthority {
         )
     }
 
-    /// Return the configured authority identifier.
     pub fn authority_id(&self) -> &str {
         &self.authority_id
     }
 
-    /// Return the configured signing key identifier.
     pub fn key_id(&self) -> &str {
         &self.key_id
     }
 
-    /// Return the custody tier of receipts minted by this authority.
     pub const fn custody_tier(&self) -> CustodyTier {
         self.custody_tier
     }
 
-    /// Return the Ed25519 public verifying key corresponding to this authority.
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }
 
-    /// Build, validate, and Ed25519-sign a [`CustodyReceipt`].
-    ///
-    /// Enforces `durable_replica_count >= 2` for [`CustodyTier::RedundantGateway`]
-    /// and `durable_replica_count >= 1` for [`CustodyTier::Cloud`].
     pub fn sign_receipt(
         &self,
         stream: StreamIdentity,
@@ -248,9 +216,6 @@ impl CustodyAuthority {
     }
 }
 
-/// Trust policy used by devices (and gateways draining to cloud) to decide
-/// whether a [`CustodyReceipt`] cryptographically and structurally authorizes
-/// local journal reclamation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CustodyTrustPolicy {
     cloud_keys: BTreeMap<String, VerifyingKey>,
@@ -259,14 +224,10 @@ pub struct CustodyTrustPolicy {
 }
 
 impl CustodyTrustPolicy {
-    /// Create an empty trust policy with `allow_gateway_custody = false`
-    /// (ADR 0089 default: cloud custody required unless gateway custody is
-    /// explicitly enabled).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register a trusted cloud Ed25519 verifying key under `key_id`.
     pub fn add_cloud_key(
         &mut self,
         key_id: impl Into<String>,
@@ -278,7 +239,6 @@ impl CustodyTrustPolicy {
         Ok(())
     }
 
-    /// Builder-style helper to add a trusted cloud Ed25519 verifying key.
     pub fn with_cloud_key(
         mut self,
         key_id: impl Into<String>,
@@ -288,8 +248,6 @@ impl CustodyTrustPolicy {
         Ok(self)
     }
 
-    /// Register an allowlisted redundant-gateway Ed25519 verifying key under
-    /// `key_id`.
     pub fn add_gateway_key(
         &mut self,
         key_id: impl Into<String>,
@@ -301,8 +259,6 @@ impl CustodyTrustPolicy {
         Ok(())
     }
 
-    /// Builder-style helper to add an allowlisted redundant-gateway Ed25519
-    /// verifying key.
     pub fn with_gateway_key(
         mut self,
         key_id: impl Into<String>,
@@ -312,27 +268,19 @@ impl CustodyTrustPolicy {
         Ok(self)
     }
 
-    /// Explicitly enable or disable redundant-gateway custody authorization.
     pub fn set_allow_gateway_custody(&mut self, allow: bool) {
         self.allow_gateway_custody = allow;
     }
 
-    /// Builder-style helper to configure redundant-gateway custody opt-in.
     pub fn with_allow_gateway_custody(mut self, allow: bool) -> Self {
         self.allow_gateway_custody = allow;
         self
     }
 
-    /// Return whether redundant-gateway receipts are currently authorized to
-    /// trigger local journal eviction.
     pub const fn allow_gateway_custody(&self) -> bool {
         self.allow_gateway_custody
     }
 
-    /// Verify that `receipt` is valid, matches `expected_stream` (including
-    /// tenant, device, stream, and generation), satisfies eviction policy and
-    /// tier replica counts, and carries a valid Ed25519 signature from an
-    /// allowlisted key for its exact [`CustodyTier`].
     pub fn verify_for_eviction(
         &self,
         receipt: &CustodyReceipt,

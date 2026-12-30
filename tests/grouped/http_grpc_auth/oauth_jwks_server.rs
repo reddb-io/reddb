@@ -1,9 +1,3 @@
-//! Standalone smoke for the in-process JWKS test server.
-//!
-//! Boots the server, hits both endpoints, verifies the response
-//! shapes. Lets us isolate "is the JWKS helper itself broken?"
-//! from the bigger end-to-end OAuth handshake test.
-
 #[path = "../../common/mod.rs"]
 mod common;
 
@@ -12,8 +6,6 @@ use common::{jwks_server, jwt_mint};
 #[tokio::test]
 async fn jwks_server_serves_discovery_and_keys() {
     let server = jwks_server::spawn(jwt_mint::build_jwks()).await;
-
-    // GET /.well-known/openid-configuration
     let discovery_body = http_get(&server.discovery_url).await;
     let discovery: serde_json::Value =
         serde_json::from_slice(&discovery_body).expect("discovery body should be JSON");
@@ -22,8 +14,6 @@ async fn jwks_server_serves_discovery_and_keys() {
         discovery["jwks_uri"].as_str(),
         Some(server.jwks_url.as_str())
     );
-
-    // GET /jwks.json
     let jwks_body = http_get(&server.jwks_url).await;
     let jwks: serde_json::Value =
         serde_json::from_slice(&jwks_body).expect("jwks body should be JSON");
@@ -51,9 +41,6 @@ async fn jwks_server_unknown_path_404s() {
     server.shutdown();
 }
 
-/// Minimal HTTP/1.1 GET helper — speaks just enough to drive the
-/// JWKS server without dragging in reqwest. Returns the body
-/// bytes (post-headers).
 async fn http_get(url: &str) -> Vec<u8> {
     let raw = http_get_status(url).await;
     let headers_end = raw
@@ -65,9 +52,6 @@ async fn http_get(url: &str) -> Vec<u8> {
 
 async fn http_get_status(url: &str) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Parse `http://host:port/path` — keep it dumb, the test
-    // only ever feeds well-formed loopback URLs from the helper.
     let stripped = url.strip_prefix("http://").expect("http:// scheme");
     let (host_port, path) = stripped.split_once('/').unwrap_or((stripped, ""));
     let mut stream = tokio::net::TcpStream::connect(host_port)

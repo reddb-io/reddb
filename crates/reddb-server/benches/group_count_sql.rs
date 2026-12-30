@@ -1,6 +1,3 @@
-//! Run with `cargo bench -p reddb-io-server --bench group_count_sql`.
-//! Times SQL submission through fully materialized results in the embedded server.
-
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::time::{Duration, Instant};
@@ -18,7 +15,6 @@ fn load(runtime: &RedDBRuntime) {
         .execute_query("CREATE TABLE events (few_id INTEGER, many_id INTEGER)")
         .expect("create events");
     let mut keys: Vec<_> = (0..ROWS).map(|i| i % MANY).collect();
-    // A fixed shuffle keeps the histogram and scan order identical across revisions.
     let mut seed = 0x5265_6444_4201_u64;
     for i in (1..ROWS).rev() {
         seed ^= seed << 13;

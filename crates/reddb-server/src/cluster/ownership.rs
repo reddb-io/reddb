@@ -1,60 +1,11 @@
-//! The global shard ownership catalog (issue #989, PRD #987, ADR 0037).
-//!
-//! The shard ownership catalog is the **source of truth for range routing and
-//! failover** in a multi-writer cluster. Per the glossary it is *"explicit,
-//! versioned RedDB catalog state that records shard/range bounds, current writer
-//! owner, replicas, and ownership epoch/version"* and — crucially — it is
-//! *"special global control-plane state replicated to all data members rather
-//! than sharded like ordinary user collections"*.
-//!
-//! That last point shapes the whole module. The catalog is the thing that tells
-//! you *where* a collection's data lives, so it cannot itself be located by the
-//! same user-data sharding it describes — that would be circular. Instead every
-//! data member holds a full [`ShardOwnershipCatalog`] replica and routes against
-//! it locally ([`ShardOwnershipCatalog::route`]). Replication is modelled as
-//! shipping versioned [`RangeOwnership`] entries that each member applies through
-//! the same [`apply_update`](ShardOwnershipCatalog::apply_update) path that the
-//! Supervisor leader writes through — and that path rejects stale versions, so a
-//! late or out-of-order replica update can never overwrite newer ownership.
-//!
-//! ## What the catalog records
-//!
-//! One [`RangeOwnership`] entry per owned shard/range carries everything routing
-//! and fencing need:
-//!
-//! * [`CollectionId`] + [`RangeId`] — *which* range of *which* collection.
-//! * [`ShardKeyMode`] — [`Hash`](ShardKeyMode::Hash) (the default, for uniform
-//!   distribution) or [`Ordered`](ShardKeyMode::Ordered) (declared when range
-//!   locality and ordered scans matter more than hotspot resistance).
-//! * [`RangeBounds`] — the half-open `[lower, upper)` partition this entry owns.
-//! * `owner` ([`NodeIdentity`]) + `replicas` — the current single writer for the
-//!   range and its read/catch-up copies.
-//! * [`OwnershipEpoch`] + [`CatalogVersion`] — the fencing epoch (bumped on owner
-//!   change so a stale old owner is fenced) and the monotonic write version
-//!   (bumped on *every* accepted update so stale writes are rejected).
-//! * [`PlacementMetadata`] — replication factor and free-form placement
-//!   attributes (region/zone/weight) the rebalancer reads.
-//!
-//! Ownership changes are produced as *transitions* — new entries built with
-//! [`RangeOwnership::transfer_to`] / [`update_replicas`](RangeOwnership::update_replicas)
-//! / [`update_placement`](RangeOwnership::update_placement) — never arbitrary row
-//! edits, matching ADR 0037's "transitions, not arbitrary row edits".
-//!
-//! Everything here is a pure data model with no I/O, so the routing, versioning,
-//! and replication story is exercised deterministically.
-
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
 
 use super::identity::NodeIdentity;
 use super::slot::hash_shard_key_to_range_key;
 
-/// A user collection's stable identity, as recorded in the catalog.
-///
-/// The catalog is keyed by collection (and range within it); this is the
-/// collection's own name, not a shard-routed handle. Resolving a
-/// [`CollectionId`] to its ranges needs only the catalog itself — no user-data
-/// sharding — which is what lets the catalog be the thing that *bootstraps*
-/// routing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CollectionId(String);
 
@@ -70,7 +21,6 @@ impl std::fmt::Display for CollectionIdError {
 impl std::error::Error for CollectionIdError {}
 
 impl CollectionId {
-    /// Build a collection id from a non-empty name.
     pub fn new(value: impl AsRef<str>) -> Result<Self, CollectionIdError> {
         let value = value.as_ref().trim();
         if value.is_empty() {
@@ -90,12 +40,6 @@ impl std::fmt::Display for CollectionId {
     }
 }
 
-/// Stable identity for the collection group that one Placement Authority owns.
-///
-/// A group is the control-plane sharding unit for placement decisions. Related
-/// collections can share a group so they stay in one authority domain; a large
-/// collection can instead be the group's only member when it needs isolated
-/// placement policy.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CollectionGroupId(String);
 
@@ -111,7 +55,6 @@ impl std::fmt::Display for CollectionGroupIdError {
 impl std::error::Error for CollectionGroupIdError {}
 
 impl CollectionGroupId {
-    /// Build a collection group id from a non-empty name.
     pub fn new(value: impl AsRef<str>) -> Result<Self, CollectionGroupIdError> {
         let value = value.as_ref().trim();
         if value.is_empty() {
@@ -135,8 +78,6 @@ impl std::fmt::Display for CollectionGroupId {
     }
 }
 
-/// One Placement Authority assignment for a non-overlapping collection-catalog
-/// slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionGroupAuthority {
     group: CollectionGroupId,
@@ -144,8 +85,6 @@ pub struct CollectionGroupAuthority {
     slices: Vec<AuthorityCatalogSlice>,
 }
 
-/// One range-bounded shard ownership catalog slice published by a Placement
-/// Authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthorityCatalogSlice {
     collection: CollectionId,
@@ -153,7 +92,6 @@ struct AuthorityCatalogSlice {
 }
 
 impl CollectionGroupAuthority {
-    /// Assign `collections` to one group owned by `authority`.
     pub fn new(
         group: CollectionGroupId,
         authority: NodeIdentity,
@@ -177,7 +115,6 @@ impl CollectionGroupAuthority {
         })
     }
 
-    /// Assign explicit range-bounded catalog slices to one group.
     pub fn with_slices(
         group: CollectionGroupId,
         authority: NodeIdentity,
@@ -229,16 +166,14 @@ impl CollectionGroupAuthority {
     }
 }
 
-/// Why a Placement Authority assignment was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlacementAuthorityError {
-    /// A group assignment must publish at least one collection in its catalog
-    /// slice.
-    EmptyCatalogSlice { group: CollectionGroupId },
-    /// The group already has exactly one Placement Authority.
-    DuplicateCollectionGroup { group: CollectionGroupId },
-    /// Two Placement Authority assignments would own the same collection-catalog
-    /// slice.
+    EmptyCatalogSlice {
+        group: CollectionGroupId,
+    },
+    DuplicateCollectionGroup {
+        group: CollectionGroupId,
+    },
     OverlappingCatalogSlice {
         collection: CollectionId,
         existing_group: CollectionGroupId,
@@ -278,19 +213,16 @@ impl std::fmt::Display for PlacementAuthorityError {
 
 impl std::error::Error for PlacementAuthorityError {}
 
-/// Placement Authority assignments keyed by Collection group.
 #[derive(Debug, Clone, Default)]
 pub struct PlacementAuthorityCatalog {
     assignments: BTreeMap<CollectionGroupId, CollectionGroupAuthority>,
 }
 
 impl PlacementAuthorityCatalog {
-    /// An empty Placement Authority catalog.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Publish one group-owned, non-overlapping collection-catalog slice.
     pub fn assign(
         &mut self,
         assignment: CollectionGroupAuthority,
@@ -320,9 +252,6 @@ impl PlacementAuthorityCatalog {
         })
     }
 
-    /// Replace one group with the two assignments produced by a collection-group
-    /// split. Both replacements are checked against each other and all surviving
-    /// assignments before mutation.
     pub fn split_collection_group_slice(
         &mut self,
         retired_group: &CollectionGroupId,
@@ -332,7 +261,6 @@ impl PlacementAuthorityCatalog {
         self.replace_assignments([retired_group], [retained, carved])
     }
 
-    /// Replace multiple adjacent group slices with one merged assignment.
     pub fn merge_collection_group_slices<'a>(
         &mut self,
         retired_groups: impl IntoIterator<Item = &'a CollectionGroupId>,
@@ -341,7 +269,6 @@ impl PlacementAuthorityCatalog {
         self.replace_assignments(retired_groups, [merged])
     }
 
-    /// Replace a source group with its retained slice plus a reassigned slice.
     pub fn reassign_collection_group_slice(
         &mut self,
         retired_group: &CollectionGroupId,
@@ -351,9 +278,6 @@ impl PlacementAuthorityCatalog {
         self.replace_assignments([retired_group], [retained, reassigned])
     }
 
-    /// Administrative replacement uses the same invariant checker as ordinary
-    /// placement transitions; force may bypass operator policy, not catalog
-    /// integrity.
     pub fn force_replace_assignments<'a>(
         &mut self,
         retired_groups: impl IntoIterator<Item = &'a CollectionGroupId>,
@@ -442,7 +366,6 @@ impl PlacementAuthorityCatalog {
     }
 }
 
-/// Stable identity of the Placement Authority that publishes a collection group.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlacementAuthorityId(String);
 
@@ -481,13 +404,6 @@ impl std::fmt::Display for PlacementAuthorityId {
     }
 }
 
-/// Stable identifier for one shard/range within a collection.
-///
-/// Ranges are owned at sub-collection granularity (ADR 0037), so a collection
-/// can have many of these — each is one independently-owned, independently-routed
-/// partition. The id is stable across ownership transitions: moving a range to a
-/// new owner keeps its [`RangeId`] and bumps its epoch/version, it does not mint
-/// a new range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RangeId(u64);
 
@@ -507,56 +423,43 @@ impl std::fmt::Display for RangeId {
     }
 }
 
-/// Collection-level partitioning mode for shard/range ownership.
-///
-/// Per the glossary, *"Hash mode is the default for uniform distribution;
-/// ordered mode is declared when range locality and ordered scans matter more
-/// than automatic hotspot resistance."* The mode is fixed per collection: every
-/// range of a collection shares its mode, and an entry whose mode disagrees with
-/// its collection's declared mode is rejected
-/// ([`CatalogError::ShardKeyModeMismatch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShardKeyMode {
-    /// Uniform hash distribution — the default. Bounds are over hash tokens.
     #[default]
     Hash,
-    /// Ordered key ranges, declared for range locality / ordered scans. Bounds
-    /// are over the ordered shard key itself.
     Ordered,
 }
 
-/// One edge of a [`RangeBounds`].
-///
-/// Bounds are byte strings so the same type serves both shard key modes: a
-/// [`Hash`](ShardKeyMode::Hash) range bounds hash-token bytes, an
-/// [`Ordered`](ShardKeyMode::Ordered) range bounds the ordered key bytes
-/// directly. [`Min`](RangeBound::Min)/[`Max`](RangeBound::Max) are the open ends
-/// of the keyspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RangeBound {
-    /// The open low end of the keyspace (everything is `>= Min`).
     Min,
-    /// A concrete boundary key.
     Key(Vec<u8>),
-    /// The open high end of the keyspace (everything is `< Max`).
     Max,
 }
 
 impl RangeBound {
-    /// A boundary at the given key bytes.
     pub fn key(bytes: impl Into<Vec<u8>>) -> Self {
         RangeBound::Key(bytes.into())
     }
 
-    /// Total order over keyspace positions: `Min < every Key < Max`, with keys
-    /// compared lexicographically. This is what makes both `contains` and
-    /// `overlaps` plain comparisons.
     fn position(&self) -> Position<'_> {
         match self {
             RangeBound::Min => Position::Min,
             RangeBound::Key(k) => Position::Key(k),
             RangeBound::Max => Position::Max,
         }
+    }
+}
+
+impl Ord for RangeBound {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.position().cmp(&other.position())
+    }
+}
+
+impl PartialOrd for RangeBound {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -583,16 +486,24 @@ enum Position<'a> {
     Max,
 }
 
-/// The half-open `[lower, upper)` partition a range owns.
-///
-/// Half-open bounds tile the keyspace without gaps or double-cover: adjacent
-/// ranges share a boundary key that belongs to exactly one of them. `lower` must
-/// be strictly below `upper`, so an empty or inverted range cannot be
-/// constructed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeBounds {
     lower: RangeBound,
     upper: RangeBound,
+}
+
+impl Ord for RangeBounds {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.lower
+            .cmp(&other.lower)
+            .then_with(|| self.upper.cmp(&other.upper))
+    }
+}
+
+impl PartialOrd for RangeBounds {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -610,8 +521,6 @@ impl std::fmt::Display for RangeBoundsError {
 impl std::error::Error for RangeBoundsError {}
 
 impl RangeBounds {
-    /// Bounds from an explicit `[lower, upper)` pair. Errors if the range would
-    /// be empty or inverted (`lower >= upper`).
     pub fn new(lower: RangeBound, upper: RangeBound) -> Result<Self, RangeBoundsError> {
         if lower.position() >= upper.position() {
             return Err(RangeBoundsError);
@@ -619,7 +528,6 @@ impl RangeBounds {
         Ok(Self { lower, upper })
     }
 
-    /// The whole keyspace, `[Min, Max)` — a single range covering a collection.
     pub fn full() -> Self {
         Self {
             lower: RangeBound::Min,
@@ -635,21 +543,16 @@ impl RangeBounds {
         &self.upper
     }
 
-    /// Does `key` fall inside this half-open range? Lower bound inclusive, upper
-    /// bound exclusive — the routing predicate.
     pub fn contains(&self, key: &[u8]) -> bool {
         let key = Position::Key(key);
         self.lower.position() <= key && key < self.upper.position()
     }
 
-    /// Do these two ranges share any key? Used to keep a collection's ranges
-    /// non-overlapping so routing resolves to exactly one owner.
     pub fn overlaps(&self, other: &RangeBounds) -> bool {
         self.lower.position() < other.upper.position()
             && other.lower.position() < self.upper.position()
     }
 
-    /// The exact half-open range shared by these bounds, if any.
     pub fn intersection(&self, other: &RangeBounds) -> Option<RangeBounds> {
         if !self.overlaps(other) {
             return None;
@@ -667,14 +570,6 @@ impl RangeBounds {
         Some(RangeBounds { lower, upper })
     }
 
-    /// Split this `[lower, upper)` range at `at` into a lower child
-    /// `[lower, at)` and an upper child `[at, upper)`. The split point must fall
-    /// **strictly inside** the range (`lower < at < upper`); a point at or
-    /// outside a bound would carve off an empty child and is rejected with
-    /// [`RangeBoundsError`]. The two children tile the original exactly — no gap,
-    /// no overlap — which is what lets a [split-and-move](super::move_range) shrink
-    /// the retained child and create the moved child without making routing
-    /// ambiguous.
     pub fn split_at(&self, at: &[u8]) -> Result<(RangeBounds, RangeBounds), RangeBoundsError> {
         let at_pos = Position::Key(at);
         if at_pos <= self.lower.position() || at_pos >= self.upper.position() {
@@ -698,17 +593,10 @@ impl std::fmt::Display for RangeBounds {
     }
 }
 
-/// Monotonic write version of a single catalog entry.
-///
-/// Every accepted update to a range bumps its version. An update that does not
-/// strictly advance the version is stale and is rejected — this is the
-/// compare-and-advance rule that makes catalog replication safe regardless of
-/// delivery order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CatalogVersion(u64);
 
 impl CatalogVersion {
-    /// The version a range is created at.
     pub fn initial() -> Self {
         Self(1)
     }
@@ -728,18 +616,10 @@ impl std::fmt::Display for CatalogVersion {
     }
 }
 
-/// Fencing epoch for a range's write authority.
-///
-/// Distinct from [`CatalogVersion`]: the version advances on *any* catalog edit,
-/// but the epoch advances only when **write authority moves** (a new owner). A
-/// WAL/logical record stamped with an epoch older than the catalog's current
-/// epoch is from a fenced old owner and must be rejected (ADR 0037, "fencing is
-/// enforced below routing").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OwnershipEpoch(u64);
 
 impl OwnershipEpoch {
-    /// The epoch a range is created at.
     pub fn initial() -> Self {
         Self(1)
     }
@@ -759,11 +639,6 @@ impl std::fmt::Display for OwnershipEpoch {
     }
 }
 
-/// Placement metadata the rebalancer reads when planning transitions.
-///
-/// The MVP carries the range's replication factor plus a free-form attribute map
-/// for region/zone/operator-weight hints. It is descriptive control-plane data,
-/// not an authorization source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlacementMetadata {
     replication_factor: usize,
@@ -771,7 +646,6 @@ pub struct PlacementMetadata {
 }
 
 impl PlacementMetadata {
-    /// Placement with a target replication factor and no attributes.
     pub fn with_replication_factor(replication_factor: usize) -> Self {
         Self {
             replication_factor,
@@ -779,7 +653,6 @@ impl PlacementMetadata {
         }
     }
 
-    /// Attach a placement attribute (e.g. `region` → `us-east-1`).
     pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.attributes.insert(key.into(), value.into());
         self
@@ -794,16 +667,6 @@ impl PlacementMetadata {
     }
 }
 
-/// One owned shard/range: the catalog's unit of routing and fencing.
-///
-/// An entry is self-describing — it carries its collection, range id, mode,
-/// bounds, owner, replicas, epoch, version, and placement — so a data member
-/// that receives it by replication can route and fence without consulting any
-/// other state. New ownership states are produced as *transitions* off an
-/// existing entry ([`transfer_to`](Self::transfer_to),
-/// [`update_replicas`](Self::update_replicas),
-/// [`update_placement`](Self::update_placement)), each of which advances the
-/// version — and, for an owner change, the fencing epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeOwnership {
     collection: CollectionId,
@@ -812,6 +675,8 @@ pub struct RangeOwnership {
     range_id: RangeId,
     shard_key_mode: ShardKeyMode,
     bounds: RangeBounds,
+    range_bounds: Option<RangeBounds>,
+    logical_partition_id: Option<String>,
     owner: NodeIdentity,
     replicas: Vec<NodeIdentity>,
     compressed_archive_replicas: Vec<NodeIdentity>,
@@ -869,8 +734,6 @@ impl HotMirrorPromotion {
 }
 
 impl RangeOwnership {
-    /// The initial ownership state for a freshly created range: version and
-    /// epoch both at their [`initial`](CatalogVersion::initial) values.
     #[allow(clippy::too_many_arguments)]
     pub fn establish(
         collection: CollectionId,
@@ -889,6 +752,8 @@ impl RangeOwnership {
             range_id,
             shard_key_mode,
             bounds,
+            range_bounds: None,
+            logical_partition_id: None,
             owner,
             replicas: replicas.into_iter().collect(),
             compressed_archive_replicas: Vec::new(),
@@ -922,6 +787,14 @@ impl RangeOwnership {
         &self.bounds
     }
 
+    pub fn range_bounds(&self) -> Option<&RangeBounds> {
+        self.range_bounds.as_ref()
+    }
+
+    pub fn logical_partition_id(&self) -> Option<&str> {
+        self.logical_partition_id.as_deref()
+    }
+
     pub fn owner(&self) -> &NodeIdentity {
         &self.owner
     }
@@ -930,16 +803,10 @@ impl RangeOwnership {
         &self.replicas
     }
 
-    /// Promotable hot mirrors for this range. These are caught-up copies that
-    /// may become owner through a fenced promotion; they are not write
-    /// authorities while listed here.
     pub fn hot_mirror_replicas(&self) -> &[NodeIdentity] {
         &self.replicas
     }
 
-    /// Restore-only compressed archive replicas. These copies are retained for
-    /// recovery and must not be treated as promotion candidates until a later
-    /// validation step proves them usable.
     pub fn compressed_archive_replicas(&self) -> &[NodeIdentity] {
         &self.compressed_archive_replicas
     }
@@ -966,9 +833,17 @@ impl RangeOwnership {
         self
     }
 
-    /// A transition that moves write authority to `new_owner` with `new_replicas`.
-    /// Advances **both** the version (it is a catalog write) and the ownership
-    /// epoch (write authority moved, so any old owner is fenced).
+    pub fn with_range_bounds(mut self, bounds: RangeBounds) -> Self {
+        self.range_bounds = Some(bounds);
+        self
+    }
+
+    pub fn with_logical_partition_id(mut self, partition_id: impl Into<String>) -> Self {
+        let id = partition_id.into();
+        self.logical_partition_id = (!id.trim().is_empty()).then_some(id);
+        self
+    }
+
     pub fn transfer_to(
         &self,
         new_owner: NodeIdentity,
@@ -983,10 +858,6 @@ impl RangeOwnership {
         }
     }
 
-    /// Promote a hot mirror only if it is a current replica and its durable
-    /// frontier covers the range commit watermark. The accepted path delegates
-    /// to [`transfer_to`](Self::transfer_to), so publishing the promotion bumps
-    /// the ownership epoch before the new owner can pass the write gate.
     pub fn promote_hot_mirror(
         &self,
         candidate: &HotMirrorCandidate,
@@ -1020,8 +891,6 @@ impl RangeOwnership {
         })
     }
 
-    /// A transition that changes only the replica set. Advances the version but
-    /// **not** the epoch: write authority did not move, so no owner is fenced.
     pub fn update_replicas(&self, new_replicas: impl IntoIterator<Item = NodeIdentity>) -> Self {
         Self {
             replicas: new_replicas.into_iter().collect(),
@@ -1030,8 +899,6 @@ impl RangeOwnership {
         }
     }
 
-    /// A transition that changes the restore-only archive replica set. Advances
-    /// the version but not the epoch because write authority did not move.
     pub fn with_compressed_archive_replicas(
         &self,
         archive_replicas: impl IntoIterator<Item = NodeIdentity>,
@@ -1043,7 +910,6 @@ impl RangeOwnership {
         }
     }
 
-    /// A transition that changes both non-owner replica roles together.
     pub fn update_replica_roles(
         &self,
         hot_mirror_replicas: impl IntoIterator<Item = NodeIdentity>,
@@ -1057,8 +923,6 @@ impl RangeOwnership {
         }
     }
 
-    /// A transition that changes only placement metadata. Advances the version
-    /// but not the epoch.
     pub fn update_placement(&self, placement: PlacementMetadata) -> Self {
         Self {
             placement,
@@ -1067,11 +931,6 @@ impl RangeOwnership {
         }
     }
 
-    /// A transition that **re-bounds** the range without moving write authority —
-    /// the retained-child step of a range split, which narrows this entry to the
-    /// keys its owner keeps while a sibling entry takes the carved-off subrange.
-    /// Advances the version but **not** the epoch: the same owner keeps writing
-    /// the retained keys, so no one is fenced.
     pub fn with_bounds(&self, bounds: RangeBounds) -> Self {
         Self {
             bounds,
@@ -1080,15 +939,6 @@ impl RangeOwnership {
         }
     }
 
-    /// This node's [`RangeRole`] for *this* range (issue #990).
-    ///
-    /// A data member is the single writer ([`Owner`](RangeRole::Owner)) of a
-    /// range, holds a read/catch-up copy ([`Replica`](RangeRole::Replica)), or
-    /// holds no copy at all ([`NoCopy`](RangeRole::NoCopy)). The role is
-    /// per-range, not a global node role: the same node can be owner of one
-    /// range, replica of another, and uninvolved in a third — which is why this
-    /// is the input to the ownership-aware public-write gate rather than the
-    /// instance-wide [`WriteGate`](crate::runtime::write_gate::WriteGate).
     pub fn role_of(&self, node: &NodeIdentity) -> RangeRole {
         if self.owner == *node {
             RangeRole::Owner
@@ -1105,7 +955,6 @@ impl RangeOwnership {
         }
     }
 
-    /// This node's non-owner replica role for this range, if it has one.
     pub fn replica_role_of(&self, node: &NodeIdentity) -> Option<ReplicaRole> {
         if self.replicas.iter().any(|replica| replica == node) {
             Some(ReplicaRole::HotMirror)
@@ -1142,14 +991,9 @@ impl RangeOwnership {
     }
 }
 
-/// The explicit role of a non-owner range replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaRole {
-    /// A caught-up copy that can be considered for fenced promotion. It is not a
-    /// write authority until promotion installs it as owner.
     HotMirror,
-    /// A compressed restore copy. It is restore-only until separate validation
-    /// proves it can safely rejoin the hot set.
     CompressedArchive,
 }
 
@@ -1163,36 +1007,15 @@ impl ReplicaRole {
     }
 }
 
-/// A data member's role for one specific range (issue #990, PRD #987).
-///
-/// Distinguishes the three positions a node can hold relative to a range, which
-/// the ownership-aware write gate
-/// ([`admit_public_write`](ShardOwnershipCatalog::admit_public_write)) turns
-/// into an allow/reject decision: only the current [`Owner`](Self::Owner) may
-/// take a *public* write for the range; a [`Replica`](Self::Replica) and a
-/// [`NoCopy`](Self::NoCopy) node both reject it and the caller must route to the
-/// owner. (A replica still applies the owner's changes through the privileged
-/// internal apply path — that path is gated by the range-authority fence from
-/// issue #991, not by this public gate.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeRole {
-    /// The current single writer for the range — the only role a public write
-    /// may land on.
     Owner,
-    /// Holds a read/catch-up copy but is not the writer. Public writes are
-    /// rejected and routed to the owner; replicated changes still flow in via
-    /// the privileged internal apply path.
     Replica,
-    /// Holds a compressed archive copy. Archive replicas are recovery sources
-    /// only after restore, checksum validation, and watermark validation.
     ArchiveReplica,
-    /// Holds no copy of the range at all.
     NoCopy,
 }
 
 impl RangeRole {
-    /// Whether this role may accept a *public* write for the range. Only the
-    /// owner may; replica and no-copy may not.
     pub fn may_write_public(self) -> bool {
         matches!(self, RangeRole::Owner)
     }
@@ -1211,43 +1034,30 @@ impl RangeRole {
     }
 }
 
-/// Whether an accepted update created a new range or advanced an existing one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    /// The range did not exist and was created at this version.
     Created,
-    /// An existing range advanced to a newer version.
     Updated,
 }
 
-/// Why a catalog update was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogError {
-    /// The update's version did not strictly advance the range's current
-    /// version — a stale or out-of-order write. Carries both versions so the
-    /// caller (or a replica) can see how far behind it was.
     StaleVersion {
         collection: CollectionId,
         range_id: RangeId,
         current: CatalogVersion,
         attempted: CatalogVersion,
     },
-    /// The entry's shard key mode disagrees with the collection's declared mode.
-    /// A collection is hash- *or* ordered-partitioned, never both.
     ShardKeyModeMismatch {
         collection: CollectionId,
         declared: ShardKeyMode,
         attempted: ShardKeyMode,
     },
-    /// Creating this range would overlap an existing range of the same
-    /// collection, which would make routing ambiguous.
     OverlappingRange {
         collection: CollectionId,
         existing: RangeId,
         attempted: RangeId,
     },
-    /// The owner was also listed as a non-owner replica, or one node appeared in
-    /// more than one replica role. That would blur the single-writer invariant.
     InvalidReplicaRoles {
         collection: CollectionId,
         range_id: RangeId,
@@ -1295,36 +1105,17 @@ impl std::fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
-/// Why an ownership-aware *public* write was rejected (issue #990).
-///
-/// This is a **routing/ownership** error, deliberately distinct from the
-/// instance-wide read-only rejection raised by
-/// [`WriteGate`](crate::runtime::write_gate::WriteGate): a replica/non-holder
-/// rejecting a public write is not "this node is read-only", it is "this node is
-/// not the authority for *this range* — route to the owner". Crucially, none of
-/// these rejections fall back to the privileged internal replica-apply path; a
-/// public write that is not for this node's owned range never reaches storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeWriteReject {
-    /// No range of the collection covers the routed key, so the write cannot be
-    /// placed. The caller must (re)resolve routing against a fresher catalog.
-    NoRange { collection: CollectionId },
-    /// This node holds the range but is not its owner (a [`Replica`]), or holds
-    /// no copy at all ([`NoCopy`]). Either way a public write must be routed to
-    /// `owner`, never applied locally.
-    ///
-    /// [`Replica`]: RangeRole::Replica
-    /// [`NoCopy`]: RangeRole::NoCopy
+    NoRange {
+        collection: CollectionId,
+    },
     NotOwner {
         collection: CollectionId,
         range_id: RangeId,
         role: RangeRole,
         owner: NodeIdentity,
     },
-    /// This node *is* the range owner, but the write was authorised under an
-    /// ownership epoch that no longer matches the catalog — a write fenced out
-    /// because ownership has since moved (its epoch advanced). Carries both
-    /// epochs so the caller can see how far the routing decision was behind.
     StaleEpoch {
         collection: CollectionId,
         range_id: RangeId,
@@ -1365,17 +1156,6 @@ impl std::fmt::Display for RangeWriteReject {
 
 impl std::error::Error for RangeWriteReject {}
 
-/// The global shard ownership catalog held by every data member.
-///
-/// This single type plays both roles in ADR 0037's model: it is the authoritative
-/// state the Cluster Supervisor leader writes through, and it is the replica each
-/// data member holds and routes against. Both write through
-/// [`apply_update`](Self::apply_update), so the stale-version rejection that
-/// makes leader writes versioned is the *same* rule that makes replica
-/// application order-independent. Nothing here needs user-data sharding to find
-/// an entry: ranges are indexed per collection by `RangeId` and by sorted
-/// non-overlapping bounds so routing ([`route`](Self::route)) and overlap checks
-/// run in `O(log R_coll)` via binary search.
 #[derive(Debug, Clone)]
 struct IndexedRangeBound {
     bounds: RangeBounds,
@@ -1384,39 +1164,72 @@ struct IndexedRangeBound {
 
 #[derive(Debug, Clone, Default)]
 struct CollectionRanges {
-    /// Ranges keyed by `RangeId` so `ranges_for` and `entries` iterate in
-    /// exact `RangeId` order without scanning unrelated collections.
     by_id: BTreeMap<RangeId, RangeOwnership>,
-    /// Non-overlapping range bounds sorted by `bounds.lower` (and therefore
-    /// strictly increasing in `bounds.upper`) for `O(log R_coll)` routing and
-    /// `O(log R_coll)` sibling-overlap checks.
     by_bounds: Vec<IndexedRangeBound>,
+    by_explicit_bounds: Vec<IndexedRangeBound>,
+}
+
+fn overlapping_in_index(
+    index: &[IndexedRangeBound],
+    bounds: &RangeBounds,
+    self_id: RangeId,
+) -> Option<RangeId> {
+    let new_lower = bounds.lower().position();
+    let new_upper = bounds.upper().position();
+    let start = index.partition_point(|existing| existing.bounds.upper().position() <= new_lower);
+    for existing in &index[start..] {
+        if existing.bounds.lower().position() >= new_upper {
+            break;
+        }
+        if existing.range_id != self_id {
+            return Some(existing.range_id);
+        }
+    }
+    None
+}
+
+fn replace_indexed_bound(
+    index: &mut Vec<IndexedRangeBound>,
+    range_id: RangeId,
+    old_lower: Option<&RangeBound>,
+    new_bounds: Option<&RangeBounds>,
+) {
+    if let Some(old_lower) = old_lower {
+        let old_pos = old_lower.position();
+        let old_idx = index
+            .binary_search_by(|b| b.bounds.lower().position().cmp(&old_pos))
+            .ok()
+            .filter(|&idx| index[idx].range_id == range_id)
+            .or_else(|| index.iter().position(|b| b.range_id == range_id));
+        if let Some(idx) = old_idx {
+            index.remove(idx);
+        }
+    }
+    if let Some(new_bounds) = new_bounds {
+        let insert_idx =
+            index.partition_point(|b| b.bounds.lower().position() < new_bounds.lower().position());
+        index.insert(
+            insert_idx,
+            IndexedRangeBound {
+                bounds: new_bounds.clone(),
+                range_id,
+            },
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ShardOwnershipCatalog {
-    /// Declared shard key mode per collection. A collection is recorded here the
-    /// moment its first range is created (or via [`declare_collection`]).
-    ///
-    /// [`declare_collection`]: Self::declare_collection
     collections: BTreeMap<CollectionId, ShardKeyMode>,
     ranges: BTreeMap<CollectionId, CollectionRanges>,
     total_ranges: usize,
 }
 
 impl ShardOwnershipCatalog {
-    /// An empty catalog — a cluster with no collections placed yet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Declare a collection's shard key mode up front. Hash is the default, so
-    /// this is mainly how an operator opts a collection into
-    /// [`Ordered`](ShardKeyMode::Ordered) mode before any range exists. Declaring
-    /// the same mode twice is idempotent; redeclaring a different mode for a
-    /// collection that already has a mode is a [`ShardKeyModeMismatch`].
-    ///
-    /// [`ShardKeyModeMismatch`]: CatalogError::ShardKeyModeMismatch
     pub fn declare_collection(
         &mut self,
         collection: CollectionId,
@@ -1435,26 +1248,12 @@ impl ShardOwnershipCatalog {
         }
     }
 
-    /// The declared shard key mode of `collection`, if it has any ranges or was
-    /// explicitly declared.
     pub fn shard_key_mode(&self, collection: &CollectionId) -> Option<ShardKeyMode> {
         self.collections.get(collection).copied()
     }
 
-    /// Apply a versioned ownership update — the single write path for both leader
-    /// writes and replica application.
-    ///
-    /// Creation (the range does not yet exist) auto-declares the collection's
-    /// mode from the entry and checks the new range does not overlap a sibling.
-    /// Updating an existing range requires the entry's version to **strictly
-    /// advance** the current version; anything else is a
-    /// [`StaleVersion`](CatalogError::StaleVersion) rejection that leaves the
-    /// catalog untouched. Either way the entry's mode must match the collection's
-    /// declared mode.
     pub fn apply_update(&mut self, entry: RangeOwnership) -> Result<UpdateOutcome, CatalogError> {
         entry.validate_replica_roles()?;
-
-        // Mode must agree with the collection (auto-declared on first range).
         match self.collections.get(entry.collection()) {
             Some(&declared) if declared != entry.shard_key_mode() => {
                 return Err(CatalogError::ShardKeyModeMismatch {
@@ -1490,39 +1289,34 @@ impl ShardOwnershipCatalog {
                 }
                 let old_lower =
                     (current.bounds() != entry.bounds()).then(|| current.bounds().lower().clone());
+                let explicit_changed = current.range_bounds() != entry.range_bounds();
+                let old_explicit_lower = explicit_changed
+                    .then(|| current.range_bounds().map(|b| b.lower().clone()))
+                    .flatten();
                 let collection = entry.collection().clone();
                 let mode = entry.shard_key_mode();
                 self.collections.insert(collection.clone(), mode);
                 let coll = self.ranges.entry(collection).or_default();
                 if let Some(old_lower) = old_lower {
-                    let old_pos = old_lower.position();
-                    let old_idx = coll
-                        .by_bounds
-                        .binary_search_by(|b| b.bounds.lower().position().cmp(&old_pos))
-                        .ok()
-                        .filter(|&idx| coll.by_bounds[idx].range_id == range_id)
-                        .or_else(|| coll.by_bounds.iter().position(|b| b.range_id == range_id));
-                    if let Some(idx) = old_idx {
-                        coll.by_bounds.remove(idx);
-                    }
-                    let new_bounds = entry.bounds().clone();
-                    let insert_idx = coll.by_bounds.partition_point(|b| {
-                        b.bounds.lower().position() < new_bounds.lower().position()
-                    });
-                    coll.by_bounds.insert(
-                        insert_idx,
-                        IndexedRangeBound {
-                            bounds: new_bounds,
-                            range_id,
-                        },
+                    replace_indexed_bound(
+                        &mut coll.by_bounds,
+                        range_id,
+                        Some(&old_lower),
+                        Some(entry.bounds()),
+                    );
+                }
+                if explicit_changed {
+                    replace_indexed_bound(
+                        &mut coll.by_explicit_bounds,
+                        range_id,
+                        old_explicit_lower.as_ref(),
+                        entry.range_bounds(),
                     );
                 }
                 coll.by_id.insert(range_id, entry);
                 Ok(UpdateOutcome::Updated)
             }
             None => {
-                // Creating a range: it must not overlap any sibling range of the
-                // same collection, or routing would be ambiguous.
                 if let Some(existing) = self.overlapping_sibling(&entry) {
                     return Err(CatalogError::OverlappingRange {
                         collection: entry.collection().clone(),
@@ -1532,19 +1326,17 @@ impl ShardOwnershipCatalog {
                 }
                 let collection = entry.collection().clone();
                 let mode = entry.shard_key_mode();
-                let new_bounds = entry.bounds().clone();
                 self.collections.insert(collection.clone(), mode);
                 let coll = self.ranges.entry(collection).or_default();
-                let insert_idx = coll.by_bounds.partition_point(|b| {
-                    b.bounds.lower().position() < new_bounds.lower().position()
-                });
-                coll.by_bounds.insert(
-                    insert_idx,
-                    IndexedRangeBound {
-                        bounds: new_bounds,
+                replace_indexed_bound(&mut coll.by_bounds, range_id, None, Some(entry.bounds()));
+                if let Some(explicit) = entry.range_bounds() {
+                    replace_indexed_bound(
+                        &mut coll.by_explicit_bounds,
                         range_id,
-                    },
-                );
+                        None,
+                        Some(explicit),
+                    );
+                }
                 coll.by_id.insert(range_id, entry);
                 self.total_ranges += 1;
                 Ok(UpdateOutcome::Created)
@@ -1554,33 +1346,21 @@ impl ShardOwnershipCatalog {
 
     fn overlapping_sibling(&self, entry: &RangeOwnership) -> Option<RangeId> {
         let coll = self.ranges.get(entry.collection())?;
-        let new_lower = entry.bounds().lower().position();
-        let new_upper = entry.bounds().upper().position();
-        // Existing ranges are non-overlapping and sorted by `lower`, so their
-        // `upper` bounds are strictly increasing. Skip every range ending at or
-        // before `new_lower`, then stop at the first range starting at or after
-        // `new_upper`.
-        let start = coll
-            .by_bounds
-            .partition_point(|existing| existing.bounds.upper().position() <= new_lower);
-        for existing in &coll.by_bounds[start..] {
-            if existing.bounds.lower().position() >= new_upper {
-                break;
-            }
-            if existing.range_id != entry.range_id() {
-                return Some(existing.range_id);
-            }
+        if let Some(existing) =
+            overlapping_in_index(&coll.by_bounds, entry.bounds(), entry.range_id())
+        {
+            return Some(existing);
+        }
+        if let Some(explicit) = entry.range_bounds() {
+            return overlapping_in_index(&coll.by_explicit_bounds, explicit, entry.range_id());
         }
         None
     }
 
-    /// The current ownership of one range, addressed directly by identity — no
-    /// routing required, because the catalog is what routing is built on.
     pub fn range(&self, collection: &CollectionId, range_id: RangeId) -> Option<&RangeOwnership> {
         self.ranges.get(collection)?.by_id.get(&range_id)
     }
 
-    /// Every range of `collection`, in range-id order.
     pub fn ranges_for<'a>(
         &'a self,
         collection: &CollectionId,
@@ -1591,10 +1371,6 @@ impl ShardOwnershipCatalog {
             .flat_map(|coll| coll.by_id.values())
     }
 
-    /// Route a normalized range key to the range that owns it — the catalog read
-    /// every routing decision makes. Returns the owning [`RangeOwnership`] (whose
-    /// `owner`, `epoch`, and `replicas` the caller uses to send and fence the
-    /// write), or `None` if no range covers the key yet.
     pub fn route(&self, collection: &CollectionId, key: &[u8]) -> Option<&RangeOwnership> {
         let coll = self.ranges.get(collection)?;
         let idx = coll
@@ -1608,11 +1384,6 @@ impl ShardOwnershipCatalog {
         }
     }
 
-    /// Route a logical shard key according to the collection's declared mode.
-    ///
-    /// Ordered collections route the shard key bytes directly. Hash collections
-    /// first map the shard key into a stable hash slot and route that slot's
-    /// range key through the same `collection -> range` catalog.
     pub fn route_shard_key(
         &self,
         collection: &CollectionId,
@@ -1627,10 +1398,57 @@ impl ShardOwnershipCatalog {
         }
     }
 
-    /// This node's [`RangeRole`] for a directly-addressed range (issue #990).
-    /// Returns `None` when no such range exists in the catalog — distinct from
-    /// [`NoCopy`](RangeRole::NoCopy), which means the range exists but this node
-    /// holds no copy of it.
+    pub fn route_ordered_key(
+        &self,
+        collection: &CollectionId,
+        encoded_key: &[u8],
+    ) -> Option<&RangeOwnership> {
+        let coll = self.ranges.get(collection)?;
+        if !coll.by_explicit_bounds.is_empty() {
+            let idx = coll.by_explicit_bounds.partition_point(|entry| {
+                entry.bounds.lower().position() <= Position::Key(encoded_key)
+            });
+            let candidate = coll.by_explicit_bounds.get(idx.checked_sub(1)?)?;
+            return candidate
+                .bounds
+                .contains(encoded_key)
+                .then(|| coll.by_id.get(&candidate.range_id))
+                .flatten();
+        }
+        self.route_shard_key(collection, encoded_key)
+    }
+
+    pub fn ranges_overlapping_bounds(
+        &self,
+        collection: &CollectionId,
+        query_bounds: &RangeBounds,
+    ) -> Vec<&RangeOwnership> {
+        let Some(coll) = self.ranges.get(collection) else {
+            return Vec::new();
+        };
+        let mut matched: Vec<&RangeOwnership> = coll
+            .by_id
+            .values()
+            .filter(|range| {
+                if let Some(explicit) = range.range_bounds() {
+                    explicit.overlaps(query_bounds)
+                } else if range.shard_key_mode() == ShardKeyMode::Ordered {
+                    range.bounds().overlaps(query_bounds)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        matched.sort_by(|left, right| {
+            let left_bounds = left.range_bounds().unwrap_or_else(|| left.bounds());
+            let right_bounds = right.range_bounds().unwrap_or_else(|| right.bounds());
+            left_bounds
+                .cmp(right_bounds)
+                .then_with(|| left.range_id().cmp(&right.range_id()))
+        });
+        matched
+    }
+
     pub fn role_at(
         &self,
         node: &NodeIdentity,
@@ -1641,21 +1459,6 @@ impl ShardOwnershipCatalog {
             .map(|range| range.role_of(node))
     }
 
-    /// Ownership-aware gate for a **public** write (issue #990, PRD #987).
-    ///
-    /// Routes `key` to its range, then admits the write only when `node` is the
-    /// range's current [`Owner`](RangeRole::Owner) **and** `expected_epoch`
-    /// matches the range's current ownership epoch. On success returns the owned
-    /// [`RangeOwnership`] (so the caller can proceed with the write against the
-    /// authoritative epoch); otherwise a [`RangeWriteReject`] explaining why.
-    ///
-    /// This is the public surface's gate — the counterpart of the instance-wide
-    /// [`WriteGate`](crate::runtime::write_gate::WriteGate) for multi-writer,
-    /// per-range ownership. The internal replica-apply path does **not** consult
-    /// it: replicated changes flow into a replica through the privileged apply
-    /// path (fenced by issue #991's range-authority watermark), so a node that
-    /// rejects a *public* write here can still legitimately apply the owner's
-    /// replicated changes for the very same range.
     pub fn admit_public_write(
         &self,
         node: &NodeIdentity,
@@ -1688,14 +1491,10 @@ impl ShardOwnershipCatalog {
         Ok(range)
     }
 
-    /// Total number of owned ranges across all collections.
     pub fn range_count(&self) -> usize {
         self.total_ranges
     }
 
-    /// All ranges, in `(collection, range_id)` order — the full catalog content
-    /// a joining member adopts as its starting replica
-    /// (see [`ControlPlaneSnapshot`](super::join::ControlPlaneSnapshot)).
     pub fn entries(&self) -> impl Iterator<Item = &RangeOwnership> {
         self.ranges.values().flat_map(|coll| coll.by_id.values())
     }
@@ -1717,7 +1516,6 @@ mod tests {
         RangeBounds::new(RangeBound::key(lower), RangeBound::key(upper)).unwrap()
     }
 
-    /// A hash range over `[lower, Max)` owned by `owner`.
     fn hash_range(coll: &CollectionId, id: u64, bnds: RangeBounds, owner: &str) -> RangeOwnership {
         RangeOwnership::establish(
             coll.clone(),
@@ -1839,8 +1637,6 @@ mod tests {
 
     #[test]
     fn hash_is_the_default_shard_key_mode() {
-        // The first range of a collection auto-declares its mode; a range built
-        // with the default mode lands the collection in Hash mode.
         assert_eq!(ShardKeyMode::default(), ShardKeyMode::Hash);
 
         let mut catalog = ShardOwnershipCatalog::new();
@@ -1855,8 +1651,6 @@ mod tests {
     fn hash_range_entry_routes_to_owner() {
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
-
-        // Two hash token ranges split at 0x80.
         catalog
             .apply_update(hash_range(
                 &orders,
@@ -1873,8 +1667,6 @@ mod tests {
                 "CN=node-b",
             ))
             .unwrap();
-
-        // Routing reads expose the owner for a key without any user-data sharding.
         assert_eq!(
             catalog.route(&orders, &[0x10]).unwrap().owner(),
             &ident("CN=node-a")
@@ -1887,7 +1679,6 @@ mod tests {
             catalog.route(&orders, &[0xff]).unwrap().owner(),
             &ident("CN=node-b")
         );
-        // The routing read also exposes replicas and fencing epoch.
         let r = catalog.route(&orders, &[0x10]).unwrap();
         assert_eq!(r.replicas(), &[ident("CN=replica-1")]);
         assert_eq!(r.epoch(), OwnershipEpoch::initial());
@@ -1921,8 +1712,6 @@ mod tests {
             .declare_collection(events.clone(), ShardKeyMode::Ordered)
             .unwrap();
         assert_eq!(catalog.shard_key_mode(&events), Some(ShardKeyMode::Ordered));
-
-        // Ordered ranges bound the ordered key itself: [a, m) and [m, z).
         catalog
             .apply_update(RangeOwnership::establish(
                 events.clone(),
@@ -1945,7 +1734,6 @@ mod tests {
                 PlacementMetadata::with_replication_factor(3),
             ))
             .unwrap();
-
         assert_eq!(
             catalog.route(&events, b"alpha").unwrap().owner(),
             &ident("CN=node-a")
@@ -1954,7 +1742,6 @@ mod tests {
             catalog.route(&events, b"mike").unwrap().owner(),
             &ident("CN=node-b")
         );
-        // A key outside every declared range routes nowhere.
         assert!(catalog.route(&events, b"zzz").is_none());
     }
 
@@ -1965,11 +1752,9 @@ mod tests {
         catalog
             .declare_collection(events.clone(), ShardKeyMode::Ordered)
             .unwrap();
-        // Redeclaring the same mode is fine.
         catalog
             .declare_collection(events.clone(), ShardKeyMode::Ordered)
             .unwrap();
-        // A different mode is a mismatch.
         let err = catalog
             .declare_collection(events.clone(), ShardKeyMode::Hash)
             .unwrap_err();
@@ -1981,7 +1766,6 @@ mod tests {
                 attempted: ShardKeyMode::Hash,
             }
         );
-        // And a range whose mode disagrees with the declared collection is rejected.
         let err = catalog
             .apply_update(hash_range(&events, 1, RangeBounds::full(), "CN=node-a"))
             .unwrap_err();
@@ -1999,8 +1783,6 @@ mod tests {
         let current = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(current.version(), CatalogVersion::initial());
         assert_eq!(current.epoch(), OwnershipEpoch::initial());
-
-        // Owner transfer advances both version and fencing epoch.
         let moved = current.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
         let outcome = catalog.apply_update(moved).unwrap();
         assert_eq!(outcome, UpdateOutcome::Updated);
@@ -2008,14 +1790,12 @@ mod tests {
         let after = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(after.owner(), &ident("CN=node-b"));
         assert_eq!(after.version().value(), 2);
-        assert_eq!(after.epoch().value(), 2); // old owner is now fenced
-
-        // A replica-set change advances the version but NOT the epoch.
+        assert_eq!(after.epoch().value(), 2);
         let replicas_changed = after.update_replicas([ident("CN=node-c")]);
         catalog.apply_update(replicas_changed).unwrap();
         let after2 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(after2.version().value(), 3);
-        assert_eq!(after2.epoch().value(), 2); // write authority did not move
+        assert_eq!(after2.epoch().value(), 2);
         assert_eq!(after2.replicas(), &[ident("CN=node-c")]);
     }
 
@@ -2028,7 +1808,6 @@ mod tests {
             .unwrap();
 
         let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
-        // Advance to v2.
         catalog
             .apply_update(v1.transfer_to(ident("CN=node-b"), []))
             .unwrap();
@@ -2036,9 +1815,6 @@ mod tests {
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-b")
         );
-
-        // Re-applying the original v1 entry (and even a fresh v1-versioned write)
-        // is stale: version 1 does not advance past the current version 2.
         let err = catalog.apply_update(v1.clone()).unwrap_err();
         assert_eq!(
             err,
@@ -2049,7 +1825,6 @@ mod tests {
                 attempted: CatalogVersion::initial(),
             }
         );
-        // The stale write did not roll ownership back.
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-b")
@@ -2076,7 +1851,6 @@ mod tests {
                 "CN=node-a",
             ))
             .unwrap();
-        // A new range overlapping [0x00, 0x80) is ambiguous for routing.
         let err = catalog
             .apply_update(hash_range(
                 &orders,
@@ -2138,27 +1912,19 @@ mod tests {
 
     #[test]
     fn catalog_replicates_to_data_members_with_read_visibility() {
-        // Leader writes the catalog; a data member holds its own replica and
-        // applies the same versioned updates — no user-data sharding involved.
         let orders = collection("orders");
         let mut leader = ShardOwnershipCatalog::new();
         let mut data_member = ShardOwnershipCatalog::new();
-
-        // Leader creates a range; ship the entry to the data member.
         let create = hash_range(&orders, 1, RangeBounds::full(), "CN=node-a");
         leader.apply_update(create.clone()).unwrap();
         assert_eq!(
             data_member.apply_update(create).unwrap(),
             UpdateOutcome::Created
         );
-
-        // The data member can route locally to the same owner the leader has.
         assert_eq!(
             data_member.route(&orders, b"any-key").unwrap().owner(),
             &ident("CN=node-a")
         );
-
-        // Leader transfers ownership; replicate the v2 entry.
         let v2 = leader
             .range(&orders, RangeId::new(1))
             .unwrap()
@@ -2172,9 +1938,6 @@ mod tests {
             data_member.route(&orders, b"any-key").unwrap().owner(),
             &ident("CN=node-b")
         );
-
-        // Out-of-order / duplicate replication: re-delivering v2 after it is
-        // applied is stale on the replica and rejected, so it stays consistent.
         let err = data_member.apply_update(v2).unwrap_err();
         assert!(matches!(err, CatalogError::StaleVersion { .. }));
         assert_eq!(
@@ -2239,8 +2002,6 @@ mod tests {
         let events = collection("events");
         let tickets = collection("tickets");
         let mut catalog = PlacementAuthorityCatalog::new();
-
-        // Related collections intentionally share one authority domain.
         catalog
             .assign(
                 CollectionGroupAuthority::new(
@@ -2255,8 +2016,6 @@ mod tests {
             catalog.authority_for_collection(&orders).unwrap().group(),
             &commerce
         );
-
-        // A large collection can be isolated as its own group.
         catalog
             .assign(
                 CollectionGroupAuthority::new(
@@ -2311,7 +2070,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .assign(
                 CollectionGroupAuthority::with_slices(
@@ -2352,7 +2110,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .split_collection_group_slice(
                 &commerce,
@@ -2421,7 +2178,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .merge_collection_group_slices(
                 [&commerce, &archive],
@@ -2473,7 +2229,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .reassign_collection_group_slice(
                 &commerce,
@@ -2532,7 +2287,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .force_replace_assignments(
                 [&commerce],
@@ -2566,11 +2320,6 @@ mod tests {
         assert!(RangeBounds::full().contains(b"anything"));
     }
 
-    // ---------------------------------------------------------------
-    // Issue #990 — per-range role model and ownership-aware write gate.
-    // ---------------------------------------------------------------
-
-    /// A range owned by `owner` with an explicit replica set.
     fn range_with(
         coll: &CollectionId,
         id: u64,
@@ -2653,8 +2402,6 @@ mod tests {
 
     #[test]
     fn role_is_per_range_not_a_global_node_role() {
-        // node-a owns range 1 and is only a replica of range 2 — the same node
-        // holds different roles for different ranges of the same collection.
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
         catalog
@@ -2685,9 +2432,7 @@ mod tests {
             catalog.role_at(&node_a, &orders, RangeId::new(2)),
             Some(RangeRole::Replica)
         );
-        // A range that does not exist is None, not NoCopy.
         assert_eq!(catalog.role_at(&node_a, &orders, RangeId::new(99)), None);
-        // And a collection nobody placed yet routes nowhere.
         assert_eq!(
             catalog.role_at(&node_a, &collection("ghost"), RangeId::new(1)),
             None
@@ -2753,9 +2498,6 @@ mod tests {
                 &["CN=node-b"],
             ))
             .unwrap();
-
-        // node-b holds a copy but is a replica — a public write must be routed
-        // to the owner, not applied locally.
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-b"),
@@ -2773,7 +2515,6 @@ mod tests {
             }
             other => panic!("expected NotOwner(Replica), got {other:?}"),
         }
-        // The rejection names the owner so the caller can re-route.
         assert!(err.to_string().contains("route the write to"));
     }
 
@@ -2790,8 +2531,6 @@ mod tests {
                 &["CN=node-b"],
             ))
             .unwrap();
-
-        // node-c holds no copy of the range at all.
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-c"),
@@ -2808,9 +2547,6 @@ mod tests {
 
     #[test]
     fn public_write_rejected_on_stale_ownership_epoch() {
-        // Ownership moved a→b and back to a, advancing the epoch twice. A write
-        // the routing layer authorised under the original epoch must be fenced
-        // even though node-a is, once again, the current owner.
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
         let v1 = range_with(&orders, 1, RangeBounds::full(), "CN=node-a", &["CN=node-b"]);
@@ -2821,8 +2557,6 @@ mod tests {
         catalog.apply_update(v2.clone()).unwrap();
         let v3 = v2.transfer_to(ident("CN=node-a"), [ident("CN=node-b")]);
         catalog.apply_update(v3.clone()).unwrap();
-
-        // node-a is the current owner again, but at a newer epoch.
         assert_ne!(original_epoch, v3.epoch());
         let err = catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", original_epoch)
@@ -2836,7 +2570,6 @@ mod tests {
             }
             other => panic!("expected StaleEpoch, got {other:?}"),
         }
-        // The same owner at the *current* epoch is admitted.
         assert!(catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", v3.epoch())
             .is_ok());
@@ -2859,10 +2592,6 @@ mod tests {
 
     #[test]
     fn internal_apply_path_stays_privileged_for_a_public_write_replica() {
-        // A node that rejects a *public* write because it is only a replica must
-        // still admit the owner's replicated changes through the privileged
-        // internal apply path — that path is gated by issue #991's range
-        // authority fence, not by this public ownership gate.
         use crate::replication::cdc::{ChangeOperation, ChangeRecord, RangeAuthority};
 
         let mut catalog = ShardOwnershipCatalog::new();
@@ -2876,8 +2605,6 @@ mod tests {
                 &["CN=node-b"],
             ))
             .unwrap();
-
-        // Public gate: node-b is a replica → rejected, never reaches storage.
         assert!(matches!(
             catalog
                 .admit_public_write(
@@ -2892,24 +2619,15 @@ mod tests {
                 ..
             }
         ));
-
-        // Internal apply: the owner's replicated change for the same range is
-        // admitted by the range-authority fence on the replica.
         let record = ChangeRecord {
             term: 1,
             lsn: 1,
-            timestamp: 0,
             operation: ChangeOperation::Insert,
             collection: orders.as_str().to_string(),
             entity_id: 1,
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
         .with_range_authority(7, OwnershipEpoch::initial().value());
         let fence = RangeAuthority {
@@ -2931,10 +2649,7 @@ mod tests {
         let orders = collection("orders");
         let events = collection("events");
         let range_count: u16 = 1_024;
-        let width: u16 = PRODUCTION_HASH_SLOT_COUNT / range_count; // 16 slots per range
-
-        // Insert 1,024 ranges for `orders` in non-monotonic order to exercise sorted
-        // index insertion, plus 128 ranges for a second collection `events`.
+        let width: u16 = PRODUCTION_HASH_SLOT_COUNT / range_count;
         for idx in (0..range_count).rev() {
             let start = idx * width;
             let end = start + width;
@@ -2980,9 +2695,6 @@ mod tests {
         assert_eq!(catalog.range_count(), 1_024 + 128);
         assert_eq!(catalog.ranges_for(&orders).count(), 1_024);
         assert_eq!(catalog.ranges_for(&events).count(), 128);
-
-        // Verify exact equivalence to linear scan on boundary slots 0, 16_383,
-        // every range edge, and thousands of logical shard keys.
         for slot_val in [
             0u16,
             1,
@@ -3017,9 +2729,6 @@ mod tests {
                 .expect("linear must route");
             assert_eq!(binary.range_id(), linear.range_id());
         }
-
-        // Split range 513 ([8192, 8208)) at slot 8200 into retained [8192, 8200)
-        // and carved sibling range 5000 [8200, 8208).
         let target_id = RangeId::new(513);
         let original = catalog.range(&orders, target_id).unwrap().clone();
         let split_key = HashSlot::new(8_200).unwrap().range_key();
@@ -3058,8 +2767,6 @@ mod tests {
                 .range_id(),
             RangeId::new(514)
         );
-
-        // Overlapping sibling creation and widening must still be rejected.
         let overlap_new = hash_range(
             &orders,
             9_999,
@@ -3093,8 +2800,6 @@ mod tests {
                 ..
             }) if existing == RangeId::new(5_000) && attempted == target_id
         ));
-
-        // Verify `ranges_for` yields RangeId order and `entries` yields (collection, range_id) order.
         let order_ids: Vec<u64> = catalog
             .ranges_for(&orders)
             .map(|r| r.range_id().value())
@@ -3105,5 +2810,215 @@ mod tests {
             .map(|r| (r.collection().as_str().to_string(), r.range_id().value()))
             .collect();
         assert!(entry_keys.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn range_ownership_explicit_bounds_and_logical_partition_survive_transitions() {
+        let metrics = collection("metrics");
+        let explicit = bounds(b"eu\0\0a", b"eu\0\0z");
+        let initial = hash_range(&metrics, 10, RangeBounds::full(), "CN=eu-1")
+            .with_range_bounds(explicit.clone())
+            .with_logical_partition_id("eu:h0");
+
+        assert_eq!(initial.range_bounds(), Some(&explicit));
+        assert_eq!(initial.logical_partition_id(), Some("eu:h0"));
+
+        let blank_partition = hash_range(&metrics, 11, RangeBounds::full(), "CN=eu-1")
+            .with_logical_partition_id("   ");
+        assert_eq!(blank_partition.logical_partition_id(), None);
+        assert_eq!(blank_partition.range_bounds(), None);
+
+        let moved = initial.transfer_to(ident("CN=eu-2"), [ident("CN=eu-1")]);
+        assert_eq!(moved.range_bounds(), Some(&explicit));
+        assert_eq!(moved.logical_partition_id(), Some("eu:h0"));
+
+        let updated_replicas = moved.update_replicas([ident("CN=eu-3")]);
+        assert_eq!(updated_replicas.range_bounds(), Some(&explicit));
+        assert_eq!(updated_replicas.logical_partition_id(), Some("eu:h0"));
+
+        let updated_placement =
+            updated_replicas.update_placement(PlacementMetadata::with_replication_factor(2));
+        assert_eq!(updated_placement.range_bounds(), Some(&explicit));
+        assert_eq!(updated_placement.logical_partition_id(), Some("eu:h0"));
+    }
+
+    #[test]
+    fn route_ordered_key_uses_explicit_bounds_and_falls_back_to_hash_slots() {
+        let mut catalog = ShardOwnershipCatalog::new();
+        let metrics = collection("metrics");
+        let r_eu = hash_range(&metrics, 1, bounds(&[0x00, 0x00], &[0x20, 0x00]), "CN=eu-1")
+            .with_range_bounds(bounds(b"eu:0000", b"eu:9999"))
+            .with_logical_partition_id("eu:h0");
+        let r_us = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=us-1")
+            .with_range_bounds(bounds(b"us:0000", b"us:9999"))
+            .with_logical_partition_id("us:h0");
+        catalog
+            .apply_update(r_eu)
+            .expect("invariant: eu range inserts");
+        catalog
+            .apply_update(r_us)
+            .expect("invariant: us range inserts");
+
+        let eu_hit = catalog
+            .route_ordered_key(&metrics, b"eu:1234")
+            .expect("invariant: eu key matches explicit bounds");
+        assert_eq!(eu_hit.range_id(), RangeId::new(1));
+        assert_eq!(eu_hit.logical_partition_id(), Some("eu:h0"));
+
+        let us_hit = catalog
+            .route_ordered_key(&metrics, b"us:0000")
+            .expect("invariant: us lower bound is inclusive");
+        assert_eq!(us_hit.range_id(), RangeId::new(2));
+        assert!(catalog.route_ordered_key(&metrics, b"eu:9999").is_none());
+        assert!(catalog.route_ordered_key(&metrics, b"ap:0001").is_none());
+        let legacy = collection("legacy_orders");
+        let shard_key = b"tenant:99";
+        catalog
+            .apply_update(hash_range(
+                &legacy,
+                7,
+                single_hash_slot_bounds(shard_key),
+                "CN=node-h",
+            ))
+            .expect("invariant: legacy hash range inserts");
+        let legacy_hit = catalog
+            .route_ordered_key(&legacy, shard_key)
+            .expect("invariant: legacy hash collection routes via hash slot fallback");
+        assert_eq!(legacy_hit.range_id(), RangeId::new(7));
+        assert_eq!(legacy_hit.owner(), &ident("CN=node-h"));
+        assert!(catalog
+            .route_ordered_key(&collection("missing"), b"any")
+            .is_none());
+    }
+
+    #[test]
+    fn ranges_overlapping_bounds_prunes_explicit_and_ordered_ranges_canonically() {
+        let mut catalog = ShardOwnershipCatalog::new();
+        let events = collection("events");
+        let r_late = hash_range(&events, 10, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=n2")
+            .with_range_bounds(bounds(b"m", b"z"))
+            .with_logical_partition_id("p_mz");
+        let r_early = hash_range(&events, 30, bounds(&[0x00, 0x00], &[0x10, 0x00]), "CN=n0")
+            .with_range_bounds(bounds(b"a", b"g"))
+            .with_logical_partition_id("p_ag");
+        let r_mid = hash_range(&events, 20, bounds(&[0x10, 0x00], &[0x20, 0x00]), "CN=n1")
+            .with_range_bounds(bounds(b"g", b"m"))
+            .with_logical_partition_id("p_gm");
+        for entry in [r_late, r_early, r_mid] {
+            catalog
+                .apply_update(entry)
+                .expect("invariant: disjoint explicit ranges insert");
+        }
+        let only_mid = catalog.ranges_overlapping_bounds(&events, &bounds(b"g", b"m"));
+        let only_mid_ids: Vec<u64> = only_mid.iter().map(|r| r.range_id().value()).collect();
+        assert_eq!(only_mid_ids, vec![20]);
+        let all_three = catalog.ranges_overlapping_bounds(&events, &bounds(b"f", b"n"));
+        let all_three_ids: Vec<u64> = all_three.iter().map(|r| r.range_id().value()).collect();
+        assert_eq!(all_three_ids, vec![30, 20, 10]);
+        let full = catalog.ranges_overlapping_bounds(&events, &RangeBounds::full());
+        let full_ids: Vec<u64> = full.iter().map(|r| r.range_id().value()).collect();
+        assert_eq!(full_ids, vec![30, 20, 10]);
+        assert!(catalog
+            .ranges_overlapping_bounds(&events, &bounds(b"z", b"zz"))
+            .is_empty());
+        let hash_only = collection("hash_only");
+        catalog
+            .apply_update(hash_range(
+                &hash_only,
+                2,
+                RangeBounds::new(RangeBound::key([0x20, 0x00]), RangeBound::Max)
+                    .expect("invariant: valid bounds"),
+                "CN=hb",
+            ))
+            .expect("invariant: hash range 2 inserts");
+        catalog
+            .apply_update(hash_range(
+                &hash_only,
+                1,
+                RangeBounds::new(RangeBound::Min, RangeBound::key([0x20, 0x00]))
+                    .expect("invariant: valid bounds"),
+                "CN=ha",
+            ))
+            .expect("invariant: hash range 1 inserts");
+        let scattered = catalog.ranges_overlapping_bounds(&hash_only, &bounds(b"a", b"b"));
+        let scattered_ids: Vec<u64> = scattered.iter().map(|r| r.range_id().value()).collect();
+        assert_eq!(scattered_ids, vec![1, 2]);
+        let ordered = collection("ordered_logs");
+        catalog
+            .apply_update(RangeOwnership::establish(
+                ordered.clone(),
+                RangeId::new(50),
+                ShardKeyMode::Ordered,
+                bounds(b"a", b"m"),
+                ident("CN=oa"),
+                [],
+                PlacementMetadata::with_replication_factor(1),
+            ))
+            .expect("invariant: ordered range 50 inserts");
+        catalog
+            .apply_update(RangeOwnership::establish(
+                ordered.clone(),
+                RangeId::new(51),
+                ShardKeyMode::Ordered,
+                bounds(b"m", b"z"),
+                ident("CN=ob"),
+                [],
+                PlacementMetadata::with_replication_factor(1),
+            ))
+            .expect("invariant: ordered range 51 inserts");
+        let ordered_hit = catalog.ranges_overlapping_bounds(&ordered, &bounds(b"b", b"c"));
+        let ordered_ids: Vec<u64> = ordered_hit.iter().map(|r| r.range_id().value()).collect();
+        assert_eq!(ordered_ids, vec![50]);
+    }
+
+    #[test]
+    fn overlapping_explicit_range_bounds_are_rejected_on_create_and_update() {
+        let mut catalog = ShardOwnershipCatalog::new();
+        let metrics = collection("metrics");
+        let r1 = hash_range(&metrics, 1, bounds(&[0x00, 0x00], &[0x20, 0x00]), "CN=a")
+            .with_range_bounds(bounds(b"a", b"m"));
+        catalog
+            .apply_update(r1.clone())
+            .expect("invariant: first explicit range inserts");
+        let r2_bad = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=b")
+            .with_range_bounds(bounds(b"k", b"z"));
+        assert_eq!(
+            catalog.apply_update(r2_bad),
+            Err(CatalogError::OverlappingRange {
+                collection: metrics.clone(),
+                existing: RangeId::new(1),
+                attempted: RangeId::new(2),
+            })
+        );
+        let r2_ok = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=b")
+            .with_range_bounds(bounds(b"m", b"z"));
+        catalog
+            .apply_update(r2_ok)
+            .expect("invariant: disjoint explicit range 2 inserts");
+        let r1_widened = r1
+            .update_replicas([ident("CN=replica-2")])
+            .with_range_bounds(bounds(b"a", b"n"));
+        assert_eq!(
+            catalog.apply_update(r1_widened),
+            Err(CatalogError::OverlappingRange {
+                collection: metrics.clone(),
+                existing: RangeId::new(2),
+                attempted: RangeId::new(1),
+            })
+        );
+        let r1_shrunk = r1
+            .update_replicas([ident("CN=replica-2")])
+            .with_range_bounds(bounds(b"a", b"f"));
+        catalog
+            .apply_update(r1_shrunk)
+            .expect("invariant: disjoint shrink updates index");
+        assert!(catalog.route_ordered_key(&metrics, b"g").is_none());
+        assert_eq!(
+            catalog
+                .route_ordered_key(&metrics, b"b")
+                .expect("invariant: key in [a, f) routes")
+                .range_id(),
+            RangeId::new(1)
+        );
     }
 }

@@ -1,7 +1,5 @@
 import 'errors.dart';
 
-/// Default ports per scheme. Mirrors `drivers/js/src/url.js` and the
-/// python-asyncio driver.
 const Map<String, int> _defaultPorts = {
   'red': 5050,
   'reds': 5050,
@@ -11,11 +9,8 @@ const Map<String, int> _defaultPorts = {
   'https': 55555,
 };
 
-/// Default port for a transport kind. Returns `5050` for unknown kinds
-/// to mirror the JS / Python behaviour.
 int defaultPortFor(String kind) => _defaultPorts[kind] ?? 5050;
 
-/// Normalised view of a connection URI.
 class ParsedUri {
   ParsedUri({
     required this.kind,
@@ -35,7 +30,6 @@ class ParsedUri {
     Map<String, String>? params,
   }) : params = params ?? const {};
 
-  /// One of `redwire`, `redwire-tls`, `http`, `https`, `embedded`.
   final String kind;
   final String? host;
   final int? port;
@@ -61,21 +55,11 @@ class ParsedUri {
   String toString() => 'ParsedUri(kind=$kind, host=$host, port=$port)';
 }
 
-/// Parse a connection URI string.
-///
-/// Throws [InvalidUri] for empty / malformed inputs and
-/// [UnsupportedScheme] for schemes the driver doesn't speak.
-///
-/// An address that asks for TLS gets it or is an error: `proto=` with a TLS
-/// transport, `tls=true|1`, `sslmode=` except `disable`. TLS always checks the
-/// certificate and the host name. `ca`, `cert` and `key` need TLS. With [tls]
-/// the connection uses TLS, whatever the address says.
 ParsedUri parseUri(String uri, {bool tls = false}) {
   if (uri.isEmpty) {
     throw InvalidUri('connection URI must be a non-empty string');
   }
 
-  // Embedded shortcuts that `Uri.parse` does not represent cleanly.
   const embeddedShortcuts = {
     'memory:',
     'memory://',
@@ -132,8 +116,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
     if (v.isNotEmpty) flat[k] = v.first;
   });
 
-  // Embedded shortcut for `red://` with no host but with a path
-  // already covered above (red:///...). Anything else needs a host.
   if ((parsed.host).isEmpty && scheme == 'red') {
     if (parsed.path.isNotEmpty && parsed.path != '/') {
       return ParsedUri(
@@ -271,9 +253,6 @@ String _schemeForDefault(String kind) {
   }
 }
 
-/// Derive the HTTP login URL (`/auth/login`) from a parsed URI. Used
-/// by the auto-login flow when the user supplies `username:password@`
-/// but not an explicit `loginUrl`.
 String deriveLoginUrl(ParsedUri parsed) {
   final loginUrl = parsed.params['loginUrl'] ?? parsed.params['login_url'];
   if (loginUrl != null && loginUrl.isNotEmpty) return loginUrl;

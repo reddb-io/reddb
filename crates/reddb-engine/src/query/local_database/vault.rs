@@ -1,7 +1,3 @@
-//! Local file-owner Vault, using the native RDVX envelope and auth KV payload.
-//! The sealed image is an internal Vault collection, never an ordinary SQL table.
-//! Its WAL action joins the caller's SQL transaction; closing drops pending writes.
-
 use super::*;
 use crate::catalog::CollectionModel;
 use crate::storage::entity::{EntityId, RowData, UnifiedEntity};
@@ -15,8 +11,6 @@ use zeroize::Zeroizing;
 const COLLECTION: &str = "red.local.vault";
 const PAYLOAD_BYTES_MAX: usize = 1024 * 1024;
 
-/// Session-owned opening key. Contains no password and zeroizes on drop.
-/// A random persisted salt binds it to one Vault identity across file reopen.
 pub struct LocalVaultKey {
     key: Zeroizing<[u8; 32]>,
     salt: [u8; 16],
@@ -77,8 +71,6 @@ fn key_valid(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Preserve all non-KV records (MASTER_SECRET, USER, KEY, SEALED and future
-/// auth fields) verbatim. A local credential write must never drop auth state.
 fn payload_entries(payload: &str) -> Result<HashMap<String, Zeroizing<String>>> {
     let mut entries = HashMap::new();
     for line in payload.lines() {
@@ -127,13 +119,10 @@ impl<S: StorageStrategy> Database<S> {
         }
     }
 
-    /// Metadata only; no key derivation and no credential material returned.
     pub fn vault_initialized(&self) -> Result<bool> {
         Ok(self.vault_blob()?.is_some())
     }
 
-    /// Creation is explicit and only admitted outside a transaction. Existing
-    /// files are authenticated first; wrong passwords never replace saved state.
     pub fn vault_unlock(&mut self, password: &str, create: bool) -> Result<LocalVaultKey> {
         let blob = self.vault_blob()?;
         let mut salt = [0u8; 16];
@@ -196,7 +185,6 @@ impl<S: StorageStrategy> Database<S> {
         Ok(keys)
     }
 
-    /// Plaintext is returned only through this explicit reveal operation.
     pub fn vault_reveal(&self, key: &LocalVaultKey, name: &str) -> Result<Option<String>> {
         key_valid(name)?;
         let blob = self
@@ -207,8 +195,6 @@ impl<S: StorageStrategy> Database<S> {
             .map(|value| value.to_string()))
     }
 
-    /// Mutations stage an encrypted native action alongside ordinary SQL.
-    /// Errors abort an active transaction, just like failed SQL statements.
     pub fn vault_put(
         &mut self,
         key: &LocalVaultKey,
@@ -276,13 +262,10 @@ impl<S: StorageStrategy> Database<S> {
 }
 
 impl<F: VfsFile> LocalDatabase<F> {
-    /// Metadata only; no key derivation and no credential material returned.
     pub fn vault_initialized(&self) -> Result<bool> {
         self.database.vault_initialized()
     }
 
-    /// Creation is explicit and only admitted outside a transaction. Existing
-    /// files are authenticated first; wrong passwords never replace saved state.
     pub fn vault_unlock(&mut self, password: &str, create: bool) -> Result<LocalVaultKey> {
         self.database.vault_unlock(password, create)
     }
@@ -291,13 +274,10 @@ impl<F: VfsFile> LocalDatabase<F> {
         self.database.vault_keys(key)
     }
 
-    /// Plaintext is returned only through this explicit reveal operation.
     pub fn vault_reveal(&self, key: &LocalVaultKey, name: &str) -> Result<Option<String>> {
         self.database.vault_reveal(key, name)
     }
 
-    /// Mutations stage an encrypted native action alongside ordinary SQL.
-    /// Errors abort an active transaction, just like failed SQL statements.
     pub fn vault_put(
         &mut self,
         key: &LocalVaultKey,

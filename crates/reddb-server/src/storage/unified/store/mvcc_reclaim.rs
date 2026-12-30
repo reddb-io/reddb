@@ -1,15 +1,11 @@
-//! Bounded physical table-history and aborted-queue reclamation.
 use super::*;
 use crate::storage::engine::BTreeCursor;
 use crate::storage::transaction::SnapshotManager;
 use crate::storage::unified::manager::PhysicalScanCursor;
 use reddb_engine::storage::secondary_index_read::{SecondaryRangeCursor, SECONDARY_KEY_BYTES_MAX};
 
-/// How many of a checkpoint's rows one hold of the publication fence looks at
-/// for versions to remove. About half of them are, after updates.
 const CHECKPOINT_ROWS_PER_SLICE: usize = 256;
 
-// These generation pins exist only within one fenced tick.
 enum ColdInventory {
     Payloads(BTreeCursor),
     Visibility(SecondaryRangeCursor<Pager>),
@@ -22,10 +18,7 @@ pub(crate) struct MvccReclaimCursor {
     cold_after: Option<Vec<u8>>,
     cold_is_visibility: Option<bool>,
     cold_finished: bool,
-    /// An ordered pass met a row still inside the window: nothing after it
-    /// has expired.
     ordered_done: bool,
-    /// The collection has used its share of the next checkpoint's delta.
     waits_for_checkpoint: bool,
     invalidated: bool,
 }
@@ -38,63 +31,38 @@ impl MvccReclaimCursor {
             || (self.scan.finished() && self.cold_finished)
     }
 
-    /// Whether the pass ended because the collection used up its share.
     pub(crate) fn waits_for_checkpoint(&self) -> bool {
         self.waits_for_checkpoint
     }
 
-    /// Whether the pass ended because nothing was left to visit.
     pub(crate) fn visited_every_position(&self) -> bool {
         !self.invalidated && self.scan.finished() && self.cold_finished
     }
 
-    /// Whether an ordered tick will read the disk base: only then is every
-    /// candidate it returns a row it read as expired.
     pub(crate) fn reads_the_base_in_order(&self) -> bool {
         !self.invalidated && !self.cold_finished && self.manager.has_backing()
     }
 
-    /// Whether the pass went on to the resident rows, whose positions are all
-    /// listed whatever their age.
     pub(crate) fn followed_into_resident_rows(&self) -> bool {
         self.cold_finished
     }
 
-    /// Where an ordered pass ended: the last row of the base it read as
-    /// expired or already removed.
     pub(crate) fn ordered_position(&self) -> Option<Vec<u8>> {
         self.ordered_done.then(|| self.cold_after.clone()).flatten()
     }
 
-    /// Starts the pass after `key` instead of at the first row of the base.
     pub(crate) fn resume_after(&mut self, key: Vec<u8>) {
         self.cold_after = Some(key);
     }
 }
 
-/// How long a maintenance tick waits for the publication fence.
 const MAINTENANCE_FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// How long a maintenance removal waits for a walk of the collection's disk
-/// base. It holds the publication fence meanwhile, and readers of the
-/// collection queue behind it.
 pub(super) const MAINTENANCE_WALK_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Maximum wall-clock duration a single `maintenance_fence` acquisition inside
-/// `reclaim_mvcc_tick_with` may hold `vault_publication_lock` before flushing
-/// its slice, handing the lock off fairly (`unlock_fair`), and yielding to
-/// waiting foreground writers (`B-102`).
 const RECLAIM_FENCE_SLICE_MAX: std::time::Duration = std::time::Duration::from_millis(2);
-/// Maximum cumulative wall-clock budget for multi-slice resumption within one
-/// `reclaim_mvcc_tick_with` call (stays within the 15 ms maintenance burst cap).
 const RECLAIM_TOTAL_SLICE_WALL_MAX: std::time::Duration = std::time::Duration::from_millis(12);
-/// Inspect at least this many positions per slice before checking elapsed slice
-/// time, and re-check every `RECLAIM_SLICE_CHECK_STRIDE` positions to avoid
-/// per-row clock overhead while bounding lock holds on cold B-tree scans.
 const RECLAIM_SLICE_CHECK_STRIDE: usize = 64;
-/// Maximum dead versions deleted under a single `maintenance_fence` slice so
-/// `delete_batch_between_walks` cannot stretch a fence hold while idle bursts
-/// still drain up to the full `reclaim_budget` across consecutive slices.
 const RECLAIM_DELETE_BATCH_MAX: usize = 64;
 
 #[cfg(test)]
@@ -147,33 +115,11 @@ impl UnifiedStore {
         })
     }
 
-    /// Inventory at most `budget` physical positions for retention. The caller
-    /// must recheck the current row and retention predicate before deletion.
-    /// The publication fence for one background maintenance tick.
-    ///
-    /// A tick that only tried the fence lost to foreground statements almost
-    /// every time on a busy node: retention and version reclaim stopped while
-    /// the load lasted and their backlog grew without bound. A short wait is
-    /// enough to take a turn between statements; a checkpoint holding the
-    /// fence for longer still makes the tick give up until the next one.
     fn maintenance_fence(&self) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
         self.vault_publication_lock
             .try_lock_for(MAINTENANCE_FENCE_WAIT)
     }
 
-    /// [`Self::retention_scan_tick`] for a collection whose rows expire in the
-    /// order of their ids: an insert-only ledger kept by its insertion time.
-    ///
-    /// The general inventory visits every position of the collection, pass
-    /// after pass, because an expired row can be anywhere. A ledger of 800,000
-    /// rows that loses 80 a minute was walked from end to end every few
-    /// minutes for them, through a page cache far smaller than the ledger.
-    /// Here the first row on disk still inside the window ends the pass: every
-    /// later id, on disk or resident, was inserted later.
-    ///
-    /// A clock that stepped can leave an expired row behind a live one. Reads
-    /// hide it at once; the caller's periodic pass over every position
-    /// removes it.
     pub(crate) fn retention_scan_ordered_tick(
         &self,
         cursor: &mut MvccReclaimCursor,
@@ -195,7 +141,6 @@ impl UnifiedStore {
                 return Ok((Vec::new(), 0));
             }
             if !manager.has_backing() || cursor.cold_finished {
-                // Nothing on disk to go by: every resident position is inspected.
                 return self.retention_scan_tick(cursor, budget);
             }
             let tree = self
@@ -231,8 +176,6 @@ impl UnifiedStore {
                     StoreError::Serialization("invalid retention physical identity".into())
                 })?;
                 let id = EntityId::new(u64::from_be_bytes(raw));
-                // A removal stays in the base until the next checkpoint. Its
-                // record is passed over without being read.
                 if manager.backing_row_is_removed(id) {
                     native
                         .skip_next()
@@ -248,9 +191,6 @@ impl UnifiedStore {
                     break;
                 };
                 let (entity, _) = Self::deserialize_entity_record(&value, self.format_version())?;
-                // An event already removed stays in the base until its
-                // version is reclaimed. It is not a candidate again, and it
-                // does not end the pass: it was written before any live one.
                 if entity.xmax != 0 {
                     cursor.cold_after = Some(key);
                     continue;
@@ -266,7 +206,6 @@ impl UnifiedStore {
                 return Ok((ids, budget - work_left));
             }
         }
-        // The whole base has expired, so resident rows may have too.
         let (resident, scanned) = self.retention_scan_tick(cursor, work_left)?;
         ids.extend(resident);
         ids.sort_unstable();
@@ -349,9 +288,6 @@ impl UnifiedStore {
         Ok((ids, budget - work_left))
     }
 
-    /// A busy checkpoint leaves the cursor untouched. Work is bounded by
-    /// inspected positions, reclaimed versions and decoded bytes. Generation
-    /// pins never survive the tick and force unrelated appends to copy history.
     pub(crate) fn reclaim_mvcc_tick(
         &self,
         cursor: &mut MvccReclaimCursor,
@@ -370,23 +306,6 @@ impl UnifiedStore {
             usize::MAX,
         )
     }
-
-    /// Resolves the collection's cutoff inside each `maintenance_fence` slice,
-    /// so a retention or snapshot-horizon decision cannot race a concurrent
-    /// change of policy or a newly opened reader snapshot.
-    ///
-    /// To prevent multi-thousand-row background scans from stalling foreground
-    /// writers behind `vault_publication_lock`, work is sliced into bounded
-    /// lock-hold intervals (`<= RECLAIM_FENCE_SLICE_MAX`, `<= RECLAIM_DELETE_BATCH_MAX`
-    /// deletions per slice). Each slice flushes its own validated deletions,
-    /// drops all generation pins, and releases the fence with `unlock_fair`
-    /// before yielding. When no writer contends for the fence, subsequent slices
-    /// resume immediately via `try_lock` so idle dead-version drains retain full
-    /// throughput; when a writer claims the fence, the tick returns cleanly with
-    /// exact cursor position preserved (`B-102`).
-    ///
-    /// `never_committed` gets the removed rows whose transaction was rolled
-    /// back, with the fence still held.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reclaim_mvcc_tick_with(
         &self,
@@ -443,8 +362,6 @@ impl UnifiedStore {
             let allowance =
                 self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
             if allowance == 0 {
-                // The pass ends here: the caller moves on to the next collection
-                // and comes back to this one after the checkpoint.
                 cursor.waits_for_checkpoint = true;
                 publication.unlock_fair();
                 break;
@@ -600,8 +517,6 @@ impl UnifiedStore {
                         }
                     };
                     if candidate {
-                        // Positions inventory a possibly superseded generation. Only
-                        // the current base/overlay can authorize physical reclamation.
                         if let Some(entity) = manager.try_get(id, read_limit)? {
                             decoded_bytes = decoded_bytes.saturating_add(
                                 crate::storage::unified::memory_size::entity_bytes(&entity),
@@ -625,7 +540,7 @@ impl UnifiedStore {
                         break;
                     }
                 }
-            } // Release primary and visibility generation pins before publication.
+            }
 
             if !reclaim.is_empty() {
                 reclaim.sort_unstable();
@@ -641,10 +556,6 @@ impl UnifiedStore {
 
             #[cfg(test)]
             slice_test_hooks::record_slice(slice_started.elapsed().as_micros() as u64);
-
-            // Fair handoff: if any foreground writer is parked on
-            // `vault_publication_lock`, hand ownership directly to it instead
-            // of allowing the next slice's `try_lock` to barge ahead.
             publication.unlock_fair();
             #[cfg(test)]
             slice_test_hooks::run_between_slices(slice_index);
@@ -653,13 +564,6 @@ impl UnifiedStore {
         Ok(total_reclaimed)
     }
 
-    /// Removes the versions no read can reach any more from the rows that the
-    /// next checkpoint of `collection` writes.
-    ///
-    /// An `UPDATE` leaves the version it replaced. Written with the mark of
-    /// its end, it costs its leaf and its index entries once now and once more
-    /// when it is removed. Removed first, one checkpoint does both. The rows
-    /// are in the checkpoint's list already, so this doesn't make it longer.
     pub(crate) fn remove_dead_versions_before_checkpoint(
         &self,
         collection: &str,
@@ -722,9 +626,6 @@ impl UnifiedStore {
     }
 }
 
-/// Kinds whose ended versions the cleanup removes. Not nodes and edges: an
-/// edge or the label index can name a node by the number of an old version,
-/// and only that version tells which node it is.
 fn has_versions(kind: &EntityKind) -> bool {
     matches!(
         kind,
@@ -732,8 +633,6 @@ fn has_versions(kind: &EntityKind) -> bool {
     )
 }
 
-/// Names the rows of `aborted` that were removed. A walk of the collection can
-/// keep a row in place, which then keeps its index entries too.
 fn report_never_committed(
     collection: &str,
     mut aborted: Vec<EntityId>,
@@ -845,22 +744,16 @@ mod tests {
     }
 
     fn fixture() -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime opens");
-        runtime
-            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-            .expect("disable automatic ticks");
-        runtime
-            .execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)")
-            .expect("create table");
+        let runtime = RedDBRuntime::in_memory().expect("runtime opens");
+        runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+        runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
         runtime
     }
 
     #[test]
     fn maintenance_ticks_take_their_turn_on_a_busy_fence() {
         let runtime = fixture();
-        runtime
-            .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)")
-            .expect("seed rows");
+        runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)");
         let store = runtime.db().store();
         let cursor = || {
             store
@@ -868,14 +761,11 @@ mod tests {
                 .expect("open cursor")
         };
         if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_none() {
-            // A stalled foreground thread may legitimately outlive the fence
-            // budget. Force that outcome, then resume from the same cursor.
             let first = store.retention_scan_tick(&mut cursor(), 8).unwrap();
             assert!(first.1 > 0);
             for _ in 0..20 {
                 let mut scan = cursor();
                 let fence = store.vault_publication_lock.lock();
-                // The fence is reentrant, so the contender must be another thread.
                 let deferred = std::thread::scope(|scope| {
                     scope
                         .spawn(|| store.retention_scan_tick(&mut scan, 8))
@@ -890,13 +780,9 @@ mod tests {
             }
             return;
         }
-
-        // The controlled performance lane requires all 20 ticks to make
-        // progress while another thread repeatedly reacquires the fence.
         let started = std::sync::Barrier::new(2);
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
-            // Foreground statements: the fence is free only between them.
             scope.spawn(|| {
                 {
                     let _fence = store.vault_publication_lock.lock();
@@ -924,22 +810,14 @@ mod tests {
     #[test]
     fn collection_replacement_finishes_its_stale_cursor() {
         let runtime = fixture();
-        runtime
-            .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0)")
-            .expect("seed row");
+        runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (1, 0)");
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
             .expect("open cursor");
-        runtime
-            .execute_query("DROP TABLE reclaim_rows")
-            .expect("drop source");
-        runtime
-            .execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)")
-            .expect("replace source");
-        runtime
-            .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)")
-            .expect("seed replacement");
+        runtime.exec("DROP TABLE reclaim_rows");
+        runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
+        runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)");
         let reclaimed = store
             .reclaim_mvcc_tick(
                 &mut cursor,
@@ -956,8 +834,7 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .execute_query("SELECT n FROM reclaim_rows WHERE id = 2")
-                .expect("replacement survives")
+                .exec("SELECT n FROM reclaim_rows WHERE id = 2")
                 .result
                 .records
                 .len(),
@@ -972,12 +849,8 @@ mod tests {
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {values}"))
-            .expect("seed rows");
-        runtime
-            .execute_query("UPDATE reclaim_rows SET n = 1")
-            .expect("create history");
+        runtime.exec(&format!("INSERT INTO reclaim_rows (id, n) VALUES {values}"));
+        runtime.exec("UPDATE reclaim_rows SET n = 1");
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
@@ -1003,8 +876,7 @@ mod tests {
         assert_eq!(total, 128);
         assert_eq!(
             runtime
-                .execute_query("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")
-                .expect("live rows survive")
+                .exec("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")
                 .result
                 .records[0]
                 .get("n")
@@ -1018,14 +890,14 @@ mod tests {
     fn aborted_event_messages_are_reclaimed_in_bounded_ticks_without_touching_readers() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let runtime = fixture();
-        runtime.execute_query("CREATE TABLE reclaim_event_source (id INT, payload TEXT) WITH EVENTS (DELETE) TO reclaim_events").expect("event source");
+        runtime.exec("CREATE TABLE reclaim_event_source (id INT, payload TEXT) WITH EVENTS (DELETE) TO reclaim_events");
         let payload = "x".repeat(8192);
-        runtime.execute_query(&format!("INSERT INTO reclaim_event_source (id, payload) VALUES (1, '{payload}'), (2, '{payload}'), (3, '{payload}')")).expect("source rows");
+        runtime.exec(&format!("INSERT INTO reclaim_event_source (id, payload) VALUES (1, '{payload}'), (2, '{payload}'), (3, '{payload}')"));
         runtime
             .enqueue_event_payload("reclaim_events", Value::text("committed"))
             .expect("committed message");
         set_current_connection_id(873);
-        runtime.execute_query("BEGIN").expect("pending producer");
+        runtime.exec("BEGIN");
         runtime
             .enqueue_event_payload("reclaim_events", Value::text("pending"))
             .expect("pending message");
@@ -1060,21 +932,19 @@ mod tests {
             store
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::SeqCst);
-            let error = runtime
-                .execute_query("DELETE FROM reclaim_event_source")
-                .expect_err("injected failed DELETE");
+            let error = runtime.exec_err("DELETE FROM reclaim_event_source");
             assert!(error
                 .to_string()
                 .contains("injected deferred WAL append failure"));
             assert_eq!(queue.count(), 2, "a failed DELETE leaves no message");
             set_current_connection_id(874);
-            runtime.execute_query("BEGIN").expect("aborted producer");
+            runtime.exec("BEGIN");
             for _ in 0..3 {
                 runtime
                     .enqueue_event_payload("reclaim_events", Value::text(payload.as_str()))
                     .expect("aborted message");
             }
-            runtime.execute_query("ROLLBACK").expect("abort messages");
+            runtime.exec("ROLLBACK");
             clear_current_connection_id();
             assert_eq!(drain(), 3, "aborted messages retained at cycle {cycle}");
             assert_eq!(
@@ -1094,19 +964,12 @@ mod tests {
                 queue.resident_bytes()
             );
             assert_eq!(
-                runtime
-                    .execute_query("QUEUE LEN reclaim_events")
-                    .expect("visible message count")
-                    .result
-                    .records[0]
-                    .get("len"),
+                runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
                 Some(&Value::UnsignedInteger(1))
             );
         }
         set_current_connection_id(873);
-        runtime
-            .execute_query("ROLLBACK")
-            .expect("abort pending message");
+        runtime.exec("ROLLBACK");
         clear_current_connection_id();
         assert_eq!(
             drain(),
@@ -1116,19 +979,13 @@ mod tests {
         assert_eq!(queue.count(), 1);
         assert_eq!(
             runtime
-                .execute_query("DELETE FROM reclaim_event_source")
-                .expect("successful source retry")
+                .exec("DELETE FROM reclaim_event_source")
                 .affected_rows,
             3
         );
         assert_eq!(drain(), 0, "committed event messages are not garbage");
         assert_eq!(
-            runtime
-                .execute_query("QUEUE LEN reclaim_events")
-                .expect("committed event count")
-                .result
-                .records[0]
-                .get("len"),
+            runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
             Some(&Value::UnsignedInteger(4))
         );
     }
@@ -1136,9 +993,7 @@ mod tests {
     #[test]
     fn queue_reclamation_preserves_old_readers_and_unfinished_deletions() {
         let runtime = fixture();
-        runtime
-            .execute_query("CREATE QUEUE retained_queue")
-            .expect("queue");
+        runtime.exec("CREATE QUEUE retained_queue");
         let store = runtime.db().store();
         let queue = store
             .get_collection("retained_queue")
@@ -1202,12 +1057,7 @@ mod tests {
             "rolled-back deletions must preserve their messages"
         );
         assert_eq!(
-            runtime
-                .execute_query("QUEUE LEN retained_queue")
-                .expect("retained messages")
-                .result
-                .records[0]
-                .get("len"),
+            runtime.exec("QUEUE LEN retained_queue").result.records[0].get("len"),
             Some(&Value::UnsignedInteger(3))
         );
     }
@@ -1220,15 +1070,8 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let runtime = Arc::new(RedDBRuntime::with_options(options).expect("open paged runtime"));
-        runtime
-            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-            .expect("disable background autovacuum");
-        runtime
-            .execute_query("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)")
-            .expect("create table");
-
-        // Seed 1,000 paged rows with 256 B payloads and update 300 of them to
-        // produce a cold B-tree + dead-version backlog.
+        runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+        runtime.exec("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)");
         let payload = "p".repeat(256);
         let mut next_id = 1i64;
         for _ in 0..10 {
@@ -1240,15 +1083,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b102_churn (id, payload) VALUES {vals}"
-                ))
-                .expect("seed batch");
+            runtime.exec(&format!(
+                "INSERT INTO b102_churn (id, payload) VALUES {vals}"
+            ));
         }
-        runtime
-            .execute_query("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300")
-            .expect("create dead versions");
+        runtime.exec("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300");
         runtime.checkpoint().expect("publish paged backing");
 
         let store = runtime.db().store();
@@ -1269,10 +1108,9 @@ mod tests {
             started_w.wait();
             let mut id = 10_000i64;
             while !stop_w.load(Ordering::Acquire) {
-                rt_w.execute_query(&format!(
+                rt_w.exec(&format!(
                     "INSERT INTO b102_churn (id, payload) VALUES ({id}, 'live-{id}')"
-                ))
-                .expect("concurrent insert succeeds");
+                ));
                 done_w.fetch_add(1, Ordering::Relaxed);
                 id += 1;
                 std::thread::yield_now();
@@ -1309,7 +1147,6 @@ mod tests {
 
         let slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
         slice_test_hooks::reset();
-
         assert!(
             cursor.finished(),
             "cursor must complete cleanly under concurrent writers"
@@ -1329,9 +1166,7 @@ mod tests {
         );
 
         let expected_rows = 1_000 + inserted as i64;
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS c FROM b102_churn")
-            .expect("count after concurrent reclaim");
+        let count = runtime.exec("SELECT COUNT(*) AS c FROM b102_churn");
         assert_eq!(
             count.result.records[0].get("c"),
             Some(&Value::Integer(expected_rows))
@@ -1341,9 +1176,6 @@ mod tests {
 
     #[test]
     fn b102_idle_cleanup_drains_full_budget_and_preserves_cursor_across_slices() {
-        // 1. Multi-slice single-tick idle throughput check (in-memory store
-        //    avoids host disk fsync jitter while exercising the exact same
-        //    8,192 / 1,024 sliced loop).
         {
             let mem_rt = fixture();
             let mut next_id = 1i64;
@@ -1356,18 +1188,11 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                mem_rt
-                    .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"))
-                    .expect("seed mem rows");
+                mem_rt.exec(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"));
             }
-            mem_rt
-                .execute_query("UPDATE reclaim_rows SET n = 1 WHERE id <= 250")
-                .expect("create 250 dead versions");
+            mem_rt.exec("UPDATE reclaim_rows SET n = 1 WHERE id <= 250");
             let mem_store = mem_rt.db().store();
             slice_test_hooks::reset();
-            // Cap each slice to 8 scanned positions so multi-slice resumption
-            // inside a single tick is deterministic even in unoptimized debug
-            // builds under CI CPU contention.
             slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(8));
             let mut cursor = mem_store
                 .mvcc_reclaim_cursor("reclaim_rows".to_string())
@@ -1407,8 +1232,6 @@ mod tests {
                 "expected multi-slice execution inside an idle tick, got max={max_tick_slices}"
             );
         }
-
-        // 2. Full paged persistent drain + cursor preservation + reopen parity.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b102_idle.rdb");
         let options = RedDBOptions::persistent(&path)
@@ -1416,12 +1239,8 @@ mod tests {
             .with_bounded_disk_residency(true);
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("open idle runtime");
-            runtime
-                .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-                .expect("disable background autovacuum");
-            runtime
-                .execute_query("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)")
-                .expect("create table");
+            runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+            runtime.exec("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)");
 
             let mut next_id = 1i64;
             for _ in 0..8 {
@@ -1433,13 +1252,9 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!("INSERT INTO b102_idle (id, n) VALUES {vals}"))
-                    .expect("seed idle rows");
+                runtime.exec(&format!("INSERT INTO b102_idle (id, n) VALUES {vals}"));
             }
-            runtime
-                .execute_query("UPDATE b102_idle SET n = 1 WHERE id <= 300")
-                .expect("create 300 dead versions");
+            runtime.exec("UPDATE b102_idle SET n = 1 WHERE id <= 300");
             runtime.checkpoint().expect("publish idle base");
 
             let store = runtime.db().store();
@@ -1484,16 +1299,10 @@ mod tests {
             runtime.checkpoint().expect("checkpoint after idle drain");
             runtime.graceful_shutdown(true).expect("shutdown idle");
         }
-
-        // Reopen and verify exact live count and updated values survive cleanly.
         let reopened = RedDBRuntime::with_options(options).expect("reopen idle");
-        let check = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1")
-            .expect("verify reopened updated rows");
+        let check = reopened.exec("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1");
         assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(300)));
-        let check_all = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM b102_idle")
-            .expect("verify reopened total rows");
+        let check_all = reopened.exec("SELECT COUNT(*) AS c FROM b102_idle");
         assert_eq!(
             check_all.result.records[0].get("c"),
             Some(&Value::Integer(800))
@@ -1503,7 +1312,6 @@ mod tests {
 
     #[test]
     fn b102_snapshot_horizon_and_collection_drop_revalidated_across_yield_boundaries() {
-        // Part A: Cutoff / snapshot horizon narrows between slice 0 and slice 1.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b102_horizon.rdb");
         let mut config = UnifiedStoreConfig::default().with_page_cache_slots(16);
@@ -1516,8 +1324,6 @@ mod tests {
             snapshots.commit(xid_old);
             let xid_mid = snapshots.begin();
             snapshots.commit(xid_mid);
-
-            // Seed 160 dead versions retired at `xid_mid` plus 20 live rows.
             for id in 1..=180u64 {
                 let mut entity = UnifiedEntity::table_row(
                     EntityId::new(id),
@@ -1531,9 +1337,6 @@ mod tests {
                 store.insert("rows", entity).unwrap();
             }
             store.persist().unwrap();
-
-            // Force small 32-row slices and lower the cutoff between slice 0 and
-            // slice 1 to simulate a newly pinned retention/snapshot horizon.
             slice_test_hooks::reset();
             slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(32));
             let dynamic_cutoff = Arc::new(std::sync::atomic::AtomicU64::new(xid_mid + 1));
@@ -1541,8 +1344,6 @@ mod tests {
             slice_test_hooks::BETWEEN_SLICES.with(|cell| {
                 *cell.borrow_mut() = Some(Box::new(move |completed_slices| {
                     if completed_slices == 1 {
-                        // Drop cutoff back to `xid_mid` so `xmax == xid_mid` is
-                        // NO LONGER strictly `< cutoff` on slice 1+!
                         cutoff_hook.store(xid_mid, Ordering::SeqCst);
                     }
                 }));
@@ -1562,10 +1363,6 @@ mod tests {
                 )
                 .unwrap();
             slice_test_hooks::reset();
-
-            // Slice 0 scanned at most 32 dead rows (or fewer if the 2 ms wall
-            // cap fired first in debug mode). Slice 1+ re-evaluated
-            // cutoff = xid_mid and MUST NOT reclaim ANY remaining dead rows!
             assert!(
                 (1..=32).contains(&reclaimed_first),
                 "slice 0 must reclaim between 1 and 32 rows and slice 1+ must revalidate narrowed cutoff, got {reclaimed_first}"
@@ -1575,8 +1372,6 @@ mod tests {
                 180 - reclaimed_first,
                 "remaining protected dead rows + 20 live rows must remain intact"
             );
-
-            // Once horizon advances again, a fresh cursor reclaims the remaining dead rows cleanly.
             let mut cursor2 = store.mvcc_reclaim_cursor("rows".into()).unwrap();
             let mut reclaimed_rest = 0usize;
             for _ in 0..16 {
@@ -1594,19 +1389,13 @@ mod tests {
         }
         let reopened = UnifiedStore::open_with_config(&path, config).unwrap();
         assert_eq!(reopened.get_collection("rows").unwrap().count(), 20);
-
-        // Part B: Collection replaced between slice 0 and slice 1 invalidates cursor safely.
         let runtime = fixture();
         let vals = (1..=100)
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"))
-            .expect("seed");
-        runtime
-            .execute_query("UPDATE reclaim_rows SET n = 1")
-            .expect("create dead versions");
+        runtime.exec(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"));
+        runtime.exec("UPDATE reclaim_rows SET n = 1");
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())

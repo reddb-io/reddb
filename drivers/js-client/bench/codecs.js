@@ -1,5 +1,3 @@
-// Transport-free encoding measurements: normalization, parameters and frame.
-// Input/output copies performed by wasm-bindgen are inside the measured call.
 export async function measureCodecs(baseline, candidate, wasm, options = {}) {
   const rounds = options.rounds ?? 20
   const sampleMs = options.sampleMs ?? 20
@@ -49,7 +47,6 @@ export async function measureCodecs(baseline, candidate, wasm, options = {}) {
     }
     const samples = { baseline: [], javascript: [], wasm: [] }
     for (let round = 0; round < rounds; round++) {
-      // Rotate order to avoid consistently giving one implementation a GC/JIT advantage.
       const names = Object.keys(functions)
       for (let i = 0; i < names.length; i++) {
         const variant = names[(round + i) % names.length]

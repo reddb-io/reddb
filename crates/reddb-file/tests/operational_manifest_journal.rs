@@ -14,9 +14,6 @@ fn journal_appends_deltas_and_cold_boot_never_rewrites_metadata() {
     let before = std::fs::read(&journal_path).expect("initial journal");
     assert!(before.len() > 128 * 1024);
     assert!(std::fs::metadata(&head_path).expect("head").len() < 512);
-
-    // A distinct writer updates the same path. The warm reader must replay only
-    // that committed suffix, not the previous 2,000 collection records.
     let writer = OperationalManifest::for_db_path(&path);
     writer.create_collection("new").expect("append collection");
     let after = std::fs::read(&journal_path).expect("updated journal");

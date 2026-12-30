@@ -1,7 +1,3 @@
-//! Helper functions for query execution
-//!
-//! Utility functions for filtering, similarity calculation, and text extraction.
-
 use std::cmp::Ordering;
 
 use reddb_types::Value;
@@ -9,7 +5,6 @@ use reddb_types::Value;
 use super::super::entity::{EntityData, EntityKind, UnifiedEntity};
 use super::filters::{Filter, FilterOp, FilterValue};
 
-/// Apply all filters to an entity
 pub fn apply_filters(entity: &UnifiedEntity, filters: &[Filter]) -> bool {
     for filter in filters {
         let value = get_entity_field(entity, &filter.field);
@@ -20,17 +15,13 @@ pub fn apply_filters(entity: &UnifiedEntity, filters: &[Filter]) -> bool {
     true
 }
 
-/// Get a field value from an entity
 pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
-    // Check special fields first
     match field {
         "id" => return Some(Value::Integer(entity.id.raw() as i64)),
         "created_at" => return Some(Value::Integer(entity.created_at as i64)),
         "updated_at" => return Some(Value::Integer(entity.updated_at as i64)),
         _ => {}
     }
-
-    // Check entity data properties
     match &entity.data {
         EntityData::Node(node) => node.get(field).cloned(),
         EntityData::Edge(edge) => edge.get(field).cloned(),
@@ -47,8 +38,6 @@ pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
     }
 }
 
-/// Match a filter against a value. As in SQL, a comparison with a value that
-/// is missing or null is never true.
 pub fn match_filter(value: &Option<Value>, op: &FilterOp, expected: &FilterValue) -> bool {
     let value = value.as_ref().filter(|value| !matches!(value, Value::Null));
     let Some(value) = value else {
@@ -88,7 +77,6 @@ pub fn match_filter(value: &Option<Value>, op: &FilterOp, expected: &FilterValue
     }
 }
 
-/// `None` when the two can't be compared.
 fn compare_with_filter(value: &Value, expected: &FilterValue) -> Option<Ordering> {
     let whole = match value {
         Value::Integer(number) | Value::BigInt(number) => Some(i128::from(*number)),
@@ -112,15 +100,12 @@ fn compare_with_filter(value: &Value, expected: &FilterValue) -> Option<Ordering
     }
 }
 
-/// Calculate vector similarity between an entity and a query vector
 pub fn calculate_entity_similarity(
     entity: &UnifiedEntity,
     query: &[f32],
     slot: &Option<String>,
 ) -> f32 {
     let mut best_similarity = 0.0f32;
-
-    // Check entity embeddings
     for emb in entity.embeddings() {
         if let Some(ref slot_name) = slot {
             if &emb.name != slot_name {
@@ -130,8 +115,6 @@ pub fn calculate_entity_similarity(
         let sim = cosine_similarity(query, &emb.vector);
         best_similarity = best_similarity.max(sim);
     }
-
-    // Check vector data if entity is a vector
     if let EntityData::Vector(ref vec_data) = entity.data {
         let sim = cosine_similarity(query, &vec_data.dense);
         best_similarity = best_similarity.max(sim);
@@ -140,7 +123,6 @@ pub fn calculate_entity_similarity(
     best_similarity
 }
 
-/// Calculate cosine similarity between two vectors
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -164,8 +146,6 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Add the text in `value`, at any depth. A document keeps its fields in one
-/// JSON value. Names of fields are not text, or a common name would match all.
 fn push_text(value: &Value, parts: &mut Vec<String>) {
     match value {
         Value::Text(text) => parts.push(text.to_string()),
@@ -194,8 +174,6 @@ fn push_json_text(json: &crate::json::Value, parts: &mut Vec<String>) {
     }
 }
 
-/// Extract the text of the named fields only. `columns` names the values of a
-/// row that is stored without names.
 pub fn extract_field_text(
     entity: &UnifiedEntity,
     columns: Option<&[String]>,
@@ -210,8 +188,6 @@ pub fn extract_field_text(
     parts.join(" ")
 }
 
-/// Is `word` the word `term` with a few wrong letters? One for a term of 4 to
-/// 7 letters, two for a longer one, none for a shorter one.
 pub fn is_similar_word(word: &str, term: &str) -> bool {
     let term = term.trim_matches(|letter: char| !letter.is_alphanumeric());
     let length = term.chars().count();
@@ -220,16 +196,12 @@ pub fn is_similar_word(word: &str, term: &str) -> bool {
         4..=7 => 1,
         _ => 2,
     };
-    // The lengths are cheap to compare, and rule out most words.
     word.chars().count().abs_diff(length) <= wrong_letters
         && reddb_types::text::levenshtein(word, term) <= wrong_letters
 }
 
-/// Extract searchable text from an entity
 pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
     let mut parts = Vec::new();
-
-    // Add kind info
     match &entity.kind {
         EntityKind::GraphNode(ref node) => {
             parts.push(node.label.clone());
@@ -252,8 +224,6 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
             parts.push(queue.clone());
         }
     }
-
-    // Add data properties
     match &entity.data {
         EntityData::Node(node) => {
             for (k, v) in &node.properties {
@@ -268,11 +238,6 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
             }
         }
         EntityData::Row(row) => {
-            // Prefer columnar form when present, otherwise fall through to
-            // the named map. Single-row insert paths populate `named` only
-            // (the columnar `columns` vec is filled later by the segment
-            // manager during bulk-write); without this fallback,
-            // text search on a freshly-created single row returns no hits.
             if !row.columns.is_empty() {
                 for col in &row.columns {
                     push_text(col, &mut parts);

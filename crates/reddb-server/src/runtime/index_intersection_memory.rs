@@ -1,5 +1,3 @@
-//! Regression coverage for shared candidate admission during index intersections.
-
 #[cfg(test)]
 mod tests {
     use crate::wire::query_direct::try_handle_query_binary_direct;
@@ -15,18 +13,16 @@ mod tests {
             "CREATE INDEX intersection_a ON intersection_budget (a) USING BTREE",
             "CREATE INDEX intersection_b ON intersection_budget (b) USING BTREE",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         for start in (0..4096).step_by(512) {
             let rows = (start..start + 512)
                 .map(|id| format!("({id},{},{})", id % 8, 4095 - id))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO intersection_budget (id,a,b) VALUES {rows}"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "INSERT INTO intersection_budget (id,a,b) VALUES {rows}"
+            ));
         }
         runtime
     }
@@ -36,11 +32,7 @@ mod tests {
         use reddb_types::Value;
 
         let runtime = fixture();
-        runtime
-            .execute_query("CREATE INDEX intersection_a_hash ON intersection_budget (a) USING HASH")
-            .unwrap();
-        // b runs in the opposite direction to id. A range-index prefix is
-        // therefore not a valid LIMIT window for ORDER BY id.
+        runtime.exec("CREATE INDEX intersection_a_hash ON intersection_budget (a) USING HASH");
         for predicate in [
             "a = 7 AND b BETWEEN 0 AND 4095",
             "b BETWEEN 0 AND 4095 AND a = 7",
@@ -55,7 +47,7 @@ mod tests {
                 ("ORDER BY id LIMIT 0", vec![]),
             ] {
                 let sql = format!("SELECT id FROM intersection_budget WHERE {predicate} {window}");
-                let result = runtime.execute_query(&sql).unwrap();
+                let result = runtime.exec(&sql);
                 let actual = result
                     .result
                     .records
@@ -72,9 +64,9 @@ mod tests {
                 );
             }
         }
-        let result = runtime.execute_query(
+        let result = runtime.exec(
             "SELECT b FROM intersection_budget WHERE a = 7 AND b BETWEEN 0 AND 4095 ORDER BY id LIMIT 3 OFFSET 2"
-        ).unwrap();
+        );
         assert_eq!(
             result
                 .result
@@ -109,17 +101,15 @@ mod tests {
             "CREATE INDEX bitmap_c ON bitmap_order (c) USING HASH",
             "CREATE INDEX bitmap_b ON bitmap_order (b) USING BTREE",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let rows = (0..32)
             .map(|id| format!("({id},{},{},{})", id % 2, (id / 2) % 2, 31 - id))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO bitmap_order (id,a,c,b) VALUES {rows}"
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "INSERT INTO bitmap_order (id,a,c,b) VALUES {rows}"
+        ));
         for predicate in ["a = 1 AND c = 0", "a = 1 AND c = 0 AND b BETWEEN 0 AND 31"] {
             for (window, expected) in [
                 ("ORDER BY id LIMIT 3 OFFSET 2", vec![9, 13, 17]),
@@ -130,7 +120,7 @@ mod tests {
                 ("ORDER BY id LIMIT 0", vec![]),
             ] {
                 let sql = format!("SELECT id FROM bitmap_order WHERE {predicate} {window}");
-                let result = runtime.execute_query(&sql).unwrap();
+                let result = runtime.exec(&sql);
                 assert_eq!(
                     result
                         .result
@@ -148,7 +138,7 @@ mod tests {
             let sql = format!(
                 "SELECT b FROM bitmap_order WHERE {predicate} ORDER BY id LIMIT 3 OFFSET 2"
             );
-            let result = runtime.execute_query(&sql).unwrap();
+            let result = runtime.exec(&sql);
             assert_eq!(
                 result
                     .result
@@ -270,21 +260,17 @@ mod tests {
     #[test]
     fn index_intersection_dml_failures_preserve_rows_and_release_memory() {
         let runtime = fixture();
-        let before = runtime
-            .execute_query("SELECT id,a,b FROM intersection_budget ORDER BY id")
-            .unwrap();
+        let before = runtime.exec("SELECT id,a,b FROM intersection_budget ORDER BY id");
         for sql in [
             "DELETE FROM intersection_budget WHERE a BETWEEN 0 AND 4095 AND b BETWEEN 0 AND 4095",
             "UPDATE intersection_budget SET b = 0 WHERE a BETWEEN 0 AND 4095 AND b BETWEEN 0 AND 4095",
         ] {
             let held = hold_except(&runtime, 4096);
-            let error = runtime.execute_query(sql).unwrap_err();
+            let error = runtime.exec_err(sql);
             assert!(error.to_string().contains("budget"), "{error}");
             drop(held);
         }
-        let after = runtime
-            .execute_query("SELECT id,a,b FROM intersection_budget ORDER BY id")
-            .unwrap();
+        let after = runtime.exec("SELECT id,a,b FROM intersection_budget ORDER BY id");
         assert_eq!(before.result.records.len(), after.result.records.len());
         for (before, after) in before.result.records.iter().zip(&after.result.records) {
             for col in ["id", "a", "b"] {
@@ -359,7 +345,6 @@ mod tests {
                 .filter(|id| id % 3 == 0)
                 .map(|id| EntityId::new(id << shift))
                 .collect();
-            // Keep pre-scope candidate owners alive while measuring AND scratch.
             let mut left = store.candidate_bitmap(left.into()).unwrap();
             let right = store.candidate_bitmap(right.into()).unwrap();
             let (_, allocations) = measure_allocations(|| left.intersect_with(&right));

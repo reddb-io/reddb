@@ -1,9 +1,3 @@
-//! Concurrent claim telemetry.
-//!
-//! Process-local counters for `UPDATE ... CLAIM` observability. Labels are
-//! bounded to `(collection, model)`; no predicate values, ids, consumers, or
-//! query text enter metric cardinality.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,7 +7,6 @@ struct CounterCell {
     value: AtomicU64,
 }
 
-/// Materialised snapshot returned to `/metrics` and tests.
 #[derive(Debug, Clone, Default)]
 pub struct ClaimTelemetrySnapshot {
     pub attempts: Vec<((String, String), u64)>,

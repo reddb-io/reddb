@@ -1,5 +1,3 @@
-// The same PostgreSQL send-function bytes are decoded by the Rust parity
-// test. Exercise the shipped JS encoder without a database or npm install.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'

@@ -1,4 +1,6 @@
-//! Detect damaged trees in closed fixtures; recover only verified source rows.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 #[path = "support/fixture_tree_proof.rs"]
 mod fixture_tree_proof;
 use fixture_tree_proof::publish_fixture_tree_proof;
@@ -84,15 +86,12 @@ fn damage_page(path: &Path, root: u32) {
 fn verify_rows(path: &Path, method: &str) {
     for _ in 0..2 {
         let runtime = open(path);
-        // The first SQL read after open must exercise the damaged/rebuilt index.
         let predicate = if method == "HASH" {
             "org_id = 'org-a'"
         } else {
             "org_id >= 'org-a' AND org_id < 'org-b'"
         };
-        let indexed = runtime
-            .execute_query(&format!("SELECT id,payload FROM records WHERE {predicate}"))
-            .expect("cold index read");
+        let indexed = runtime.exec(&format!("SELECT id,payload FROM records WHERE {predicate}"));
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
             indexed.result.records[0].get("id"),
@@ -102,16 +101,12 @@ fn verify_rows(path: &Path, method: &str) {
             indexed.result.records[0].get("payload"),
             Some(&Value::text("current"))
         );
-        // The first query must be correct before optional indexes are
-        // rebuilt. The next checkpoint must actually publish them.
         runtime.checkpoint().expect("publish optional indexes");
         let findings = runtime
             .verify_persisted_indexes("records")
             .expect("restored index must be complete, not just a scan fallback");
         assert!(findings.is_empty(), "{findings:?}");
-        let scan = runtime
-            .execute_query("SELECT id,org_id,payload FROM records ORDER BY id")
-            .expect("all authoritative rows");
+        let scan = runtime.exec("SELECT id,org_id,payload FROM records ORDER BY id");
         assert_eq!(
             scan.result.records.len(),
             2,
@@ -242,11 +237,8 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
             drop(cursor);
             assert!(tree.delete(&key).expect("remove one posting"));
             assert_eq!(tree.root_page_id(), root, "keep the catalog root valid");
-            // Make the physical generation consistent so only the logical
-            // posting audit can detect the deliberately missing key.
             publish_fixture_tree_proof(&pager, catalog, &tree);
         }
-        // A structurally sound tree can be logically incomplete.
         assert!(scrub_paged(&source)
             .expect("physical scrub")
             .trees
@@ -262,14 +254,10 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
             findings[0].reason.contains("missing or invalid posting"),
             "{findings:?}"
         );
-        runtime
-            .execute_query("DROP INDEX by_org ON records")
-            .expect("discard derived index");
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX by_org ON records (org_id) USING {method}"
-            ))
-            .expect("rebuild from authoritative rows");
+        runtime.exec("DROP INDEX by_org ON records");
+        runtime.exec(&format!(
+            "CREATE INDEX by_org ON records (org_id) USING {method}"
+        ));
         runtime.checkpoint().expect("publish rebuilt index");
         assert!(runtime
             .verify_persisted_indexes("records")
@@ -291,7 +279,6 @@ fn missing_persisted_index_tree_is_rebuilt_on_cold_open() {
         seed(&source, method);
         {
             let runtime = open(&source);
-            // Remove only the derived tree. The durable SQL definition remains.
             runtime
                 .db()
                 .store()

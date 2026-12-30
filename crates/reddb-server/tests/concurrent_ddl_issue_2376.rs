@@ -1,13 +1,6 @@
-//! Regression for #2376: concurrent DDL corrupted the system B-trees
-//! (`red.control_events`, `red_index_registry`, `red_stats`) and left
-//! every later CREATE/ALTER TABLE failing.
-//!
-//! Several workers replay the same idempotent migration at once, the
-//! shape that broke the engine in the field: all CREATE TABLEs, then
-//! ALTER TABLE ADD COLUMN, then the indexes. Afterwards new DDL must
-//! still work, and the database must reopen with its rows readable and
-//! DDL still working.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -19,9 +12,6 @@ const ALTER_COUNT: usize = 17;
 const WORKER_COUNT: usize = 4;
 const ROUND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The server's `operational-directory` packaging: a paged store whose
-/// collections (system ones included) live in pager B-trees. The default
-/// embedded single-file packaging has no pager and never raced.
 fn open_paged(path: &Path) -> RedDBRuntime {
     let profile = StorageProfileSelection {
         deploy_profile: DeployProfile::Embedded,
@@ -57,9 +47,6 @@ fn migration() -> Vec<String> {
     statements
 }
 
-/// Replays the migration from `WORKER_COUNT` threads at once and returns
-/// every error that is not the expected idempotency outcome of a racing
-/// `ALTER TABLE ... ADD COLUMN` (only one worker can add column `d`).
 fn replay_concurrently(runtime: &RedDBRuntime) -> Vec<String> {
     let statements = Arc::new(migration());
     let barrier = Arc::new(Barrier::new(WORKER_COUNT));
@@ -143,9 +130,6 @@ fn replay_round(round: u32) {
         insert_one_row_per_table(&runtime, &format!("round {round} after race"));
         runtime.checkpoint().expect("checkpoint after race");
     }
-
-    // Recovery: the file written under concurrent DDL must reopen with
-    // healthy system trees, its rows readable and DDL still working.
     let runtime = open_paged(&db_path);
     assert_rows_intact(&runtime, &format!("round {round} after reopen"));
     assert_ddl_and_reads_work(&runtime, "f", &format!("round {round} after reopen"));
@@ -153,9 +137,6 @@ fn replay_round(round: u32) {
 
 #[test]
 fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
-    // The round watchdog bounds the whole replay, including catalog waits.
-    // Only this child gets that budget. The separate timeout test below
-    // exercises the normal lock deadline and checks that rejection is atomic.
     const KEY: &str = "REDDB_CONCURRENCY_LOCKING_DEADLOCK_TIMEOUT_MS";
     let budget = ROUND_DEADLINE.as_millis().to_string();
     if std::env::var(KEY).as_ref() != Ok(&budget) {
@@ -172,9 +153,6 @@ fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
         );
         return;
     }
-    // Two rounds make the regression near-certain to surface. A torn tree
-    // can also send the rebuild into an endless leaf walk (the server
-    // "wedge" in #2376), so each round runs under a watchdog.
     for round in 0..2 {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -184,7 +162,6 @@ fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
         match done_rx.recv_timeout(ROUND_DEADLINE) {
             Ok(()) => worker.join().expect("round thread"),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // The round panicked: surface its assertion message.
                 if let Err(panic) = worker.join() {
                     std::panic::resume_unwind(panic);
                 }
@@ -202,12 +179,8 @@ fn rejected_migration_keeps_existing_rows_and_subsequent_ddl_healthy() {
     let path = directory.path().join("data.rdb");
     {
         let runtime = open_paged(&path);
-        runtime
-            .execute_query("CREATE TABLE accounts (id TEXT, balance INT)")
-            .expect("create");
-        runtime
-            .execute_query("INSERT INTO accounts (id, balance) VALUES ('kept', 42)")
-            .expect("insert");
+        runtime.exec("CREATE TABLE accounts (id TEXT, balance INT)");
+        runtime.exec("INSERT INTO accounts (id, balance) VALUES ('kept', 42)");
         for statement in [
             "ALTER TABLE missing_accounts ADD COLUMN balance TEXT",
             "CREATE TABLE accounts (id TEXT)",
@@ -216,27 +189,17 @@ fn rejected_migration_keeps_existing_rows_and_subsequent_ddl_healthy() {
                 runtime.execute_query(statement).is_err(),
                 "must reject {statement}"
             );
-            let result = runtime
-                .execute_query("SELECT balance FROM accounts WHERE id = 'kept'")
-                .expect("read after failed DDL");
+            let result = runtime.exec("SELECT balance FROM accounts WHERE id = 'kept'");
             assert_eq!(result.result.records.len(), 1);
         }
-        runtime
-            .execute_query("ALTER TABLE accounts ADD COLUMN label TEXT")
-            .expect("successful DDL after failures");
-        runtime
-            .execute_query("INSERT INTO accounts (id, balance) VALUES ('after', 7)")
-            .expect("write after failures");
+        runtime.exec("ALTER TABLE accounts ADD COLUMN label TEXT");
+        runtime.exec("INSERT INTO accounts (id, balance) VALUES ('after', 7)");
         runtime.checkpoint().expect("checkpoint");
     }
     let runtime = open_paged(&path);
-    let result = runtime
-        .execute_query("SELECT * FROM accounts")
-        .expect("read after reopen");
+    let result = runtime.exec("SELECT * FROM accounts");
     assert_eq!(result.result.records.len(), 2);
-    runtime
-        .execute_query("CREATE INDEX accounts_id ON accounts (id)")
-        .expect("DDL after reopen");
+    runtime.exec("CREATE INDEX accounts_id ON accounts (id)");
 }
 
 #[test]
@@ -250,20 +213,12 @@ fn migration_lock_timeout_rejects_the_statement_without_creating_its_table() {
     blocker
         .acquire(Resource::Collection("blocked".into()), LockMode::Exclusive)
         .expect("hold conflicting lock");
-    let error = runtime
-        .execute_query("CREATE TABLE blocked (id TEXT)")
-        .expect_err("DDL must not run without its lock");
+    let error = runtime.exec_err("CREATE TABLE blocked (id TEXT)");
     assert!(error.to_string().contains("retry the statement"), "{error}");
-    runtime
-        .execute_query("CREATE TABLE unrelated (id TEXT)")
-        .expect("unrelated DDL remains usable");
+    runtime.exec("CREATE TABLE unrelated (id TEXT)");
     drop(blocker);
-    runtime
-        .execute_query("CREATE TABLE blocked (id TEXT)")
-        .expect("timed out DDL made no partial table");
-    runtime
-        .execute_query("INSERT INTO blocked (id) VALUES ('after')")
-        .expect("write after timeout");
+    runtime.exec("CREATE TABLE blocked (id TEXT)");
+    runtime.exec("INSERT INTO blocked (id) VALUES ('after')");
     runtime.checkpoint().expect("checkpoint after timeout");
 }
 
@@ -276,15 +231,9 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
 
     let directory = tempfile::tempdir().expect("tempdir");
     let runtime = open_paged(&directory.path().join("data.rdb"));
-    runtime
-        .execute_query("CREATE TABLE busy_table (id TEXT, payload TEXT)")
-        .expect("create busy_table");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX busy_table_id ON busy_table (id)")
-        .expect("create unique index");
-    runtime
-        .execute_query("CREATE INDEX busy_table_payload ON busy_table (payload)")
-        .expect("create btree index");
+    runtime.exec("CREATE TABLE busy_table (id TEXT, payload TEXT)");
+    runtime.exec("CREATE UNIQUE INDEX busy_table_id ON busy_table (id)");
+    runtime.exec("CREATE INDEX busy_table_payload ON busy_table (payload)");
 
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -307,18 +256,13 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
     ready_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("blocker acquired locks");
-
-    // Existing objects must short-circuit without taking ddl_fence, Collection(X),
-    // or Catalog(X).
     for sql in [
         "CREATE TABLE IF NOT EXISTS busy_table (id TEXT, payload TEXT)",
         "CREATE UNIQUE INDEX IF NOT EXISTS busy_table_id ON busy_table (id)",
         "CREATE INDEX IF NOT EXISTS busy_table_payload ON busy_table (payload)",
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS busy_table_payload ON busy_table (payload)",
     ] {
-        let res = runtime
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("`{sql}` must not block on active DML: {err}"));
+        let res = runtime.exec(sql);
         assert!(
             res.result
                 .records
@@ -329,8 +273,6 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
             res.result.records
         );
     }
-
-    // Validation and write-gate errors must still fire on the fast path.
     assert!(
         runtime
             .execute_query("CREATE TABLE IF NOT EXISTS busy_table (id NOT_A_REAL_TYPE)")
@@ -371,9 +313,7 @@ fn create_if_not_exists_waits_for_concurrent_catalog_ddl() {
 
     let directory = tempfile::tempdir().expect("tempdir");
     let runtime = open_paged(&directory.path().join("data.rdb"));
-    runtime
-        .execute_query("CREATE TABLE catalog_wait (id TEXT)")
-        .expect("create catalog_wait");
+    runtime.exec("CREATE TABLE catalog_wait (id TEXT)");
 
     let mut catalog_guard = LockerGuard::new(runtime.lock_manager());
     catalog_guard

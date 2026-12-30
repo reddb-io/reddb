@@ -195,8 +195,6 @@ fn guarded_dwb_recovery_survives_a_second_crash_before_consumption() {
     pager_io::recover_from_dwb(&mut successful).expect("measure actual recovery boundaries");
     let operations = successful.operations.borrow().clone();
     for (index, operation) in operations.iter().enumerate() {
-        // Every superblock write/sync, home write/sync, and the first/last
-        // clearing write cover the phase transitions without 64 identical cases.
         if matches!(operation, Operation::Write(offset, _) if *offset >= pager_io::dwb_zone_offset() && *offset < u64::from(pager_io::FIRST_ALLOCATABLE_PAGE - 1) * PAGE_SIZE as u64 && *offset != pager_io::dwb_zone_offset())
         {
             continue;

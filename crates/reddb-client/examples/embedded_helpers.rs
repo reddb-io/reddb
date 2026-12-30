@@ -1,13 +1,3 @@
-//! Embedded rich-helper tour — runnable against the in-process engine.
-//!
-//! Demonstrates the SDK Helper Spec v1.0 surface (`docs/spec/sdk-helpers.md`)
-//! over the `embedded` transport. No server, no network: `memory://` opens the
-//! engine in-process. Run with:
-//!
-//! ```sh
-//! cargo run -p reddb-io-client --example embedded_helpers
-//! ```
-
 use reddb_client::{JsonValue, ListOptions, QueuePushOptions, Reddb, HELPER_SPEC_VERSION};
 
 #[tokio::main]
@@ -18,8 +8,6 @@ async fn main() -> reddb_client::Result<()> {
     );
 
     let db = Reddb::connect("memory://").await?;
-
-    // --- generic helpers --------------------------------------------------
     let inserted = db
         .insert(
             "users",
@@ -49,8 +37,6 @@ async fn main() -> reddb_client::Result<()> {
         .query_with("SELECT * FROM users WHERE name = $1", ("Alice",))
         .await?;
     println!("query_with → {} row(s)", rows.rows.len());
-
-    // --- documents.* ------------------------------------------------------
     let doc = db
         .documents()
         .insert(
@@ -80,15 +66,11 @@ async fn main() -> reddb_client::Result<()> {
         doc.rid,
         recent.items.len()
     );
-
-    // --- kv.* (exact, un-normalised keys) ---------------------------------
     let kv = db.kv_collection("settings");
     kv.set("characters:hansel", JsonValue::string("trail"))
         .await?;
     let value = kv.get("characters:hansel").await?;
     println!("kv → characters:hansel = {value:?}");
-
-    // --- queues.* (FIFO) --------------------------------------------------
     let queue = db.queue();
     queue.create("jobs").await?;
     queue
@@ -100,8 +82,6 @@ async fn main() -> reddb_client::Result<()> {
         .await?;
     let popped = queue.pop("jobs").await?;
     println!("queues → popped {} job(s)", popped.items.len());
-
-    // --- tx.* (imperative begin/commit) -----------------------------------
     db.query("CREATE TABLE ledger (entry TEXT)").await?;
     db.begin().await?;
     db.query("INSERT INTO ledger (entry) VALUES ('opening')")

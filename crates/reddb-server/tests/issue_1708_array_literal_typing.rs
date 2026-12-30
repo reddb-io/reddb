@@ -1,34 +1,20 @@
-//! Issue #1708 — array literals parse lossless; vector-vs-JSON typing resolves
-//! from the target (PRD #1703, ADR 0067).
-//!
-//! A bare `[…]` literal used to commit to an f32 `Value::Vector` at parse time
-//! whenever every element was numeric — silently corrupting large integers
-//! destined for a JSON position long before the target type was known. The
-//! parser now yields a lossless `Value::Array`, and the runtime resolves the
-//! concrete shape from the target: a vector-typed position coerces to a
-//! `Vec<f32>`, a JSON/KV position keeps the exact `Value::Array`.
-
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
-/// A JSON/KV position keeps every element's exact integer identity — including
-/// `9007199254740993` (2^53 + 1), which cannot survive an f32 or f64 round-trip.
 #[test]
 fn json_position_array_round_trips_with_exact_integers() {
     let rt = runtime();
 
-    rt.execute_query(
-        "INSERT INTO settings KV (key, value) VALUES ('nums', [1, 2, 9007199254740993])",
-    )
-    .expect("insert array-valued kv pair");
+    rt.exec("INSERT INTO settings KV (key, value) VALUES ('nums', [1, 2, 9007199254740993])");
 
-    let read = rt
-        .execute_query("SELECT key, value FROM settings WHERE key = 'nums'")
-        .expect("read array-valued kv pair");
+    let read = rt.exec("SELECT key, value FROM settings WHERE key = 'nums'");
 
     let value = read.result.records[0]
         .get("value")
@@ -45,18 +31,13 @@ fn json_position_array_round_trips_with_exact_integers() {
     );
 }
 
-/// A mixed-type array (never a vector candidate) is preserved element-for-element
-/// rather than being flattened through a lossy JSON encode at parse time.
 #[test]
 fn json_position_mixed_type_array_round_trips() {
     let rt = runtime();
 
-    rt.execute_query("INSERT INTO settings KV (key, value) VALUES ('mixed', ['a', 2, true, null])")
-        .expect("insert mixed-type array");
+    rt.exec("INSERT INTO settings KV (key, value) VALUES ('mixed', ['a', 2, true, null])");
 
-    let read = rt
-        .execute_query("SELECT key, value FROM settings WHERE key = 'mixed'")
-        .expect("read mixed-type array");
+    let read = rt.exec("SELECT key, value FROM settings WHERE key = 'mixed'");
 
     let value = read.result.records[0]
         .get("value")
@@ -73,24 +54,15 @@ fn json_position_mixed_type_array_round_trips() {
     );
 }
 
-/// A numeric array literal at a vector-typed position still resolves to a
-/// vector — existing vector-model flows stay green with unchanged syntax.
 #[test]
 fn vector_position_array_still_resolves_to_a_vector() {
     let rt = runtime();
 
-    rt.execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
-        .expect("create vector collection");
-    // Integer array literals (previously the corruption-prone case) resolve
-    // cleanly to the vector column.
-    rt.execute_query("INSERT INTO v VECTOR (embedding, content) VALUES ([1, 0], 'near')")
-        .expect("insert integer-array vector");
-    rt.execute_query("INSERT INTO v VECTOR (embedding, content) VALUES ([0, 1], 'far')")
-        .expect("insert integer-array vector");
+    rt.exec("CREATE VECTOR v DIM 2 METRIC cosine");
+    rt.exec("INSERT INTO v VECTOR (embedding, content) VALUES ([1, 0], 'near')");
+    rt.exec("INSERT INTO v VECTOR (embedding, content) VALUES ([0, 1], 'far')");
 
-    let result = rt
-        .execute_query("VECTOR SEARCH v SIMILAR TO [1, 0] LIMIT 1")
-        .expect("vector search");
+    let result = rt.exec("VECTOR SEARCH v SIMILAR TO [1, 0] LIMIT 1");
 
     let content = result.result.records[0]
         .get("content")

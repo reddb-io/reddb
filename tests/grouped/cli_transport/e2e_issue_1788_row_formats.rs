@@ -1,12 +1,6 @@
-//! `red query --format` row-output process coverage (issue #1788).
-
+use crate::runtime_ext::red_binary;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()

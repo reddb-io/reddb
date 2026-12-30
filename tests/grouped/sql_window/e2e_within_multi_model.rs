@@ -1,21 +1,6 @@
-//! `WITHIN TENANT '<id>'` against non-table models.
-//!
-//! The WITHIN prefix is stripped at the top-level `execute_query` hook
-//! before the inner statement is parsed, so it should work uniformly
-//! across queue, vector, graph, and timeseries — anywhere RLS evaluates
-//! `CURRENT_TENANT()`.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 #[test]
 fn within_filters_queue_messages() {
@@ -34,9 +19,7 @@ fn within_filters_queue_messages() {
 
     set_current_connection_id(801);
 
-    let acme = rt
-        .execute_query("WITHIN TENANT 'acme' QUEUE LEN jobs")
-        .unwrap();
+    let acme = rt.exec("WITHIN TENANT 'acme' QUEUE LEN jobs");
     let n = acme
         .result
         .records
@@ -50,9 +33,7 @@ fn within_filters_queue_messages() {
         "acme should see 2 messages"
     );
 
-    let globex = rt
-        .execute_query("WITHIN TENANT 'globex' QUEUE LEN jobs")
-        .unwrap();
+    let globex = rt.exec("WITHIN TENANT 'globex' QUEUE LEN jobs");
     let n = globex
         .result
         .records
@@ -65,9 +46,7 @@ fn within_filters_queue_messages() {
         reddb_types::Value::UnsignedInteger(1),
         "globex should see 1 message"
     );
-
-    // No WITHIN, no SET TENANT → deny-default.
-    let unbound = rt.execute_query("QUEUE LEN jobs").unwrap();
+    let unbound = rt.exec("QUEUE LEN jobs");
     let n = unbound
         .result
         .records
@@ -84,11 +63,6 @@ fn within_filters_queue_messages() {
 fn within_filters_timeseries_points() {
     let rt = open_runtime();
     exec(&rt, "CREATE TIMESERIES metrics RETENTION 7 d");
-    // The basic `ON <table>` (kind=Table) policy form is what the
-    // SELECT path queries. The `ON POINTS OF <ts>` (kind=Points) form
-    // is parsed and stored but the timeseries read path does not
-    // consult Points-kind policies today — see the doc note in
-    // `docs/security/multi-tenancy.md` and `docs/security/rls.md`.
     exec(
         &rt,
         "CREATE POLICY tenant_iso ON metrics \
@@ -114,9 +88,7 @@ fn within_filters_timeseries_points() {
 
     set_current_connection_id(804);
 
-    let acme = rt
-        .execute_query("WITHIN TENANT 'acme' SELECT metric, value FROM metrics")
-        .unwrap();
+    let acme = rt.exec("WITHIN TENANT 'acme' SELECT metric, value FROM metrics");
     assert_eq!(
         acme.result.records.len(),
         2,
@@ -124,9 +96,7 @@ fn within_filters_timeseries_points() {
         acme.result.records
     );
 
-    let globex = rt
-        .execute_query("WITHIN TENANT 'globex' SELECT metric, value FROM metrics")
-        .unwrap();
+    let globex = rt.exec("WITHIN TENANT 'globex' SELECT metric, value FROM metrics");
     assert_eq!(globex.result.records.len(), 1);
 
     clear_current_connection_id();

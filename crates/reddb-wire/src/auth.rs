@@ -1,8 +1,3 @@
-//! Shared auth payload/header vocabulary for RedDB transports.
-//!
-//! The concrete HTTP/gRPC clients own their transport libraries, but the
-//! field names and bearer/login payload shape are wire contracts.
-
 pub const AUTHORIZATION_HEADER: &str = "authorization";
 pub const BEARER_AUTH_SCHEME: &str = "Bearer";
 pub const APIKEY_AUTH_SCHEME: &str = "ApiKey";

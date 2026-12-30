@@ -1,20 +1,3 @@
-//! JSON-RPC 2.0 line-delimited stdio mode for the `red` binary.
-//!
-//! See `PLAN_DRIVERS.md` for the protocol spec. This module is the
-//! sole server-side implementation of the protocol — drivers in
-//! every language target this contract.
-//!
-//! Loop:
-//!   1. Read a line from stdin (UTF-8, terminated by `\n`).
-//!   2. Parse it as a JSON-RPC 2.0 request envelope.
-//!   3. Dispatch on `method` to the runtime.
-//!   4. Serialize the response as a single line on stdout, flush.
-//!   5. Repeat until EOF or `close` method received.
-//!
-//! Errors do not crash the loop. Panics inside a method handler are
-//! caught and reported as `INTERNAL_ERROR` so a buggy query cannot
-//! kill the daemon.
-
 mod cache;
 mod sync;
 
@@ -36,18 +19,6 @@ use crate::storage::query::unified::UnifiedRecord;
 use reddb_grpc_proto::RedDBClient;
 use reddb_types::Value as SchemaValue;
 
-/// Which backend the stdio loop is wrapping.
-///
-/// `Local` = the in-process engine (embedded). `Remote` = a tonic client
-/// to a standalone `red server` talking gRPC. The remote variant is
-/// boxed because `RedDBClient` + a `tokio::Runtime` reference is ~248
-/// bytes against `Local`'s ~8 bytes (clippy::large_enum_variant).
-///
-/// The mutex uses `tokio::sync::Mutex` instead of `std::sync::Mutex`
-/// because `dispatch_method_remote` holds the guard across `.await`
-/// points inside `tokio_rt.block_on(...)` — holding a sync mutex
-/// across an await would be a correctness bug in more complex
-/// runtimes.
 enum Backend<'a> {
     Local(&'a RedDBRuntime),
     #[cfg(not(target_family = "wasm"))]
@@ -60,17 +31,14 @@ struct RemoteBackend<'a> {
     tokio_rt: &'a tokio::runtime::Runtime,
 }
 
-/// Protocol version reported by the `version` method.
 pub const PROTOCOL_VERSION: &str = "1.0";
 
-/// Remote behavior for one catalogued stdio method.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StdioRemoteDisposition {
     Served,
     Unsupported { error_code: &'static str },
 }
 
-/// One stdio JSON-RPC method mapped onto the canonical command vocabulary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StdioMethodCatalogEntry {
     pub(crate) method: &'static str,
@@ -100,9 +68,6 @@ const fn cache_method(method: &'static str) -> StdioMethodCatalogEntry {
     )
 }
 
-/// The complete non-auth stdio surface. Keeping the local command binding and
-/// remote disposition in one table makes a silent local-only method impossible:
-/// dispatch rejects any non-auth method absent from this catalog.
 const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
     #[cfg(target_os = "wasi")]
     stdio_method(
@@ -223,7 +188,6 @@ pub(crate) fn stdio_method_catalog() -> &'static [StdioMethodCatalogEntry] {
     STDIO_METHOD_CATALOG
 }
 
-/// Stable error codes. Drivers map these to idiomatic exceptions.
 pub mod error_code {
     pub const PARSE_ERROR: &str = "PARSE_ERROR";
     pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
@@ -231,67 +195,25 @@ pub mod error_code {
     pub const QUERY_ERROR: &str = "QUERY_ERROR";
     pub const NOT_FOUND: &str = "NOT_FOUND";
     pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
-    /// `tx.begin` was called while a transaction was already open in the
-    /// same session.
     pub const TX_ALREADY_OPEN: &str = "TX_ALREADY_OPEN";
-    /// `tx.commit` / `tx.rollback` was called without a matching
-    /// `tx.begin`.
     pub const NO_TX_OPEN: &str = "NO_TX_OPEN";
-    /// A buffered statement failed during `tx.commit` replay. The error
-    /// message carries the index of the failing op and the number of
-    /// operations that successfully applied before the failure.
     pub const TX_REPLAY_FAILED: &str = "TX_REPLAY_FAILED";
-    /// Transactions over the remote gRPC proxy are not supported yet.
     pub const TX_NOT_SUPPORTED_REMOTE: &str = "TX_NOT_SUPPORTED_REMOTE";
-    /// Cursors over the remote gRPC proxy are not supported yet.
     pub const CURSOR_NOT_SUPPORTED_REMOTE: &str = "CURSOR_NOT_SUPPORTED_REMOTE";
-    /// Prepared statements over the remote gRPC proxy are not supported yet.
     pub const PREPARED_NOT_SUPPORTED_REMOTE: &str = "PREPARED_NOT_SUPPORTED_REMOTE";
-    /// `query.next` / `query.close` referenced an unknown cursor id.
-    /// Either the cursor was never opened, already closed, or was
-    /// automatically dropped when its rows were exhausted.
     pub const CURSOR_NOT_FOUND: &str = "CURSOR_NOT_FOUND";
-    /// Too many concurrent cursors open in a single session.
     pub const CURSOR_LIMIT_EXCEEDED: &str = "CURSOR_LIMIT_EXCEEDED";
 }
 
-/// Maximum number of cursors a single stdio session may hold open
-/// simultaneously. Serves as a memory-pressure guard against runaway
-/// clients that `query.open` without ever closing.
 pub(crate) const MAX_CURSORS_PER_SESSION: usize = 64;
-/// Default batch size for `query.next` when the client does not specify
-/// one explicitly. Tuned for small-to-medium rows; large-row clients
-/// should set a smaller value.
 pub(crate) const DEFAULT_CURSOR_BATCH_SIZE: usize = 100;
-/// Hard upper bound on `query.next` batch size. Prevents a single call
-/// from stalling the stdio loop with a multi-megabyte line.
 pub(crate) const MAX_CURSOR_BATCH_SIZE: usize = 10_000;
 
-// ---------------------------------------------------------------------------
-// Session state (transaction buffer)
-// ---------------------------------------------------------------------------
-//
-// Transactions in the stdio protocol are scoped to a single connection —
-// one process = one session = at most one open transaction. The state
-// lives in the stack of `run_backend` so nothing leaks between
-// connections, and there is no cross-session visibility of buffered
-// writes.
-//
-// Isolation model: `read_committed_deferred`. Reads inside a transaction
-// observe the latest *committed* state; they do **not** see writes the
-// same session has buffered via `insert` / `delete` / `bulk_insert`.
-// Commit replay opens a real engine transaction and relies on the live
-// SnapshotManager xid/FCW path for ordering and rollback. Reads before
-// commit still do not see this session's buffered writes.
-
-/// Per-connection session that tracks the currently open transaction
-/// and any active streaming cursors.
 pub(crate) struct Session {
     next_tx_id: u64,
     current_tx: Option<OpenTx>,
     next_cursor_id: u64,
     cursors: std::collections::HashMap<u64, Cursor>,
-    /// Request-module prepared state scoped to this stdio connection.
     prepared: PreparedRegistry,
 }
 
@@ -330,13 +252,6 @@ impl Session {
         self.current_tx.as_mut()
     }
 
-    #[allow(dead_code)]
-    fn has_tx(&self) -> bool {
-        self.current_tx.is_some()
-    }
-
-    /// Register a freshly materialised cursor and return its id.
-    /// Enforces [`MAX_CURSORS_PER_SESSION`] before allocating.
     fn insert_cursor(&mut self, cursor: Cursor) -> Result<u64, (&'static str, String)> {
         if self.cursors.len() >= MAX_CURSORS_PER_SESSION {
             return Err((
@@ -375,19 +290,15 @@ impl Default for Session {
     }
 }
 
-/// An in-flight transaction for a single stdio session.
 struct OpenTx {
     tx_id: u64,
     write_set: Vec<PendingSql>,
 }
 
-/// A buffered mutation waiting for `tx.commit`. Each variant carries a
-/// ready-to-execute SQL string so the replay loop is a straight
-/// `execute_query` call.
 enum PendingSql {
     Insert(String),
     Delete(String),
-    #[allow(dead_code)] // reserved for future query()-in-tx routing
+    #[allow(dead_code)]
     Update(String),
 }
 
@@ -399,17 +310,6 @@ impl PendingSql {
     }
 }
 
-/// An open streaming cursor over a materialised query result.
-///
-/// MVP model: the underlying [`RuntimeQueryResult`] has already been
-/// fully executed at `query.open` time and lives inside the cursor.
-/// Each `query.next` call slices off `batch_size` rows from the tail and
-/// advances `position`. This pays normal memory cost but lets the client
-/// consume the result in chunks, abort mid-stream, or pipeline the next
-/// batch request while processing the previous one.
-///
-/// A future iteration can swap the rows field for a lazy iterator pulled
-/// from the execution engine without changing the wire protocol.
 pub(crate) struct Cursor {
     cursor_id: u64,
     columns: Vec<String>,
@@ -420,7 +320,7 @@ pub(crate) struct Cursor {
 impl Cursor {
     fn new(columns: Vec<String>, rows: Vec<UnifiedRecord>) -> Self {
         Self {
-            cursor_id: 0, // overwritten by Session::insert_cursor
+            cursor_id: 0,
             columns,
             rows,
             position: 0,
@@ -439,8 +339,6 @@ impl Cursor {
         self.position >= self.rows.len()
     }
 
-    /// Extract up to `batch_size` rows from the current position forward.
-    /// Advances the position to the end of the returned slice.
     fn take_batch(&mut self, batch_size: usize) -> &[UnifiedRecord] {
         let end = (self.position + batch_size).min(self.rows.len());
         let slice = &self.rows[self.position..end];
@@ -449,21 +347,10 @@ impl Cursor {
     }
 }
 
-/// Run the stdio JSON-RPC loop against a local in-process runtime.
-///
-/// Returns the process exit code. `0` on normal shutdown (EOF or
-/// explicit `close`). Non-zero only on fatal I/O errors reading
-/// stdin or writing stdout.
 pub fn run(runtime: &RedDBRuntime) -> i32 {
     run_with_io(runtime, std::io::stdin(), &mut std::io::stdout())
 }
 
-/// Run the stdio JSON-RPC loop as a proxy to a remote gRPC server.
-///
-/// Every method is forwarded via tonic. This is what
-/// `red rpc --stdio --connect grpc://host:port` uses, and it is also
-/// what the JS and Python drivers spawn when the user calls
-/// `connect("grpc://...")`.
 #[cfg(not(target_family = "wasm"))]
 pub fn run_remote(endpoint: &str, token: Option<String>) -> i32 {
     let tokio_rt = match tokio::runtime::Builder::new_current_thread()
@@ -490,24 +377,10 @@ pub fn run_remote(endpoint: &str, token: Option<String>) -> i32 {
     run_backend(&backend, std::io::stdin(), &mut std::io::stdout())
 }
 
-/// Same as [`run`] but takes explicit I/O handles. Used by tests.
 pub fn run_with_io<W: Write>(runtime: &RedDBRuntime, stdin: Stdin, stdout: &mut W) -> i32 {
     run_backend(&Backend::Local(runtime), stdin, stdout)
 }
 
-/// One JSON-RPC session over an in-process engine, driven a request at a
-/// time instead of by a stdin loop.
-///
-/// This is the transport an embedded language binding (the Node addon) uses
-/// so it speaks the exact protocol and method surface the `red rpc --stdio`
-/// subprocess serves, without spawning anything: transactions, cursors and
-/// prepared statements live in the [`Session`], and the runtime's per-
-/// connection transaction state is keyed by this session's own connection id.
-///
-/// The connection id is a thread-local, so it is installed around every
-/// [`handle`](Self::handle) call rather than once: the caller may service
-/// requests from different threads (a binding's worker pool) and must not
-/// leak the id onto a thread that is returned to a pool.
 pub struct EmbeddedRpcSession {
     runtime: std::sync::Arc<RedDBRuntime>,
     session: Session,
@@ -523,16 +396,10 @@ impl EmbeddedRpcSession {
         }
     }
 
-    /// Connection identifier installed on the runtime while this session
-    /// handles requests (shared by FFI handle-scoped SQL transactions).
     pub fn connection_id(&self) -> u64 {
         self.conn_id
     }
 
-    /// Handle one request line and return the single-line JSON response plus
-    /// whether it was the `close` method (the caller should then drop the
-    /// session). Never panics: handler panics are reported as
-    /// `INTERNAL_ERROR` responses, exactly as over stdio.
     pub fn handle(&mut self, line: &str) -> (String, bool) {
         crate::runtime::impl_core::set_current_connection_id(self.conn_id);
         let response = handle_line(&Backend::Local(&self.runtime), &mut self.session, line);
@@ -544,18 +411,11 @@ impl EmbeddedRpcSession {
 
 impl Drop for EmbeddedRpcSession {
     fn drop(&mut self) {
-        // Same as stdio EOF: an open transaction is dropped unapplied.
         let _ = self.session.take_tx();
         self.runtime.end_connection(self.conn_id);
     }
 }
 
-/// Per-stdio-session connection-id counter. Each session captures a
-/// unique id so its `tx.commit` BEGIN/COMMIT pair routes to a distinct
-/// `TxnContext` in the runtime — without this every stdio session
-/// would share `conn_id = 0` and trample each other's transactions.
-/// Starts at a high base so we don't collide with PG-wire / gRPC
-/// transports that allocate from their own pools below.
 static STDIO_SESSION_CONN_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1_000_000);
 
@@ -566,9 +426,6 @@ fn next_stdio_conn_id() -> u64 {
 fn run_backend<W: Write>(backend: &Backend<'_>, stdin: Stdin, stdout: &mut W) -> i32 {
     let reader = BufReader::new(stdin.lock());
     let mut session = Session::new();
-    // Bind the session to a stable connection id so the runtime's
-    // Transaction State (keyed by conn_id) survives across `handle_line`
-    // calls within the same session.
     let conn_id = next_stdio_conn_id();
     crate::runtime::impl_core::set_current_connection_id(conn_id);
     for line_result in reader.lines() {
@@ -595,17 +452,11 @@ fn run_backend<W: Write>(backend: &Backend<'_>, stdin: Stdin, stdout: &mut W) ->
             return 0;
         }
     }
-    // EOF: silently drop any open transaction — atomicity is preserved
-    // (nothing was ever applied to the store) and no error is surfaced to
-    // the caller because EOF may be graceful client disconnect.
     let _ = session.take_tx();
     crate::runtime::impl_core::clear_current_connection_id();
     0
 }
 
-/// Parse one input line and dispatch. Always returns a single-line
-/// JSON string suitable for direct write to stdout. Never panics
-/// (panics inside handlers are caught and reported).
 fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> String {
     let parsed: Value = match json::from_str(line) {
         Ok(v) => v,
@@ -677,8 +528,6 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
     }
 }
 
-/// Dispatch a parsed method call. Returns the `result` value on
-/// success or `(error_code, message)` on failure.
 fn dispatch_method(
     runtime: &RedDBRuntime,
     session: &mut Session,
@@ -713,12 +562,6 @@ fn dispatch_method(
             ))?;
             let tx_id = tx.tx_id;
             let op_count = tx.write_set.len();
-
-            // Drive the replay through a real engine transaction so
-            // failures roll back the buffered write_set atomically.
-            // Cross-session ordering is provided by the same
-            // SnapshotManager xid allocation used by SQL
-            // `BEGIN`/`COMMIT`.
             let replay: Result<(u64, usize), (usize, String)> = (|| {
                 runtime
                     .execute_query("BEGIN")
@@ -803,9 +646,6 @@ fn dispatch_method(
                 .map(|n| n as usize)
                 .unwrap_or(DEFAULT_CURSOR_BATCH_SIZE)
                 .clamp(1, MAX_CURSOR_BATCH_SIZE);
-
-            // Extract the batch inside a bounded borrow so we can
-            // drop the cursor afterwards without borrow-conflict.
             let (rows, done, remaining) = {
                 let cursor = session.cursor_mut(cursor_id).ok_or((
                     error_code::CURSOR_NOT_FOUND,
@@ -817,8 +657,6 @@ fn dispatch_method(
             };
 
             if done {
-                // Auto-drop exhausted cursors so long-lived sessions
-                // don't accumulate dead state.
                 let _ = session.drop_cursor(cursor_id);
             }
 
@@ -918,9 +756,6 @@ fn dispatch_method(
                 error_code::INVALID_PARAMS,
                 "missing 'sql' string".to_string(),
             ))?;
-
-            // Optional positional `$N` bind parameters (#353 tracer slice).
-            // Absence preserves the legacy single-arg `query(sql)` path.
             let bind_values: Vec<ParamValue> = params
                 .get("params")
                 .map(|v| {
@@ -955,15 +790,6 @@ fn dispatch_method(
         }
 
         "sync.row.v1" => sync::reconcile(runtime, session, params),
-
-        // ── Prepared statements ──────────────────────────────────────────────
-        //
-        // `prepare` parses the SQL once, extracts a parameterized shape, and
-        // returns a `prepared_id` the client can reuse. `execute_prepared` takes
-        // that id plus JSON-encoded bind values and runs the plan without parsing.
-        //
-        // This mirrors the PostgreSQL extended-query protocol semantics and is the
-        // server-side half of the client driver's `PreparedStatement` abstraction.
         "prepare" => {
             let sql = params.get("sql").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -998,8 +824,6 @@ fn dispatch_method(
                     error_code::INVALID_PARAMS,
                     "missing 'prepared_id'".to_string(),
                 ))?;
-
-            // Parse bind values from JSON array of JSON-encoded literals.
             let binds_json: Vec<Value> = params
                 .get("binds")
                 .and_then(Value::as_array)
@@ -1094,8 +918,6 @@ fn dispatch_method(
                 return bulk_insert_graph(runtime, collection, &objects)
                     .map_err(|e| (error_code::QUERY_ERROR, e.to_string()));
             }
-
-            // One call for all rows, so that a refused row leaves none behind.
             let rows: Vec<CreateRowInput> = objects
                 .iter()
                 .map(|obj| flat_payload_to_row_input(collection, obj))
@@ -1189,20 +1011,11 @@ fn dispatch_method(
         }
 
         "close" => {
-            // Silently drop any open transaction and cursors on close.
-            // The client explicitly asked to terminate; surfacing an
-            // error here would leak state across what is effectively a
-            // reset.
             let _ = session.take_tx();
             session.clear_cursors();
             let _ = runtime.checkpoint();
             Ok(Value::Null)
         }
-
-        // Auth surface — local stdio bridge has no auth backend
-        // (the spawned binary inherits the caller's privileges by
-        // construction). The remote bridge below maps these methods
-        // onto the gRPC server's auth endpoints.
         "auth.login"
         | "auth.whoami"
         | "auth.change_password"
@@ -1225,15 +1038,7 @@ fn dispatch_method(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Response builders
-// ---------------------------------------------------------------------------
-
 fn success_response(id: &Value, result: &Value, is_close: bool) -> String {
-    // For `close` we tag the response so the loop knows to exit after
-    // flushing. The tag is stripped from the wire by replacing it
-    // before serialization — actually we just include it as a sentinel
-    // field that drivers ignore (forward compat).
     let mut envelope = json::Map::new();
     envelope.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
     envelope.insert("id".to_string(), id.clone());
@@ -1257,12 +1062,6 @@ fn error_response(id: &Value, code: &str, message: &str) -> String {
     Value::Object(envelope).to_string_compact()
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Envelope returned by `insert` and `delete` when the call was buffered
-/// into an open transaction instead of being auto-committed.
 fn pending_tx_response(tx_id: u64) -> Value {
     Value::Object(
         [
@@ -1275,10 +1074,6 @@ fn pending_tx_response(tx_id: u64) -> Value {
     )
 }
 
-/// Reject a client-supplied collection name that cannot be spliced into
-/// generated SQL as a bare identifier (same rule as the HTTP insert
-/// path, issue #763). Values go through `value_to_sql_literal`; the
-/// table name has no literal form, so it must be validated instead.
 pub(crate) fn ensure_sql_collection(collection: &str) -> Result<(), String> {
     if reddb_wire::redwire::stream::is_safe_sql_identifier(collection) {
         Ok(())
@@ -1289,9 +1084,6 @@ pub(crate) fn ensure_sql_collection(collection: &str) -> Result<(), String> {
     }
 }
 
-/// Parse a client-supplied entity id for a `WHERE rid = …` predicate.
-/// Rids are unsigned integers, so any other text names no row: callers
-/// answer "not found" / 0 affected without splicing it into SQL.
 pub(crate) fn rid_from_str(id: &str) -> Option<u64> {
     id.parse::<u64>().ok()
 }
@@ -1432,7 +1224,6 @@ fn normalize_flat_graph_payload(payload: &json::Map<String, Value>) -> Value {
         };
         if !reserved {
             properties.insert(key.clone(), value.clone());
-            // A name for the lifetime counts as both.
             if !LIFETIME_NAMES.contains(&key.as_str()) {
                 normalized.remove(key);
             }
@@ -1455,7 +1246,6 @@ pub(crate) fn value_to_sql_literal(v: &Value) -> String {
             } else if n.abs() < i64::MAX as f64 {
                 format!("{}", *n as i64)
             } else {
-                // Too large for an integer literal.
                 format!("{n:e}")
             }
         }
@@ -1465,19 +1255,15 @@ pub(crate) fn value_to_sql_literal(v: &Value) -> String {
     }
 }
 
-/// The number literal for a value that JSON keeps as text, if SQL can hold it exactly.
 fn exact_number(value: &Value) -> Option<String> {
     match value {
-        // A long number, such as `100000000000000000000` for `1e20` in JavaScript.
         Value::Decimal(text) => {
             let number = text.parse::<f64>().ok().filter(|n| n.is_finite())?;
             let literal = format!("{number:e}");
             (significant_digits(&literal) == significant_digits(text)).then_some(literal)
         }
-        // The clients send an integer that a JSON number can't hold as `{"$int": "..."}`.
         Value::Object(object) if object.len() == 1 => {
             let number: i64 = object.get("$int")?.as_str()?.parse().ok()?;
-            // SQL reads the sign separately and refuses the digits of the lowest integer.
             (number != i64::MIN).then(|| number.to_string())
         }
         _ => None,
@@ -1490,8 +1276,6 @@ fn significant_digits(number: &str) -> String {
     digits.trim_matches('0').to_string()
 }
 
-/// The stdio JSON-RPC result envelope. Presentation owns the tagged
-/// lossless encoding every driver decodes; this is only the entry point.
 pub(crate) fn query_result_to_json(qr: &RuntimeQueryResult) -> Value {
     crate::presentation::query_result::tagged_summary(qr)
 }
@@ -1502,9 +1286,6 @@ pub(crate) fn insert_result_to_json(qr: &RuntimeQueryResult) -> Value {
         "affected".to_string(),
         Value::Number(qr.affected_rows as f64),
     );
-    // A plain INSERT result has no records; callers that want the
-    // assigned id append `RETURNING rid`, which lands it as the `rid`
-    // column of the first row.
     if let Some(first) = qr.result.records.first() {
         if let Some(id_val) = first
             .iter_fields()
@@ -1528,15 +1309,6 @@ fn schema_value_to_json(v: &SchemaValue) -> Value {
     crate::presentation::query_result::tagged_value(v)
 }
 
-// ---------------------------------------------------------------------------
-// Remote dispatch (grpc://)
-// ---------------------------------------------------------------------------
-
-/// Dispatch a parsed JSON-RPC call over gRPC. Mirrors `dispatch_method`
-/// but every operation goes through the tonic client. The server's
-/// own `RedDBRuntime` does the actual work — we are just a wire
-/// adapter between the JSON-RPC framing the drivers speak and the
-/// gRPC protobuf framing the server speaks.
 #[cfg(not(target_family = "wasm"))]
 fn dispatch_method_remote(
     client: &AsyncMutex<RedDBClient>,
@@ -1597,10 +1369,6 @@ fn dispatch_method_remote(
                     guard.query(sql).await
                 })
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
-            // Server returned its own QueryReply.result_json. Parse and
-            // repackage into the stdio-protocol shape. If parsing fails,
-            // hand the raw server JSON back under a sentinel key so the
-            // caller still gets something useful.
             let parsed = json::from_str::<Value>(&json_str)
                 .map_err(|e| (error_code::INTERNAL_ERROR, format!("bad server JSON: {e}")))?;
             Ok(parsed)
@@ -1702,8 +1470,6 @@ fn dispatch_method_remote(
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
             let parsed = json::from_str::<Value>(&json_str)
                 .map_err(|e| (error_code::INTERNAL_ERROR, format!("bad server JSON: {e}")))?;
-            // Server response shape: {"rows":[{...}], ...}. Extract
-            // the first row (if any) as `entity`.
             let entity = parsed
                 .get("rows")
                 .and_then(Value::as_array)
@@ -1778,7 +1544,6 @@ mod tests {
                 Value::Decimal("0.30000000000000004".into()),
                 "3.0000000000000004e-1",
             ),
-            // A float would lose digits.
             (
                 Value::Decimal("3.14159265358979323846".into()),
                 "'3.14159265358979323846'",
@@ -1801,41 +1566,16 @@ mod tests {
             .unwrap_or_default()
             .as_millis();
         db.save_collection_contract(crate::physical::CollectionContract {
-            graph_contract: None,
             name: name.to_string(),
-            description: None,
-            description_generated: false,
             declared_model: crate::catalog::CollectionModel::GRAPH,
             schema_mode: crate::catalog::SchemaMode::Dynamic,
             origin: crate::physical::ContractOrigin::Explicit,
             version: 1,
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
-            default_ttl_ms: None,
-            vector_dimension: None,
-            vector_metric: None,
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-            context_index_fields: Vec::new(),
-            declared_columns: Vec::new(),
-            table_def: None,
-            timestamps_enabled: false,
-            context_index_enabled: false,
-            metrics_raw_retention_ms: None,
-            pg_publications: Vec::new(),
-            metrics_rollup_policies: Vec::new(),
-            metrics_tenant_identity: None,
-            metrics_namespace: None,
-            append_only: false,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            session_key: None,
-            session_gap_ms: None,
-            retention_duration_ms: None,
-            retention_column: None,
-            analytical_storage: None,
 
-            ai_policy: None,
-            stream_config: None,
+            ..Default::default()
         })
         .expect("save graph contract");
     }
@@ -1894,8 +1634,6 @@ mod tests {
         Value::Object(request).to_string_compact()
     }
 
-    /// Stateful helper: keeps the same `Session` across multiple calls so
-    /// tests can exercise multi-step transaction flows in a single closure.
     fn with_session<F>(rt: &RedDBRuntime, f: F)
     where
         F: FnOnce(&dyn Fn(&str) -> String, &RedDBRuntime),
@@ -2104,8 +1842,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"INSERT INTO emb (id, name) VALUES (1, 'x')"}}"#,
         );
         assert!(resp.contains("\"result\""), "got: {resp}");
-
-        // A second session over the same engine sees the committed row.
         let (resp, _) = b.handle(
             r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT id, name FROM emb"}}"#,
         );
@@ -2126,7 +1862,6 @@ mod tests {
 
         let (begin, _) = a.handle(r#"{"jsonrpc":"2.0","id":2,"method":"tx.begin","params":{}}"#);
         assert!(begin.contains("\"result\""), "got: {begin}");
-        // `a` has a transaction open; `b` is an independent session and may open its own.
         let (begin_b, _) = b.handle(r#"{"jsonrpc":"2.0","id":3,"method":"tx.begin","params":{}}"#);
         assert!(begin_b.contains("\"result\""), "got: {begin_b}");
         let (again, _) = a.handle(r#"{"jsonrpc":"2.0","id":4,"method":"tx.begin","params":{}}"#);
@@ -2637,10 +2372,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Transaction tests
-    // -----------------------------------------------------------------
-
     #[test]
     fn tx_begin_returns_tx_id_and_isolation() {
         let rt = make_runtime();
@@ -2683,7 +2414,6 @@ mod tests {
     #[test]
     fn insert_inside_tx_returns_pending_envelope() {
         let rt = make_runtime();
-        // Create the collection first (outside any tx).
         let _ = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE users (name TEXT)"}}"#,
@@ -2715,7 +2445,6 @@ mod tests {
             assert!(rollback.contains("\"ops_discarded\":1"));
             assert!(rollback.contains("\"tx_id\":1"));
         });
-        // After rollback, the row must not be visible to a fresh query.
         let resp = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":9,"method":"query","params":{"sql":"SELECT * FROM u"}}"#,
@@ -2774,9 +2503,7 @@ mod tests {
     #[test]
     fn a_refused_row_late_in_a_list_leaves_no_row_behind() {
         let rt = make_runtime();
-        rt.execute_query("CREATE TABLE people (id INT PRIMARY KEY)")
-            .expect("table");
-        // The last row has the key of the first one.
+        rt.exec("CREATE TABLE people (id INT PRIMARY KEY)");
         let insert = |keys: &[usize]| {
             let rows: Vec<_> = keys
                 .iter()
@@ -2791,7 +2518,7 @@ mod tests {
             )
         };
         let count = || {
-            let rows = rt.execute_query("SELECT * FROM people").expect("people");
+            let rows = rt.exec("SELECT * FROM people");
             rows.result.records.len()
         };
         let mut keys: Vec<usize> = (0..1_200).collect();
@@ -2910,8 +2637,6 @@ mod tests {
         );
         assert!(query.contains("\"alice\""), "got: {query}");
         assert!(query.contains("\"bob\""), "got: {query}");
-
-        // With `properties` the item is no flat one.
         let resp = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":4,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","properties":{"name":"eve"},"age":3}]}}"#,
@@ -2957,7 +2682,6 @@ mod tests {
     #[test]
     fn delete_inside_tx_is_buffered() {
         let rt = make_runtime();
-        // Seed two rows outside any tx.
         let _ = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE u4 (name TEXT)"}}"#,
@@ -2974,7 +2698,6 @@ mod tests {
             assert!(resp.contains("\"pending\":true"));
             let _ = call(r#"{"jsonrpc":"2.0","id":3,"method":"tx.rollback","params":null}"#);
         });
-        // Row should still be present after rollback of the delete.
         let resp = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":9,"method":"query","params":{"sql":"SELECT * FROM u4"}}"#,
@@ -3004,10 +2727,6 @@ mod tests {
         );
         assert!(!resp.contains("\"ghost\""));
     }
-
-    // -----------------------------------------------------------------
-    // Cursor streaming tests
-    // -----------------------------------------------------------------
 
     fn seed_numbers_table(rt: &RedDBRuntime, table: &str, count: u32) {
         let _ = handle(
@@ -3080,8 +2799,6 @@ mod tests {
             let _ = call(
                 r#"{"jsonrpc":"2.0","id":2,"method":"query.next","params":{"cursor_id":1,"batch_size":100}}"#,
             );
-            // Cursor was auto-dropped after done=true; subsequent next
-            // must error with CURSOR_NOT_FOUND.
             let resp = call(
                 r#"{"jsonrpc":"2.0","id":3,"method":"query.next","params":{"cursor_id":1,"batch_size":100}}"#,
             );
@@ -3135,7 +2852,6 @@ mod tests {
             let _ = call(
                 r#"{"jsonrpc":"2.0","id":1,"method":"query.open","params":{"sql":"SELECT n FROM nums5"}}"#,
             );
-            // No batch_size → default 100, table has 7 rows, all in one call.
             let resp =
                 call(r#"{"jsonrpc":"2.0","id":2,"method":"query.next","params":{"cursor_id":1}}"#);
             assert!(resp.contains("\"done\":true"));
@@ -3147,15 +2863,12 @@ mod tests {
     fn close_method_drops_open_cursors() {
         let rt = make_runtime();
         seed_numbers_table(&rt, "nums6", 3);
-        // Single session: open a cursor, call close, verify cursor is gone by reopening
-        // fresh session and attempting to use cursor_id 1.
         with_session(&rt, |call, _| {
             let _ = call(
                 r#"{"jsonrpc":"2.0","id":1,"method":"query.open","params":{"sql":"SELECT n FROM nums6"}}"#,
             );
             let close = call(r#"{"jsonrpc":"2.0","id":2,"method":"close","params":null}"#);
             assert!(close.contains("\"__close__\":true"));
-            // Cursor must be gone after close within the same session.
             let after = call(
                 r#"{"jsonrpc":"2.0","id":3,"method":"query.next","params":{"cursor_id":1,"batch_size":10}}"#,
             );
@@ -3168,7 +2881,6 @@ mod tests {
         let rt = make_runtime();
         seed_numbers_table(&rt, "nums7", 4);
         with_session(&rt, |call, _| {
-            // Open cursor, begin tx, commit tx — cursor survives.
             let _ = call(
                 r#"{"jsonrpc":"2.0","id":1,"method":"query.open","params":{"sql":"SELECT n FROM nums7"}}"#,
             );
@@ -3206,7 +2918,6 @@ mod tests {
     #[test]
     fn prepare_and_execute_prepared_statement() {
         let rt = make_runtime();
-        // Create table + insert a row
         let _ = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE ps_test (n INTEGER)"}}"#,
@@ -3217,13 +2928,10 @@ mod tests {
         );
 
         with_session(&rt, |call, _| {
-            // Prepare a parameterized SELECT.
             let prep = call(
                 r#"{"jsonrpc":"2.0","id":3,"method":"prepare","params":{"sql":"SELECT n FROM ps_test WHERE n = 42"}}"#,
             );
             assert!(prep.contains("\"prepared_id\""), "prepare response: {prep}");
-
-            // Extract the prepared_id.
             let id: u64 = {
                 let v: crate::json::Value = crate::json::from_str(&prep).expect("json");
                 let result = v.get("result").expect("result");
@@ -3232,12 +2940,9 @@ mod tests {
                     .and_then(|n| n.as_f64())
                     .expect("prepared_id") as u64
             };
-
-            // Execute with the bind value for the parameterized literal.
             let exec = call(&format!(
                 r#"{{"jsonrpc":"2.0","id":4,"method":"execute_prepared","params":{{"prepared_id":{id},"binds":[42]}}}}"#
             ));
-            // Response uses "rows" key (see query_result_to_json).
             assert!(
                 exec.contains("\"rows\""),
                 "execute_prepared response: {exec}"

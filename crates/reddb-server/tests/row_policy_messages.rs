@@ -1,12 +1,10 @@
-//! Row policies and tenancy on queues and on graph inserts. A message that the
-//! caller may not see stays in the queue, and no command shows it or acts on it.
 use reddb_server::auth::{Role, UserId};
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
     set_current_auth_principal, set_current_connection_id, set_current_tenant,
 };
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 const TENANCY: &[&str] = &["ALTER TABLE jobs ENABLE TENANCY ON (payload.org)"];
@@ -14,16 +12,14 @@ const POLICY: &[&str] = &[
     "CREATE POLICY own ON MESSAGES OF jobs USING (payload.org = CURRENT_TENANT())",
     "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
 ];
-/// The clerk of acme sees every message and may remove those of acme.
 const REMOVE_OWN: &[&str] = &[
     "CREATE POLICY see ON MESSAGES OF jobs FOR SELECT USING (true)",
     "CREATE POLICY remove ON MESSAGES OF jobs FOR DELETE USING (payload.org = 'acme')",
     "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
 ];
 
-/// The queue `jobs` with a message of globex and then one of acme.
 fn jobs(options: &str, protection: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         &[
@@ -37,7 +33,6 @@ fn jobs(options: &str, protection: &[&str]) -> RedDBRuntime {
     runtime
 }
 
-/// Without an identity, as an embedded caller, which policies don't limit.
 fn root(runtime: &RedDBRuntime, statements: &[&str]) {
     for sql in statements {
         runtime.execute_query(sql).expect(sql);
@@ -64,7 +59,6 @@ fn as_tenant(runtime: &RedDBRuntime, tenant: &str, sql: &str) -> RedDBResult<Run
     acting(Role::Write, Some(tenant), || runtime.execute_query(sql))
 }
 
-/// The owners of the messages in a result, in order.
 fn owners(result: RedDBResult<RuntimeQueryResult>) -> Vec<&'static str> {
     let result = result.expect("messages");
     result
@@ -85,7 +79,6 @@ fn owners(result: RedDBResult<RuntimeQueryResult>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Everything that is available in a queue, whoever owns it.
 fn stored(runtime: &RedDBRuntime, queue: &str) -> Vec<&'static str> {
     owners(runtime.execute_query(&format!("QUEUE PEEK {queue} 100")))
 }
@@ -97,8 +90,6 @@ fn field(result: &RuntimeQueryResult, name: &str) -> String {
     }
 }
 
-/// Globex reads its message, so that a delivery is pending. Returns the
-/// message id and the delivery id.
 fn delivered_to_globex(runtime: &RedDBRuntime) -> (String, String) {
     let read = as_tenant(
         runtime,
@@ -126,7 +117,6 @@ fn reads_skip_the_messages_of_another_tenant() {
             owners(as_tenant(&runtime, "acme", "QUEUE PEEK jobs 10")),
             ["acme"]
         );
-        // The limit counts visible messages, or acme would get nothing here.
         assert_eq!(
             owners(as_tenant(&runtime, "acme", "QUEUE PEEK jobs 1")),
             ["acme"]
@@ -205,7 +195,6 @@ fn a_purge_keeps_the_delivery_of_a_hidden_message() {
     assert!(stored(&runtime, "jobs").is_empty());
 }
 
-/// The answer must not tell a hidden delivery from one that does not exist.
 #[test]
 fn a_hidden_delivery_answers_like_an_unknown_one() {
     for protection in [TENANCY, POLICY] {
@@ -324,7 +313,6 @@ fn a_push_must_satisfy_the_policy() {
     }
 }
 
-/// As INSERT does for a table. A policy alone has no column to fill.
 #[test]
 fn a_push_without_the_tenant_field_gets_the_tenant_of_the_caller() {
     let runtime = jobs("MAX_ATTEMPTS 50", TENANCY);
@@ -454,8 +442,6 @@ fn truncate_removes_every_message() {
     }
 }
 
-/// The server moves an exhausted message by itself, also when the caller may
-/// not write to the dead-letter queue or see the message.
 #[test]
 fn dead_letters_do_not_depend_on_the_policies_of_the_caller() {
     let setup = [
@@ -553,7 +539,6 @@ fn a_queue_without_policies_serves_every_message() {
     );
 }
 
-/// A node with edges to `targets`, in the graph `net`.
 fn node_with_edges(
     runtime: &RedDBRuntime,
     label: &str,
@@ -604,12 +589,10 @@ fn edges_seen(runtime: &RedDBRuntime) -> usize {
     found.result.records.len()
 }
 
-/// An edge that comes with a new node is a row like any other: its policy
-/// decides, and if it is refused the node is not stored either.
 #[test]
 fn an_edge_of_a_new_node_must_satisfy_the_policy() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(&runtime, &["CREATE GRAPH net"]);
         if versioned {
             root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
@@ -628,7 +611,6 @@ fn an_edge_of_a_new_node_must_satisfy_the_policy() {
                 node_with_edges(&runtime, "b", Some("acme"), targets)
             })
         };
-        // The graph has no tenancy, so nothing gives the edge its `org`.
         let error = as_acme(&[first]).expect_err("edge").to_string();
         assert!(error.contains("denied by row-level security"), "{error}");
         assert_eq!(count(&runtime, "net"), 1, "versioned: {versioned}");
@@ -640,7 +622,7 @@ fn an_edge_of_a_new_node_must_satisfy_the_policy() {
 #[test]
 fn an_edge_of_a_new_node_belongs_to_its_tenant() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(
             &runtime,
             &[
@@ -660,7 +642,6 @@ fn an_edge_of_a_new_node_belongs_to_its_tenant() {
         let first = in_tenant("acme", "a", &[]);
         let second = in_tenant("acme", "b", &[first]);
         in_tenant("acme", "c", &[first, second]);
-        // Without a tenant of its own, the caller names the one of the node.
         node_with_edges(&runtime, "d", Some("acme"), &[first]).expect("node");
         for (tenant, expected) in [("acme", 4), ("globex", 0)] {
             let seen = acting(Role::Read, Some(tenant), || edges_seen(&runtime));
@@ -669,13 +650,11 @@ fn an_edge_of_a_new_node_belongs_to_its_tenant() {
     }
 }
 
-/// The tenant can be one value inside of a property. The edge gets this value
-/// only, not what else the property of the node holds.
 #[test]
 fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
     use reddb_server::storage::EntityData;
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(
             &runtime,
             &[
@@ -690,7 +669,6 @@ fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
             let meta = Value::Json(json.as_bytes().to_vec());
             node_with_property(&runtime, "a", Some(("meta", meta)), targets).expect("node")
         };
-        // Once from the connection, once from the node itself.
         let first = acting(Role::Write, Some("acme"), || node(r#"{"note": "n"}"#, &[]));
         acting(Role::Write, Some("acme"), || {
             node(r#"{"note": "n"}"#, &[first])
@@ -715,11 +693,10 @@ fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
     }
 }
 
-/// Nobody stores a node or an edge for another tenant.
 #[test]
 fn a_new_node_with_edges_cannot_name_another_tenant() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(
             &runtime,
             &[
@@ -743,7 +720,7 @@ fn a_new_node_with_edges_cannot_name_another_tenant() {
 
 #[test]
 fn a_node_without_policies_keeps_its_edges() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, &["CREATE GRAPH net"]);
     let first = node_with_edges(&runtime, "a", None, &[]).expect("node");
     let second = node_with_edges(&runtime, "b", None, &[first]).expect("node");
@@ -761,7 +738,7 @@ fn a_graph_insert_must_satisfy_the_policy() {
             "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
         ],
     ] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(&runtime, &["CREATE GRAPH net"]);
         root(&runtime, protection);
         let nodes = "INSERT INTO net NODE (label, node_type, org) VALUES";

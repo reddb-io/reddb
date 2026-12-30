@@ -1,5 +1,3 @@
-// The server connection is supplied only when reconciling. The local draft
-// (including its pending intent) is a single row in the application's .rdb.
 export function syncTable(local, { table, drafts }) {
   for (const name of [table, drafts]) {
     if (typeof name !== 'string' || !/^[a-z][a-z0-9_]{0,62}$/.test(name)) {
@@ -45,8 +43,6 @@ export function syncTable(local, { table, drafts }) {
   async function sync(remote, id) {
     const draft = await read(id)
     async function reconcile() {
-      // Read the revision and value in one snapshot. Only a changed revision
-      // transfers a body. An absent row may be hidden by a server policy.
       const { rows } = await remote.query(
         `SELECT id, revision, CASE WHEN revision = $1 THEN NULL ELSE body END AS body FROM ${table} WHERE id = $2`,
         draft?.base_rev ?? null, id,

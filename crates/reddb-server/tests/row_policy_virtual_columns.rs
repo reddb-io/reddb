@@ -1,9 +1,7 @@
-//! A row policy that names a `VIRTUAL` generated column reads its value, as a
-//! `WHERE` does.
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 fn root(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
@@ -36,9 +34,8 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
     ids
 }
 
-/// `v` with n = 1, 2, 3, NULL and -2, and the policy `using`.
 fn protected(using: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, note TEXT, \
          twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \
@@ -60,7 +57,6 @@ fn protected(using: &str) -> RedDBRuntime {
     runtime
 }
 
-/// The rows that a statement without policies finds.
 fn stored(runtime: &RedDBRuntime, condition: &str) -> Vec<i64> {
     root(runtime, "ALTER TABLE v DISABLE ROW LEVEL SECURITY");
     let rows = ids(&root(
@@ -71,7 +67,6 @@ fn stored(runtime: &RedDBRuntime, condition: &str) -> Vec<i64> {
     rows
 }
 
-/// What reads and changes the table admits exactly `visible`.
 fn check(using: &str, visible: &[i64]) {
     let runtime = protected(using);
     let read = |sql: &str| ids(&as_clerk(&runtime, sql).unwrap_or_else(|e| panic!("{sql}: {e}")));
@@ -138,8 +133,6 @@ fn a_policy_reads_the_value_of_a_virtual_column() {
         ("twice = (SELECT MAX(whole) FROM closed)", vec![2]),
         ("id > 1 AND NOT (twice = 6)", vec![2, 5]),
     ] {
-        // Whether a missing value satisfies `<>` or `NOT` is a rule of every
-        // condition, so row 4 is where a WHERE has it.
         let condition = using.replace("TWICE", "twice");
         let expected = stored(&protected("id > 0"), &condition);
         let known = |ids: &[i64]| {

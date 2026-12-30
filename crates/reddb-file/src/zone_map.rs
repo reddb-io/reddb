@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-const MAGIC: u32 = 0x5A4D4150; // "ZMAP"
+const MAGIC: u32 = 0x5A4D4150;
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

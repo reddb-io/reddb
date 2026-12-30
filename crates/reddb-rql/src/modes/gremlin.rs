@@ -1,51 +1,9 @@
-//! Gremlin Traversal Parser
-//!
-//! Parses TinkerPop-style Gremlin queries like:
-//! - `g.V().hasLabel('host').out('connects')`
-//! - `g.V('host:10.0.0.1').repeat(out()).times(3).path()`
-//! - `__.out('knows').has('name', 'bob')`
-//!
-//! # Supported Steps
-//!
-//! ## Source Steps
-//! - `V()`, `V(id)` - Get vertices
-//! - `E()`, `E(id)` - Get edges
-//!
-//! ## Traversal Steps
-//! - `out(label?)`, `in(label?)`, `both(label?)` - Traverse edges
-//! - `outE(label?)`, `inE(label?)`, `bothE(label?)` - Get edges
-//! - `outV()`, `inV()`, `bothV()`, `otherV()` - Edge to vertex
-//!
-//! ## Filter Steps
-//! - `has(key, value)`, `has(key)`, `hasNot(key)`
-//! - `hasLabel(label)`, `hasId(id)`
-//! - `where(predicate)`, `filter(traversal)`
-//! - `dedup()`, `limit(n)`, `skip(n)`, `range(from, to)`
-//!
-//! ## Map Steps
-//! - `values(keys...)`, `valueMap(keys...)`
-//! - `id()`, `label()`, `properties(keys...)`
-//! - `count()`, `sum()`, `min()`, `max()`, `mean()`
-//! - `select(labels...)`, `project(keys...)`
-//! - `path()`, `simplePath()`, `cyclicPath()`
-//!
-//! ## Branch Steps
-//! - `repeat(traversal).times(n)`, `repeat(traversal).until(predicate)`
-//! - `union(traversal...)`, `choose(predicate, true_traversal, false_traversal)`
-//! - `coalesce(traversal...)`
-//!
-//! ## Side Effect Steps
-//! - `as(label)`, `by(key|traversal)`
-//! - `aggregate(label)`, `store(label)`
-//! - `group()`, `groupCount()`
-
 use crate::ast::{
     CompareOp, EdgeDirection, EdgePattern, FieldRef, Filter, GraphPattern, GraphQuery, NodePattern,
     Projection, PropertyFilter, QueryExpr,
 };
 use reddb_types::types::Value;
 
-/// Gremlin parse error
 #[derive(Debug, Clone)]
 pub struct GremlinError {
     pub message: String,
@@ -60,101 +18,80 @@ impl std::fmt::Display for GremlinError {
 
 impl std::error::Error for GremlinError {}
 
-/// A Gremlin traversal is a sequence of steps
 #[derive(Debug, Clone)]
 pub struct GremlinTraversal {
-    /// The source (g or __)
     pub source: TraversalSource,
-    /// Steps in the traversal
     pub steps: Vec<GremlinStep>,
 }
 
-/// Traversal source
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraversalSource {
-    /// Graph source: g.V(), g.E()
     Graph,
-    /// Anonymous traversal: __.out()
     Anonymous,
 }
 
-/// A single step in a Gremlin traversal
 #[derive(Debug, Clone)]
 pub enum GremlinStep {
-    // Source steps
-    V(Option<String>), // V() or V(id)
-    E(Option<String>), // E() or E(id)
-
-    // Traversal steps
-    Out(Option<String>),   // out() or out('label')
-    In(Option<String>),    // in() or in('label')
-    Both(Option<String>),  // both() or both('label')
-    OutE(Option<String>),  // outE() or outE('label')
-    InE(Option<String>),   // inE() or inE('label')
-    BothE(Option<String>), // bothE() or bothE('label')
-    OutV,                  // outV()
-    InV,                   // inV()
-    BothV,                 // bothV()
-    OtherV,                // otherV()
-
-    // Filter steps
-    Has(String, Option<GremlinValue>), // has('key') or has('key', value)
-    HasNot(String),                    // hasNot('key')
-    HasLabel(String),                  // hasLabel('label')
-    HasId(String),                     // hasId('id')
-    Where(Box<GremlinTraversal>),      // where(traversal)
-    Filter(Box<GremlinTraversal>),     // filter(traversal)
-    Dedup,                             // dedup()
-    Limit(u64),                        // limit(n)
-    Skip(u64),                         // skip(n)
-    Range(u64, u64),                   // range(from, to)
-
-    // Map steps
-    Values(Vec<String>),     // values('key1', 'key2')
-    ValueMap(Vec<String>),   // valueMap('key1', 'key2')
-    Id,                      // id()
-    Label,                   // label()
-    Properties(Vec<String>), // properties('key1', 'key2')
-    Count,                   // count()
-    Sum,                     // sum()
-    Min,                     // min()
-    Max,                     // max()
-    Mean,                    // mean()
-    Select(Vec<String>),     // select('a', 'b')
-    Project(Vec<String>),    // project('key1', 'key2')
-    Path,                    // path()
-    SimplePath,              // simplePath()
-    CyclicPath,              // cyclicPath()
-
-    // Branch steps
-    Repeat(Box<GremlinTraversal>), // repeat(traversal)
-    Times(u32),                    // times(n) - modifier for repeat
-    Until(Box<GremlinTraversal>),  // until(predicate) - modifier for repeat
-    Emit,                          // emit() - modifier for repeat
-    Union(Vec<GremlinTraversal>),  // union(t1, t2, ...)
+    V(Option<String>),
+    E(Option<String>),
+    Out(Option<String>),
+    In(Option<String>),
+    Both(Option<String>),
+    OutE(Option<String>),
+    InE(Option<String>),
+    BothE(Option<String>),
+    OutV,
+    InV,
+    BothV,
+    OtherV,
+    Has(String, Option<GremlinValue>),
+    HasNot(String),
+    HasLabel(String),
+    HasId(String),
+    Where(Box<GremlinTraversal>),
+    Filter(Box<GremlinTraversal>),
+    Dedup,
+    Limit(u64),
+    Skip(u64),
+    Range(u64, u64),
+    Values(Vec<String>),
+    ValueMap(Vec<String>),
+    Id,
+    Label,
+    Properties(Vec<String>),
+    Count,
+    Sum,
+    Min,
+    Max,
+    Mean,
+    Select(Vec<String>),
+    Project(Vec<String>),
+    Path,
+    SimplePath,
+    CyclicPath,
+    Repeat(Box<GremlinTraversal>),
+    Times(u32),
+    Until(Box<GremlinTraversal>),
+    Emit,
+    Union(Vec<GremlinTraversal>),
     Choose(
         Box<GremlinTraversal>,
         Box<GremlinTraversal>,
         Option<Box<GremlinTraversal>>,
     ),
-    Coalesce(Vec<GremlinTraversal>), // coalesce(t1, t2, ...)
-
-    // Side effect steps
-    As(String),        // as('label')
-    By(ByModifier),    // by('key') or by(traversal)
-    Aggregate(String), // aggregate('label')
-    Store(String),     // store('label')
-    Group,             // group()
-    GroupCount,        // groupCount()
-
-    // Terminal steps
-    ToList, // toList()
-    ToSet,  // toSet()
-    Next,   // next()
-    Fold,   // fold()
+    Coalesce(Vec<GremlinTraversal>),
+    As(String),
+    By(ByModifier),
+    Aggregate(String),
+    Store(String),
+    Group,
+    GroupCount,
+    ToList,
+    ToSet,
+    Next,
+    Fold,
 }
 
-/// Value in Gremlin predicates
 #[derive(Debug, Clone, PartialEq)]
 pub enum GremlinValue {
     String(String),
@@ -164,27 +101,25 @@ pub enum GremlinValue {
     Predicate(GremlinPredicate),
 }
 
-/// Gremlin predicates for comparisons
 #[derive(Debug, Clone, PartialEq)]
 pub enum GremlinPredicate {
-    Eq(Box<GremlinValue>),                         // eq(value)
-    Neq(Box<GremlinValue>),                        // neq(value)
-    Lt(Box<GremlinValue>),                         // lt(value)
-    Lte(Box<GremlinValue>),                        // lte(value)
-    Gt(Box<GremlinValue>),                         // gt(value)
-    Gte(Box<GremlinValue>),                        // gte(value)
-    Between(Box<GremlinValue>, Box<GremlinValue>), // between(a, b)
-    Inside(Box<GremlinValue>, Box<GremlinValue>),  // inside(a, b)
-    Outside(Box<GremlinValue>, Box<GremlinValue>), // outside(a, b)
-    Within(Vec<GremlinValue>),                     // within(a, b, c)
-    Without(Vec<GremlinValue>),                    // without(a, b, c)
-    StartingWith(String),                          // startingWith('prefix')
-    EndingWith(String),                            // endingWith('suffix')
-    Containing(String),                            // containing('substring')
-    Regex(String),                                 // regex('pattern')
+    Eq(Box<GremlinValue>),
+    Neq(Box<GremlinValue>),
+    Lt(Box<GremlinValue>),
+    Lte(Box<GremlinValue>),
+    Gt(Box<GremlinValue>),
+    Gte(Box<GremlinValue>),
+    Between(Box<GremlinValue>, Box<GremlinValue>),
+    Inside(Box<GremlinValue>, Box<GremlinValue>),
+    Outside(Box<GremlinValue>, Box<GremlinValue>),
+    Within(Vec<GremlinValue>),
+    Without(Vec<GremlinValue>),
+    StartingWith(String),
+    EndingWith(String),
+    Containing(String),
+    Regex(String),
 }
 
-/// By modifier for grouping/ordering
 #[derive(Debug, Clone)]
 pub enum ByModifier {
     Key(String),
@@ -192,58 +127,44 @@ pub enum ByModifier {
     Order(OrderDirection),
 }
 
-/// Order direction for by()
 #[derive(Debug, Clone)]
 pub enum OrderDirection {
     Asc,
     Desc,
 }
 
-/// Gremlin parser
 pub struct GremlinParser<'a> {
     input: &'a str,
     pos: usize,
 }
 
 impl<'a> GremlinParser<'a> {
-    /// Create a new parser
     pub fn new(input: &'a str) -> Self {
         Self { input, pos: 0 }
     }
 
-    /// Parse a Gremlin query string
     pub fn parse(input: &str) -> Result<GremlinTraversal, GremlinError> {
         let mut parser = GremlinParser::new(input);
         parser.parse_traversal()
     }
 
-    /// Parse a full traversal
     fn parse_traversal(&mut self) -> Result<GremlinTraversal, GremlinError> {
         self.skip_whitespace();
-
-        // Determine source
         let source = if self.consume_if("g.") {
             TraversalSource::Graph
-        } else if self.consume_if("__.") {
-            TraversalSource::Anonymous
-        } else if self.consume_if("__") {
-            // Just __ without dot - valid anonymous start
+        } else if self.consume_if("__.") || self.consume_if("__") {
             TraversalSource::Anonymous
         } else {
             return Err(self.error("Expected 'g.' or '__' at start of traversal"));
         };
 
         let mut steps = Vec::new();
-
-        // Parse steps
         loop {
             self.skip_whitespace();
 
             if self.is_at_end() || self.peek() == Some(')') || self.peek() == Some(',') {
                 break;
             }
-
-            // Skip dots between steps
             self.consume_if(".");
 
             self.skip_whitespace();
@@ -259,12 +180,10 @@ impl<'a> GremlinParser<'a> {
         Ok(GremlinTraversal { source, steps })
     }
 
-    /// Parse a single step
     fn parse_step(&mut self) -> Result<GremlinStep, GremlinError> {
         let name = self.parse_identifier()?;
 
         match name.as_str() {
-            // Source steps
             "V" => {
                 self.expect('(')?;
                 let id = self.parse_optional_string_arg()?;
@@ -277,8 +196,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::E(id))
             }
-
-            // Traversal steps
             "out" => {
                 self.expect('(')?;
                 let label = self.parse_optional_string_arg()?;
@@ -335,8 +252,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::OtherV)
             }
-
-            // Filter steps
             "has" => {
                 self.expect('(')?;
                 let key = self.parse_string()?;
@@ -394,8 +309,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::Range(from, to))
             }
-
-            // Map steps
             "values" => {
                 self.expect('(')?;
                 let keys = self.parse_string_list()?;
@@ -476,8 +389,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::CyclicPath)
             }
-
-            // Branch steps
             "repeat" => {
                 self.expect('(')?;
                 let inner = self.parse_inner_traversal()?;
@@ -501,8 +412,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::Emit)
             }
-
-            // Side effect steps
             "as" => {
                 self.expect('(')?;
                 let label = self.parse_string()?;
@@ -531,8 +440,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::GroupCount)
             }
-
-            // Terminal steps
             "toList" => {
                 self.expect('(')?;
                 self.expect(')')?;
@@ -558,26 +465,18 @@ impl<'a> GremlinParser<'a> {
         }
     }
 
-    /// Parse an inner traversal (for repeat, where, etc.)
     fn parse_inner_traversal(&mut self) -> Result<GremlinTraversal, GremlinError> {
         self.skip_whitespace();
-
-        // Check if it starts with __ or g.
         if self.input[self.pos..].starts_with("__") || self.input[self.pos..].starts_with("g.") {
             return self.parse_traversal();
         }
-
-        // Otherwise, create anonymous traversal from steps
         let mut steps = Vec::new();
-
         loop {
             self.skip_whitespace();
 
             if self.is_at_end() || self.peek() == Some(')') {
                 break;
             }
-
-            // Skip dots between steps
             self.consume_if(".");
 
             self.skip_whitespace();
@@ -595,8 +494,6 @@ impl<'a> GremlinParser<'a> {
             steps,
         })
     }
-
-    // Helper methods
 
     fn skip_whitespace(&mut self) {
         while let Some(c) = self.peek() {
@@ -671,7 +568,7 @@ impl<'a> GremlinParser<'a> {
                 return Ok(s);
             }
             if c == '\\' {
-                self.pos += 2; // Skip escape
+                self.pos += 2;
             } else {
                 self.pos += 1;
             }
@@ -687,7 +584,6 @@ impl<'a> GremlinParser<'a> {
         } else if self.peek() == Some('\'') || self.peek() == Some('"') {
             Ok(Some(self.parse_string()?))
         } else {
-            // Could be unquoted ID
             let start = self.pos;
             while let Some(c) = self.peek() {
                 if c.is_alphanumeric() || c == '_' || c == ':' || c == '.' || c == '-' {
@@ -752,21 +648,15 @@ impl<'a> GremlinParser<'a> {
 
     fn parse_value(&mut self) -> Result<GremlinValue, GremlinError> {
         self.skip_whitespace();
-
-        // String
         if self.peek() == Some('\'') || self.peek() == Some('"') {
             return Ok(GremlinValue::String(self.parse_string()?));
         }
-
-        // Boolean
         if self.consume_if("true") {
             return Ok(GremlinValue::Boolean(true));
         }
         if self.consume_if("false") {
             return Ok(GremlinValue::Boolean(false));
         }
-
-        // Number
         let start = self.pos;
         if self.peek() == Some('-') {
             self.pos += 1;
@@ -802,9 +692,7 @@ impl<'a> GremlinParser<'a> {
 }
 
 impl GremlinTraversal {
-    /// Convert Gremlin traversal to QueryExpr
     pub fn to_query_expr(&self) -> QueryExpr {
-        // Build graph pattern from steps
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         let mut filters = Vec::new();
@@ -832,8 +720,6 @@ impl GremlinTraversal {
                 }
                 GremlinStep::HasLabel(label) => {
                     if let Some(last) = nodes.last_mut() {
-                        // Normalize common pentest aliases; otherwise pass
-                        // the user's label through unchanged.
                         let lower = label.to_lowercase();
                         last.node_label = Some(match lower.as_str() {
                             "vuln" => "vulnerability".to_string(),
@@ -857,7 +743,7 @@ impl GremlinTraversal {
                                 GremlinValue::Integer(i) => Value::Integer(*i),
                                 GremlinValue::Float(f) => Value::Float(*f),
                                 GremlinValue::Boolean(b) => Value::Boolean(*b),
-                                GremlinValue::Predicate(_) => Value::Null, // Predicates handled separately
+                                GremlinValue::Predicate(_) => Value::Null,
                             },
                         }
                     } else {
@@ -875,9 +761,6 @@ impl GremlinTraversal {
                         GremlinStep::Both(_) => EdgeDirection::Both,
                         _ => EdgeDirection::Outgoing,
                     };
-
-                    // Normalize camelCase / shorthand to snake_case for
-                    // legacy aliases; otherwise pass label through.
                     let edge_label = label.as_ref().map(|l| {
                         let lower = l.to_lowercase();
                         match lower.as_str() {
@@ -912,10 +795,7 @@ impl GremlinTraversal {
 
                     current_alias = new_alias;
                 }
-                GremlinStep::Limit(_n) => {
-                    // Note: limit is handled at execution time, not in GraphQuery
-                    // Store in execution context if needed
-                }
+                GremlinStep::Limit(_n) => {}
                 GremlinStep::Values(keys) => {
                     for key in keys {
                         projections.push(Projection::from_field(FieldRef::NodeProperty {
@@ -925,7 +805,6 @@ impl GremlinTraversal {
                     }
                 }
                 GremlinStep::Count => {
-                    // Count is an aggregation, add a marker projection
                     projections.push(Projection::Field(
                         FieldRef::NodeId {
                             alias: current_alias.clone(),
@@ -942,15 +821,11 @@ impl GremlinTraversal {
                 _ => {}
             }
         }
-
-        // If no projections, return all node properties
         if projections.is_empty() {
             projections.push(Projection::from_field(FieldRef::NodeId {
                 alias: current_alias.clone(),
             }));
         }
-
-        // Fold multiple filters into nested And
         let combined_filter = if filters.is_empty() {
             None
         } else {

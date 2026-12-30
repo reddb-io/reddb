@@ -1,4 +1,3 @@
-//! Entity representation and MVCC read conformance, shared with browser workers.
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

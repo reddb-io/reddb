@@ -1,4 +1,3 @@
-// Test-only catalog reconstruction; public stored-data queries remain pending.
 import init, { catalogSnapshotFixture, verifyCatalogSnapshot } from './wasm/conformance.js'
 
 self.onmessage = async ({ data }) => {

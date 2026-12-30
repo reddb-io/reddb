@@ -1,129 +1,44 @@
-//! `AnswerCacheKey` — pure key derivation and TTL policy for the ASK
-//! answer cache.
-//!
-//! Issue #403 (PRD #391): an opt-in answer cache lets ASK skip the LLM
-//! when the same question lands against the same data under the same
-//! determinism knobs. The cache is keyed by
-//! `hash(tenant, user_scope, question, provider, model, temperature,
-//! seed, sources_fingerprint)` and gated by per-query `CACHE TTL '5m'`
-//! / `NOCACHE` clauses on top of deployment defaults.
-//!
-//! Deep module: no I/O, no clock, no storage. The caller hands in the
-//! identity scope, the determinism-resolved request shape (`Applied`
-//! from #400 in real wiring, plain fields here so the module stays
-//! decoupled), and the source fingerprint that retrieval (#398) already
-//! computes. We return a stable lowercase-hex SHA-256 key and, given
-//! `Mode` + `Settings`, an effective TTL.
-//!
-//! ## Why the module owns these decisions
-//!
-//! The cache key is a security boundary: cross-tenant key collisions
-//! leak answers. Pinning the canonical form here — with tests around
-//! the per-tenant scope, around `Some(0)` vs `None` seed, around
-//! `temperature` float canonicalisation — keeps the key derivation in
-//! one place a reviewer can audit. The wiring slice that follows can
-//! treat the key as an opaque string.
-//!
-//! ## Key canonical form
-//!
-//! Fields are concatenated in fixed order, each after its length in bytes
-//! (`u64`, little-endian):
-//!
-//! ```text
-//! tenant | user | question | provider | model | temperature | seed
-//!     | fingerprint
-//! ```
-//!
-//! - `temperature` serializes as `"none"` when absent, otherwise as the
-//!   shortest round-tripping IEEE-754 representation produced by Rust's
-//!   `{}` formatter (`0`, `0.5`, etc.). `0` and `none` are distinct.
-//! - `seed` serializes as `"none"` when absent, otherwise as the decimal
-//!   `u64`. `0` and `none` are distinct (guards against the same kind
-//!   of `unwrap_or(0)` regression `DeterminismDecider` already pins).
-//! - A question, tenant or user name can hold any character, also through
-//!   HTTP and MCP. The lengths keep the concatenation injective.
-
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-/// Identity scope. `tenant` is mandatory; `user` is empty when the
-/// cache should be tenant-wide. Anonymous / embedded callers with no
-/// auth context pass empty strings for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope<'a> {
     pub tenant: &'a str,
     pub user: &'a str,
 }
 
-/// All inputs that determine which answer a given call would receive.
-/// Re-evaluating against a changed `temperature`, `seed`, `model`, or
-/// `sources_fingerprint` must miss the cache, so each appears verbatim
-/// in the key.
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
     pub question: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
-    /// The temperature actually sent to the provider — i.e. what
-    /// `DeterminismDecider::decide` returned, not what the user asked
-    /// for.
     pub temperature: Option<f32>,
-    /// The seed actually sent — same caveat as `temperature`.
     pub seed: Option<u64>,
-    /// Opaque stable fingerprint over the retrieved sources (URNs +
-    /// content versions). The retrieval layer (#398) owns the format.
     pub sources_fingerprint: &'a str,
 }
 
-/// Per-query `CACHE TTL '...'` / `NOCACHE` clause, parsed from the SQL
-/// surface. Default-constructed `Mode` is [`Mode::Default`], which
-/// means "fall back to settings".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    /// No per-query opinion. The effective behaviour comes from
-    /// [`Settings::enabled`] / [`Settings::default_ttl`].
     #[default]
     Default,
-    /// `ASK '...' CACHE TTL '5m'` — populate and consult the cache
-    /// with this TTL regardless of the global default.
     Cache(Duration),
-    /// `ASK '...' NOCACHE` — bypass the cache entirely on this call.
     NoCache,
 }
 
-/// Deployment-level cache settings, surfaced via `ask.cache.*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
-    /// `ask.cache.enabled` (default `false`).
     pub enabled: bool,
-    /// `ask.cache.default_ttl`. `None` means "no default TTL"; queries
-    /// must opt in with `CACHE TTL '...'` to populate the cache.
     pub default_ttl: Option<Duration>,
-    /// `ask.cache.max_entries`. Not consulted here — the eviction
-    /// policy lives in the cache store. Exposed for completeness.
     pub max_entries: usize,
 }
 
-/// What the cache wrapper should do for a single ASK call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Skip the cache entirely (do not read, do not write).
     Bypass,
-    /// Consult the cache; on miss, populate with `ttl`.
     Use { ttl: Duration },
 }
 
-/// Combine the per-query [`Mode`] with deployment [`Settings`] to get
-/// the effective behaviour for this call.
-///
-/// Rules:
-/// - `NOCACHE` always wins (explicit user opt-out).
-/// - `CACHE TTL t` always wins when present (explicit user opt-in;
-///   the deployment toggle does NOT gate per-query opt-in, only the
-///   silent default).
-/// - `Default` + `enabled=true` + `default_ttl=Some(t)` → use, ttl=t.
-/// - `Default` + anything else → bypass.
 pub fn decide(mode: Mode, settings: Settings) -> Decision {
     match mode {
         Mode::NoCache => Decision::Bypass,
@@ -135,12 +50,6 @@ pub fn decide(mode: Mode, settings: Settings) -> Decision {
     }
 }
 
-/// Derive the lowercase-hex SHA-256 cache key for one ASK call.
-///
-/// The key is a function of identity scope + request-shape inputs. It
-/// does NOT include the TTL — two calls with the same identity and
-/// shape collide on the same entry regardless of how long that entry
-/// will live, which is the correct hit/miss semantic.
 pub fn derive_key(scope: Scope<'_>, inputs: Inputs<'_>) -> String {
     let mut hasher = Sha256::new();
     for part in [
@@ -153,7 +62,6 @@ pub fn derive_key(scope: Scope<'_>, inputs: Inputs<'_>) -> String {
         &format_seed(inputs.seed),
         inputs.sources_fingerprint,
     ] {
-        // With its length, no part can imitate the next one.
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
@@ -179,12 +87,6 @@ fn format_seed(s: Option<u64>) -> String {
     }
 }
 
-/// Parse a TTL literal from `CACHE TTL '<lit>'`.
-///
-/// Accepts `<integer><unit>` with units `s` (seconds), `m` (minutes),
-/// `h` (hours), `d` (days). Whitespace is not allowed. The integer
-/// must be > 0; a zero TTL would mean "expire immediately" which is a
-/// foot-gun the parser refuses on the user's behalf.
 pub fn parse_ttl(literal: &str) -> Result<Duration, TtlParseError> {
     if literal.is_empty() {
         return Err(TtlParseError::Empty);
@@ -212,9 +114,6 @@ pub fn parse_ttl(literal: &str) -> Result<Duration, TtlParseError> {
     Ok(Duration::from_secs(secs))
 }
 
-/// Why [`parse_ttl`] rejected a literal. Named variants so the runtime
-/// can map each to a deterministic error message without a stringly
-/// typed switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtlParseError {
     Empty,
@@ -248,14 +147,11 @@ mod tests {
         }
     }
 
-    // ---- key: determinism & scope separation -------------------------
-
     #[test]
     fn key_is_deterministic_across_calls() {
         let k1 = derive_key(scope(), inputs());
         let k2 = derive_key(scope(), inputs());
         assert_eq!(k1, k2);
-        // sha256 hex is 64 chars.
         assert_eq!(k1.len(), 64);
         assert!(k1
             .chars()
@@ -335,8 +231,6 @@ mod tests {
         assert_ne!(anon, named);
     }
 
-    // ---- key: every input field actually feeds the digest ------------
-
     #[test]
     fn key_changes_with_question() {
         let mut i = inputs();
@@ -394,8 +288,6 @@ mod tests {
         );
     }
 
-    // ---- key: None vs Some(0) for optional knobs ---------------------
-
     #[test]
     fn temperature_none_distinct_from_zero() {
         let mut i = inputs();
@@ -419,14 +311,8 @@ mod tests {
         assert_ne!(none, zero);
     }
 
-    // ---- key: pin the canonical form against accidental change ------
-
     #[test]
     fn key_pinned_against_known_value() {
-        // If the canonical form ever changes (delimiter, field order,
-        // float/seed serialization), this test will fail loudly. Update
-        // the literal only on a deliberate schema bump and bump
-        // ask.cache.max_entries-style call sites accordingly.
         let scope = Scope {
             tenant: "t",
             user: "u",
@@ -440,15 +326,11 @@ mod tests {
             sources_fingerprint: "f",
         };
         let key = derive_key(scope, i);
-        // SHA-256 of t, u, q, p, m, 0, 1 and f, each after its length in
-        // eight bytes, lowest first.
         assert_eq!(
             key,
             "9b61ded362370ab61427cf8ec441f4c13f38f3b45508ae10f577fa563528cd0e"
         );
     }
-
-    // ---- decide(): TTL policy ---------------------------------------
 
     #[test]
     fn decide_nocache_always_bypasses() {
@@ -521,8 +403,6 @@ mod tests {
         );
     }
 
-    // ---- parse_ttl() ------------------------------------------------
-
     #[test]
     fn parse_ttl_seconds() {
         assert_eq!(parse_ttl("30s").unwrap(), Duration::from_secs(30));
@@ -550,8 +430,6 @@ mod tests {
 
     #[test]
     fn parse_ttl_zero_rejected() {
-        // 0s is a foot-gun: an entry that expires the instant it's
-        // written. Refuse it so misconfiguration shows up at parse time.
         assert_eq!(parse_ttl("0s"), Err(TtlParseError::ZeroTtl));
     }
 
@@ -573,22 +451,17 @@ mod tests {
 
     #[test]
     fn parse_ttl_whitespace_rejected() {
-        // The SQL surface strips quotes already; we should not be
-        // lenient about embedded whitespace inside the literal.
         assert_eq!(parse_ttl("5 m"), Err(TtlParseError::UnknownUnit));
         assert_eq!(parse_ttl(" 5m"), Err(TtlParseError::MissingNumber));
     }
 
     #[test]
     fn parse_ttl_negative_rejected() {
-        // Leading '-' is not a digit, so position(!is_ascii_digit) =
-        // 0 → MissingNumber. Pinned for clarity.
         assert_eq!(parse_ttl("-5m"), Err(TtlParseError::MissingNumber));
     }
 
     #[test]
     fn parse_ttl_invalid_number_rejected() {
-        // u64 overflow at the integer parse step.
         assert_eq!(
             parse_ttl("99999999999999999999s"),
             Err(TtlParseError::InvalidNumber)
@@ -597,21 +470,15 @@ mod tests {
 
     #[test]
     fn parse_ttl_overflow_on_unit_multiplication() {
-        // Large number that fits in u64 but overflows once multiplied
-        // by 86_400.
         let max_d = u64::MAX / 86_400 + 1;
         let lit = format!("{}d", max_d);
         assert_eq!(parse_ttl(&lit), Err(TtlParseError::Overflow));
     }
 
-    // ---- mode default ----------------------------------------------
-
     #[test]
     fn mode_default_is_inherit() {
         assert_eq!(Mode::default(), Mode::Default);
     }
-
-    // ---- determinism across modes ----------------------------------
 
     #[test]
     fn decide_is_deterministic_across_calls() {

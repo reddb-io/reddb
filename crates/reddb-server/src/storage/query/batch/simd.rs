@@ -1,23 +1,3 @@
-//! SIMD-accelerated reducers over the batch layer.
-//!
-//! Runtime CPU-feature detection picks the widest available ISA
-//! (`avx2` on modern x86_64, falling back to scalar). All entry
-//! points have a safe scalar path so ARM / other architectures keep
-//! working without `#[cfg(target_arch = "...")]` churn on the caller
-//! side.
-//!
-//! Covered:
-//! * `sum_f64`, `sum_i64`
-//! * `min_f64`, `max_f64`
-//! * `filter_gt_f64` — scan a column, emit a bitmap where value > threshold
-//!
-//! Each function has a scalar-only sibling (`*_scalar`) used by the
-//! tests as ground truth and as fallback on unsupported CPUs.
-
-// -------------------------------------------------------------------------
-// Scalar implementations — always available.
-// -------------------------------------------------------------------------
-
 #[inline]
 pub fn sum_f64_scalar(data: &[f64]) -> f64 {
     let mut acc = 0.0f64;
@@ -62,10 +42,6 @@ pub fn max_f64_scalar(data: &[f64]) -> f64 {
 pub fn filter_gt_f64_scalar(data: &[f64], threshold: f64) -> Vec<bool> {
     data.iter().map(|v| *v > threshold).collect()
 }
-
-// -------------------------------------------------------------------------
-// Runtime dispatch.
-// -------------------------------------------------------------------------
 
 pub fn sum_f64(data: &[f64]) -> f64 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -127,12 +103,6 @@ pub fn filter_gt_f64(data: &[f64], threshold: f64) -> Vec<bool> {
     filter_gt_f64_scalar(data, threshold)
 }
 
-// -------------------------------------------------------------------------
-// AVX2 implementations. Each helper sums / scans 4× f64 or 4× i64 at a
-// time (AVX2 is 256-bit wide). Tail elements go through the scalar
-// path.
-// -------------------------------------------------------------------------
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn sum_f64_avx2(data: &[f64]) -> f64 {
@@ -149,7 +119,6 @@ unsafe fn sum_f64_avx2(data: &[f64]) -> f64 {
         acc = _mm256_add_pd(acc, v);
         i += 4;
     }
-    // Horizontal reduction.
     let mut tmp = [0.0f64; 4];
     _mm256_storeu_pd(tmp.as_mut_ptr(), acc);
     let mut total = tmp[0] + tmp[1] + tmp[2] + tmp[3];
@@ -330,7 +299,6 @@ mod tests {
 
     #[test]
     fn tail_elements_are_included_in_sum() {
-        // 5 elements — fits one AVX2 lane plus a scalar tail.
         let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         assert_eq!(sum_f64(&data), 15.0);
     }

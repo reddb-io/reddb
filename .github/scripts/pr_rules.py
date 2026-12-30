@@ -39,15 +39,12 @@ HELP = """This pull request changes the program and has no changeset, so a relea
 Run `pnpm changeset` and commit the new file: `patch` for a repair, `minor` for something new.
 Run `pnpm changeset --empty` instead when nobody who uses RedDB can notice the change."""
 
-
 def needs(changes):
     """Return undescribed program files, selected checks and the kill test warning."""
     program = [path for _, path in changes if PROGRAM.search(path) and not NOT_PROGRAM.search(path)]
-    # A version pull request takes the changesets away.
     described = any(CHANGESET.search(path) for _, path in changes)
     return ([] if described else program, routes(changes),
             any(KILL.search(path) for path in program))
-
 
 def routes(changes):
     selected = set()
@@ -72,10 +69,8 @@ def routes(changes):
             selected.update(("compile", "primitives"))
     return selected
 
-
 def git(*args):
     return subprocess.check_output(["git", *args], text=True, encoding="utf-8", errors="replace")
-
 
 def main(base, head):
     fields = git("diff", "--no-renames", "--name-status", "-z", base, head, "--").split("\0")
@@ -97,10 +92,8 @@ def main(base, head):
     if kill and not KILL_TEST.search(git("diff", base, head, "--", "*.rs")):
         print("::warning::This changes storage, log, recovery or replication and brings no kill test. "
               "Say in the pull request which one covers it.")
-    # Dependabot can't write one. Its updates are part of the next version.
     if missing and os.environ.get("PR_AUTHOR") != "dependabot[bot]":
         raise SystemExit(HELP.format("\n  ".join(missing[:10])))
-
 
 if __name__ == "__main__":
     main(*sys.argv[1:])

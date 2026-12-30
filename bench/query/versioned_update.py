@@ -30,20 +30,16 @@ CHECKPOINT_HANDLER_TIMEOUT_MS = 120_000
 REPORT = "versioned_update.json"
 PROBE_PREFIX = "versioned_update_probe "
 
-
 def query(client, sql):
     return client.request("POST", "/query", {"query": sql})
 
-
 def values(client, sql):
     return [record["values"] for record in query(client, sql)["result"]["records"]]
-
 
 def checked_write(client, sql, expected):
     result = query(client, sql)
     if result.get("affected_rows") != expected:
         raise ProtocolError(f"expected {expected} affected rows for {sql[:120]}: {result}")
-
 
 def first_row_rid(client):
     rows = query(client, f"SELECT id FROM {TABLE} WHERE id = 0")["result"]["records"]
@@ -51,13 +47,11 @@ def first_row_rid(client):
         raise AssertionError(f"expected exactly one visible row with id 0: {rows}")
     return rows[0]["meta"]["rid"]
 
-
 def connect(port):
     client = RedClient("127.0.0.1", port, TABLE)
     client.connection.sock.settimeout(300)
     client.connection.timeout = 300
     return client
-
 
 @contextlib.contextmanager
 def server(binary, folder, log_path, handler_timeout_ms=30_000):
@@ -108,11 +102,9 @@ def server(binary, folder, log_path, handler_timeout_ms=30_000):
             finally:
                 client.close()
         finally:
-            # Measured writes use forced exit before the harness requests a checkpoint.
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=30)
-
 
 def expected_row(row_id, count, updated, changed):
     return {
@@ -123,7 +115,6 @@ def expected_row(row_id, count, updated, changed):
         "k4": row_id * 7,
         "payload": int(not changed and row_id < updated),
     }
-
 
 def verify(client, count, updated, changed, indexes):
     actual = values(client, f"SELECT {COLUMNS} FROM {TABLE} ORDER BY id")
@@ -147,7 +138,6 @@ def verify(client, count, updated, changed, indexes):
         if changed and values(client, f"SELECT id FROM {TABLE} WHERE k1 = 0"):
             raise AssertionError("retired secondary key is still visible")
 
-
 def seed(binary, folder, log, count):
     folder.mkdir()
     with server(binary, folder, log) as (client, _, _):
@@ -160,7 +150,6 @@ def seed(binary, folder, log, count):
         verify(client, count, 0, False, 0)
         client.request("POST", "/checkpoint")
 
-
 def add_indexes(binary, folder, log, base, indexes):
     shutil.copytree(base, folder)
     with server(binary, folder, log) as (client, _, _):
@@ -168,12 +157,10 @@ def add_indexes(binary, folder, log, base, indexes):
             query(client, f"CREATE INDEX update_k{index} ON {TABLE} (k{index}) USING BTREE")
         client.request("POST", "/checkpoint")
 
-
 def read_continuously(port, count, stop, ready):
     client = connect(port)
     try:
         completed = 0
-        # This row is outside the writer's range.
         expected = [{"id": count - 1, "payload": 0}]
         while not stop.is_set():
             actual = values(client, f"SELECT id,payload FROM {TABLE} WHERE k1 = {count - 1}")
@@ -185,13 +172,11 @@ def read_continuously(port, count, stop, ready):
     finally:
         client.close()
 
-
 def process_peak(process, stop):
     peak = process.memory_info().rss
     while not stop.wait(0.02):
         peak = max(peak, process.memory_info().rss)
     return peak
-
 
 def measure(client, port, process, count, updated, batch, changed, reader, indexed_target):
     assignment = f"k1 = k1 + {count}" if changed else "payload = payload + 1"
@@ -242,7 +227,6 @@ def measure(client, port, process, count, updated, batch, changed, reader, index
         "reader_verified_queries": reads,
     }
 
-
 def read_probe(path, statements):
     entries = [
         json.loads(line.split(PROBE_PREFIX, 1)[1])
@@ -255,11 +239,8 @@ def read_probe(path, statements):
         raise RuntimeError(f"{path}: expected {statements} probe summaries, found {len(entries)}")
     return {field: sum(entry[field] for entry in entries) for field in entries[0]}
 
-
 def run_case(binary, fixture, log, recovery_log, args, indexes, profile, changed, reader):
     batch = args.updated if profile == "bulk" else args.batch
-    # Copy the entire stopped data directory so sidecars and the persisted
-    # index topology are identical for the reference and candidate.
     folder = log.with_suffix("")
     shutil.copytree(fixture, folder)
     try:
@@ -286,7 +267,6 @@ def run_case(binary, fixture, log, recovery_log, args, indexes, profile, changed
     finally:
         shutil.rmtree(folder)
 
-
 def cases(main_only):
     if main_only:
         return [(4, "batch", False, False)]
@@ -298,12 +278,10 @@ def cases(main_only):
         if indexes or not changed
     ] + [(4, profile, False, True) for profile in ("batch", "bulk")]
 
-
 def ratio_interval(ratios):
     randomizer = random.Random(74)
     medians = sorted(statistics.median(randomizer.choices(ratios, k=len(ratios))) for _ in range(10000))
     return {"median": statistics.median(ratios), "bootstrap_95": [medians[250], medians[9749]]}
-
 
 def summarize(runs, paired):
     summary = {}
@@ -327,13 +305,11 @@ def summarize(runs, paired):
             }
     return summary
 
-
 def engine(binary, revision):
     return {
         "revision": revision, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "version": subprocess.check_output([str(binary), "--version"], text=True).strip(),
     }
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -424,7 +400,6 @@ def main():
         raise
     finally:
         save()
-
 
 if __name__ == "__main__":
     main()

@@ -1,7 +1,3 @@
-//! Resume a returning hot mirror from the owner's bounded logical WAL.
-//! A durable mirror cursor can resume only from a matching retained record.
-//! Without that proof a row count only selects a candidate suffix. Both the
-//! base and final images must match.
 use super::*;
 use prost::Message;
 use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
@@ -13,8 +9,6 @@ pub(super) use mirror_digest::MirrorBase;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_BATCHES: usize = 16_384;
-// Protect a bounded tail per active range so hot ranges in a multi-collection
-// cluster cannot evict quiet ranges' position anchors during partitions.
 const MIN_PROTECTED_BATCHES_PER_RANGE: usize = 8;
 const MAX_SUFFIX: usize = 16 * 1024 * 1024;
 const MAX_RECORDS: u64 = 16_384;
@@ -24,9 +18,6 @@ pub(super) enum WalBase<'a> {
     Verified(&'a RangeOwnership, BTreeMap<u64, blake3::Hash>),
 }
 
-// A concurrent write is not a gap in the retained WAL. The fallback
-// snapshot would wait for this same lock. Let the writer finish, then
-// check placement and LSN under the lock before choosing either path.
 fn position_guard(lock: &Mutex<RangeWriteState>) -> parking_lot::MutexGuard<'_, RangeWriteState> {
     if let Some(guard) = lock.try_lock() {
         return guard;
@@ -50,8 +41,6 @@ struct Batch {
     records: u64,
     inserts: u64,
     has_delete: bool,
-    // Payload hash of the record at `last`. A mirror stores the same hash
-    // with its position, which ties that position to this retained record.
     tail: [u8; 32],
     fragments: Arc<Vec<u8>>,
     from_replica: bool,
@@ -95,9 +84,6 @@ impl RecoveryWal {
     }
 
     fn evict_one(&mut self) -> bool {
-        // Prefer evicting the globally oldest batch from a range that holds
-        // more than `MIN_PROTECTED_BATCHES_PER_RANGE` batches, so quiet ranges
-        // retain their position anchors under heavy load on unrelated ranges.
         let victim = self
             .ranges
             .iter()
@@ -170,8 +156,6 @@ impl RecoveryWal {
         }
     }
 
-    // Only clone references under the lock. Concurrent writes beyond the
-    // captured watermark are handled by the normal live replication queue.
     fn suffix(&self, req: &mut ClusterRangeWalRequest, missing: u64) -> Option<Suffix> {
         let mut suffix = Suffix::default();
         let mut bytes = 0;
@@ -200,8 +184,6 @@ impl RecoveryWal {
                 return None;
             }
             needed = needed.checked_sub(b.inserts)?;
-            // The predecessor may only contribute a prefix we applied
-            // durably as a mirror. Never splice in an older local owner.
             if b.from_replica {
                 suffix.predecessor_lsn = suffix.predecessor_lsn.max(b.last);
             } else if suffix.predecessor_lsn != 0 {
@@ -212,9 +194,6 @@ impl RecoveryWal {
         (needed == 0).then_some(suffix)
     }
 
-    // The batches of one range after the record at `from`, newest first.
-    // `None` unless this owner still retains that exact record and every
-    // batch between it and the target.
     fn since(&self, req: &ClusterRangeWalRequest, from: u64, tail: &[u8]) -> Option<Suffix> {
         if req.target_lsn.checked_sub(from)? > MAX_RECORDS {
             return None;
@@ -230,8 +209,6 @@ impl RecoveryWal {
             if b.last != next || b.term == 0 || b.term > req.term || b.epoch == 0 {
                 return None;
             }
-            // Walk backwards through this owner's local writes, then at
-            // most one prefix applied as a mirror of its direct predecessor.
             if b.from_replica {
                 if b.epoch.checked_add(1) != Some(req.ownership_epoch) {
                     return None;
@@ -254,10 +231,6 @@ impl RecoveryWal {
         None
     }
 
-    /// Return the exact contiguous local owner batches `(record_count, fragments)`
-    /// for `(collection, range_id)` in `(from_lsn..=target_lsn]` written in the
-    /// exact `(epoch, term)` so a newly-snapshotted mirror can catch up live
-    /// concurrent writes atomically at cutover without livelocking on busy ranges.
     pub(super) fn delta_after(
         &self,
         collection: &str,
@@ -304,6 +277,1042 @@ impl RecoveryWal {
         }
         None
     }
+
+    pub(super) fn sibling_delta_after(
+        &self,
+        donor_node_id: &str,
+        candidate_node_id: &str,
+        collection: &str,
+        range_id: u64,
+        epoch: u64,
+        min_term: u64,
+        max_term: u64,
+        from_lsn: u64,
+        target_lsn: u64,
+    ) -> Result<(Vec<(u32, Arc<Vec<u8>>)>, Option<[u8; 32]>), SiblingTailFetchError> {
+        if max_term < min_term || max_term == 0 {
+            return Err(SiblingTailFetchError::TermRegression {
+                donor_node_id: donor_node_id.to_owned(),
+                donor_term: max_term,
+                candidate_node_id: candidate_node_id.to_owned(),
+                candidate_term: min_term,
+            });
+        }
+        if target_lsn == from_lsn {
+            return Ok((Vec::new(), None));
+        }
+        let unavailable = || SiblingTailFetchError::DonorDeltaUnavailable {
+            donor_node_id: donor_node_id.to_owned(),
+            collection: collection.to_owned(),
+            range_id,
+            from_lsn,
+            target_lsn,
+        };
+        let Some(missing) = target_lsn.checked_sub(from_lsn) else {
+            return Err(unavailable());
+        };
+        if missing > MAX_RECORDS {
+            return Err(SiblingTailFetchError::TailDeltaExceedsLimit {
+                missing_records: missing,
+                max_records: MAX_RECORDS,
+            });
+        }
+        let Some(queue) = self.ranges.get(&(collection.to_owned(), range_id)) else {
+            return Err(unavailable());
+        };
+
+        let mut out: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+        let mut bytes = 0usize;
+        let mut next = target_lsn;
+        let mut ceiling_term = max_term;
+        let mut final_tail: Option<[u8; 32]> = None;
+
+        for b in queue.iter().rev() {
+            if b.last > target_lsn {
+                continue;
+            }
+            if b.last != next {
+                return Err(unavailable());
+            }
+            if b.epoch == 0 || b.epoch != epoch {
+                return Err(SiblingTailFetchError::EpochMismatch {
+                    candidate_node_id: candidate_node_id.to_owned(),
+                    candidate_epoch: epoch,
+                    donor_node_id: donor_node_id.to_owned(),
+                    donor_epoch: b.epoch,
+                });
+            }
+            let is_tip = final_tail.is_none();
+            if b.term == 0
+                || b.term < min_term
+                || b.term > ceiling_term
+                || (is_tip && b.term != max_term)
+            {
+                return Err(SiblingTailFetchError::TermRegression {
+                    donor_node_id: donor_node_id.to_owned(),
+                    donor_term: b.term,
+                    candidate_node_id: candidate_node_id.to_owned(),
+                    candidate_term: if is_tip { max_term } else { min_term },
+                });
+            }
+            if is_tip {
+                final_tail = Some(b.tail);
+            }
+            ceiling_term = b.term;
+
+            let Ok(count) = u32::try_from(b.records) else {
+                return Err(unavailable());
+            };
+            if count == 0 {
+                return Err(unavailable());
+            }
+            let Some(batch_start_prev) = b.last.checked_sub(b.records) else {
+                return Err(unavailable());
+            };
+
+            if batch_start_prev < from_lsn {
+                let (sliced_count, sliced_frags) = slice_straddling_sibling_batch(
+                    b,
+                    donor_node_id,
+                    candidate_node_id,
+                    collection,
+                    range_id,
+                    epoch,
+                    min_term,
+                    b.term,
+                    from_lsn,
+                )?;
+                bytes = bytes.saturating_add(sliced_frags.len());
+                if bytes > MAX_SUFFIX {
+                    return Err(unavailable());
+                }
+                out.push((sliced_count, Arc::new(sliced_frags)));
+                out.reverse();
+                return Ok((out, final_tail));
+            }
+
+            bytes = bytes.saturating_add(b.fragments.len());
+            if bytes > MAX_SUFFIX {
+                return Err(unavailable());
+            }
+            out.push((count, Arc::clone(&b.fragments)));
+            next = batch_start_prev;
+            if next == from_lsn {
+                out.reverse();
+                return Ok((out, final_tail));
+            }
+        }
+        Err(unavailable())
+    }
+
+    pub(super) fn frame_sibling_tail_delta(
+        &self,
+        plan: &SiblingTailFetchPlan,
+    ) -> Result<Option<SiblingTailDelta>, SiblingTailFetchError> {
+        let SiblingTailFetchPlan::FetchRequired {
+            collection,
+            range_id,
+            candidate_node_id,
+            donor_node_id,
+            ownership_epoch,
+            candidate_term,
+            donor_term,
+            from_lsn,
+            through_lsn,
+            expected_tail_hash_blake3,
+        } = plan
+        else {
+            return Ok(None);
+        };
+
+        let (batches, tail_opt) = self.sibling_delta_after(
+            donor_node_id,
+            candidate_node_id,
+            collection,
+            *range_id,
+            *ownership_epoch,
+            *candidate_term,
+            *donor_term,
+            *from_lsn,
+            *through_lsn,
+        )?;
+        let Some(tail_hash_blake3) = tail_opt else {
+            return Err(SiblingTailFetchError::DonorDeltaUnavailable {
+                donor_node_id: donor_node_id.clone(),
+                collection: collection.clone(),
+                range_id: *range_id,
+                from_lsn: *from_lsn,
+                target_lsn: *through_lsn,
+            });
+        };
+        if let Some(expected) = expected_tail_hash_blake3 {
+            if tail_hash_blake3 != *expected {
+                return Err(SiblingTailFetchError::ChecksumMismatch {
+                    donor_node_id: donor_node_id.clone(),
+                    expected: *expected,
+                    actual: tail_hash_blake3,
+                });
+            }
+        }
+        let total_records: u64 = batches.iter().map(|(c, _)| u64::from(*c)).sum();
+        let expected_records = through_lsn.saturating_sub(*from_lsn);
+        if total_records == 0 || total_records != expected_records {
+            return Err(SiblingTailFetchError::DonorDeltaUnavailable {
+                donor_node_id: donor_node_id.clone(),
+                collection: collection.clone(),
+                range_id: *range_id,
+                from_lsn: *from_lsn,
+                target_lsn: *through_lsn,
+            });
+        }
+        let record_count = u32::try_from(total_records).map_err(|_| {
+            SiblingTailFetchError::TailDeltaExceedsLimit {
+                missing_records: total_records,
+                max_records: MAX_RECORDS,
+            }
+        })?;
+        let parts: Vec<&[u8]> = batches.iter().map(|(_, frag)| frag.as_slice()).collect();
+        let framed_wal = frame_change_record_fragments(
+            record_count,
+            &parts,
+            DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+        );
+        let payload_checksum_blake3 = *blake3::hash(&framed_wal).as_bytes();
+        Ok(Some(SiblingTailDelta {
+            collection: collection.clone(),
+            range_id: *range_id,
+            donor_node_id: donor_node_id.clone(),
+            ownership_epoch: *ownership_epoch,
+            from_lsn: *from_lsn,
+            through_lsn: *through_lsn,
+            record_count,
+            framed_wal,
+            payload_checksum_blake3,
+            tail_hash_blake3,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingReplicaState {
+    pub node_id: String,
+    pub ownership_epoch: u64,
+    pub applied_term: u64,
+    pub applied_lsn: u64,
+    pub gap_free: bool,
+    pub tail_hash_blake3: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SiblingTailFetchPlan {
+    UpToDate {
+        collection: String,
+        range_id: u64,
+        candidate_node_id: String,
+        ownership_epoch: u64,
+        applied_term: u64,
+        applied_lsn: u64,
+    },
+    FetchRequired {
+        collection: String,
+        range_id: u64,
+        candidate_node_id: String,
+        donor_node_id: String,
+        ownership_epoch: u64,
+        candidate_term: u64,
+        donor_term: u64,
+        from_lsn: u64,
+        through_lsn: u64,
+        expected_tail_hash_blake3: Option<[u8; 32]>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingTailDelta {
+    pub collection: String,
+    pub range_id: u64,
+    pub donor_node_id: String,
+    pub ownership_epoch: u64,
+    pub from_lsn: u64,
+    pub through_lsn: u64,
+    pub record_count: u32,
+    pub framed_wal: Vec<u8>,
+    pub payload_checksum_blake3: [u8; 32],
+    pub tail_hash_blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingTailFetchOutcome {
+    pub candidate_node_id: String,
+    pub donor_node_id: Option<String>,
+    pub records_applied: usize,
+    pub converged_term: u64,
+    pub converged_lsn: u64,
+    pub tail_hash_blake3: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SiblingTailFetchError {
+    InvalidInput {
+        reason: String,
+    },
+    CandidateNotReachable {
+        candidate_node_id: String,
+    },
+    ReplicaHasGap {
+        node_id: String,
+        applied_lsn: u64,
+    },
+    TermRegression {
+        donor_node_id: String,
+        donor_term: u64,
+        candidate_node_id: String,
+        candidate_term: u64,
+    },
+    EpochMismatch {
+        candidate_node_id: String,
+        candidate_epoch: u64,
+        donor_node_id: String,
+        donor_epoch: u64,
+    },
+    ConflictingTailHash {
+        term: u64,
+        lsn: u64,
+        node_a: String,
+        node_b: String,
+    },
+    TailDeltaExceedsLimit {
+        missing_records: u64,
+        max_records: u64,
+    },
+    DonorDeltaUnavailable {
+        donor_node_id: String,
+        collection: String,
+        range_id: u64,
+        from_lsn: u64,
+        target_lsn: u64,
+    },
+    ChecksumMismatch {
+        donor_node_id: String,
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
+    InvalidDeltaPayload {
+        reason: String,
+    },
+    ApplyFailed {
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for SiblingTailFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput { reason } => {
+                write!(f, "invalid sibling tail-fetch input: {reason}")
+            }
+            Self::CandidateNotReachable { candidate_node_id } => {
+                write!(
+                    f,
+                    "promotion candidate {candidate_node_id:?} not in reachable replicas"
+                )
+            }
+            Self::ReplicaHasGap {
+                node_id,
+                applied_lsn,
+            } => write!(
+                f,
+                "surviving replica {node_id:?} reported non-gap-free WAL at LSN {applied_lsn}"
+            ),
+            Self::TermRegression {
+                donor_node_id,
+                donor_term,
+                candidate_node_id,
+                candidate_term,
+            } => write!(
+                f,
+                "term regression between donor {donor_node_id:?} (term {donor_term}) \
+                 and candidate {candidate_node_id:?} (term {candidate_term})"
+            ),
+            Self::EpochMismatch {
+                candidate_node_id,
+                candidate_epoch,
+                donor_node_id,
+                donor_epoch,
+            } => write!(
+                f,
+                "ownership epoch mismatch: candidate {candidate_node_id:?} at epoch \
+                 {candidate_epoch}, donor {donor_node_id:?} at epoch {donor_epoch}"
+            ),
+            Self::ConflictingTailHash {
+                term,
+                lsn,
+                node_a,
+                node_b,
+            } => write!(
+                f,
+                "conflicting BLAKE3 tail hash at (term {term}, LSN {lsn}) between \
+                 {node_a:?} and {node_b:?}"
+            ),
+            Self::TailDeltaExceedsLimit {
+                missing_records,
+                max_records,
+            } => write!(
+                f,
+                "missing sibling tail {missing_records} records exceeds limit {max_records}"
+            ),
+            Self::DonorDeltaUnavailable {
+                donor_node_id,
+                collection,
+                range_id,
+                from_lsn,
+                target_lsn,
+            } => write!(
+                f,
+                "donor {donor_node_id:?} cannot supply contiguous WAL delta \
+                 ({from_lsn}..={target_lsn}] for {collection:?} range {range_id}"
+            ),
+            Self::ChecksumMismatch { donor_node_id, .. } => write!(
+                f,
+                "BLAKE3 checksum mismatch on sibling WAL delta from {donor_node_id:?}"
+            ),
+            Self::InvalidDeltaPayload { reason } => {
+                write!(f, "invalid sibling WAL delta payload: {reason}")
+            }
+            Self::ApplyFailed { reason } => {
+                write!(f, "failed to apply sibling WAL tail delta: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SiblingTailFetchError {}
+
+pub(crate) fn plan_sibling_tail_fetch(
+    collection: &str,
+    range_id: u64,
+    candidate_node_id: &str,
+    reachable_replicas: &[SiblingReplicaState],
+) -> Result<SiblingTailFetchPlan, SiblingTailFetchError> {
+    if collection.trim().is_empty() {
+        return Err(SiblingTailFetchError::InvalidInput {
+            reason: "collection must not be empty".to_owned(),
+        });
+    }
+    if candidate_node_id.trim().is_empty() {
+        return Err(SiblingTailFetchError::InvalidInput {
+            reason: "candidate_node_id must not be empty".to_owned(),
+        });
+    }
+    if reachable_replicas.is_empty() {
+        return Err(SiblingTailFetchError::CandidateNotReachable {
+            candidate_node_id: candidate_node_id.to_owned(),
+        });
+    }
+
+    let mut seen_nodes: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_hashes: BTreeMap<(u64, u64), (&str, [u8; 32])> = BTreeMap::new();
+    for replica in reachable_replicas {
+        if replica.node_id.trim().is_empty() {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: "reachable replica node_id must not be empty".to_owned(),
+            });
+        }
+        if !seen_nodes.insert(replica.node_id.as_str()) {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: format!("duplicate reachable replica {:?}", replica.node_id),
+            });
+        }
+        if replica.ownership_epoch == 0 {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: format!(
+                    "replica {:?} reported zero ownership_epoch",
+                    replica.node_id
+                ),
+            });
+        }
+        if replica.applied_lsn > 0 && replica.applied_term == 0 {
+            return Err(SiblingTailFetchError::InvalidInput {
+                reason: format!(
+                    "replica {:?} reported applied_lsn {} with zero applied_term",
+                    replica.node_id, replica.applied_lsn
+                ),
+            });
+        }
+        if !replica.gap_free {
+            return Err(SiblingTailFetchError::ReplicaHasGap {
+                node_id: replica.node_id.clone(),
+                applied_lsn: replica.applied_lsn,
+            });
+        }
+        if let Some(hash) = replica.tail_hash_blake3 {
+            let key = (replica.applied_term, replica.applied_lsn);
+            if let Some(&(first_node, first_hash)) = seen_hashes.get(&key) {
+                if first_hash != hash {
+                    return Err(SiblingTailFetchError::ConflictingTailHash {
+                        term: replica.applied_term,
+                        lsn: replica.applied_lsn,
+                        node_a: first_node.to_owned(),
+                        node_b: replica.node_id.clone(),
+                    });
+                }
+            } else {
+                seen_hashes.insert(key, (replica.node_id.as_str(), hash));
+            }
+        }
+    }
+
+    let candidate = reachable_replicas
+        .iter()
+        .find(|r| r.node_id == candidate_node_id)
+        .ok_or_else(|| SiblingTailFetchError::CandidateNotReachable {
+            candidate_node_id: candidate_node_id.to_owned(),
+        })?;
+
+    let donor = reachable_replicas
+        .iter()
+        .max_by(|left, right| {
+            left.applied_term
+                .cmp(&right.applied_term)
+                .then_with(|| left.applied_lsn.cmp(&right.applied_lsn))
+                .then_with(|| {
+                    (left.node_id == candidate_node_id).cmp(&(right.node_id == candidate_node_id))
+                })
+                .then_with(|| right.node_id.cmp(&left.node_id))
+        })
+        .expect("invariant: reachable_replicas is non-empty");
+
+    if donor.ownership_epoch != candidate.ownership_epoch {
+        return Err(SiblingTailFetchError::EpochMismatch {
+            candidate_node_id: candidate.node_id.clone(),
+            candidate_epoch: candidate.ownership_epoch,
+            donor_node_id: donor.node_id.clone(),
+            donor_epoch: donor.ownership_epoch,
+        });
+    }
+
+    if donor.node_id == candidate.node_id
+        || (candidate.applied_term == donor.applied_term
+            && candidate.applied_lsn == donor.applied_lsn)
+    {
+        assert_eq!(
+            (candidate.applied_term, candidate.applied_lsn),
+            (donor.applied_term, donor.applied_lsn),
+            "invariant: UpToDate candidate matches highest surviving sibling"
+        );
+        return Ok(SiblingTailFetchPlan::UpToDate {
+            collection: collection.to_owned(),
+            range_id,
+            candidate_node_id: candidate.node_id.clone(),
+            ownership_epoch: candidate.ownership_epoch,
+            applied_term: candidate.applied_term,
+            applied_lsn: candidate.applied_lsn,
+        });
+    }
+
+    if donor.applied_term < candidate.applied_term || candidate.applied_lsn >= donor.applied_lsn {
+        return Err(SiblingTailFetchError::TermRegression {
+            donor_node_id: donor.node_id.clone(),
+            donor_term: donor.applied_term,
+            candidate_node_id: candidate.node_id.clone(),
+            candidate_term: candidate.applied_term,
+        });
+    }
+
+    let missing_records = donor.applied_lsn - candidate.applied_lsn;
+    if missing_records > MAX_RECORDS {
+        return Err(SiblingTailFetchError::TailDeltaExceedsLimit {
+            missing_records,
+            max_records: MAX_RECORDS,
+        });
+    }
+
+    Ok(SiblingTailFetchPlan::FetchRequired {
+        collection: collection.to_owned(),
+        range_id,
+        candidate_node_id: candidate.node_id.clone(),
+        donor_node_id: donor.node_id.clone(),
+        ownership_epoch: candidate.ownership_epoch,
+        candidate_term: candidate.applied_term,
+        donor_term: donor.applied_term,
+        from_lsn: candidate.applied_lsn,
+        through_lsn: donor.applied_lsn,
+        expected_tail_hash_blake3: donor.tail_hash_blake3,
+    })
+}
+
+fn record_matches_range_collection(rec: &ChangeRecord, collection: &str, range_id: u64) -> bool {
+    if rec.range_id != Some(range_id) {
+        return false;
+    }
+    if rec.collection == collection {
+        return true;
+    }
+    rec.op_dedup_payload()
+        .is_some_and(|(target, rid, _)| target == collection && rid == range_id)
+}
+
+fn validate_sibling_record_shape(rec: &ChangeRecord) -> Result<(), SiblingTailFetchError> {
+    if rec.old_key.is_some() || rec.publication.is_some() || rec.entity_kind == RANGE_METRICS_KIND {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "unsupported sibling delta record metadata at LSN {}",
+                rec.lsn
+            ),
+        });
+    }
+    let shape_ok = match rec.operation {
+        ChangeOperation::Insert | ChangeOperation::Update => {
+            rec.entity_bytes.is_some() && rec.refresh_records.is_none()
+        }
+        ChangeOperation::Delete => rec.entity_bytes.is_none() && rec.refresh_records.is_none(),
+        ChangeOperation::Transaction => rec.refresh_records.is_some(),
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "invalid sibling delta operation {:?} payload at LSN {}",
+                rec.operation, rec.lsn
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn slice_straddling_sibling_batch(
+    batch: &Batch,
+    donor_node_id: &str,
+    candidate_node_id: &str,
+    collection: &str,
+    range_id: u64,
+    epoch: u64,
+    min_term: u64,
+    expected_term: u64,
+    from_lsn: u64,
+) -> Result<(u32, Vec<u8>), SiblingTailFetchError> {
+    let unavailable = || SiblingTailFetchError::DonorDeltaUnavailable {
+        donor_node_id: donor_node_id.to_owned(),
+        collection: collection.to_owned(),
+        range_id,
+        from_lsn,
+        target_lsn: batch.last,
+    };
+    if batch.fragments.len() > MAX_SUFFIX {
+        return Err(unavailable());
+    }
+    let Ok(count) = u32::try_from(batch.records) else {
+        return Err(unavailable());
+    };
+    let Some(batch_start_prev) = batch.last.checked_sub(batch.records) else {
+        return Err(unavailable());
+    };
+    let framed = frame_change_record_fragments(count, &[batch.fragments.as_slice()], usize::MAX);
+    let records = decode_change_batch_binary(&framed).map_err(|reason| {
+        SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("failed to decode straddling sibling batch: {reason}"),
+        }
+    })?;
+    if u64::try_from(records.len()).ok() != Some(batch.records) {
+        return Err(unavailable());
+    }
+    for (offset, rec) in records.iter().enumerate() {
+        let Ok(offset_u64) = u64::try_from(offset) else {
+            return Err(unavailable());
+        };
+        let Some(expected_lsn) = batch_start_prev
+            .checked_add(offset_u64)
+            .and_then(|v| v.checked_add(1))
+        else {
+            return Err(unavailable());
+        };
+        if rec.lsn != expected_lsn || !record_matches_range_collection(rec, collection, range_id) {
+            return Err(unavailable());
+        }
+        if rec.ownership_epoch != Some(epoch) {
+            return Err(SiblingTailFetchError::EpochMismatch {
+                candidate_node_id: candidate_node_id.to_owned(),
+                candidate_epoch: epoch,
+                donor_node_id: donor_node_id.to_owned(),
+                donor_epoch: rec.ownership_epoch.unwrap_or(0),
+            });
+        }
+        if rec.term == 0 || rec.term < min_term || rec.term > expected_term {
+            return Err(SiblingTailFetchError::TermRegression {
+                donor_node_id: donor_node_id.to_owned(),
+                donor_term: rec.term,
+                candidate_node_id: candidate_node_id.to_owned(),
+                candidate_term: min_term,
+            });
+        }
+    }
+    let Some(skip_u64) = from_lsn.checked_sub(batch_start_prev) else {
+        return Err(unavailable());
+    };
+    let Ok(skip) = usize::try_from(skip_u64) else {
+        return Err(unavailable());
+    };
+    if skip == 0 || skip >= records.len() {
+        return Err(unavailable());
+    }
+    let suffix = &records[skip..];
+    let Ok(suffix_count) = u32::try_from(suffix.len()) else {
+        return Err(unavailable());
+    };
+    let suffix_frags = encode_change_record_fragments(suffix);
+    Ok((suffix_count, suffix_frags))
+}
+
+fn validate_sibling_rdcb_envelope(
+    framed_wal: &[u8],
+    expected_count: u64,
+) -> Result<(), SiblingTailFetchError> {
+    if framed_wal.len() > MAX_SUFFIX + 14 {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "framed sibling delta size {} exceeds limit {}",
+                framed_wal.len(),
+                MAX_SUFFIX + 14
+            ),
+        });
+    }
+    let header_count = framed_wal
+        .get(6..10)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .map(|bytes| u64::from(u32::from_le_bytes(bytes)))
+        .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+            reason: "framed sibling delta shorter than 10-byte RDCB header".to_owned(),
+        })?;
+    if header_count != expected_count {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("RDCB header record count {header_count} != expected {expected_count}"),
+        });
+    }
+    if framed_wal[5] != 0 {
+        let uncompressed = framed_wal
+            .get(10..14)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            .map(|bytes| usize::try_from(u32::from_le_bytes(bytes)).unwrap_or(usize::MAX))
+            .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+                reason: "compressed sibling delta missing uncompressed length".to_owned(),
+            })?;
+        if uncompressed > MAX_SUFFIX {
+            return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                reason: format!(
+                    "compressed sibling delta claims {uncompressed} bytes (> {MAX_SUFFIX})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_and_verify_sibling_tail_delta(
+    plan: &SiblingTailFetchPlan,
+    delta: &SiblingTailDelta,
+) -> Result<Vec<ChangeRecord>, SiblingTailFetchError> {
+    let SiblingTailFetchPlan::FetchRequired {
+        collection,
+        range_id,
+        candidate_node_id,
+        donor_node_id,
+        ownership_epoch,
+        candidate_term,
+        donor_term,
+        from_lsn,
+        through_lsn,
+        expected_tail_hash_blake3,
+    } = plan
+    else {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: "unexpected sibling delta for up-to-date plan".to_owned(),
+        });
+    };
+
+    if *donor_term < *candidate_term || *donor_term == 0 {
+        return Err(SiblingTailFetchError::TermRegression {
+            donor_node_id: donor_node_id.clone(),
+            donor_term: *donor_term,
+            candidate_node_id: candidate_node_id.clone(),
+            candidate_term: *candidate_term,
+        });
+    }
+    if delta.donor_node_id != *donor_node_id
+        || delta.collection != *collection
+        || delta.range_id != *range_id
+        || delta.from_lsn != *from_lsn
+        || delta.through_lsn != *through_lsn
+    {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: "sibling delta envelope does not match planned range or LSN window".to_owned(),
+        });
+    }
+    if delta.ownership_epoch != *ownership_epoch {
+        return Err(SiblingTailFetchError::EpochMismatch {
+            candidate_node_id: candidate_node_id.clone(),
+            candidate_epoch: *ownership_epoch,
+            donor_node_id: donor_node_id.clone(),
+            donor_epoch: delta.ownership_epoch,
+        });
+    }
+    let expected_count = through_lsn
+        .checked_sub(*from_lsn)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("invalid sibling delta LSN span ({from_lsn}..={through_lsn}]"),
+        })?;
+    if expected_count > MAX_RECORDS {
+        return Err(SiblingTailFetchError::TailDeltaExceedsLimit {
+            missing_records: expected_count,
+            max_records: MAX_RECORDS,
+        });
+    }
+    if u64::from(delta.record_count) != expected_count {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "sibling delta record_count {} != expected {expected_count}",
+                delta.record_count
+            ),
+        });
+    }
+
+    let actual_payload_checksum = *blake3::hash(&delta.framed_wal).as_bytes();
+    if actual_payload_checksum != delta.payload_checksum_blake3 {
+        return Err(SiblingTailFetchError::ChecksumMismatch {
+            donor_node_id: donor_node_id.clone(),
+            expected: delta.payload_checksum_blake3,
+            actual: actual_payload_checksum,
+        });
+    }
+    validate_sibling_rdcb_envelope(&delta.framed_wal, expected_count)?;
+
+    let records = decode_change_batch_binary(&delta.framed_wal).map_err(|reason| {
+        SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!("RDCB decode failed: {reason}"),
+        }
+    })?;
+    if u64::try_from(records.len()).ok() != Some(expected_count) {
+        return Err(SiblingTailFetchError::InvalidDeltaPayload {
+            reason: format!(
+                "decoded {} sibling delta records, expected {expected_count}",
+                records.len()
+            ),
+        });
+    }
+
+    let mut prev_term = *candidate_term;
+    for (offset, rec) in records.iter().enumerate() {
+        let offset_u64 =
+            u64::try_from(offset).map_err(|_| SiblingTailFetchError::InvalidDeltaPayload {
+                reason: "record offset overflow".to_owned(),
+            })?;
+        let expected_lsn = from_lsn
+            .checked_add(offset_u64)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| SiblingTailFetchError::InvalidDeltaPayload {
+                reason: "expected LSN overflow".to_owned(),
+            })?;
+        if rec.lsn != expected_lsn {
+            return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                reason: format!(
+                    "non-contiguous sibling delta LSN: expected {expected_lsn}, got {}",
+                    rec.lsn
+                ),
+            });
+        }
+        if !record_matches_range_collection(rec, collection, *range_id) {
+            return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                reason: format!(
+                    "sibling delta record at LSN {} targeted collection {:?} range {:?}",
+                    rec.lsn, rec.collection, rec.range_id
+                ),
+            });
+        }
+        if rec.ownership_epoch != Some(*ownership_epoch) {
+            return Err(SiblingTailFetchError::EpochMismatch {
+                candidate_node_id: candidate_node_id.clone(),
+                candidate_epoch: *ownership_epoch,
+                donor_node_id: donor_node_id.clone(),
+                donor_epoch: rec.ownership_epoch.unwrap_or(0),
+            });
+        }
+        if rec.term == 0 || rec.term < prev_term || rec.term > *donor_term {
+            return Err(SiblingTailFetchError::TermRegression {
+                donor_node_id: donor_node_id.clone(),
+                donor_term: rec.term,
+                candidate_node_id: candidate_node_id.clone(),
+                candidate_term: prev_term,
+            });
+        }
+        prev_term = rec.term;
+        validate_sibling_record_shape(rec)?;
+    }
+
+    let last_rec = records
+        .last()
+        .expect("invariant: expected_count > 0 guarantees non-empty records");
+    if last_rec.term != *donor_term {
+        return Err(SiblingTailFetchError::TermRegression {
+            donor_node_id: donor_node_id.clone(),
+            donor_term: last_rec.term,
+            candidate_node_id: candidate_node_id.clone(),
+            candidate_term: *donor_term,
+        });
+    }
+    let actual_tail = crate::replication::logical::range_position_hash(last_rec);
+    if actual_tail != delta.tail_hash_blake3 {
+        return Err(SiblingTailFetchError::ChecksumMismatch {
+            donor_node_id: donor_node_id.clone(),
+            expected: delta.tail_hash_blake3,
+            actual: actual_tail,
+        });
+    }
+    if let Some(expected_tail) = expected_tail_hash_blake3 {
+        if actual_tail != *expected_tail {
+            return Err(SiblingTailFetchError::ChecksumMismatch {
+                donor_node_id: donor_node_id.clone(),
+                expected: *expected_tail,
+                actual: actual_tail,
+            });
+        }
+    }
+    Ok(records)
+}
+
+fn apply_sibling_tail_delta_with_records(
+    plan: &SiblingTailFetchPlan,
+    delta: Option<&SiblingTailDelta>,
+    candidate_db: &crate::storage::RedDB,
+    candidate_applier: &LogicalChangeApplier,
+) -> Result<(SiblingTailFetchOutcome, Vec<ChangeRecord>), SiblingTailFetchError> {
+    match plan {
+        SiblingTailFetchPlan::UpToDate {
+            candidate_node_id,
+            applied_term,
+            applied_lsn,
+            ..
+        } => {
+            if delta.is_some() {
+                return Err(SiblingTailFetchError::InvalidDeltaPayload {
+                    reason: "up-to-date sibling tail plan does not accept a delta".to_owned(),
+                });
+            }
+            let current_lsn = candidate_applier.last_applied_lsn();
+            if current_lsn != *applied_lsn {
+                return Err(SiblingTailFetchError::InvalidInput {
+                    reason: format!(
+                        "candidate applier LSN {current_lsn} != planned LSN {applied_lsn}"
+                    ),
+                });
+            }
+            Ok((
+                SiblingTailFetchOutcome {
+                    candidate_node_id: candidate_node_id.clone(),
+                    donor_node_id: None,
+                    records_applied: 0,
+                    converged_term: *applied_term,
+                    converged_lsn: *applied_lsn,
+                    tail_hash_blake3: None,
+                },
+                Vec::new(),
+            ))
+        }
+        SiblingTailFetchPlan::FetchRequired {
+            collection,
+            range_id,
+            candidate_node_id,
+            donor_node_id,
+            ownership_epoch,
+            candidate_term,
+            donor_term,
+            from_lsn,
+            through_lsn,
+            ..
+        } => {
+            let Some(delta) = delta else {
+                return Err(SiblingTailFetchError::DonorDeltaUnavailable {
+                    donor_node_id: donor_node_id.clone(),
+                    collection: collection.clone(),
+                    range_id: *range_id,
+                    from_lsn: *from_lsn,
+                    target_lsn: *through_lsn,
+                });
+            };
+            let current_lsn = candidate_applier.last_applied_lsn();
+            if current_lsn != *from_lsn {
+                return Err(SiblingTailFetchError::InvalidInput {
+                    reason: format!(
+                        "candidate applier LSN {current_lsn} != planned from_lsn {from_lsn}"
+                    ),
+                });
+            }
+            let current_term = candidate_applier.last_applied_term();
+            if current_term > *donor_term {
+                return Err(SiblingTailFetchError::TermRegression {
+                    donor_node_id: donor_node_id.clone(),
+                    donor_term: *donor_term,
+                    candidate_node_id: candidate_node_id.clone(),
+                    candidate_term: current_term,
+                });
+            }
+
+            let records = decode_and_verify_sibling_tail_delta(plan, delta)?;
+            let authority = RangeAuthority {
+                range_id: *range_id,
+                min_term: (*candidate_term).max(current_term),
+                min_ownership_epoch: *ownership_epoch,
+            };
+            let applied = candidate_applier
+                .apply_range_batch(candidate_db, &records, &authority)
+                .map_err(|err| SiblingTailFetchError::ApplyFailed {
+                    reason: err.to_string(),
+                })?;
+
+            assert_eq!(
+                candidate_applier.last_applied_lsn(),
+                *through_lsn,
+                "invariant: candidate applier must reach donor LSN before promotion"
+            );
+            assert_eq!(
+                candidate_applier.last_applied_term(),
+                *donor_term,
+                "invariant: candidate applier must reach donor term before promotion"
+            );
+
+            Ok((
+                SiblingTailFetchOutcome {
+                    candidate_node_id: candidate_node_id.clone(),
+                    donor_node_id: Some(donor_node_id.clone()),
+                    records_applied: applied,
+                    converged_term: *donor_term,
+                    converged_lsn: *through_lsn,
+                    tail_hash_blake3: Some(delta.tail_hash_blake3),
+                },
+                records,
+            ))
+        }
+    }
+}
+
+pub(crate) fn apply_sibling_tail_delta(
+    plan: &SiblingTailFetchPlan,
+    delta: Option<&SiblingTailDelta>,
+    candidate_db: &crate::storage::RedDB,
+    candidate_applier: &LogicalChangeApplier,
+) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
+    let (outcome, _) =
+        apply_sibling_tail_delta_with_records(plan, delta, candidate_db, candidate_applier)?;
+    Ok(outcome)
+}
+
+pub(super) fn fetch_and_apply_sibling_tail(
+    plan: &SiblingTailFetchPlan,
+    donor_wal: &RecoveryWal,
+    candidate_db: &crate::storage::RedDB,
+    candidate_applier: &LogicalChangeApplier,
+) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
+    let delta = donor_wal.frame_sibling_tail_delta(plan)?;
+    apply_sibling_tail_delta(plan, delta.as_ref(), candidate_db, candidate_applier)
 }
 
 fn entity_kind_matches_data(entity: &crate::storage::UnifiedEntity) -> bool {
@@ -331,21 +1340,6 @@ fn entity_kind_matches_data(entity: &crate::storage::UnifiedEntity) -> bool {
     )
 }
 
-/// Admissible live, unbranched entities for WAL-delta recovery and digest
-/// verification across all 6 `EntityKind` variants (backing all 11 RedDB data
-/// models: SQL Table, Hypertable, Document, KV, Config, Probabilistic,
-/// TimeSeries, Vector, Graph Node/Edge, and Queue).
-///
-/// Soundness invariants enforced for every allowed kind:
-/// - `entity.kind.collection() == collection` pins the entity to this collection.
-/// - `entity_kind_matches_data` ensures kind/data variant consistency.
-/// - `entity.logical_id() == entity.id` excludes MVCC versioned successors whose
-///   supersession could touch a different physical ID (admitted separately on
-///   exact-authority position-anchored WAL resume).
-/// - `entity.xmax == 0` excludes tombstones and deleted versions.
-/// - `entity.branch_version().is_none()` excludes branched V14 provenance rows.
-/// - Prometheus remote-write metrics (`__reddb_kind`) use the legacy V10 codec
-///   and remain excluded from V11..V14 digest recovery.
 fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> bool {
     if entity.kind.collection() != collection
         || !entity_kind_matches_data(entity)
@@ -368,8 +1362,6 @@ fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::Unified
     if entity.id.raw() != row.entity_id || !plain_entity(&entity, &row.collection) {
         return None;
     }
-    // Cross-node TimeSeries WAL payloads must carry inline tags (series_id == None)
-    // because series IDs are node-local dictionary indices.
     if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
         if point.series_id.is_some() {
             return None;
@@ -389,9 +1381,6 @@ fn digests(
     rows: &[ChangeRecord],
     inserted: &BTreeSet<u64>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Decode rows using the local store format version they were serialized
-    // with (e.g. V11 vs V14 differ in TimeSeries fields layout), then normalize
-    // and hash every entity in canonical `STORE_VERSION_CURRENT` inside `row_hash`.
     let version = runtime.db().store().format_version();
     let entities = rows
         .iter()
@@ -399,9 +1388,6 @@ fn digests(
     digest_entities(runtime, entities, inserted)
 }
 
-// Replay assigns a local xmin and each segment assigns its own sequence
-// number on insertion. Normalize only these two fields of a committed image
-// on a disposable copy. Neither the WAL nor the stored row is modified.
 fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
     runtime: &RedDBRuntime,
     rows: impl Iterator<Item = Option<(crate::storage::UnifiedEntity, M)>>,
@@ -430,9 +1416,6 @@ fn row_hash(
     if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
         return None;
     }
-    // Callers must resolve interned TimeSeries series IDs to inline tags before
-    // hashing so independent nodes with different local series dictionaries
-    // compute identical BLAKE3 digests.
     if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
         if point.series_id.is_some() {
             return None;
@@ -446,7 +1429,6 @@ fn row_hash(
     hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
     bytes.clear();
-    // The paged record codec omits an empty metadata map.
     serde_json::to_writer(&mut *bytes, &meaningful_metadata(metadata)).ok()?;
     hash.update(bytes);
     Some(hash.finalize())
@@ -480,9 +1462,6 @@ fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTr
         .then_some((rows, ids))
 }
 
-// Only the current owner can reissue its *local* retained inserts after a
-// control election. A promoted mirror may also supply its applied prefix
-// from the immediately preceding epoch. Incoming RPCs remain strict.
 fn owner_suffix(
     req: &mut ClusterRangeWalRequest,
     snapshot: &[ChangeRecord],
@@ -503,8 +1482,6 @@ fn finish_owner_suffix(
     if predecessor_lsn == 0 && rows.iter().all(|r| r.term == req.term) {
         return Some(ids);
     }
-    // checked_suffix only admits updates after an insert in this suffix.
-    // Require both the insert and every replay to match the captured image.
     let images: BTreeMap<_, _> = snapshot
         .iter()
         .filter(|r| ids.contains(&r.entity_id))
@@ -522,8 +1499,6 @@ fn finish_owner_suffix(
             return None;
         }
         if row.lsn <= predecessor_lsn {
-            // The promoted copy assigned local MVCC and sequence numbers.
-            // Compare every other field, then ship the current owner's image.
             let mut old = plain_row(row, version)?;
             let current = plain_row(image, version)?;
             old.set_xmin(current.xmin);
@@ -551,7 +1526,6 @@ fn checked_suffix(
     predecessor_lsn: u64,
 ) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
     let count = req.target_lsn.checked_sub(req.base_lsn)?;
-    // Check the RDCB envelope before allowing allocation/decompression.
     if count > MAX_RECORDS
         || req.wal.len() > MAX_SUFFIX + 14
         || u32::from_le_bytes(req.wal.get(6..10)?.try_into().ok()?) as u64 != count
@@ -586,7 +1560,6 @@ fn checked_suffix(
         }
         match r.operation {
             ChangeOperation::Insert if inserted.insert(r.entity_id) => (),
-            // A replay of an insert may re-publish its image as an update.
             ChangeOperation::Update if inserted.contains(&r.entity_id) => (),
             _ => return None,
         }
@@ -594,17 +1567,6 @@ fn checked_suffix(
     Some((rows, inserted))
 }
 
-/// Decode and validate a position-anchored WAL suffix for an exact-authority
-/// (`held.epoch == req.ownership_epoch && held.term == req.term`) resume.
-///
-/// Soundness: unlike digest-only `try_range_wal`, the receiver already proved
-/// via its atomically-committed `RangeCursor` (`held.lsn == req.base_lsn`,
-/// `held.tail == req.base_digest`) that its storage through `base_lsn` is
-/// bit-for-bit identical to the owner's WAL prefix, and the owner proved every
-/// batch in `(base_lsn..=target_lsn]` is contiguous in the exact same
-/// `(epoch, term)`. Replaying `Insert`, `Update` (including MVCC table-row
-/// updates), and `Delete` through `apply_range_batch` therefore executes the
-/// exact same state transitions as uninterrupted live replication.
 fn decode_position_suffix(req: &ClusterRangeWalRequest) -> Option<Vec<ChangeRecord>> {
     let count = req.target_lsn.checked_sub(req.base_lsn)?;
     if count > MAX_RECORDS
@@ -645,11 +1607,6 @@ fn decode_position_suffix(req: &ClusterRangeWalRequest) -> Option<Vec<ChangeReco
 }
 
 impl LiveClusterCoordinator {
-    // When RF equals the admitted data member count, this former owner is the
-    // only candidate to fill the open vacancy (in both managed and dynamic
-    // clusters). Keep its rows fenced and outside placement until the owner
-    // verifies and admits the copy, or until another newly joined member fills
-    // the vacancy and triggers fence release + eviction.
     pub(super) fn retain_displaced_base(&self, wire: &WireRangeOwnership) -> bool {
         if wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
             || self
@@ -660,8 +1617,6 @@ impl LiveClusterCoordinator {
             return false;
         }
         {
-            // A configured but not yet admitted node could fill the vacancy
-            // instead, leaving this non-holder fenced indefinitely.
             let admitted = self.peers.read();
             if admitted.values().filter(|p| !p.is_witness).count()
                 != usize::from(wire.replication_factor)
@@ -689,8 +1644,6 @@ impl LiveClusterCoordinator {
         }
         let retained = !self.range_install_incomplete(&wire.collection, wire.range_id);
         if retained {
-            // A fresh state cannot acknowledge a live batch against the old
-            // owner cursor. Do not arm an interrupted durable snapshot.
             let mut state = RangeMirrorState::new();
             state.resume_epoch = Some(wire.ownership_epoch);
             state.snapshot = SnapshotInstall::NeedsReset;
@@ -737,8 +1690,6 @@ impl LiveClusterCoordinator {
         new_records: usize,
     ) -> Arc<Vec<u8>> {
         let fragments = Arc::new(encode_change_record_fragments(records));
-        // Promotion prepends already-applied history for live shippers.
-        // Keep the first new batch independently replayable for the old owner.
         let fresh = &records[records.len() - new_records..];
         let retained = if new_records == records.len() {
             Arc::clone(&fragments)
@@ -768,8 +1719,6 @@ impl LiveClusterCoordinator {
             target_lsn,
             ..Default::default()
         };
-        // The receiver may need a full cold scan. A short foreground
-        // timeout would leave it running alongside a replacement snapshot.
         let timeout = if self.paged_proof(&wire.collection) {
             BACKFILL_TIMEOUT
         } else {
@@ -846,9 +1795,6 @@ impl LiveClusterCoordinator {
         (reply.applied && reply.digest == expected && reply.rows == count).then_some(missing)
     }
 
-    /// Resume a restarted mirror from the position it recorded with its last
-    /// batch. A change of authority requires fresh point reads of the suffix.
-    /// A missing proof falls back to comparing the complete range.
     pub(super) async fn try_range_position(
         &self,
         range: &RangeOwnership,
@@ -878,8 +1824,6 @@ impl LiveClusterCoordinator {
             return None;
         }
         let suffix = {
-            // Fix the target under the range write lock, as a capture does.
-            // Later writes reach the mirror through the live shippers.
             let lock = self.range_write_lock(&wire.collection, wire.range_id);
             let _guard = position_guard(&lock);
             if self
@@ -935,9 +1879,6 @@ impl LiveClusterCoordinator {
         (reply.applied && reply.rows == sent).then_some((sent, target))
     }
 
-    // The anchor identifies a common retained record, not the contents of
-    // later writes. Before re-stamping an older term, prove every touched
-    // row against the live owner at the same cut used to select the WAL.
     fn prove_position_suffix(
         &self,
         range: &RangeOwnership,
@@ -999,11 +1940,7 @@ impl LiveClusterCoordinator {
                 entity_bytes: Some(bytes),
                 metadata: Self::snapshot_metadata(&coll, entity.id).ok()?,
                 operation: ChangeOperation::Insert,
-                lsn: 0,
-                timestamp: 0,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
+                ..Default::default()
             });
         }
         let version = store.format_version();
@@ -1012,10 +1949,6 @@ impl LiveClusterCoordinator {
         finish_owner_suffix(req, &images, predecessor_lsn, version, (rows, ids))
     }
 
-    // Validate every record of an exact-authority position-anchored WAL suffix
-    // before mutating storage: all 6 `EntityKind` variants plus `Insert`,
-    // `Update` (including MVCC table-row successors), and `Delete` are admitted
-    // only when every touched entity belongs strictly to this range's slots.
     fn validate_position_rows(
         &self,
         store: &UnifiedStore,
@@ -1066,10 +1999,6 @@ impl LiveClusterCoordinator {
                         return None;
                     }
                     if entity.logical_id() != entity.id {
-                        // MVCC TableRow successor: the new physical version ID
-                        // must not collide with an existing entity, and any
-                        // prior version sharing `logical_id` must belong to
-                        // this same range so supersession cannot cross ranges.
                         if !matches!(&entity.kind, crate::storage::EntityKind::TableRow { .. })
                             || store
                                 .try_get(&wire.collection, entity.id, usize::MAX)
@@ -1129,7 +2058,6 @@ impl LiveClusterCoordinator {
         Some(())
     }
 
-    // Only fresh plain rows of this range may enter through a WAL suffix.
     fn fresh_range_rows(
         &self,
         store: &UnifiedStore,
@@ -1141,8 +2069,6 @@ impl LiveClusterCoordinator {
         let version = store.format_version();
         for r in records {
             let entity = plain_row(r, version)?;
-            // An update can supersede an older physical version with the
-            // same logical ID. Do not touch any pre-existing version here.
             if r.operation == ChangeOperation::Update {
                 let mut exists = false;
                 store
@@ -1169,8 +2095,6 @@ impl LiveClusterCoordinator {
         Some(())
     }
 
-    // The mirror now holds the range through `req.target_lsn`. Lift its fence
-    // and let waiting live batches continue from there.
     fn admit_resumed(
         &self,
         req: &ClusterRangeWalRequest,
@@ -1246,24 +2170,18 @@ impl LiveClusterCoordinator {
                 .then_some(wire)
         };
         {
-            // Reject unknown ranges before allocating a range lock.
             let catalog = self.catalog.read();
             current(&catalog, false).or_else(|| current(&catalog, true))?;
         }
         let start = Instant::now();
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let _guard = lock.lock();
-        // A probe cannot create a mirror before replay has armed its fence.
         let mirror = self
             .range_mirrors
             .lock()
             .get(&(req.collection.clone(), req.range_id))
             .cloned()?;
         let mut state = mirror.state.lock();
-        // The owner may advance while a snapshot is in flight. A staged
-        // copy can receive the missing suffix only in the same term and
-        // epoch, outside the replica set. Across elections we still require
-        // an exact image with no further writes.
         let applied_lsn = state.applier.last_applied_lsn();
         let staged = applied_lsn != 0;
         let wire = current(&self.catalog.read(), staged)?;
@@ -1314,8 +2232,6 @@ impl LiveClusterCoordinator {
             }
         }
         if req.by_position {
-            // An earlier epoch is admissible only when catalog replay kept
-            // this fenced holder as a mirror of exactly the same slots.
             let held = store.range_cursor(&req.collection, req.range_id).ok()??;
             let tail = held.tail?;
             if recheck
@@ -1369,8 +2285,6 @@ impl LiveClusterCoordinator {
             }
             state.resume_epoch = None;
             if !records.is_empty() {
-                // A failed apply or interrupted publication must keep the range
-                // fenced. Never wait for storage under the catalog lock.
                 state.snapshot = SnapshotInstall::NeedsReset;
                 self.snapshot_installs
                     .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
@@ -1430,8 +2344,6 @@ impl LiveClusterCoordinator {
         };
         let catalog = self.catalog.read();
         current(&catalog, staged)?;
-        // A proof of an identical, already durable image must not reopen
-        // the snapshot fence or invalidate concurrent collection reads.
         if !recheck {
             state.resume_epoch = None;
             state.snapshot = SnapshotInstall::NeedsReset;
@@ -1473,7 +2385,6 @@ impl LiveClusterCoordinator {
             return None;
         }
         let verified = Instant::now();
-        // The owner vouches for this image. Record it before lifting the fence.
         let certified = RangeCursor {
             epoch: req.ownership_epoch,
             term: req.term,
@@ -1501,6 +2412,72 @@ impl LiveClusterCoordinator {
             applied: true,
             ..Default::default()
         })
+    }
+
+    pub(super) fn extract_sibling_tail_delta(
+        &self,
+        plan: &SiblingTailFetchPlan,
+    ) -> Result<Option<SiblingTailDelta>, SiblingTailFetchError> {
+        self.recovery_wal.lock().frame_sibling_tail_delta(plan)
+    }
+
+    pub(super) fn apply_sibling_tail_before_promotion(
+        &self,
+        plan: &SiblingTailFetchPlan,
+        delta: Option<&SiblingTailDelta>,
+    ) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
+        let (collection, range_id, ownership_epoch) = match plan {
+            SiblingTailFetchPlan::UpToDate {
+                collection,
+                range_id,
+                ownership_epoch,
+                ..
+            }
+            | SiblingTailFetchPlan::FetchRequired {
+                collection,
+                range_id,
+                ownership_epoch,
+                ..
+            } => (collection.as_str(), *range_id, *ownership_epoch),
+        };
+        let runtime = self
+            .runtime_ref()
+            .map_err(|err| SiblingTailFetchError::ApplyFailed {
+                reason: err.to_string(),
+            })?;
+        let db = runtime.db();
+        let lock = self.range_write_lock(collection, range_id);
+        let _guard = position_guard(&lock);
+        let mirror = self.range_mirror_state(collection, range_id);
+        let mut state = mirror.state.lock();
+        let _local = LocalExecGuard::enter();
+
+        let (outcome, applied_records) =
+            apply_sibling_tail_delta_with_records(plan, delta, &db, &state.applier)?;
+        if !applied_records.is_empty() {
+            for rec in &applied_records {
+                if needs_replicated_aux_sync(&rec.entity_kind) {
+                    runtime.sync_replicated_aux_state(
+                        &rec.collection,
+                        rec.entity_id,
+                        &rec.entity_kind,
+                        rec.operation,
+                    );
+                }
+            }
+            self.retain_applied_wal(&applied_records);
+            state.last_term = outcome.converged_term;
+            state.last_epoch = ownership_epoch;
+            self.record_local_range_watermark(
+                collection,
+                range_id,
+                outcome.converged_term,
+                outcome.converged_lsn,
+                ownership_epoch,
+            );
+            mirror.applied_cv.notify_all();
+        }
+        Ok(outcome)
     }
 }
 
@@ -1533,8 +2510,7 @@ mod tests {
             dir.path().join("follower.rdb"),
         ))
         .unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let (peer, lower, _) =
             mirrored_ranges_with_inventory(rt.clone(), Some("inventory".into()), None);
         assert!(peer.runtime.set(rt.clone()).is_ok());
@@ -1571,15 +2547,11 @@ mod tests {
             ..Default::default()
         };
         assert!(peer.handle_replicate_range_batch(base).accepted);
-        // The sender hashes the stored image, including materialized row
-        // metadata, rather than the original insert envelopes.
         let owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("owner.rdb"),
         ))
         .unwrap();
-        owner
-            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        owner.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         LogicalChangeApplier::new(0)
             .apply_fenced_batch(&owner.db(), &rows, ApplyMode::Replica, None)
             .unwrap();
@@ -1680,18 +2652,14 @@ mod tests {
         peer.encode_for_mirrors(&[r2.clone(), r3.clone()], 2);
 
         let wal = peer.recovery_wal.lock();
-        // Empty delta when already caught up.
         assert!(wal.delta_after("kv", 0, 1, 1, 3, 3).unwrap().is_empty());
-        // Exact contiguous delta (1..=3] returns the single 2-record batch.
         let delta = wal.delta_after("kv", 0, 1, 1, 1, 3).unwrap();
         assert_eq!(delta.len(), 1);
         assert_eq!(delta[0].0, 2);
-        // Full contiguous delta (0..=3] returns both batches in ascending LSN order.
         let full = wal.delta_after("kv", 0, 1, 1, 0, 3).unwrap();
         assert_eq!(full.len(), 2);
         assert_eq!(full[0].0, 1);
         assert_eq!(full[1].0, 2);
-        // Mismatched epoch, mismatched term, mid-batch cut, or missing target rejected.
         assert!(wal.delta_after("kv", 0, 2, 1, 1, 3).is_none());
         assert!(wal.delta_after("kv", 0, 1, 2, 1, 3).is_none());
         assert!(wal.delta_after("kv", 0, 1, 1, 2, 3).is_none());
@@ -1884,7 +2852,6 @@ mod tests {
             ..probe()
         };
         let wal = retained(&[&[1, 2], &[3], &[4, 5]]);
-        // A mirror already at the target needs no record.
         assert!(wal.since(&to(5), 5, &hash(5)).unwrap().fragments.is_empty());
         assert_eq!(wal.since(&to(5), 2, &hash(2)).unwrap().fragments.len(), 2);
         let mut elected = to(5);
@@ -1906,13 +2873,10 @@ mod tests {
         assert!(wal
             .since(&to(5), 2, &range_position_hash(&different))
             .is_none());
-        // Inside a batch, another record at that LSN, a record this owner
-        // no longer retains, and a mirror ahead of the owner.
         assert!(wal.since(&to(5), 4, &hash(4)).is_none());
         assert!(wal.since(&to(5), 3, &hash(2)).is_none());
         assert!(wal.since(&to(5), 0, &[0; 32]).is_none());
         assert!(wal.since(&to(3), 5, &hash(5)).is_none());
-        // A batch written while no mirror was attached is never retained.
         let gapped = retained(&[&[1], &[3]]);
         assert!(gapped.since(&to(3), 1, &hash(1)).is_none());
         assert!(gapped
@@ -1963,7 +2927,6 @@ mod tests {
             min_ownership_epoch: 1,
         };
         let held = range_position_hash(&rows[0]);
-        // The last case carries a fenced mirror through an adjacent failover.
         for (target, term, epoch) in [(3, 1, 1), (1, 1, 1), (3, 2, 1), (3, 2, 2)] {
             let path = dir
                 .path()
@@ -1972,8 +2935,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_range_batch(&rt.db(), &rows[..1], &authority)
                     .unwrap();
@@ -2027,8 +2989,6 @@ mod tests {
                 },
                 ..position.clone()
             };
-            // Another record at that LSN is not this mirror's history, and
-            // neither is a base beyond the position it recorded.
             let foreign = ClusterRangeWalRequest {
                 base_digest: vec![7; 32],
                 ..resume.clone()
@@ -2058,7 +3018,6 @@ mod tests {
                 (reached.epoch, reached.term, reached.lsn, reached.tail),
                 (epoch, term, target, Some(tail))
             );
-            // A mirror that is live again answers no further position probe.
             let again = peer.handle_recover_range_wal(position);
             assert!(again.position_hash.is_empty());
         }
@@ -2067,12 +3026,8 @@ mod tests {
     #[test]
     fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        runtime
-            .execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        runtime.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        runtime.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(runtime.clone());
         assert!(peer.runtime.set(runtime.clone()).is_ok());
         let promoted = lower.transfer_to(
@@ -2083,8 +3038,6 @@ mod tests {
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
         });
-        // Catalog replay canonicalizes slot zero to RangeBound::Min. Use
-        // the installed placement, just as a repair scheduled after replay does.
         let promoted = wire.to_range_ownership().unwrap();
         assert_eq!(
             peer.catalog
@@ -2105,7 +3058,6 @@ mod tests {
             wal: encode_change_batch_binary(&[retained]),
             ..probe()
         };
-        // No proof at a different cut, and no proof for a changed payload.
         assert!(peer.prove_position_suffix(&promoted, &mut req, 2).is_none());
         peer.record_local_range_watermark("kv", 0, 2, 2, 2);
         let mut valid = req.clone();
@@ -2117,7 +3069,6 @@ mod tests {
                     .prove_position_suffix(&promoted, &mut valid, 2)
                     .unwrap();
                 assert_eq!(ids, BTreeSet::from([records[1].entity_id]));
-                // Decode the retained WAL once and independently verify the reissued WAL.
                 assert_eq!(SUFFIX_DECODES.get(), 2);
             });
             std::thread::sleep(Duration::from_millis(20));
@@ -2252,8 +3203,7 @@ mod tests {
             let open =
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             let apply = |rt: &RedDBRuntime, rows: &[ChangeRecord]| {
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_fenced_batch(&rt.db(), rows, ApplyMode::Replica, None)
                     .unwrap();
@@ -2344,8 +3294,6 @@ mod tests {
                 if corrupt { 0 } else { 2 }
             );
             assert!(!peer.handle_recover_range_wal(req.clone()).applied);
-            // A different leader wins the next term. A second immediate
-            // self-vote would (correctly) violate the managed ballot guard.
             let heartbeat = reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
                 leader_id: "node-2".into(),
                 term: epoch + 1,
@@ -2404,8 +3352,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_fenced_batch(
                         &rt.db(),
@@ -2417,7 +3364,6 @@ mod tests {
                 rt.checkpoint().unwrap();
             }
             let rt = open();
-            // Dynamic cluster: inventory_id is None, 3 admitted data nodes, RF=3.
             let (peer, mut lower, _) = mirrored_ranges_with_inventory(rt.clone(), None, None);
             assert!(peer.supervisor.inventory_id().is_none());
             assert!(peer.runtime.set(rt.clone()).is_ok());
@@ -2434,8 +3380,6 @@ mod tests {
             peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                 ranges: vec![WireRangeOwnership::from_range(&lower)],
             });
-
-            // Former owner must retain its local rows fenced while the RF=3 vacancy is open.
             assert_eq!(peer.evicted_range_rows_total(), 0);
             assert!(peer.range_install_incomplete("kv", 0));
             assert_eq!(
@@ -2451,8 +3395,6 @@ mod tests {
             );
 
             if filled_by_fourth_node {
-                // A 4th node joins dynamically and takes the open vacancy.
-                // The displaced base fence must release and evict cleanly.
                 let filled = lower.update_replicas([third, node_identity_for_id("node-4")]);
                 peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
                     range: WireRangeOwnership::from_range(&filled),
@@ -2467,7 +3409,6 @@ mod tests {
                     0
                 );
             } else {
-                // Owner resumes the retained former owner with zero rows transferred.
                 let epoch = lower.epoch().value();
                 peer.supervisor.persist_self_vote_and_term(epoch).unwrap();
                 let mut req = ClusterRangeWalRequest {
@@ -2536,25 +3477,19 @@ mod tests {
         use crate::replication::logical::range_position_hash;
         let dir = tempfile::tempdir().unwrap();
         let ddl = "CREATE TIMESERIES cloud_metrics";
-
-        // Owner writes 2 TimeSeries points with distinct inline tag sets.
         let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("ts-owner.rdb"),
         ))
         .unwrap();
-        owner_rt.execute_query(ddl).unwrap();
-        owner_rt
-            .execute_query(
-                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+        owner_rt.exec(ddl);
+        owner_rt.exec(
+            r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',42,{"host":"east","env":"prod"},1796601600000000000)"#,
-            )
-            .unwrap();
-        owner_rt
-            .execute_query(
-                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+        );
+        owner_rt.exec(
+            r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',99,{"host":"north","env":"prod"},1796601601000000000)"#,
-            )
-            .unwrap();
+        );
 
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let mut wire = WireRangeOwnership::from_range(&base_lower);
@@ -2583,10 +3518,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(ddl).unwrap();
-                // Pre-allocate series_id 0 for a DIFFERENT host on the mirror so
-                // owner and mirror hold distinct local series_id numbers for the
-                // exact same logical series.
+                rt.exec(ddl);
                 crate::runtime::intern_timeseries_series(
                     &rt.db().store(),
                     "cloud_metrics",
@@ -2625,8 +3557,6 @@ mod tests {
                 let probed = peer.handle_recover_range_wal(base_req.clone());
                 assert_eq!(probed.position_lsn, 1);
                 assert_eq!(probed.position_hash, held_hash);
-
-                // Corrupt position_hash must be rejected fail-closed.
                 let mut bad_hash = held_hash.to_vec();
                 bad_hash[0] ^= 0xff;
                 let corrupt_req = ClusterRangeWalRequest {
@@ -2648,7 +3578,6 @@ mod tests {
                 assert!(reply.applied);
                 assert_eq!(reply.rows, 1);
             } else {
-                // Digest-based WAL-delta resume must match despite different local series_id.
                 let probed = peer.handle_recover_range_wal(base_req.clone());
                 assert_eq!(probed.rows, 1);
                 assert_eq!(probed.digest.len(), 32);
@@ -2673,11 +3602,9 @@ mod tests {
             assert_eq!(peer.evicted_range_rows_total(), 0);
             assert_eq!(peer.local_range_applied_lsn("cloud_metrics", 0), 2);
             for (host, expected_count) in [("east", 1), ("north", 1), ("west", 0)] {
-                let res = rt
-                    .execute_query(&format!(
-                        "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
-                    ))
-                    .unwrap();
+                let res = rt.exec(&format!(
+                    "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
+                ));
                 assert_eq!(res.result.records.len(), expected_count);
             }
         }
@@ -2687,17 +3614,13 @@ mod tests {
     async fn restarted_mirror_resumes_table_and_document_updates_and_deletes_by_position() {
         use crate::replication::logical::range_position_hash;
         let dir = tempfile::tempdir().unwrap();
-
-        // 1. SQL Table with INSERT + MVCC UPDATE (new physical entity_id) + DELETE.
         let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("dml-owner.rdb"),
         ))
         .unwrap();
         let table_ddl = r#"CREATE TABLE "items" (id INT PRIMARY KEY, val INT)"#;
-        owner_rt.execute_query(table_ddl).unwrap();
-        owner_rt
-            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#)
-            .unwrap();
+        owner_rt.exec(table_ddl);
+        owner_rt.exec(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#);
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let mut wire = WireRangeOwnership::from_range(&base_lower);
         wire.collection = "items".into();
@@ -2713,17 +3636,9 @@ mod tests {
         initial[1].lsn = 2;
         let row1_id = initial[0].entity_id;
         let row2_id = initial[1].entity_id;
-
-        // Perform an MVCC UPDATE on id=1, a DELETE on id=2, and an INSERT of id=3.
-        owner_rt
-            .execute_query(r#"UPDATE "items" SET val = 111 WHERE id = 1"#)
-            .unwrap();
-        owner_rt
-            .execute_query(r#"DELETE FROM "items" WHERE id = 2"#)
-            .unwrap();
-        owner_rt
-            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#)
-            .unwrap();
+        owner_rt.exec(r#"UPDATE "items" SET val = 111 WHERE id = 1"#);
+        owner_rt.exec(r#"DELETE FROM "items" WHERE id = 2"#);
+        owner_rt.exec(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#);
 
         let updated_entity = owner_store
             .try_get_table_row_by_logical_id("items", EntityId::new(row1_id))
@@ -2748,12 +3663,9 @@ mod tests {
             entity_id: updated_entity.id.raw(),
             entity_kind: "row".into(),
             entity_bytes: Some(UnifiedStore::serialize_entity(&updated_entity, version)),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(0),
             ownership_epoch: Some(1),
+            ..Default::default()
         };
         let delete_rec = ChangeRecord {
             term: 1,
@@ -2763,13 +3675,9 @@ mod tests {
             collection: "items".into(),
             entity_id: row2_id,
             entity_kind: "row".into(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(0),
             ownership_epoch: Some(1),
+            ..Default::default()
         };
         let insert_rec = ChangeRecord { lsn: 5, ..row3 };
         let dml_suffix = vec![update_rec, delete_rec, insert_rec];
@@ -2782,7 +3690,7 @@ mod tests {
         let seed_mirror = |name: &str| {
             let path = dir.path().join(name);
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
-            rt.execute_query(table_ddl).unwrap();
+            rt.exec(table_ddl);
             LogicalChangeApplier::new(0)
                 .apply_range_batch(&rt.db(), &initial, &authority)
                 .unwrap();
@@ -2815,8 +3723,6 @@ mod tests {
         let probed = peer.handle_recover_range_wal(probe_req.clone());
         assert_eq!(probed.position_lsn, 2);
         assert_eq!(probed.position_hash, held_hash);
-
-        // Cross-term reissue MUST fail closed for pre-existing UPDATE/DELETE.
         let cross_term_suffix: Vec<_> =
             dml_suffix.iter().cloned().map(|r| r.with_term(2)).collect();
         peer.supervisor.persist_self_vote_and_term(2).unwrap();
@@ -2829,8 +3735,6 @@ mod tests {
         };
         assert!(!peer.handle_recover_range_wal(cross_term_req).applied);
         assert!(peer.range_install_incomplete("items", 0));
-
-        // Exact same (epoch, term) + matching position_hash succeeds with 0 resets.
         let mirror_rt_same = seed_mirror("dml-mirror-same.rdb");
         let (peer_same, _, _) = two_mirrored_ranges(mirror_rt_same.clone());
         peer_same
@@ -2856,9 +3760,7 @@ mod tests {
         assert_eq!(peer_same.evicted_range_rows_total(), 0);
         assert_eq!(peer_same.local_range_applied_lsn("items", 0), 5);
 
-        let rows = mirror_rt_same
-            .execute_query(r#"SELECT id, val FROM "items" ORDER BY id"#)
-            .unwrap();
+        let rows = mirror_rt_same.exec(r#"SELECT id, val FROM "items" ORDER BY id"#);
         assert_eq!(
             rows.result.records.len(),
             2,
@@ -2872,17 +3774,13 @@ mod tests {
         );
         assert_eq!(rows.result.records[1].get("id"), Some(&Value::Integer(3)));
         assert_eq!(rows.result.records[1].get("val"), Some(&Value::Integer(30)));
-
-        // 2. Document collection (`CREATE DOCUMENT`) with INSERT + UPDATE + DELETE by position.
         let doc_owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("doc-owner.rdb"),
         ))
         .unwrap();
         let doc_ddl = "CREATE DOCUMENT notes";
-        doc_owner.execute_query(doc_ddl).unwrap();
-        doc_owner
-            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#)
-            .unwrap();
+        doc_owner.exec(doc_ddl);
+        doc_owner.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#);
         let (doc_coord, doc_base, _) = two_mirrored_ranges(doc_owner.clone());
         let mut doc_wire = WireRangeOwnership::from_range(&doc_base);
         doc_wire.collection = "notes".into();
@@ -2893,9 +3791,7 @@ mod tests {
         assert_eq!(doc_initial.len(), 1);
         doc_initial[0].lsn = 1;
 
-        doc_owner
-            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#)
-            .unwrap();
+        doc_owner.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#);
         let doc_after = doc_coord.snapshot_rows(&doc_store, &doc_wire, 1).unwrap();
         let doc2 = doc_after
             .iter()
@@ -2912,13 +3808,9 @@ mod tests {
                 collection: "notes".into(),
                 entity_id: doc_initial[0].entity_id,
                 entity_kind: "row".into(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(0),
                 ownership_epoch: Some(1),
+                ..Default::default()
             },
         ];
 
@@ -2928,7 +3820,7 @@ mod tests {
         };
         {
             let rt = open_doc_mirror();
-            rt.execute_query(doc_ddl).unwrap();
+            rt.exec(doc_ddl);
             LogicalChangeApplier::new(0)
                 .apply_range_batch(&rt.db(), &doc_initial, &authority)
                 .unwrap();
@@ -2967,9 +3859,7 @@ mod tests {
         assert!(doc_reply.applied);
         assert_eq!(doc_reply.rows, 2);
         assert_eq!(doc_peer.evicted_range_rows_total(), 0);
-        let remaining_docs = doc_mirror_rt
-            .execute_query("SELECT body FROM notes")
-            .unwrap();
+        let remaining_docs = doc_mirror_rt.exec("SELECT body FROM notes");
         assert_eq!(remaining_docs.result.records.len(), 1);
     }
 
@@ -2981,8 +3871,7 @@ mod tests {
         ))
         .unwrap();
         let ddl = "CREATE TIMESERIES cloud_metrics";
-        owner_rt.execute_query(ddl).unwrap();
-        // 1,000 points across 100 distinct series (matching cloud_metrics scale).
+        owner_rt.exec(ddl);
         for batch in 0..20 {
             let mut values = Vec::with_capacity(50);
             for offset in 0..50 {
@@ -2994,12 +3883,10 @@ mod tests {
                     r#"('cpu',{idx},{{"host":"h{host}","env":"{env}"}},{ts})"#
                 ));
             }
-            owner_rt
-                .execute_query(&format!(
-                    "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
-                    values.join(",")
-                ))
-                .unwrap();
+            owner_rt.exec(&format!(
+                "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
+                values.join(",")
+            ));
         }
 
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
@@ -3015,7 +3902,7 @@ mod tests {
             dir.path().join("ts-scale-target.rdb"),
         ))
         .unwrap();
-        target_rt.execute_query(ddl).unwrap();
+        target_rt.exec(ddl);
         let authority = RangeAuthority {
             range_id: 0,
             min_term: 1,
@@ -3052,17 +3939,11 @@ mod tests {
         }
         assert_eq!(chunk_count, 2);
 
-        let total = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics")
-            .unwrap();
+        let total = target_rt.exec("SELECT metric FROM cloud_metrics");
         assert_eq!(total.result.records.len(), 1_000);
-        let h42 = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'")
-            .unwrap();
+        let h42 = target_rt.exec("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'");
         assert_eq!(h42.result.records.len(), 10);
-        let prod = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'")
-            .unwrap();
+        let prod = target_rt.exec("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'");
         assert_eq!(prod.result.records.len(), 500);
     }
 
@@ -3072,7 +3953,7 @@ mod tests {
         let epoch = 2u64;
         let term = 5u64;
         let batch_size = 100u64;
-        let total_batches = 60u64; // 6,000 records (> legacy 4,096 cap, <= 16,384 cap)
+        let total_batches = 60u64;
         for batch_idx in 0..total_batches {
             let mut records = Vec::with_capacity(batch_size as usize);
             for offset in 1..=batch_size {
@@ -3086,27 +3967,20 @@ mod tests {
                     entity_id: lsn,
                     entity_kind: "row".into(),
                     entity_bytes: Some(vec![1, 2, 3, 4]),
-                    metadata: None,
-                    old_key: None,
-                    publication: None,
-                    refresh_records: None,
                     range_id: Some(3),
                     ownership_epoch: Some(epoch),
+                    ..Default::default()
                 };
                 records.push(rec);
             }
             wal.retain(&records, Arc::new(vec![0u8; 256]), false);
         }
-
-        // Single-shot large burst extraction (6,000 records) succeeds under raised cap.
         let full = wal
             .delta_after("logs", 3, epoch, term, 0, 6_000)
             .expect("6,000-record burst must remain retained during snapshot + checkpoint");
         let full_count: u64 = full.iter().map(|(count, _)| u64::from(*count)).sum();
         assert_eq!(full_count, 6_000);
         assert_eq!(full.len(), 60);
-
-        // Multi-round iterative pre-cutover slices converge contiguously with zero gaps.
         let round1 = wal
             .delta_after("logs", 3, epoch, term, 0, 4_000)
             .expect("round 1 pre-cutover delta");
@@ -3123,5 +3997,407 @@ mod tests {
             .map(|(count, _)| u64::from(*count))
             .sum();
         assert_eq!(total_replayed, 6_000);
+    }
+
+    #[test]
+    fn sibling_tail_fetch_b42_to_c41_converges_before_promotion_without_loss() {
+        use crate::replication::logical::range_position_hash;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let epoch = 3u64;
+        let term = 7u64;
+        let records: Vec<ChangeRecord> = (1u64..=42u64)
+            .map(|lsn| mirror_row(lsn, epoch).with_term(term))
+            .collect();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: term,
+            min_ownership_epoch: epoch,
+        };
+        for coalesced_tail in [false, true] {
+            let candidate_path = dir
+                .path()
+                .join(format!("sibling-c-converge-{coalesced_tail}.rdb"));
+            let candidate_rt =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&candidate_path))
+                    .expect("candidate runtime");
+            candidate_rt
+                .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .expect("create kv");
+            let candidate_applier = LogicalChangeApplier::new(0);
+            candidate_applier
+                .apply_range_batch(&candidate_rt.db(), &records[..41], &authority)
+                .expect("apply prefix 1..=41 to C");
+            assert_eq!(candidate_applier.last_applied_lsn(), 41);
+            assert!(candidate_rt
+                .db()
+                .store()
+                .get("kv", EntityId::new(42))
+                .is_none());
+
+            let mut donor_wal = RecoveryWal::default();
+            if coalesced_tail {
+                let batch = &records[40..42];
+                donor_wal.retain(batch, Arc::new(encode_change_record_fragments(batch)), true);
+            } else {
+                for rec in &records[40..42] {
+                    donor_wal.retain(
+                        std::slice::from_ref(rec),
+                        Arc::new(encode_change_record_fragments(std::slice::from_ref(rec))),
+                        true,
+                    );
+                }
+            }
+
+            let hash_41 = range_position_hash(&records[40]);
+            let hash_42 = range_position_hash(&records[41]);
+            let reachable = vec![
+                SiblingReplicaState {
+                    node_id: "node-b".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: term,
+                    applied_lsn: 42,
+                    gap_free: true,
+                    tail_hash_blake3: Some(hash_42),
+                },
+                SiblingReplicaState {
+                    node_id: "node-c".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: term,
+                    applied_lsn: 41,
+                    gap_free: true,
+                    tail_hash_blake3: Some(hash_41),
+                },
+            ];
+
+            let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable)
+                .expect("plan B=42 -> C=41 tail fetch");
+            assert_eq!(
+                plan,
+                SiblingTailFetchPlan::FetchRequired {
+                    collection: "kv".to_owned(),
+                    range_id: 0,
+                    candidate_node_id: "node-c".to_owned(),
+                    donor_node_id: "node-b".to_owned(),
+                    ownership_epoch: epoch,
+                    candidate_term: term,
+                    donor_term: term,
+                    from_lsn: 41,
+                    through_lsn: 42,
+                    expected_tail_hash_blake3: Some(hash_42),
+                }
+            );
+
+            let outcome = fetch_and_apply_sibling_tail(
+                &plan,
+                &donor_wal,
+                &candidate_rt.db(),
+                &candidate_applier,
+            )
+            .expect("apply LSN 42 from B to C before promotion");
+            assert_eq!(
+                outcome,
+                SiblingTailFetchOutcome {
+                    candidate_node_id: "node-c".to_owned(),
+                    donor_node_id: Some("node-b".to_owned()),
+                    records_applied: 1,
+                    converged_term: term,
+                    converged_lsn: 42,
+                    tail_hash_blake3: Some(hash_42),
+                }
+            );
+            assert_eq!(candidate_applier.last_applied_lsn(), 42);
+            assert_eq!(candidate_applier.last_applied_term(), term);
+            assert!(candidate_rt
+                .db()
+                .store()
+                .get("kv", EntityId::new(42))
+                .is_some());
+
+            let cursor = candidate_rt
+                .db()
+                .store()
+                .range_cursor("kv", 0)
+                .expect("read cursor")
+                .expect("cursor persisted");
+            assert_eq!(cursor.epoch, epoch);
+            assert_eq!(cursor.term, term);
+            assert_eq!(cursor.lsn, 42);
+            assert_eq!(cursor.tail, Some(hash_42));
+
+            let query = candidate_rt
+                .execute_query(r#"SELECT id FROM "kv" WHERE id = 42"#)
+                .expect("query row 42");
+            assert_eq!(query.result.records.len(), 1);
+            assert_eq!(query.result.records[0].get("id"), Some(&Value::Integer(42)));
+        }
+    }
+
+    #[test]
+    fn sibling_tail_fetch_already_equal_is_zero_op_fast_path() {
+        use crate::replication::logical::range_position_hash;
+
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .expect("create kv");
+        let rec42 = mirror_row(42, 2).with_term(5);
+        let hash_42 = range_position_hash(&rec42);
+
+        let reachable = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: 2,
+                applied_term: 5,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: Some(hash_42),
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: 2,
+                applied_term: 5,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: Some(hash_42),
+            },
+        ];
+
+        let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable)
+            .expect("equal replicas produce UpToDate plan");
+        assert_eq!(
+            plan,
+            SiblingTailFetchPlan::UpToDate {
+                collection: "kv".to_owned(),
+                range_id: 0,
+                candidate_node_id: "node-c".to_owned(),
+                ownership_epoch: 2,
+                applied_term: 5,
+                applied_lsn: 42,
+            }
+        );
+
+        let empty_donor_wal = RecoveryWal::default();
+        let applier = LogicalChangeApplier::new(42);
+        let outcome = fetch_and_apply_sibling_tail(&plan, &empty_donor_wal, &rt.db(), &applier)
+            .expect("zero-op fast path succeeds without WAL read");
+        assert_eq!(
+            outcome,
+            SiblingTailFetchOutcome {
+                candidate_node_id: "node-c".to_owned(),
+                donor_node_id: None,
+                records_applied: 0,
+                converged_term: 5,
+                converged_lsn: 42,
+                tail_hash_blake3: None,
+            }
+        );
+        assert_eq!(applier.last_applied_lsn(), 42);
+    }
+
+    #[test]
+    fn sibling_tail_fetch_donor_gap_or_truncated_wal_fails_closed_without_corrupting_candidate() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .expect("create kv");
+        let epoch = 1u64;
+        let term = 1u64;
+        let records: Vec<ChangeRecord> = (1u64..=42u64)
+            .map(|lsn| mirror_row(lsn, epoch).with_term(term))
+            .collect();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: term,
+            min_ownership_epoch: epoch,
+        };
+        let applier = LogicalChangeApplier::new(0);
+        applier
+            .apply_range_batch(&rt.db(), &records[..40], &authority)
+            .expect("apply 1..=40");
+        let gapped_replicas = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 42,
+                gap_free: false,
+                tail_hash_blake3: None,
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 40,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+        ];
+        assert_eq!(
+            plan_sibling_tail_fetch("kv", 0, "node-c", &gapped_replicas),
+            Err(SiblingTailFetchError::ReplicaHasGap {
+                node_id: "node-b".to_owned(),
+                applied_lsn: 42,
+            })
+        );
+        let healthy_replicas = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: term,
+                applied_lsn: 40,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+        ];
+        let plan =
+            plan_sibling_tail_fetch("kv", 0, "node-c", &healthy_replicas).expect("plan 40 -> 42");
+        let mut truncated_wal = RecoveryWal::default();
+        let only_42 = std::slice::from_ref(&records[41]);
+        truncated_wal.retain(
+            only_42,
+            Arc::new(encode_change_record_fragments(only_42)),
+            true,
+        );
+        let err = fetch_and_apply_sibling_tail(&plan, &truncated_wal, &rt.db(), &applier)
+            .expect_err("truncated donor WAL must fail closed");
+        assert_eq!(
+            err,
+            SiblingTailFetchError::DonorDeltaUnavailable {
+                donor_node_id: "node-b".to_owned(),
+                collection: "kv".to_owned(),
+                range_id: 0,
+                from_lsn: 40,
+                target_lsn: 42,
+            }
+        );
+        assert_eq!(applier.last_applied_lsn(), 40);
+        assert_eq!(
+            rt.db()
+                .store()
+                .get_collection("kv")
+                .expect("kv collection")
+                .count(),
+            40
+        );
+        assert!(rt.db().store().get("kv", EntityId::new(42)).is_none());
+    }
+
+    #[test]
+    fn sibling_tail_fetch_term_regression_and_checksum_corruption_fail_closed() {
+        use crate::replication::logical::range_position_hash;
+
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .expect("create kv");
+        let epoch = 2u64;
+        let rec41 = mirror_row(41, epoch).with_term(3);
+        let rec42_term3 = mirror_row(42, epoch).with_term(3);
+        let rec42_term4 = mirror_row(42, epoch).with_term(4);
+
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 3,
+            min_ownership_epoch: epoch,
+        };
+        let applier = LogicalChangeApplier::new(40);
+        applier
+            .apply_range_batch(&rt.db(), std::slice::from_ref(&rec41), &authority)
+            .expect("apply LSN 41");
+        assert_eq!(applier.last_applied_lsn(), 41);
+        let diverged_replicas = vec![
+            SiblingReplicaState {
+                node_id: "node-b".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: 4,
+                applied_lsn: 42,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+            SiblingReplicaState {
+                node_id: "node-c".to_owned(),
+                ownership_epoch: epoch,
+                applied_term: 3,
+                applied_lsn: 45,
+                gap_free: true,
+                tail_hash_blake3: None,
+            },
+        ];
+        assert!(matches!(
+            plan_sibling_tail_fetch("kv", 0, "node-c", &diverged_replicas),
+            Err(SiblingTailFetchError::TermRegression { .. })
+        ));
+        let plan_term4 = plan_sibling_tail_fetch(
+            "kv",
+            0,
+            "node-c",
+            &[
+                SiblingReplicaState {
+                    node_id: "node-b".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: 4,
+                    applied_lsn: 42,
+                    gap_free: true,
+                    tail_hash_blake3: Some(range_position_hash(&rec42_term4)),
+                },
+                SiblingReplicaState {
+                    node_id: "node-c".to_owned(),
+                    ownership_epoch: epoch,
+                    applied_term: 3,
+                    applied_lsn: 41,
+                    gap_free: true,
+                    tail_hash_blake3: Some(range_position_hash(&rec41)),
+                },
+            ],
+        )
+        .expect("plan 41 (term 3) -> 42 (term 4)");
+        let mut stale_term_wal = RecoveryWal::default();
+        stale_term_wal.retain(
+            std::slice::from_ref(&rec42_term3),
+            Arc::new(encode_change_record_fragments(std::slice::from_ref(
+                &rec42_term3,
+            ))),
+            true,
+        );
+        assert!(matches!(
+            fetch_and_apply_sibling_tail(&plan_term4, &stale_term_wal, &rt.db(), &applier),
+            Err(SiblingTailFetchError::TermRegression { .. })
+        ));
+        assert_eq!(applier.last_applied_lsn(), 41);
+        let mut good_wal = RecoveryWal::default();
+        good_wal.retain(
+            std::slice::from_ref(&rec42_term4),
+            Arc::new(encode_change_record_fragments(std::slice::from_ref(
+                &rec42_term4,
+            ))),
+            true,
+        );
+        let valid_delta = good_wal
+            .frame_sibling_tail_delta(&plan_term4)
+            .expect("frame valid delta")
+            .expect("delta present");
+
+        let mut corrupt_payload = valid_delta.clone();
+        corrupt_payload.framed_wal[0] ^= 0xff;
+        assert!(matches!(
+            apply_sibling_tail_delta(&plan_term4, Some(&corrupt_payload), &rt.db(), &applier),
+            Err(SiblingTailFetchError::ChecksumMismatch { .. })
+        ));
+
+        let mut corrupt_tail = valid_delta;
+        corrupt_tail.tail_hash_blake3[0] ^= 0x01;
+        assert!(matches!(
+            apply_sibling_tail_delta(&plan_term4, Some(&corrupt_tail), &rt.db(), &applier),
+            Err(SiblingTailFetchError::ChecksumMismatch { .. })
+        ));
+
+        assert_eq!(applier.last_applied_lsn(), 41);
+        assert!(rt.db().store().get("kv", EntityId::new(42)).is_none());
     }
 }

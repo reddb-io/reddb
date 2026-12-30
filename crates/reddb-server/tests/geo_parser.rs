@@ -1,71 +1,19 @@
-//! Parser hardening test suite for the geo / spatial surface
-//! (issue #104).
-//!
-//! Reuses the `tests/support/parser_hardening` harness from #87 to
-//! cover the SEARCH SPATIAL grammar (RADIUS / BBOX / NEAREST), retired
-//! RTREE rejection, and the geo scalar functions
-//! (`GEO_DISTANCE`, `HAVERSINE`, `VINCENTY`, …).
-//!
-//! The geo grammar is reached through the standard
-//! `reddb_rql::parser::parse` entry point, so
-//! `ParserLimits` cascade automatically — this file pins the
-//! contract.
-//!
-//! Phase B follow-up (issue #115): the FIXME pins below were flipped
-//! into regression guards once the parser landed lat/lon range
-//! validation, K/radius positivity checks, and unary-minus support.
-
 mod support {
     pub mod parser_hardening;
 }
 
 use proptest::prelude::*;
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::{self, ParserLimits};
 use support::parser_hardening::{
-    self as harness, assert_no_panic_on, corpus::geo_adversarial_inputs, geo_grammar,
-    HardenedParser,
+    self as harness, corpus::geo_adversarial_inputs, geo_grammar, HardenedParser,
 };
 
-/// `HardenedParser` shim around the geo / spatial surface. Funnels
-/// into the standard parser entry point — what makes this distinct
-/// from the SQL / migration shims is that the property + snapshot
-/// suites below only feed geo-shaped inputs.
-pub struct GeoParser;
-
-impl HardenedParser for GeoParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
-
-// ---- panic-safety on adversarial corpus -------------------------
+type GeoParser = harness::RqlHardenedParser;
 
 #[test]
 fn geo_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in geo_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<GeoParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("geo adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("geo", geo_adversarial_inputs());
 }
-
-// ---- property tests ---------------------------------------------
 
 proptest! {
     #![proptest_config(ProptestConfig {
@@ -74,7 +22,6 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Generated SEARCH SPATIAL RADIUS shapes parse cleanly.
     #[test]
     fn proptest_radius_roundtrips(s in geo_grammar::radius_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -84,7 +31,6 @@ proptest! {
         );
     }
 
-    /// Generated SEARCH SPATIAL BBOX shapes parse cleanly.
     #[test]
     fn proptest_bbox_roundtrips(s in geo_grammar::bbox_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -94,7 +40,6 @@ proptest! {
         );
     }
 
-    /// Generated SEARCH SPATIAL NEAREST shapes parse cleanly.
     #[test]
     fn proptest_nearest_roundtrips(s in geo_grammar::nearest_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -104,8 +49,6 @@ proptest! {
         );
     }
 
-    /// Generated CREATE INDEX … USING RTREE shapes report the didactic
-    /// retirement error instead of generic syntax noise.
     #[test]
     fn proptest_rtree_index_reports_removal(s in geo_grammar::rtree_index_stmt()) {
         let err = parser::parse(&s).expect_err("rtree index must be rejected");
@@ -116,7 +59,6 @@ proptest! {
         );
     }
 
-    /// Generated SELECT <geo-fn>(...) FROM t shapes parse cleanly.
     #[test]
     fn proptest_distance_fn_roundtrips(s in geo_grammar::distance_fn_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -126,8 +68,6 @@ proptest! {
         );
     }
 
-    /// Arbitrary suffix after a SEARCH SPATIAL prefix never panics —
-    /// Err is fine, panic is not.
     #[test]
     fn proptest_geo_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -141,7 +81,6 @@ proptest! {
         harness::roundtrip_property::<GeoParser>(&s);
     }
 
-    /// Tighter limits always refuse oversized geo inputs.
     #[test]
     fn proptest_geo_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -157,13 +96,6 @@ proptest! {
         prop_assert!(r.is_err(), "oversized geo input must error");
     }
 }
-
-// ---- happy-path regression tests --------------------------------
-//
-// 5–10 hand-rolled positive tests pin the documented happy-path
-// shapes so a future grammar tweak that breaks one of these
-// surfaces as a precise failure rather than a fuzzy proptest
-// shrink.
 
 use reddb_rql::ast::{QueryExpr, SearchCommand};
 
@@ -276,8 +208,6 @@ fn rtree_index_reports_didactic_removal() {
 
 #[test]
 fn happy_geo_distance_in_projection_parses() {
-    // The geo scalar fn lives in projection position; the parser
-    // accepts it as a function call lowered into the SELECT list.
     parse_query("SELECT GEO_DISTANCE(0.0, 0.0, 1.0, 1.0) FROM t");
 }
 
@@ -301,15 +231,6 @@ fn happy_nearest_at_origin_parses() {
     parse_query("SEARCH SPATIAL NEAREST 0.0 0.0 K 1 COLLECTION sites COLUMN location");
 }
 
-// ---- regression guards (originally FIXME pins) ------------------
-//
-// Phase B / issue #115 landed the parser fixes; the tests below were
-// flipped from `#[ignore]` FIXME pins into live guards.
-
-/// Regression guard for #107: `parse_float` accepts a unary `-`,
-/// so southern / western hemisphere coordinates parse cleanly.
-/// Real-world geo applications routinely query Sydney
-/// (-33.86, 151.21) or Buenos Aires (-34.60, -58.38).
 #[test]
 fn negative_latitude_parses() {
     let r = parser::parse(
@@ -321,26 +242,18 @@ fn negative_latitude_parses() {
     );
 }
 
-/// Regression guard for #104-followup-2: the parser now rejects
-/// out-of-range latitude (`> 90` or `< -90`) and longitude
-/// (`> 180` or `< -180`) with a `ValueOutOfRange` error.
 #[test]
 fn lat_out_of_range_rejected() {
     let r = parser::parse("SEARCH SPATIAL RADIUS 91.0 0.0 10.0 COLLECTION sites COLUMN location");
     assert!(r.is_err(), "lat=91 should be rejected as out-of-range");
 }
 
-/// Regression guard for #104-followup-3: `K = 0` is degenerate;
-/// rejected at parse time with a `ValueOutOfRange` error.
 #[test]
 fn nearest_k_zero_rejected() {
     let r = parser::parse("SEARCH SPATIAL NEAREST 0.0 0.0 K 0 COLLECTION sites COLUMN location");
     assert!(r.is_err(), "K=0 should be rejected as degenerate");
 }
 
-/// Regression guard for #104-followup-4: `RADIUS r = 0` is
-/// degenerate; rejected at parse time with a `ValueOutOfRange`
-/// error.
 #[test]
 fn radius_zero_rejected() {
     let r = parser::parse("SEARCH SPATIAL RADIUS 0.0 0.0 0.0 COLLECTION sites COLUMN location");

@@ -7,7 +7,6 @@ import test from 'node:test'
 import { NativeRpcClient, resolveNativeAddon } from '../src/native-engine.js'
 import { RedDBError } from '../src/protocol.js'
 
-/** Engine double: records the order requests arrive and answers by method. */
 function fakeEngine(handler = (req) => ({ jsonrpc: '2.0', id: req.id, result: { ok: req.method } })) {
   const seen = []
   let closed = 0
@@ -19,7 +18,6 @@ function fakeEngine(handler = (req) => ({ jsonrpc: '2.0', id: req.id, result: { 
     async call(line) {
       const req = JSON.parse(line)
       seen.push(req.method)
-      // Earlier requests are slower: without chaining they would finish last.
       await new Promise((r) => setTimeout(r, req.method === 'first' ? 20 : 1))
       return JSON.stringify(handler(req))
     },

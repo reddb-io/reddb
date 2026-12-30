@@ -1,7 +1,5 @@
 use reddb_types::Value;
 
-// Reorder eight distinct coordinates without changing the text length or the
-// f32 values. The cardinality experiment changes only repetition across rows.
 pub(super) fn vector_inputs(sample: &str, arm: &str, n: usize, cardinality: usize) -> Vec<Value> {
     let coords: Vec<_> = sample.trim_matches(['[', ']']).split(',').collect();
     assert!(coords.len() >= 8 && (1..=40320).contains(&cardinality) && cardinality <= n);

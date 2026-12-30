@@ -1,9 +1,3 @@
-//! Byte-oriented Blob Cache.
-//!
-//! L1 is a sharded, byte-bounded in-process cache with SIEVE eviction. L2 can
-//! use either the legacy standalone pager or RedDB's internal single-file
-//! collection backend.
-
 pub mod cache;
 pub mod config;
 pub mod entry;

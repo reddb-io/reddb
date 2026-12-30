@@ -1,17 +1,3 @@
-/**
- * Browser-entry portability guard + functional smoke (#877).
- *
- * The regression net for the failure that motivated PRD #874: a stray `node:`
- * built-in sneaking into the browser import graph. This file statically walks
- * the transitive static-import graph rooted at `src/index.browser.js` and
- * asserts it contains **zero** `node:` specifiers — so a future stray Node
- * import fails CI here, not in a downstream app's bundler. It also proves the
- * browser entry's `connect()` works over HTTP and rejects the non-browser
- * schemes with the documented, actionable errors.
- *
- * Run with: node --test test/*.test.mjs
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -33,17 +19,8 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = resolve(HERE, '..', 'src')
 const BROWSER_ENTRY = resolve(SRC, 'index.browser.js')
 
-// Node-only modules the browser entry must never pull in (directly or
-// transitively): the gRPC transport (node:http2), the RedWire transport, and
-// the node:stream-based streaming impl.
 const FORBIDDEN_MODULES = ['grpc.js', 'redwire.js', 'streaming.js']
 
-/**
- * Extract every static `import ... from '<spec>'`, `export ... from '<spec>'`,
- * and bare `import '<spec>'` specifier from a module's source. Good enough for
- * this codebase (pure ESM, no dynamic import of node: built-ins in the browser
- * path); intentionally conservative — it over-collects rather than missing one.
- */
 function importSpecifiers(source) {
   const specs = []
   const re = /(?:^|[\s;])(?:import|export)\b[^'"`]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s*['"]([^'"]+)['"]/g
@@ -54,7 +31,6 @@ function importSpecifiers(source) {
   return specs
 }
 
-/** Walk the transitive static-import graph from `entry` (absolute path). */
 function walkImportGraph(entry) {
   const visited = new Set()
   const nodeBuiltins = []
@@ -70,9 +46,6 @@ function walkImportGraph(entry) {
         nodeBuiltins.push({ file, spec })
         continue
       }
-      // Only relative specifiers stay inside the package graph. A bare
-      // (non-relative, non-node:) specifier would be an external dependency —
-      // none are expected; record it so the assertion surfaces it.
       if (spec.startsWith('./') || spec.startsWith('../')) {
         queue.push(resolve(dirname(file), spec))
       } else {
@@ -93,7 +66,6 @@ test('portability: browser entry import graph has zero node: built-ins', () => {
       + JSON.stringify(nodeBuiltins),
   )
 
-  // Sanity: the walk actually traversed the core/http/streaming-web graph.
   assert.ok(visited.size > 5, `expected a multi-module graph, walked ${visited.size}`)
   const names = [...visited].map((f) => relative(SRC, f).replaceAll('\\', '/'))
   assert.ok(names.includes('http.js'), 'browser entry should reach http.js')
@@ -118,10 +90,6 @@ test('portability: browser entry exposes the Web-streams row wrappers', () => {
   assert.equal(typeof RowWritable, 'function')
   assert.equal(typeof connect, 'function')
 })
-
-// ---------------------------------------------------------------------------
-// Functional: connect() over HTTP works from the browser entry.
-// ---------------------------------------------------------------------------
 
 function readinessOk() {
   return { ok: true, statement: 'SELECT', affected: 0, columns: ['1'], rows: [{ 1: 1 }] }
@@ -186,7 +154,6 @@ test('browser connect(http://) returns a RedDB and round-trips query/insert/tran
     })
     assert.equal(tx, 'ok')
 
-    // Data-API factories are present (the core's surface, unchanged).
     assert.ok(db.cache && db.queue && db.documents)
     assert.equal(typeof db.kv, 'function')
     assert.equal(typeof db.config, 'function')
@@ -232,10 +199,6 @@ test('browser connect(http://) streams a SELECT over Web streams', async () => {
   }
 })
 
-// ---------------------------------------------------------------------------
-// Functional: non-browser schemes raise descriptive, non-crashing errors.
-// ---------------------------------------------------------------------------
-
 for (const scheme of ['grpc', 'grpcs', 'red', 'reds']) {
   test(`browser connect(${scheme}://) throws BROWSER_TRANSPORT_UNSUPPORTED`, async () => {
     await assert.rejects(
@@ -243,7 +206,6 @@ for (const scheme of ['grpc', 'grpcs', 'red', 'reds']) {
       (err) => {
         assert.ok(err instanceof RedDBError)
         assert.equal(err.code, 'BROWSER_TRANSPORT_UNSUPPORTED')
-        // Names the limitation and the HTTP remedy.
         assert.match(err.message, /browser/i)
         assert.match(err.message, /http\(s\)|https?:\/\//i)
         assert.match(err.message, /gateway|endpoint/i)
@@ -259,10 +221,6 @@ test('browser connect(?proto=pg) throws BROWSER_TRANSPORT_UNSUPPORTED', async ()
     (err) => err instanceof RedDBError && err.code === 'BROWSER_TRANSPORT_UNSUPPORTED',
   )
 })
-
-// ---------------------------------------------------------------------------
-// Functional: embedded URIs rejected with the shared wording.
-// ---------------------------------------------------------------------------
 
 for (const uri of ['memory://', 'tmp://', 'file:///tmp/db', 'red:///var/data', 'red://:memory:']) {
   test(`browser connect(${uri}) rejects embedded with the shared wording`, async () => {

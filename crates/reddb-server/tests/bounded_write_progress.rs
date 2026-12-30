@@ -1,6 +1,8 @@
-//! Committed payloads must grow past RAM; checkpoints must retain live writers.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 
 const BUDGET_BYTES: u64 = 32 * 1024 * 1024;
@@ -52,7 +54,6 @@ fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
 }
 
 fn payload(id: usize) -> String {
-    // Deterministic noise keeps compression from concealing physical growth.
     let mut state = id as u64 + 1;
     (0..PAYLOAD_BYTES)
         .map(|_| {
@@ -88,19 +89,15 @@ fn write_rows(runtime: &RedDBRuntime, start: usize, end: usize) {
 }
 
 fn verify(runtime: &RedDBRuntime, ids: impl IntoIterator<Item = usize>) {
-    let result = runtime
-        .execute_query("SELECT COUNT(*) AS n FROM sustained_rows")
-        .expect("all acknowledged rows are readable");
+    let result = runtime.exec("SELECT COUNT(*) AS n FROM sustained_rows");
     assert_eq!(
         result.result.records[0].get("n").unwrap().display_string(),
         ROWS.to_string(),
     );
     for id in ids {
-        let result = runtime
-            .execute_query(&format!(
-                "SELECT payload FROM sustained_rows WHERE id = {id}"
-            ))
-            .expect("read persisted payload");
+        let result = runtime.exec(&format!(
+            "SELECT payload FROM sustained_rows WHERE id = {id}"
+        ));
         assert_eq!(result.result.records.len(), 1, "row {id}");
         assert_eq!(
             result.result.records[0].get("payload"),
@@ -111,14 +108,7 @@ fn verify(runtime: &RedDBRuntime, ids: impl IntoIterator<Item = usize>) {
 }
 
 fn verify_all(runtime: &RedDBRuntime) {
-    // Validate every acknowledged payload with one ordered bounded scan. The
-    // storage contract is about recovering all rows; issuing ROWS distinct SQL
-    // strings also benchmarks planning, index restoration and durable result
-    // caching, and can exhaust the CI timeout without strengthening recovery
-    // coverage.
-    let result = runtime
-        .execute_query("SELECT id, payload FROM sustained_rows ORDER BY id")
-        .expect("all acknowledged rows are readable");
+    let result = runtime.exec("SELECT id, payload FROM sustained_rows ORDER BY id");
     assert_eq!(result.result.records.len(), ROWS);
     for (id, row) in result.result.records.iter().enumerate() {
         assert_eq!(
@@ -140,12 +130,9 @@ fn bounded_write_crash_child() {
         return;
     };
     let runtime = RedDBRuntime::with_options(options(Path::new(&path))).expect("bounded runtime");
-    runtime
-        .execute_query("CREATE TABLE sustained_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-        .unwrap();
+    runtime.exec("CREATE TABLE sustained_rows (id INTEGER PRIMARY KEY, payload TEXT)");
     write_rows(&runtime, 0, ROWS);
     verify(&runtime, [0, ROWS / 2, ROWS - 1]);
-    // Bypass Drop and its final flush: only automatic drains and the WAL survive.
     std::process::exit(73);
 }
 
@@ -177,9 +164,7 @@ fn concurrent_committed_writers_can_outgrow_ram() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("concurrent.rdb");
     let runtime = RedDBRuntime::with_options(options(&path)).unwrap();
-    runtime
-        .execute_query("CREATE TABLE sustained_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-        .unwrap();
+    runtime.exec("CREATE TABLE sustained_rows (id INTEGER PRIMARY KEY, payload TEXT)");
     std::thread::scope(|scope| {
         for client in 0..4 {
             let runtime = &runtime;
@@ -198,30 +183,15 @@ fn checkpoint_keeps_uncommitted_resident_rows_until_transaction_finishes() {
         let directory = tempfile::tempdir().expect("private transaction fixture");
         let path = directory.path().join("transaction.rdb");
         let runtime = RedDBRuntime::with_options(options(&path)).expect("bounded runtime");
-        runtime
-            .execute_query("CREATE TABLE pending_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
-        runtime
-            .execute_query(
-                "INSERT INTO pending_rows (id, payload) VALUES (1, 'committed'), (3, 'keep')",
-            )
-            .unwrap();
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("INSERT INTO pending_rows (id, payload) VALUES (2, 'pending')")
-            .unwrap();
-        runtime
-            .execute_query("UPDATE pending_rows SET payload = 'updated' WHERE id = 1")
-            .unwrap();
-        runtime
-            .execute_query("DELETE FROM pending_rows WHERE id = 3")
-            .unwrap();
-        // Repeated checkpoints exercise both replacement and sparse reuse.
+        runtime.exec("CREATE TABLE pending_rows (id INTEGER PRIMARY KEY, payload TEXT)");
+        runtime.exec("INSERT INTO pending_rows (id, payload) VALUES (1, 'committed'), (3, 'keep')");
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO pending_rows (id, payload) VALUES (2, 'pending')");
+        runtime.exec("UPDATE pending_rows SET payload = 'updated' WHERE id = 1");
+        runtime.exec("DELETE FROM pending_rows WHERE id = 3");
         for _ in 0..2 {
             runtime.checkpoint().expect("checkpoint during transaction");
-            let result = runtime
-                .execute_query("SELECT id, payload FROM pending_rows ORDER BY id")
-                .unwrap();
+            let result = runtime.exec("SELECT id, payload FROM pending_rows ORDER BY id");
             assert_eq!(
                 result.result.records.len(),
                 2,
@@ -236,15 +206,11 @@ fn checkpoint_keeps_uncommitted_resident_rows_until_transaction_finishes() {
                 Some(&Value::text("pending"))
             );
         }
-        runtime
-            .execute_query(if commit { "COMMIT" } else { "ROLLBACK" })
-            .unwrap();
+        runtime.exec(if commit { "COMMIT" } else { "ROLLBACK" });
         runtime.checkpoint().unwrap();
         drop(runtime);
         let runtime = RedDBRuntime::with_options(options(&path)).unwrap();
-        let result = runtime
-            .execute_query("SELECT id, payload FROM pending_rows ORDER BY id")
-            .unwrap();
+        let result = runtime.exec("SELECT id, payload FROM pending_rows ORDER BY id");
         assert_eq!(result.result.records.len(), 2);
         let expected = if commit {
             ["updated", "pending"]

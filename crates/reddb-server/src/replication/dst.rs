@@ -1,10 +1,3 @@
-//! Deterministic simulation testing helpers for the replication control plane.
-//!
-//! The simulator is intentionally in-process and single-threaded. It gives
-//! control-plane tests a transport that can inject partition, delay, reorder,
-//! and message loss without opening sockets or depending on Tokio scheduler
-//! ordering.
-
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -373,7 +366,6 @@ mod tests {
         let stores = shared_vote_stores(&members);
         let mut net = InProcessReplicationNetwork::new(178, NetworkFaults::reliable());
         let elect = |net: &mut _, candidate: &str, term, lsn, peer_watermark| {
-            // A disconnected candidate can believe its own stale log is complete.
             let req = candidate_request(candidate, term, lsn, lsn);
             let mut tx = NetworkElectionTransport::new(
                 net,
@@ -399,9 +391,6 @@ mod tests {
         ));
         let vote = stores["c"].load().unwrap();
         assert_eq!(vote.voted_for.as_deref(), Some("b"));
-
-        // A-C now form a majority. C cannot vote twice in term 5. After
-        // B-C have committed 101, A must also catch up before winning term 6.
         net.partition("b", "c");
         net.heal("a", "c");
         assert_eq!(elect(&mut net, "a", 4, 100, 100), minority);

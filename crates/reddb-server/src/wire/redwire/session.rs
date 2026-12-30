@@ -1,14 +1,3 @@
-//! Per-connection RedWire session: handshake → frame loop → bye.
-//!
-//! Dispatches the full RedWire frame set:
-//!   - Hello / AuthResponse (handshake only — once)
-//!   - Query / BulkInsert / TypedInsert / Get / Delete (data plane)
-//!   - QueryBinary / BulkInsertBinary / BulkInsertPrevalidated
-//!     (binary fast paths)
-//!   - BulkStreamStart/Rows/Commit (streaming bulk)
-//!   - Prepare / ExecutePrepared (prepared statements)
-//!   - Ping / Pong / Bye (lifecycle)
-
 use std::io;
 use std::sync::Arc;
 
@@ -61,8 +50,6 @@ enum QueryResponse {
 
 struct AuthedSession {
     username: String,
-    /// `false` only for the `anonymous` login method. The name cannot tell,
-    /// because a user can be called `anonymous` too.
     authenticated: bool,
     role: Role,
     tenant: Option<String>,
@@ -74,7 +61,6 @@ struct AuthedSession {
 }
 
 impl AuthedSession {
-    /// Who a wait on a queue runs as, with what is needed to see when that ends.
     fn queue_caller(&self) -> crate::runtime::QueueCaller {
         let logged_in = self.authenticated;
         crate::runtime::QueueCaller {
@@ -88,8 +74,6 @@ impl AuthedSession {
     }
 }
 
-/// Fail-closed pre-dispatch gate for binary RedWire write opcodes on a
-/// read-only session (`B-118a`). Runs before storage or cluster routing.
 fn redwire_frame_rejected_in_read_only(frame: &Frame) -> Option<&'static str> {
     let is_write = match frame.kind {
         MessageKind::TypedInsert
@@ -169,11 +153,6 @@ impl crate::server::route_catalog::CommandPolicyEngine for RedWireAuthenticatedS
         _ctx: &OperationContext,
         _command: &crate::server::route_catalog::CommandSpec,
     ) -> bool {
-        // Reaching the frame loop means the RedWire handshake accepted this
-        // session (including explicitly configured anonymous sessions). The
-        // catalog authorizer still owns command lookup and the mandatory
-        // authorization consult, while this adapter preserves the handshake's
-        // existing credential decision.
         true
     }
 }
@@ -279,10 +258,6 @@ impl RedWireAuthorizedMask {
     }
 }
 
-/// Canonical command id for every RedWire frame kind this server dispatches.
-/// `Hello` and `AuthResponse` are handled by the handshake; the other bound
-/// kinds have real arms in `handle_session`. `None` means the wire vocabulary
-/// declares the kind but this server does not dispatch it.
 pub(crate) const fn redwire_command_id(kind: MessageKind) -> Option<&'static str> {
     match kind {
         MessageKind::Hello
@@ -371,11 +346,6 @@ impl RedWireExecutionContextGuard {
             Some(tenant) => crate::runtime::execution_context::set_current_tenant(tenant.clone()),
             None => crate::runtime::execution_context::clear_current_tenant(),
         }
-        // Anonymous sessions exist only when server auth is disabled (the
-        // handshake refuses anonymous otherwise) and historically ran with
-        // NO installed identity — enforcement off. Installing the handshake's
-        // `Read` role here would reject every anonymous write (issue #2149
-        // review). The tenant install above still applies for RLS.
         if ctx.authenticated {
             crate::runtime::execution_context::set_current_auth_principal(
                 crate::auth::UserId::from_parts(ctx.tenant.as_deref(), &ctx.audit_principal),
@@ -474,9 +444,6 @@ impl RedWireExecutionError {
     }
 }
 
-/// Keep RedWire's thread-local identity and transaction context on the
-/// connection thread while allowing Tokio to replace this worker for other
-/// async tasks during synchronous engine work.
 fn run_redwire_blocking<T>(execute: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
 
@@ -532,11 +499,6 @@ where
     redwire_spawn_blocking_with_ticket(runtime, permit, None, execute).await
 }
 
-/// Shared-execution dispatch with a watchdog ticket (staging incident
-/// 2026-11-17): a wire execution that outlives `execution_queue_timeout`
-/// counts for `/health/ready` exactly like an HTTP handler that overruns
-/// `handler_timeout`. Without this, a wedged wire worker holds its
-/// admission permit invisibly while probes keep answering ready.
 async fn redwire_spawn_blocking_with_ticket<F, R>(
     runtime: &RedDBRuntime,
     permit: crate::transport::execution_admission::ExecutionPermit,
@@ -548,11 +510,6 @@ where
     R: Send + 'static,
 {
     let ticket = runtime.execution_watchdog().start();
-    // Deadline marker runs on its own task: it reports the execution the moment
-    // a *running* span overruns the deadline. Spans the worker spends
-    // intentionally parked (QUEUE READ … WAIT on an empty queue) suspend the
-    // deadline, which restarts when work resumes — a long-poll is idle by
-    // design, not wedged (staging incident 2026-11-19).
     let marker = tokio::spawn(crate::runtime::execution_watchdog::enforce_deadline(
         std::sync::Arc::clone(&ticket),
         runtime.execution_queue_timeout(),
@@ -564,8 +521,6 @@ where
         execute,
     )
     .await;
-    // The worker settled its ticket; don't leave one sleeping timer per
-    // execution behind until the deadline elapses.
     marker.abort();
     result
 }
@@ -625,8 +580,6 @@ async fn redwire_transaction_permit(
     }
 }
 
-/// Whether this frame counts for the quota per caller. A stream counts once,
-/// when it starts, and so does a bulk load.
 fn redwire_frame_counts(frame: &Frame) -> bool {
     match frame.kind {
         MessageKind::Query => !std::str::from_utf8(&frame.payload)
@@ -795,14 +748,6 @@ fn starts_with_keyword_ci(bytes: &[u8], keyword_upper: &[u8]) -> bool {
     }
 }
 
-/// Classify a RedWire SQL statement for execution-admission workload routing (`B-84b`):
-/// - `true` (`oltp` / latency-sensitive): `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `MERGE`,
-///   `PUT`, `SET`, transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`),
-///   `KV`, `QUEUE`, `GET`, `PING`, trivial scalar `SELECT` without `FROM`, and bounded
-///   non-aggregate single-table point `SELECT ... WHERE ... = / IN (...)`.
-/// - `false` (`analytics` / bulk): aggregate `SELECT`, `GROUP BY`, `HAVING`, `JOIN`,
-///   `ORDER BY`, `UNION`, `DISTINCT`, window functions, subqueries, multi-row scans,
-///   DDL, `VACUUM`, `BACKUP`, `RESTORE`, `EXPLAIN`, `SEARCH`, `MATCH`, `ASK`.
 fn redwire_sql_is_latency_sensitive(raw: &[u8]) -> bool {
     let mut start = 0usize;
     while start < raw.len() && raw[start].is_ascii_whitespace() {
@@ -927,9 +872,6 @@ fn record_prepared_latency_from_reply(
     }
 }
 
-/// Returns true for commands that may intentionally park or run for long spans
-/// (e.g. `QUEUE READ ... WAIT`, `VACUUM`, `BACKUP`, `RESTORE`, `ASK`), which
-/// should stay on `spawn_blocking` with a dedicated `ExecutionTicket`.
 fn redwire_query_may_park(frame: &Frame) -> bool {
     let bytes = match frame.kind {
         MessageKind::Query => frame.payload.as_slice(),
@@ -958,13 +900,6 @@ fn redwire_query_may_park(frame: &Frame) -> bool {
         || contains_ascii_ci(bytes, b"ASK\t")
 }
 
-/// Returns `true` when `frame` is a short single-table indexed point `SELECT`
-/// (`SELECT ... WHERE ... = ...` or `IN (...)` without joins, groupings,
-/// sorting, or subqueries) that executes in microseconds in RAM.
-///
-/// Running these queries directly on the Tokio worker avoids `block_in_place`
-/// worker-replacement scheduler overhead (~80–150 µs on 2-vCPU containers),
-/// while writes (`fdatasync`) and scans/joins remain inside `block_in_place`.
 fn redwire_is_fast_point_select(frame: &Frame) -> bool {
     let raw = match frame.kind {
         MessageKind::Query => frame.payload.as_slice(),
@@ -1034,9 +969,6 @@ where
         )
     })?;
     if capacity <= ZERO_COPY_BYPASS_THRESHOLD {
-        // Fast path: encode directly into the reused per-session adaptive send
-        // buffer (zero per-frame heap allocation; trims back to FRAME_KEEP=16 KiB
-        // after any oversized spike).
         let buf = send_buf.as_mut_vec();
         buf.clear();
         buf.reserve(capacity);
@@ -1044,7 +976,6 @@ where
         drop(frame);
         return send_buf.flush_and_trim(writer).await;
     }
-    // Oversized frame (>64 KiB): zero-copy bypass via budget-admitted buffer.
     let bytes = runtime
         .serialize_query_buffer(capacity, frame.payload.capacity(), move |buffer| {
             reddb_wire::redwire::codec::encode_uncompressed_frame_into(&frame, buffer);
@@ -1102,16 +1033,6 @@ where
     send_buf.flush_and_trim(writer).await
 }
 
-/// Returns `true` when this runtime can safely execute RedWire frames inline
-/// via `tokio::task::block_in_place` without starving Tokio's network I/O
-/// reactor.
-///
-/// Standalone nodes and read-replicas serve queries locally in microseconds,
-/// where avoiding the `spawn_blocking` thread hop is a major win. Cluster nodes
-/// (`cluster_coordinator`) and Primary replication nodes (`primary_replication`)
-/// may block for milliseconds waiting on peer Raft gRPC quorum RPCs or replica
-/// ACKs that run on the same Tokio reactor; offloading them to `spawn_blocking`
-/// keeps Tokio's I/O worker threads 100% free (B-29).
 fn can_run_redwire_inline_for_runtime(runtime: &RedDBRuntime) -> bool {
     runtime.cluster_coordinator().is_none() && runtime.primary_replication().is_none()
 }
@@ -1156,9 +1077,6 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    // Worker-owned completion: created before the spawn so a closure that is
-    // dropped unrun still settles the ticket, and recorded only when the
-    // engine work itself ends — not when the session future goes away.
     let completion = ticket.as_ref().map(|ticket| ticket.completion());
     let peer = crate::runtime::execution_context::current_peer_ip();
     tokio::task::spawn_blocking(move || {
@@ -1187,7 +1105,6 @@ async fn send_execution_error(
 
 const ACCOUNT_ENDED: &str = "connection closed: the user was removed or changed";
 
-/// Completes when the connection's user is removed, disabled or changed.
 async fn account_ended(account: &mut Option<crate::auth::store::AccountWatch>) {
     match account {
         Some(account) => account.until_ended().await,
@@ -1204,9 +1121,6 @@ pub async fn handle_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // Discriminator byte was already consumed by the service-router
-    // detector when it dispatched here. If callers wire this from
-    // a non-router path they must consume it themselves first.
     let session = perform_handshake(
         &mut stream,
         runtime.as_ref(),
@@ -1218,18 +1132,11 @@ where
         return Ok(());
     }
     let session = session.unwrap();
-    // Own the runtime lease through EOF/Bye/error so teardown rolls back
-    // this connection's transaction before its ID can be reused.
     let connection = Arc::new(
         runtime
             .acquire_wire_connection()
             .map_err(|error| io::Error::other(error.to_string()))?,
     );
-
-    // Per-connection state for prepared statements + streaming
-    // bulk inserts. Owned by the session; dropped on disconnect. The
-    // prepared registry inside `prepared_stmts` is also the Request
-    // module's execution scope for this connection's queries.
     let mut stream_session: Option<crate::wire::listener::BulkStreamSession> = None;
     let mut prepared_stmts = crate::wire::listener::PreparedStatements::default();
     let mut prepared_latency: std::collections::HashMap<u32, bool> =
@@ -1245,12 +1152,6 @@ where
         crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string()
     };
     let mut account = session.lease.as_ref().map(|lease| lease.account());
-
-    // Single-task direct socket fast path (zero extra reader/writer Tokio tasks,
-    // zero mpsc channel hops, zero per-frame OperationContext/catalog overhead)
-    // for ordinary request/response sessions on standalone & read-replica nodes.
-    // On the very first streaming/multiplexed/parking frame, seamlessly promotes
-    // to the full 3-task multiplexed session loop preserving all buffered bytes.
     let mut pending_first_frame: Option<Frame> = None;
     let mut leftover_read_bytes: Vec<u8> = Vec::new();
     let inline_capable =
@@ -1259,7 +1160,6 @@ where
         let mut direct_stream = tokio::io::BufReader::with_capacity(8192, stream);
         let mut direct_send_buf = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
         loop {
-            // An open transaction holds locks, so it must not outlive its user.
             let read = tokio::select! {
                 biased;
                 read = read_frame_async(&mut direct_stream) => read,
@@ -1428,12 +1328,6 @@ where
                     .then(|| session_cancellation.clone());
                     let response = match frame.kind {
                         MessageKind::Query | MessageKind::QueryWithParams => {
-                            // Attempt non-blocking microsecond fast point SELECT
-                            // inline on the Tokio worker. Any fast-path miss,
-                            // write (`UPDATE`/`INSERT`), or scan offloads cleanly
-                            // to `spawn_blocking` instead of `block_in_place` so
-                            // Tokio's I/O reactor workers are never evicted or
-                            // stalled under Mixed OLTP on 2-vCPU containers.
                             let inline_hit = if redwire_is_fast_point_select(&frame) {
                                 let _watchdog =
                                     fast_watchdog.arm(runtime.execution_queue_timeout());
@@ -1600,13 +1494,6 @@ where
             }
         }
     }
-
-    // After handshake (or upon lazy upgrade from the direct single-task loop),
-    // split the socket so reads and writes are independent: this is what makes
-    // RedWire multiplex (PRD #759 S3) — two concurrent output-stream workers
-    // can interleave their chunks back to the client without contending on the
-    // reader side. All outbound bytes are routed through a bounded,
-    // byte-admitted mpsc; one drain task writes complete frames.
     let (reader, writer) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::with_capacity(
         8192,
@@ -1615,10 +1502,6 @@ where
     let (out_tx, out_rx) = mpsc::channel::<bytes::Bytes>(OUTBOUND_QUEUE_FRAMES);
     let out_tx = super::output_stream::FrameTx::new(out_tx, Arc::clone(&runtime));
     let _writer_task = out_tx.spawn_writer(out_rx, writer);
-
-    // Keep reading independently of synchronous engine execution. Otherwise
-    // EOF cannot be observed while this task awaits `spawn_blocking`, so a
-    // disconnected client can strand the worker and its execution permit.
     let reader_cancellation = session_cancellation.clone();
     let (incoming_tx, mut incoming_rx) =
         mpsc::channel::<Result<Frame, reddb_wire::redwire::RedWireIoError>>(INBOUND_QUEUE_FRAMES);
@@ -1635,51 +1518,18 @@ where
             }
         }
     });
-
-    // Per-connection output-stream registry (issue #762). Tracks
-    // active stream workers so a `StreamCancel` for one stream_id
-    // does not disturb the rest of the connection.
     let stream_registry = Arc::new(super::output_stream::StreamRegistry::new());
     let mut output_stream_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-
-    // Per-connection input-stream registry (issue #764 / S5). Input
-    // streams are driven inline from this reader loop — each
-    // `StreamChunk` commits synchronously — so the registry is a plain
-    // owned map rather than the `Arc<Mutex<…>>` the spawned output
-    // workers share. Output and input streams are keyed by `stream_id`
-    // in separate registries, so the two multiplex on one connection
-    // without colliding (AC #2).
     let mut input_registry = super::input_stream::InputStreamRegistry::new();
-
-    // In-flight live queue-wait tasks (issue #920). Unlike the
-    // output-stream workers — which notice a closed connection the
-    // instant they try to push and self-terminate — a queue-wait task
-    // parks on the registry's async wake head and would otherwise linger
-    // until its `wait_ms` deadline after the client disconnects, holding
-    // a registry slot reference and a tokio worker the whole time. Owning
-    // the tasks in a `JoinSet` scoped to this connection fixes that: when
-    // the frame loop returns (Bye / EOF / I/O error), the set is dropped
-    // and every still-parked wait is aborted, dropping its waiter and so
-    // releasing the slot reference promptly (AC #1, AC #3). The
-    // registry's own `cancel_all` still drives the server-shutdown path
-    // (AC #2/#4) independently of this connection-scoped abort.
     let mut queue_wait_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let queue_subs = Arc::new(super::queue_stream::QueueSubscriptionRegistry::new());
     let stream_subs = Arc::new(super::stream_binary::StreamSubscriptionRegistry::new());
-    // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
-    // autocommit statements release their transaction permit immediately on
-    // completion so idle sessions never hold admission slots across socket waits.
     let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
         None;
 
     loop {
         while output_stream_tasks.try_join_next().is_some() {}
-        // Reap finished wait tasks so the set does not accumulate joined
-        // handles over a long-lived connection. Non-blocking — only
-        // already-complete tasks are drained.
         while queue_wait_tasks.try_join_next().is_some() {}
-
-        // The loop above has counted the frame that it hands over.
         let mut counted = false;
         let frame = if let Some(first) = pending_first_frame.take() {
             counted = true;
@@ -1721,11 +1571,6 @@ where
                 continue;
             }
         }
-
-        // Catalog-driven direction gate: server-only kinds (PreparedOk,
-        // AuthOk/Fail, BulkOk, …) must never arrive *from* a client.
-        // The catalog (`MessageKind::direction`) is the single source
-        // of truth — see `frame.rs::catalog_tests::direction_matrix_is_pinned`.
         if frame.kind.direction() == MessageDirection::ServerToClient {
             let err_frame = build_error_frame_lossy(
                 frame.correlation_id,
@@ -1749,10 +1594,6 @@ where
                 continue;
             }
         }
-
-        // Acquire transaction-grain admission *before* taking an execution
-        // slot. Sessions already inside an explicit transaction reuse
-        // `active_txn_permit` so active transactions can always finish/COMMIT.
         let stmt_txn_permit =
             if redwire_frame_uses_transaction_gate(frame.kind) && active_txn_permit.is_none() {
                 match redwire_transaction_permit(runtime.as_ref()).await {
@@ -1789,11 +1630,6 @@ where
                 MessageKind::Query | MessageKind::QueryWithParams
             )
             .then(|| session_cancellation.clone());
-
-            // Fast inline path on multi-threaded Tokio runtimes: avoids the
-            // per-query `spawn_blocking` thread hop, `tokio::spawn(enforce_deadline)`
-            // timer registration, and `Arc`/`PreparedStatements` moves while keeping
-            // admission permits, cancellation, and `/health/ready` watchdog safety.
             if session.browser_login.is_none()
                 && !redwire_query_may_park(&frame)
                 && can_run_redwire_inline(runtime.as_ref())
@@ -1871,13 +1707,8 @@ where
                 );
                 continue;
             }
-
             let operation_context =
                 redwire_operation_context(&session, connection.id(), frame.correlation_id);
-
-            // The synchronous engine can park on QUEUE READ WAIT. Keep
-            // it off Tokio's I/O workers, and install its thread-local
-            // security/transaction context on the blocking worker itself.
             let task_runtime = Arc::clone(&runtime);
             let task_connection = Arc::clone(&connection);
             let statements = std::mem::take(&mut prepared_stmts);
@@ -1892,8 +1723,6 @@ where
                     if let Some(login) = browser_login {
                         require_live_browser_login(&task_runtime, &login)?;
                     }
-                    // A started blocking task cannot be aborted. Retain the
-                    // lease until execution ends, even if the session is dropped.
                     let _connection = task_connection;
                     let response = execute_with_redwire_session_context(
                         &operation_context,
@@ -1985,11 +1814,6 @@ where
             );
             continue;
         }
-
-        // Other data commands, including input stream writes, still validate
-        // on a blocking worker before their individual handlers run.
-        // Non-query frames below may move `operation_context` into blocking or
-        // streaming tasks; materialize per-frame context here only.
         let operation_context =
             redwire_operation_context(&session, connection.id(), frame.correlation_id);
         if let Some(login) = session.browser_login.as_ref().filter(|_| {
@@ -2067,9 +1891,6 @@ where
                     reply_frame_or_io_error(frame.correlation_id, MessageKind::Pong, vec![])?;
                 queue_send(&out_tx, pong).await?;
             }
-            // BulkInsert handles both single-row and bulk shapes off
-            // the same frame kind: payload `payload` = single,
-            // payload `payloads` = array.
             MessageKind::BulkInsert => {
                 let task_runtime = Arc::clone(&runtime);
                 let role = session.role;
@@ -2328,7 +2149,6 @@ where
                     Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
                 }
             }
-            // Streaming bulk insert (PG COPY equivalent).
             MessageKind::BulkStreamStart => {
                 let raw =
                     crate::wire::listener::handle_stream_start(&frame.payload, &mut stream_session);
@@ -2455,25 +2275,10 @@ where
                     Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
                 }
             }
-            // Output-stream lifecycle (issue #762 / PRD #759 S3).
-            //
-            // OpenStream: parse payload, register the stream_id with
-            // the per-connection registry, and spawn a worker that
-            // emits OpenAck → StreamChunk* → StreamEnd through the
-            // shared outbound channel. The dispatch loop returns to
-            // reading immediately so concurrent streams interleave
-            // on the wire (AC #2).
             MessageKind::OpenStream => {
                 use super::output_stream as os;
                 let frame_id = frame.correlation_id;
                 let sid = frame.stream_id;
-
-                // Input-stream open (issue #764 / S5). Distinguished by
-                // `direction: "in"` in the payload; the output path
-                // below (the default) keeps owning `sql`-bearing opens.
-                // Input streams commit chunks inline in this loop, so
-                // they are registered in the owned `input_registry`
-                // rather than spawning a worker.
                 if super::input_stream::open_stream_is_input(&frame.payload) {
                     use super::input_stream as is;
                     let req = match is::parse_open_input(&frame.payload) {
@@ -2586,9 +2391,6 @@ where
                 let mut stream_context = operation_context.clone();
                 let stream_role = session.role;
                 let in_tx = runtime.connection_in_transaction(connection.id());
-                // Streams execute in autocommit independently of a later BEGIN
-                // on the session. The worker owns its ID until safe teardown;
-                // the JoinSet aborts workers when the frame loop disconnects.
                 let stream_connection = runtime
                     .acquire_wire_connection()
                     .map_err(|error| io::Error::other(error.to_string()))?;
@@ -2610,13 +2412,6 @@ where
                     registry_ref.unregister(sid).await;
                 });
             }
-            // Live queue wait (issue #917 / PRD #915). Parse the open
-            // request, then spawn a task that awaits the runtime's async
-            // wait edge (parks on the registry's async wake head — no
-            // blocking OS thread) and pushes a `QueueEventPush` the
-            // instant a message becomes deliverable. The dispatch loop
-            // returns to reading immediately so the wait multiplexes
-            // with other frames on the connection.
             MessageKind::QueueWaitOpen => {
                 use super::queue_wait as qw;
                 let frame_id = frame.correlation_id;
@@ -2633,10 +2428,6 @@ where
                         continue;
                     }
                 };
-                // Server max-wait cap (issue #919, AC #3). Reject an
-                // over-cap budget with an explicit error *before*
-                // spawning the wait task — no waiter is registered and
-                // the budget is never silently shortened.
                 if let Err(msg) = runtime.redwire_queue_wait_cap_check(req.wait_ms) {
                     let err = qw::build_queue_wait_error_frame(
                         frame_id,
@@ -2653,9 +2444,6 @@ where
                 let queue_name = req.queue.clone();
                 let wait_ms = req.wait_ms;
                 let caller = session.queue_caller();
-                // Owned by the connection-scoped `JoinSet` so a client
-                // disconnect (frame loop return) aborts a still-parked
-                // wait and releases its registry slot promptly (#920).
                 queue_wait_tasks.spawn(async move {
                     use crate::runtime::RedwireWaitOutcome;
                     match runtime_ref
@@ -2669,7 +2457,6 @@ where
                         )
                         .await
                     {
-                        // Happy path: push each delivered message.
                         Ok(RedwireWaitOutcome::Delivered(messages)) => {
                             for message in messages {
                                 match qw::build_event_push_frame(frame_id, sid, &message) {
@@ -2682,9 +2469,6 @@ where
                                 }
                             }
                         }
-                        // Deadline elapsed with nothing deliverable: a
-                        // distinct timeout frame, not an empty push and
-                        // not an error (AC #1 / AC #2).
                         Ok(RedwireWaitOutcome::TimedOut) => {
                             if let Ok(t) = qw::build_queue_wait_timeout_frame(
                                 frame_id,
@@ -2695,9 +2479,6 @@ where
                                 let _ = queue_send(&out, t).await;
                             }
                         }
-                        // Server-side cancellation: a StreamError with
-                        // the distinct cancellation code so the client
-                        // never confuses it with a timeout (AC #2).
                         Ok(RedwireWaitOutcome::Cancelled) => {
                             if let Ok(ef) = qw::build_queue_wait_error_frame(
                                 frame_id,
@@ -2708,10 +2489,6 @@ where
                                 let _ = queue_send(&out, ef).await;
                             }
                         }
-                        // A genuine runtime failure. Server-shutdown
-                        // cancellation is surfaced as the distinct
-                        // `RedwireWaitOutcome::Cancelled` arm above, so an
-                        // `Err` here is never a cancellation (#920 AC #2).
                         Err(err) => {
                             if let Ok(ef) = qw::build_queue_wait_error_frame(
                                 frame_id,
@@ -2752,22 +2529,12 @@ where
                     role,
                 ));
             }
-            // Input-stream chunk (issue #764 / S5). A `StreamChunk`
-            // from the client carries a chunk of rows for an open
-            // input stream. Each chunk commits synchronously and
-            // atomically; success is silent (await the next chunk), a
-            // `terminal: true` chunk closes the stream with a
-            // `StreamEnd`, and a commit failure emits one `StreamError`
-            // (carrying `recoverable_rid`) after which no further
-            // frames are produced for this `stream_id` (AC #3).
             MessageKind::StreamChunk => {
                 use super::input_stream as is;
                 use crate::server::output_stream::{Clock, SystemClock};
                 let frame_id = frame.correlation_id;
                 let sid = frame.stream_id;
                 if !input_registry.contains(sid) {
-                    // No input stream for this id — protocol violation,
-                    // surfaced as StreamError rather than a drop.
                     let err = is::build_input_stream_error_frame(
                         frame_id,
                         sid,
@@ -2779,8 +2546,6 @@ where
                     queue_send(&out_tx, err).await?;
                     continue;
                 }
-                // BEGIN may arrive after OpenStream. Never report a chunk as
-                // committed if it would instead join the session transaction.
                 if runtime.connection_in_transaction(connection.id()) {
                     let state = input_registry.remove(sid).expect("stream presence checked");
                     let error = crate::server::output_stream::OpenStreamError::TransactionActive;
@@ -2817,9 +2582,6 @@ where
                 {
                     Ok(permit) => permit,
                     Err(error) => {
-                        // StreamError is terminal for an input stream. Earlier
-                        // chunks remain durable and recoverable_rid identifies
-                        // the last successful commit.
                         let state = input_registry
                             .remove(sid)
                             .expect("stream presence checked above");
@@ -2891,41 +2653,30 @@ where
                 use super::input_stream as is;
                 use super::output_stream as os;
                 let sid = frame.stream_id;
-                if stream_registry.cancel(sid).await {
-                    // Output stream cancelled — its worker emits the
-                    // terminal StreamEnd(cancelled=true) itself.
-                } else if queue_subs.cancel(sid) {
-                    // Credit-based QueueSubscribe stream cancelled — its
-                    // worker emits the terminal StreamEnd(cancelled=true).
-                } else if stream_subs.cancel(sid) {
-                    // Credit-based StreamSubscribe stream cancelled — its
-                    // worker emits the terminal StreamEnd(cancelled=true).
-                } else if let Some(state) = input_registry.remove(sid) {
-                    // AC #4 — input-stream cancel: the in-flight (not
-                    // yet committed) chunk is discarded by dropping the
-                    // state; prior per-chunk commits stay durable. Emit
-                    // a terminal StreamEnd with cancelled=true so the
-                    // client can drop its bookkeeping.
-                    let end = is::build_input_stream_end_frame(
-                        frame.correlation_id,
-                        sid,
-                        state.row_count,
-                        state.chunk_count,
-                        state.committed_rid,
-                        state.snapshot_lsn,
-                        true,
-                    )?;
-                    queue_send(&out_tx, end).await?;
-                } else {
-                    // AC #6: protocol violation surfaces as a
-                    // StreamError envelope, not a connection drop.
-                    let err = os::build_stream_error_frame(
-                        frame.correlation_id,
-                        sid,
-                        "unknown_stream",
-                        "no active stream for this stream_id",
-                    )?;
-                    queue_send(&out_tx, err).await?;
+                if !stream_registry.cancel(sid).await
+                    && !queue_subs.cancel(sid)
+                    && !stream_subs.cancel(sid)
+                {
+                    if let Some(state) = input_registry.remove(sid) {
+                        let end = is::build_input_stream_end_frame(
+                            frame.correlation_id,
+                            sid,
+                            state.row_count,
+                            state.chunk_count,
+                            state.committed_rid,
+                            state.snapshot_lsn,
+                            true,
+                        )?;
+                        queue_send(&out_tx, end).await?;
+                    } else {
+                        let err = os::build_stream_error_frame(
+                            frame.correlation_id,
+                            sid,
+                            "unknown_stream",
+                            "no active stream for this stream_id",
+                        )?;
+                        queue_send(&out_tx, err).await?;
+                    }
                 }
             }
             other => {
@@ -2945,22 +2696,13 @@ where
     }
 }
 
-/// Frames a connection may have queued for its socket writer before the
-/// producers block. Bounded so a peer that stops reading cannot make the
-/// server buffer an output stream without limit; the writer task drains it
-/// as fast as the socket accepts bytes.
 const OUTBOUND_QUEUE_FRAMES: usize = 256;
-/// Frames decoded ahead of synchronous execution. This bounded reader pump is
-/// what lets EOF cancel a running request without granting peers unbounded
-/// buffering for pipelined frames.
 const INBOUND_QUEUE_FRAMES: usize = 16;
 
 async fn queue_send(out_tx: &super::output_stream::FrameTx, frame: Frame) -> io::Result<()> {
     out_tx.send_frame(frame).await
 }
 
-/// Run the handshake. Returns `Ok(None)` when the client disconnected
-/// or the auth was refused (the failure frame is already on the wire).
 async fn perform_handshake<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -2970,18 +2712,12 @@ async fn perform_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Step 1: read minor version byte.
     let mut minor_buf = [0u8; 1];
     stream.read_exact(&mut minor_buf).await?;
     let minor = minor_buf[0];
     if validate_minor_version(minor).is_err() {
-        // Future client speaking a version we don't know — refuse
-        // immediately. We do not send a frame because the client
-        // hasn't agreed on the framing version yet.
         return Ok(None);
     }
-
-    // Step 2: read the Hello frame.
     let hello = read_frame(stream).await?;
     if hello.kind != MessageKind::Hello {
         let fail = encode_frame(&reply_frame_or_io_error(
@@ -3004,10 +2740,6 @@ where
             return Ok(None);
         }
     };
-
-    // Acquire a bounded pre-auth handshake slot before running SCRAM/PBKDF2,
-    // Bearer/Argon2, or OAuth validation so reconnect storms shed cleanly
-    // before starving live authenticated sessions. Released on return.
     let _pre_auth_permit = match redwire_pre_auth_permit(runtime).await {
         Ok(permit) => permit,
         Err(message) => {
@@ -3044,15 +2776,6 @@ where
             return Ok(None);
         }
     };
-
-    // Step 3: HelloAck.
-    //
-    // HelloAck is sent before any AuthResponse arrives, so the
-    // caller is unauthenticated at this point. The TopologyAdvertiser
-    // collapses anonymous to primary-only per ADR 0008 §3 — that's
-    // the correct payload for the bootstrap path. Authenticated
-    // principals get the full replica list via the gRPC `Topology`
-    // RPC after the connection is established.
     let server_features = FEATURE_PARAMS
         | reddb_wire::routing::FEATURE_TOPOLOGY
         | FEATURE_TYPED_MUTATIONS
@@ -3071,10 +2794,6 @@ where
     .map_err(|e| io::Error::other(format!("build HelloAck: {e}")))?;
     let ack = encode_frame(&ack_frame);
     stream.write_all(&ack).await?;
-
-    // SCRAM is a 3-RTT challenge/response exchange. Branch off to
-    // its own state machine before the 1-RTT bearer/anonymous
-    // path runs.
     if chosen == "scram-sha-256" {
         return perform_scram_handshake(
             stream,
@@ -3085,9 +2804,6 @@ where
         )
         .await;
     }
-
-    // Step 4: AuthResponse (no challenge for the 1-RTT methods —
-    // bearer/anonymous send their proof in the first AuthResponse).
     let resp = read_frame(stream).await?;
     let auth_payload = match expect_auth_response_payload(resp.kind, &resp.payload, "AuthResponse")
     {
@@ -3102,14 +2818,6 @@ where
             return Ok(None);
         }
     };
-
-    // OAuth-JWT branch. The `jwt` field carries either a browser access
-    // JWT (the hybrid-token model, issue #936) or a federated IdP token
-    // validated by the configured `OAuthValidator`. The browser access
-    // token is tried *first* and independently of `oauth` being wired, so
-    // a deployment that runs the browser credential layer without any
-    // external OAuth IdP still authenticates. mTLS stays native-only
-    // (ADR 0036) — the browser presents this access JWT and nothing else.
     if chosen == "oauth-jwt" {
         let raw = match parse_auth_response_oauth_jwt(auth_payload) {
             Ok(raw) if !raw.is_empty() => raw,
@@ -3123,9 +2831,6 @@ where
                 return Ok(None);
             }
         };
-
-        // Browser JWTs require a live login at connection admission. Only a token
-        // outside this authority can proceed to the federated OAuth validator.
         if let Some(authority) = runtime.browser_token_authority() {
             let browser_token = raw.clone();
             let validation = redwire_spawn_blocking_classified(runtime, true, move || {
@@ -3184,8 +2889,6 @@ where
                 }));
             }
         }
-
-        // 2. Federated OAuth-JWT (RS256/ES256 against a configured IdP).
         let validator = match oauth {
             Some(v) => v,
             None => {
@@ -3294,14 +2997,6 @@ where
     }
 }
 
-/// 3-RTT SCRAM-SHA-256 server handshake (RFC 5802 + RFC 7677).
-///
-/// ```text
-/// C → S  AuthResponse(client-first-message)         (already received as client-first)
-/// S → C  AuthRequest(server-first-message)
-/// C → S  AuthResponse(client-final-message)
-/// S → C  AuthOk(v=server-signature)
-/// ```
 async fn perform_scram_handshake<S>(
     stream: &mut S,
     auth_store: Option<&Arc<AuthStore>>,
@@ -3329,12 +3024,6 @@ where
         super::auth::new_server_nonce(),
         crate::auth::store::random_bytes(16),
     );
-
-    // The wire handshake doesn't yet learn
-    // a tenant before the SCRAM exchange completes, so we resolve
-    // against the platform tenant. Tenant-scoped users authenticate
-    // through the JWT path (which carries the tenant claim) or a
-    // future explicit `tenant` extension to the AuthRequest payload.
     let client_first = read_frame(stream).await?;
     let username = match handshake.step(ScramServerInput::ClientMessage {
         correlation_id: client_first.correlation_id,
@@ -3356,10 +3045,6 @@ where
         }
         _ => unreachable!("client-first step must request a verifier or fail"),
     };
-    // The failed-login guard runs before the verifier lookup, so a banned
-    // source or a delayed account gets no salt and no proof check.
-    // An exchange that errors out or is abandoned drops `attempt`, which
-    // releases it.
     let source = crate::wire::admission::connection_peer();
     let attempt = match store.admit_scram_login(None, &username, source) {
         Ok(attempt) => attempt,
@@ -3421,8 +3106,6 @@ where
             }
             _ => unreachable!("client-final step must authenticate or fail"),
         };
-    // Bind the session to the same platform principal whose verifier was
-    // checked above; a tenant-local namesake is a different identity.
     let user = store.get_user(None, &username);
     let role = user
         .as_ref()
@@ -3478,14 +3161,6 @@ fn redwire_io_err(err: reddb_wire::redwire::RedWireIoError) -> io::Error {
     }
 }
 
-/// `Query` (0x01) answers with the pinned summary payload — statement type
-/// plus affected rows — not the full result envelope. `QueryWithParams`
-/// (0x28) is the frame that carries records back; clients pick the frame by
-/// the reply shape they want.
-/// Non-blocking inline fast point-lookup path for the direct RedWire loop.
-/// Returns `Some(QueryResponse)` only when `try_fast_point_select_inline` hits
-/// cleanly in RAM; any miss or option requiring full planning returns `None` so
-/// the caller offloads to `spawn_blocking` without stalling a Tokio worker.
 fn try_run_fast_point_select_inline(
     runtime: &RedDBRuntime,
     frame: &Frame,
@@ -3695,7 +3370,6 @@ fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String
     })
 }
 
-/// Run a write command and reply when the configured commit policy is met.
 pub(super) fn reply_after_commit_policy(
     runtime: &RedDBRuntime,
     frame: &Frame,
@@ -3733,9 +3407,7 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let input = crate::application::CreateRowInput {
         collection: request.collection,
         fields,
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let (created, post_lsn) = runtime
         .with_commit_lsn(|| crate::application::EntityUseCases::new(runtime).create_row(input));
@@ -3748,10 +3420,6 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
             )
         }
     };
-
-    // An explicit transaction is committed by the later COMMIT query. For
-    // autocommit inserts, mirror the other wire mutation paths and enforce
-    // the configured replication acknowledgement policy before replying.
     if runtime.current_xid().is_none() {
         if let Err(error) = runtime.enforce_commit_policy(post_lsn) {
             return build_error_frame_lossy(frame.correlation_id, &error.to_string());
@@ -3762,27 +3430,6 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     build_dispatch_reply_frame(frame.correlation_id, MessageKind::BulkOk, payload)
 }
 
-/// Insert dispatch — handles single-row, bulk, and the analytics
-/// batch shape off the same `BulkInsert` (0x04) frame:
-///   - `{ "collection": "...", "payload": {...} }` → single insert
-///   - `{ "collection": "...", "payloads": [...] }` → bulk insert
-///   - `{ "collection": "...", "payloads": [...], "idempotency_key": "...",
-///       "batch": true? }` → analytics `BatchInsertEndpoint`
-///     (issue #587) — all-or-nothing commit with
-///     `AnalyticsSchemaRegistry` validation up front and replay served
-///     from the durable receipt shared with the HTTP (#582) and
-///     gRPC (#585) mirrors. Either an `idempotency_key` OR `batch:
-///     true` flips the dispatch — the literal idempotency key in the
-///     frame is the canonical signal in the brief, the boolean lets a
-///     client opt into the validation semantics without committing to
-///     a cache window.
-///
-/// Mirrors the JSON-RPC `insert` / `bulk_insert` method shapes
-/// from `rpc_stdio.rs` so both transports agree on the payload.
-/// `INSERT … RETURNING rid` for one JSON row. A bare SQL INSERT result
-/// carries only `affected_rows`; the engine-assigned id is exposed
-/// through RETURNING, which is what `insert_result_to_json` reads to
-/// fill the BulkOk `id`/`ids` keys.
 fn insert_sql_returning_rid<'a, I>(collection: &str, fields: I) -> String
 where
     I: Iterator<Item = (&'a String, &'a crate::json::Value)>,
@@ -3811,12 +3458,6 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
             .map(wire_json_to_server_json)
             .collect::<Vec<_>>()
     });
-
-    // Analytics batch-insert path (issue #587). Either field flips the
-    // dispatch — the brief carries `idempotency_key` as the canonical
-    // signal; the optional `batch: true` boolean exists for callers
-    // that want the validation contract without committing to a
-    // replay window.
     let idempotency_key = request.idempotency_key.as_deref();
     if idempotency_key.is_some() || request.batch {
         let items = match payloads.as_deref() {
@@ -3834,10 +3475,6 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
             items,
             idempotency_key,
         );
-        // Mirror the HTTP transport's status convention: 2xx → BulkOk,
-        // everything else → Error frame (the body carries the typed
-        // code/row_index envelope so the client can decode it without
-        // an out-of-band header).
         let kind = if (200..300).contains(&outcome.status) {
             MessageKind::BulkOk
         } else {
@@ -3923,17 +3560,6 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     }
 }
 
-/// Build the primary-only topology payload embedded in HelloAck
-/// (issue #167). Threads an anonymous auth context through
-/// `TopologyAdvertiser::advertise` because the principal is not yet
-/// known at HelloAck time — ADR 0008 §3 collapses anonymous to a
-/// primary-only payload, which is exactly the bootstrap shape we
-/// want here.
-///
-/// Returns `None` for non-primary roles or when the engine is not
-/// running with replication enabled. Old clients that don't
-/// understand the `topology` JSON key ignore it cleanly (ADR §4),
-/// so the absent-vs-present distinction is benign.
 fn build_topology_for_hello_ack(runtime: &RedDBRuntime) -> Option<reddb_wire::topology::Topology> {
     use crate::auth::middleware::AuthResult;
     use crate::replication::{LagConfig, TopologyAdvertiser};
@@ -3977,9 +3603,6 @@ fn wire_json_to_server_json(value: impl std::fmt::Display) -> JsonValue {
     serde_json::from_str::<JsonValue>(&value.to_string()).unwrap_or(JsonValue::Null)
 }
 
-/// Get payload shape: `{ "collection": "...", "id": "..." }`.
-/// Bridges to `SELECT * FROM <coll> WHERE rid = <id> LIMIT 1`.
-/// Reply: Result frame with the row, or empty `{}` when not found.
 fn run_get(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_get_payload(&frame.payload) {
         Ok(request) => request,
@@ -3996,7 +3619,6 @@ fn run_get(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let sql = format!("SELECT * FROM {collection} WHERE rid = {rid} LIMIT 1");
     match runtime.execute_query(&sql) {
         Ok(qr) => {
-            // Preserve the existing Get envelope: presence only.
             let payload = encode_get_result_payload(!qr.result.records.is_empty());
             build_dispatch_reply_frame(frame.correlation_id, MessageKind::Result, payload)
         }
@@ -4007,9 +3629,6 @@ fn run_get(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     }
 }
 
-/// Delete payload shape: `{ "collection": "...", "id": "..." }`.
-/// Bridges to `DELETE FROM <coll> WHERE rid = <id>`.
-/// Reply: DeleteOk frame with `{ affected }`.
 fn run_delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     reply_after_commit_policy(runtime, frame, || delete(runtime, frame))
 }
@@ -4104,8 +3723,6 @@ mod tests {
         assert!(
             matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |")
         );
-        // Pin this transport's binding column. The stdio column describes
-        // individual local/remote method dispositions, covered by catalog tests.
         for (command, expected) in [
             ("query.execute", "served"),
             ("catalog.snapshot", "undeclared"),
@@ -4199,24 +3816,16 @@ mod tests {
         crate::runtime::execution_context::clear_current_auth_identity();
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE docs (id INT, tenant_id TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query(
-                "INSERT INTO docs (id, tenant_id) VALUES \
+        runtime.exec("CREATE TABLE docs (id INT, tenant_id TEXT)");
+        runtime.exec(
+            "INSERT INTO docs (id, tenant_id) VALUES \
                  (1, 'acme'), (2, 'acme'), (3, 'globex')",
-            )
-            .expect("seed rows");
-        runtime
-            .execute_query(
-                "CREATE POLICY tenant_read ON docs FOR SELECT \
+        );
+        runtime.exec(
+            "CREATE POLICY tenant_read ON docs FOR SELECT \
                  USING (tenant_id = CURRENT_TENANT())",
-            )
-            .expect("create policy");
-        runtime
-            .execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
+        );
+        runtime.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
 
         let payload =
             reddb_wire::query_with_params::encode_query_with_params("SELECT id FROM docs", &[])
@@ -4288,10 +3897,9 @@ mod tests {
     fn redwire_typed_insert_preserves_types_and_contract_defaults() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE redwire_typed_users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT = true)",
-            )
-            .expect("create typed table");
+            );
         let frame = typed_insert_frame(
             40,
             "redwire_typed_users",
@@ -4308,9 +3916,8 @@ mod tests {
         assert_eq!(result.affected, 1);
         assert_eq!(result.rids.len(), 1);
 
-        let selected = runtime
-            .execute_query("SELECT id, name, active FROM redwire_typed_users WHERE id = 7")
-            .expect("select typed row");
+        let selected =
+            runtime.exec("SELECT id, name, active FROM redwire_typed_users WHERE id = 7");
         assert_eq!(selected.result.records.len(), 1);
         assert_eq!(
             selected.result.records[0].get("id"),
@@ -4329,9 +3936,7 @@ mod tests {
     #[test]
     fn redwire_json_v1_reaches_storage_from_queries_and_typed_inserts() {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query("CREATE TABLE json_v1 (id INTEGER PRIMARY KEY, body JSON)")
-            .unwrap();
+        runtime.exec("CREATE TABLE json_v1 (id INTEGER PRIMARY KEY, body JSON)");
         let prepared = PreparedRegistry::new();
         let query = |raw: &[u8]| {
             let payload = reddb_wire::query_with_params::encode_query_with_params(
@@ -4367,12 +3972,10 @@ mod tests {
             ],
         );
         assert_eq!(run_typed_insert(&runtime, &typed).kind, MessageKind::BulkOk);
-        runtime
-            .execute_query(
-                r#"INSERT INTO json_v1 (id, body) VALUES (3, {"z":[3,2,1],"a":9007199254740993})"#,
-            )
-            .unwrap();
-        let rows = runtime.execute_query("SELECT body FROM json_v1").unwrap();
+        runtime.exec(
+            r#"INSERT INTO json_v1 (id, body) VALUES (3, {"z":[3,2,1],"a":9007199254740993})"#,
+        );
+        let rows = runtime.exec("SELECT body FROM json_v1");
         assert_eq!(rows.result.records.len(), 3);
         let expected = reddb_types::Value::Json(br#"{"a":9007199254740993,"z":[3,2,1]}"#.to_vec());
         for row in &rows.result.records {
@@ -4383,9 +3986,7 @@ mod tests {
     #[test]
     fn redwire_typed_insert_rejects_invalid_json_before_write() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE redwire_typed_json (id INTEGER PRIMARY KEY, body JSON)")
-            .expect("create typed table");
+        runtime.exec("CREATE TABLE redwire_typed_json (id INTEGER PRIMARY KEY, body JSON)");
         let frame = typed_insert_frame(
             41,
             "redwire_typed_json",
@@ -4398,9 +3999,7 @@ mod tests {
         let reply = run_typed_insert(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&reply.payload).contains("invalid JSON"));
-        let selected = runtime
-            .execute_query("SELECT id FROM redwire_typed_json")
-            .expect("select after rejected insert");
+        let selected = runtime.exec("SELECT id FROM redwire_typed_json");
         assert!(selected.result.records.is_empty());
     }
 
@@ -4408,9 +4007,7 @@ mod tests {
     fn redwire_typed_insert_participates_in_connection_transaction() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)")
-            .expect("create typed table");
+        runtime.exec("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)");
         let ctx = OperationContextFactory::build(OperationContextInput {
             request_id: Some("redwire-typed-tx".into()),
             connection_id: Some(77),
@@ -4444,9 +4041,7 @@ mod tests {
             );
         });
 
-        let selected = runtime
-            .execute_query("SELECT id FROM redwire_typed_tx")
-            .expect("select after rollback");
+        let selected = runtime.exec("SELECT id FROM redwire_typed_tx");
         assert!(selected.result.records.is_empty());
     }
 
@@ -4460,41 +4055,16 @@ mod tests {
             .unwrap_or_default()
             .as_millis();
         db.save_collection_contract(crate::physical::CollectionContract {
-            graph_contract: None,
             name: name.to_string(),
-            description: None,
-            description_generated: false,
             declared_model: crate::catalog::CollectionModel::GRAPH,
             schema_mode: crate::catalog::SchemaMode::Dynamic,
             origin: crate::physical::ContractOrigin::Explicit,
             version: 1,
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
-            default_ttl_ms: None,
-            vector_dimension: None,
-            vector_metric: None,
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-            context_index_fields: Vec::new(),
-            declared_columns: Vec::new(),
-            table_def: None,
-            timestamps_enabled: false,
-            context_index_enabled: false,
-            metrics_raw_retention_ms: None,
-            pg_publications: Vec::new(),
-            metrics_rollup_policies: Vec::new(),
-            metrics_tenant_identity: None,
-            metrics_namespace: None,
-            append_only: false,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            session_key: None,
-            session_gap_ms: None,
-            retention_duration_ms: None,
-            retention_column: None,
-            analytical_storage: None,
 
-            ai_policy: None,
-            stream_config: None,
+            ..Default::default()
         })
         .expect("save graph contract");
     }
@@ -4553,7 +4123,6 @@ mod tests {
         );
     }
 
-    /// B-1074: the items before the refused one stayed.
     #[test]
     fn a_list_is_stored_whole_or_not_at_all() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -4663,9 +4232,6 @@ mod tests {
         assert_eq!(reply.kind, MessageKind::Result);
         let found = decode_get_result_payload(&reply.payload).expect("get payload");
         assert_eq!(found.get("found").and_then(|v| v.as_bool()), Some(true));
-
-        // A non-numeric id names no row: not found / 0 affected, and the
-        // text is never spliced into SQL.
         for id in ["1 OR 1=1", "'1'", "rid_that_does_not_exist"] {
             let get = build_get_frame(13, encode_key_payload("rows_rid_del", id)).expect("get");
             let reply = run_get(&runtime, &get);
@@ -4681,7 +4247,6 @@ mod tests {
                 0
             );
         }
-        // A collection that is not a bare identifier is refused outright.
         let del = build_delete_frame(13, encode_key_payload("rows_rid_del WHERE 1=1 --", &rid))
             .expect("del");
         let reply = run_delete(&runtime, &del);
@@ -4707,12 +4272,8 @@ mod tests {
     fn redwire_query_with_params_preserves_json_columns() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("KV PUT proj.a.b.c.d = 12")
-            .expect("put nested number");
-        runtime
-            .execute_query("KV PUT proj.a.b.e = 'x'")
-            .expect("put nested string");
+        runtime.exec("KV PUT proj.a.b.c.d = 12");
+        runtime.exec("KV PUT proj.a.b.e = 'x'");
 
         let payload =
             reddb_wire::query_with_params::encode_query_with_params("LIST KV proj AS JSON", &[])
@@ -4756,10 +4317,6 @@ mod tests {
         );
     }
 
-    /// The two query frames answer with deliberately different shapes:
-    /// `Query` (0x01) replies with the summary payload the protocol pins,
-    /// `QueryWithParams` (0x28) with the full result envelope. Clients pick
-    /// the frame by the reply they want, so neither may drift into the other.
     #[test]
     fn redwire_query_replies_summary_and_query_with_params_replies_full_envelope() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -4839,20 +4396,11 @@ mod tests {
         );
     }
 
-    /// Issue #2139 AC1 — the prepared frames run on the connection's shared
-    /// registry, so a prepared id is scoped to the connection that minted it,
-    /// DDL invalidates the shape, and the kill switch closes both frames.
-    /// Driven through the same handler + rewrap the session loop uses, so the
-    /// legacy reply encodings are exercised too.
     #[test]
     fn redwire_prepared_requests_use_connection_registry_guards() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE redwire_prepared (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO redwire_prepared (id) VALUES (7)")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE redwire_prepared (id INTEGER)");
+        runtime.exec("INSERT INTO redwire_prepared (id) VALUES (7)");
         let mut first_connection = crate::wire::listener::PreparedStatements::default();
         let second_connection = crate::wire::listener::PreparedStatements::default();
 
@@ -4904,9 +4452,7 @@ mod tests {
             String::from_utf8_lossy(&wrong_connection.payload).contains("unknown prepared stmt_id")
         );
 
-        runtime
-            .execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)")
-            .expect("advance DDL epoch");
+        runtime.exec("CREATE TABLE redwire_prepared_epoch (id INTEGER)");
         let again = rewrap_length_prefixed_handler_response(
             &crate::wire::listener::handle_execute_prepared(
                 &runtime,
@@ -4985,9 +4531,7 @@ mod tests {
         )
         .expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)");
 
         let payload = reddb_wire::query_with_params::encode_query_with_params_request(
             "INSERT INTO redwire_request_floor (id, name) VALUES (1, 'alpha')",
@@ -5008,22 +4552,13 @@ mod tests {
             body.contains("COMMIT_POLICY_BELOW_FLOOR"),
             "typed floor violation should be surfaced, got {body}"
         );
-
-        // Ordering is observable, so pin it: the Request seam rejects a
-        // below-floor policy *before* the write lands. RedWire used to run
-        // the INSERT and then fail the policy check, leaving the row behind.
-        let rows = runtime
-            .execute_query("SELECT id FROM redwire_request_floor")
-            .expect("read back the rejected write");
+        let rows = runtime.exec("SELECT id FROM redwire_request_floor");
         assert!(
             rows.result.records.is_empty(),
             "a policy-rejected write must not be visible"
         );
     }
 
-    /// The pre-write policy check is for mutations only. A read carrying a
-    /// below-floor policy still returns rows, exactly as it did before the
-    /// Request seam existed.
     #[test]
     fn redwire_query_with_params_read_ignores_request_policy_below_floor() {
         if crate::ran_with_test_env(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]) {
@@ -5037,12 +4572,8 @@ mod tests {
         )
         .expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_request_read (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO redwire_request_read (id) VALUES (1)")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE redwire_request_read (id INTEGER)");
+        runtime.exec("INSERT INTO redwire_request_read (id) VALUES (1)");
 
         let payload = reddb_wire::query_with_params::encode_query_with_params_request(
             "SELECT id FROM redwire_request_read",
@@ -5069,12 +4600,8 @@ mod tests {
     fn redwire_query_with_params_rqp2_returns_zero_json_binary_result() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE rqp2_items (id BIGINT PRIMARY KEY, amount BIGINT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO rqp2_items (id, amount) VALUES (7, 999)")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE rqp2_items (id BIGINT PRIMARY KEY, amount BIGINT)");
+        runtime.exec("INSERT INTO rqp2_items (id, amount) VALUES (7, 999)");
 
         let payload = reddb_wire::query_with_params::encode_query_with_params_request(
             "SELECT id, amount FROM rqp2_items WHERE id = $1",
@@ -5087,7 +4614,6 @@ mod tests {
             .expect("query-with-params frame");
         let reply = run_query_with_params(&runtime, &prepared, &frame);
         assert_eq!(reply.kind, MessageKind::Result);
-        // Binary result begins with u16 num_cols (2), NOT a JSON '{' envelope.
         assert_ne!(reply.payload.first().copied(), Some(b'{'));
         assert_eq!(
             u16::from_le_bytes([reply.payload[0], reply.payload[1]]),
@@ -5096,27 +4622,10 @@ mod tests {
         );
     }
 
-    // ── Issue #587 — BatchInsertEndpoint RedWire mirror ──────────────
-    //
-    // The brief carries the rows + idempotency key in the existing
-    // `BulkInsert` (0x04) frame: the presence of `idempotency_key` in
-    // the JSON payload flips the dispatch onto the analytics batch
-    // path (all-or-nothing commit, AnalyticsSchemaRegistry validation,
-    // durable receipt shared with HTTP #582 and gRPC #585). Each
-    // test below maps to one acceptance bullet.
-
-    /// Bullet 1 — wire form: `BulkInsert` payload with
-    /// `idempotency_key` routes to the batch path; success returns a
-    /// `BulkOk` frame carrying `{"ok":true,"count":N}`. Bullet 5 —
-    /// every row commits in submission order (we read them back and
-    /// assert ascending storage order matches insertion order).
     #[test]
     fn redwire_batch_insert_happy_path_returns_bulkok_with_count() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_ok (id INTEGER, name TEXT)")
-            .expect("create table");
-
+        runtime.exec("CREATE TABLE events_587_ok (id INTEGER, name TEXT)");
         let frame = bulk_insert_frame(
             100,
             br#"{
@@ -5140,15 +4649,7 @@ mod tests {
         let body: JsonValue = serde_json::from_slice(&reply.payload).expect("ok body json");
         assert_eq!(body.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(body.get("count").and_then(JsonValue::as_u64), Some(3));
-
-        // Submission-order commit — every row landed and the scan can
-        // see them all. (CDC ordering is a property of
-        // `create_rows_batch`, which the shared
-        // `process_batch_insert` re-uses; we pin the user-observable
-        // surface here.)
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_ok ORDER BY id ASC")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_ok ORDER BY id ASC");
         let names: Vec<String> = qr
             .result
             .records
@@ -5161,19 +4662,10 @@ mod tests {
         assert_eq!(names, vec!["a", "b", "c"]);
     }
 
-    /// Bullet 3 — row K's failure rolls back the whole batch; the
-    /// reply is an `Error` frame whose JSON body carries the failing
-    /// `row_index` so the client can pinpoint the broken row without
-    /// re-uploading.
     #[test]
     fn redwire_batch_insert_row_failure_rolls_back_with_row_index() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)")
-            .expect("create table");
-
-        // Row index 1 omits the required `fields` envelope — the parse
-        // step rejects before any commit fires.
+        runtime.exec("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)");
         let frame = bulk_insert_frame(
             101,
             br#"{
@@ -5196,12 +4688,7 @@ mod tests {
             Some("RowParseFailure")
         );
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-
-        // Storage untouched — row 0 was never committed even though
-        // it would have parsed cleanly on its own.
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_rollback")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_rollback");
         assert!(
             qr.result.records.is_empty(),
             "row 0 leaked despite row 1 rejection: {} rows present",
@@ -5209,23 +4696,10 @@ mod tests {
         );
     }
 
-    /// Bullet 2 — `idempotency_key` carried in the frame; the
-    /// durable receipt (shared with HTTP slice 4) replays a
-    /// previous success byte-for-byte even when the retry's body
-    /// differs from the original. The HTTP slice 4 already pins the
-    /// cross-call behaviour at its boundary; this test pins the
-    /// RedWire boundary plus the cross-transport sharing (a retry on
-    /// the same key via HTTP returns the body RedWire just produced).
     #[test]
     fn redwire_batch_insert_idempotency_key_replays_committed_result() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)")
-            .expect("create table");
-
-        // Use a process-unique key so this test doesn't trample
-        // (or get trampled by) the HTTP-side dedup test that shares
-        // the global cache.
+        runtime.exec("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)");
         let key = format!(
             "redwire-587-{}",
             std::time::SystemTime::now()
@@ -5248,10 +4722,6 @@ mod tests {
         let reply1 = run_insert_dispatch(&runtime, &frame1);
         assert_eq!(reply1.kind, MessageKind::BulkOk);
         let body1 = reply1.payload.clone();
-
-        // Replay with the same key + DIFFERENT body — the cache
-        // returns the original bytes verbatim and the second row is
-        // not committed.
         let frame2 = bulk_insert_frame(
             201,
             format!(
@@ -5270,9 +4740,7 @@ mod tests {
             "replay must return committed body byte-for-byte"
         );
 
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_dedup")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_dedup");
         assert_eq!(
             qr.result.records.len(),
             1,
@@ -5280,18 +4748,12 @@ mod tests {
         );
     }
 
-    /// Bullet 4 — schema-validation failure mirrors the other
-    /// transports: a row that the `AnalyticsSchemaRegistry` rejects
-    /// surfaces as `RowSchemaRejected` with the offending `row_index`,
-    /// and the batch leaves the collection untouched.
     #[test]
     fn redwire_batch_insert_schema_validation_rejects_unknown_field() {
         use crate::runtime::analytics_schema_registry as reg;
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)");
 
         let schema =
             r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
@@ -5317,34 +4779,17 @@ mod tests {
             Some("RowSchemaRejected")
         );
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-
-        let qr = runtime
-            .execute_query("SELECT event_name FROM events_587_schema")
-            .expect("scan");
+        let qr = runtime.exec("SELECT event_name FROM events_587_schema");
         assert!(
             qr.result.records.is_empty(),
             "row 0 leaked despite row 1 schema rejection"
         );
     }
 
-    /// Bullet 4 (cont.) — oversize fails with `BatchTooLarge` and a
-    /// 413-equivalent status; the storage is never touched.
-    ///
-    /// Build one row past the default ceiling rather than mutating
-    /// `RED_BATCH_MAX_ROWS`. The env var is process-wide and the
-    /// `cargo test` runner schedules tests in parallel; a `set_var`
-    /// here leaks into sibling tests in this crate (e.g. the
-    /// row-failure case sees its 3-row batch flagged as oversize).
-    /// The HTTP slice 4 test takes the same "build past the default"
-    /// route for the same reason.
     #[test]
     fn redwire_batch_insert_oversize_returns_error_before_storage() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)")
-            .expect("create table");
-
-        // Default `red.batch.max_rows = 10_000`; submit one more.
+        runtime.exec("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)");
         let max = 10_000usize;
         let mut payloads = String::with_capacity(max * 32);
         payloads.push('[');
@@ -5367,18 +4812,13 @@ mod tests {
             body.get("code").and_then(JsonValue::as_str),
             Some("BatchTooLarge")
         );
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_oversize")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_oversize");
         assert!(
             qr.result.records.is_empty(),
             "oversize batch leaked rows into storage"
         );
     }
 
-    /// Drive one RedWire SCRAM login from `peer`. `Ok(true)` on AuthOk,
-    /// `Ok(false)` on a refused proof, `Err(reason)` when the server refused
-    /// before sending its challenge (no salt, no proof check).
     async fn redwire_scram_login(
         runtime: Arc<RedDBRuntime>,
         store: Arc<AuthStore>,
@@ -5433,12 +4873,8 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(
@@ -5489,9 +4925,6 @@ mod tests {
                 read_frame_async(&mut client).await.unwrap().kind,
                 MessageKind::AuthOk
             );
-
-            // `Query` and `QueryBinary` start in the single-task loop, `Get`
-            // moves the session to the split loop, where `Query` runs again.
             let sql = b"SELECT note FROM b172".to_vec();
             let get = br#"{"collection":"b172","id":"1"}"#.to_vec();
             for (cid, kind, payload) in [
@@ -5519,7 +4952,6 @@ mod tests {
         }
     }
 
-    /// Logs in and returns the reply to one query in each loop of a session.
     async fn login_and_query(
         runtime: &Arc<RedDBRuntime>,
         auth: Option<&Arc<AuthStore>>,
@@ -5550,7 +4982,6 @@ mod tests {
             return vec![login];
         }
         let mut replies = Vec::new();
-        // `Get` moves the session from the single-task loop to the split loop.
         let get = br#"{"collection":"open","id":"1"}"#.to_vec();
         for (cid, kind, payload) in [
             (3, MessageKind::QueryBinary, sql.as_bytes().to_vec()),
@@ -5601,9 +5032,6 @@ mod tests {
         }
         runtime.set_auth_store(Arc::clone(&auth));
         let runtime = Arc::new(runtime);
-
-        // The name comes from the identity provider, so no local account with
-        // it has to exist.
         let oauth = crate::auth::oauth::OAuthValidator::with_verifier(
             crate::auth::oauth::OAuthConfig {
                 enabled: true,
@@ -5671,8 +5099,6 @@ mod tests {
         )
         .await;
         assert_eq!(refused[0].kind, MessageKind::AuthFail);
-
-        // Without login, a session without a user keeps working.
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE open (id INT, note TEXT)",
@@ -5704,7 +5130,7 @@ mod tests {
         }));
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
         runtime.set_auth_store(Arc::clone(&auth));
-        runtime.execute_query("CREATE TABLE kept (id INT)").unwrap();
+        runtime.exec("CREATE TABLE kept (id INT)");
         fn revoke_keys(store: &AuthStore) {
             for user in store.list_users() {
                 for key in user.api_keys {
@@ -5715,7 +5141,6 @@ mod tests {
         let endings = crate::auth::store::LOGIN_ENDINGS
             .into_iter()
             .chain([("key revoked", revoke_keys as fn(&AuthStore))]);
-        // `Get` moves the session from the single-task loop to the split loop.
         let cases = endings.flat_map(|ending| [(ending, false), (ending, true)]);
         for ((ending, end_login), split) in cases {
             let _ = auth.delete_user("alice");
@@ -5751,7 +5176,6 @@ mod tests {
             }
 
             end_login(&auth);
-            // The client sends nothing more, and the connection still ends.
             let refused = read_frame_async(&mut client);
             let refused = tokio::time::timeout(std::time::Duration::from_secs(30), refused)
                 .await
@@ -5761,12 +5185,11 @@ mod tests {
             assert!(String::from_utf8_lossy(&refused.payload).contains(ACCOUNT_ENDED));
             assert!(read_frame_async(&mut client).await.is_err(), "closed");
             server.await.unwrap();
-            let kept = runtime.execute_query("SELECT id FROM kept").unwrap();
+            let kept = runtime.exec("SELECT id FROM kept");
             assert!(kept.result.records.is_empty(), "{ending}");
         }
     }
 
-    /// Reviewer finding on #3270: RedWire SCRAM had no throttle at all.
     #[tokio::test]
     async fn redwire_scram_failures_ban_the_source_and_delay_the_account() {
         use crate::auth::login_guard::{
@@ -5799,26 +5222,17 @@ mod tests {
         let login = |peer, user: &'static str, password: &'static str| {
             redwire_scram_login(runtime.clone(), store.clone(), peer, user, password)
         };
-
-        // Successful logins are never counted.
         for _ in 0..5 {
             assert_eq!(login(attacker, "bob", "secret").await, Ok(true));
         }
-        // Two failed proofs on alice from the attacker's address start the
-        // delay of (alice, that address): its next attempt is refused before
-        // the challenge, even with the right password...
         assert_eq!(login(attacker, "alice", "guess-1").await, Ok(false));
         assert_eq!(login(attacker, "alice", "guess-2").await, Ok(false));
         let refused = login(attacker, "alice", "secret").await.unwrap_err();
         assert!(refused.contains("too many login attempts"), "{refused}");
-        // ...while alice from her own address gets in.
         assert_eq!(login(other, "alice", "secret").await, Ok(true));
-        // A third failure from the attacker's address (an unknown account,
-        // indistinguishable from a known one) bans the source for everyone.
         assert_eq!(login(attacker, "nobody", "guess-3").await, Ok(false));
         let refused = login(attacker, "bob", "secret").await.unwrap_err();
         assert!(refused.contains("too many login attempts"), "{refused}");
-        // Bob from another address is fine.
         assert_eq!(login(other, "bob", "secret").await, Ok(true));
         let guard = store.login_guard();
         use crate::auth::login_guard::LoginGuardCounter as C;
@@ -5957,8 +5371,6 @@ mod tests {
         assert!(!redwire_is_fast_point_select(&insert_q));
     }
 
-    /// The server answers first and frees the slot right after that, so a fast
-    /// client can look too early. A slot that is never freed still fails.
     async fn wait_until_free(slot: &str, active: impl Fn() -> usize) {
         let start = std::time::Instant::now();
         while active() != 0 {
@@ -5985,9 +5397,6 @@ mod tests {
             reddb_wire::redwire::build_auth_response_frame(cid, b"{}".to_vec())
                 .expect("build auth response frame")
         };
-
-        // 1. Pre-auth storm shield: hold the single pre-auth slot and confirm a
-        //    new RedWire handshake sheds cleanly with `AuthFail(pre_auth_storm_shed)`.
         let held_pre = runtime
             .execution_admission()
             .pre_auth()
@@ -6025,8 +5434,6 @@ mod tests {
             1
         );
         drop(held_pre);
-
-        // 2. Normal RedWire handshake admits + releases PreAuthAdmission cleanly.
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let rt_clone = Arc::clone(&runtime);
         let task =
@@ -6049,10 +5456,8 @@ mod tests {
             MessageKind::AuthOk
         );
         let pre_auth = || runtime.execution_admission().pre_auth().snapshot();
-        assert_eq!(pre_auth().admitted_total, 2); // held_pre + normal handshake
+        assert_eq!(pre_auth().admitted_total, 2);
         wait_until_free("pre-auth", || pre_auth().active).await;
-
-        // 3. Autocommit Query acquires and immediately releases TransactionPermit.
         client
             .write_all(&encode_frame(
                 &build_request_frame(10, MessageKind::Query, b"SELECT 1 AS ok".to_vec()).unwrap(),
@@ -6064,9 +5469,6 @@ mod tests {
         let transactions = || runtime.execution_admission().transaction_gate().snapshot();
         assert_eq!(transactions().admitted_total, 1);
         wait_until_free("transaction", || transactions().active).await;
-
-        // 4. Explicit BEGIN -> SELECT -> COMMIT reuses single permit under
-        //    active_max=1, queued_max=0 without deadlock and drops on COMMIT.
         client
             .write_all(&encode_frame(
                 &build_request_frame(11, MessageKind::Query, b"BEGIN".to_vec()).unwrap(),
@@ -6113,9 +5515,6 @@ mod tests {
         );
         wait_until_free("transaction", || transactions().active).await;
         assert_eq!(transactions().admitted_total, 2);
-
-        // 5. Saturated gate rejects idle Query with `transaction_queue_full`,
-        //    then rollback switch bypasses cleanly.
         let held_txn = runtime
             .execution_admission()
             .transaction_gate()
@@ -6170,7 +5569,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b84_redwire_classifies_oltp_writes_point_reads_and_protects_reserve_from_analytics() {
-        // 1. Direct SQL classifier coverage.
         for oltp_sql in [
             "INSERT INTO orders (id, region, amount) VALUES (1, 'us', 10)",
             "UPDATE orders SET amount = 20 WHERE id = 1",
@@ -6202,27 +5600,17 @@ mod tests {
                 "expected analytics classification for: {analytics_sql}"
             );
         }
-
-        // 2. End-to-end RedWire session over duplex with active_max=3, cap=2, oltp_reserve=1.
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
         runtime.set_execution_admission_gate_disabled(false);
         runtime.configure_execution_admission(3, 8, 5_000);
-        runtime
-            .execute_query("CREATE TABLE rw_b84 (id INT PRIMARY KEY, region TEXT, amount INT)")
-            .expect("create table");
-        runtime
-            .execute_query("SET CONFIG runtime.execution_admission.analytics_max_concurrency = 2")
-            .expect("set cap");
-        runtime
-            .execute_query("SET CONFIG runtime.execution_admission.oltp_reserved_slots = 1")
-            .expect("set reserve");
+        runtime.exec("CREATE TABLE rw_b84 (id INT PRIMARY KEY, region TEXT, amount INT)");
+        runtime.exec("SET CONFIG runtime.execution_admission.analytics_max_concurrency = 2");
+        runtime.exec("SET CONFIG runtime.execution_admission.oltp_reserved_slots = 1");
 
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let rt_clone = Arc::clone(&runtime);
         let task =
             tokio::spawn(async move { handle_session(server_io, rt_clone, None, None).await });
-
-        // Handshake
         client.write_all(&[1u8]).await.expect("minor");
         let hello = reddb_wire::redwire::build_client_hello_frame(1, ["anonymous"], 0, Some("b84"))
             .expect("hello");
@@ -6244,12 +5632,9 @@ mod tests {
             let mut payload = Vec::with_capacity(4 + sql.len() + 4);
             payload.extend_from_slice(&(sql.len() as u32).to_le_bytes());
             payload.extend_from_slice(sql.as_bytes());
-            payload.extend_from_slice(&0u32.to_le_bytes()); // 0 bound params
+            payload.extend_from_slice(&0u32.to_le_bytes());
             payload
         };
-
-        // Hold BOTH analytics slots (saturating analytics_max_concurrency = 2), leaving ONLY
-        // the 1 OLTP-reserved slot free!
         let admission = runtime.execution_admission();
         let held_a1 = admission
             .try_acquire_classified(false)
@@ -6263,9 +5648,6 @@ mod tests {
         );
 
         let snap_before_oltp = admission.metrics_snapshot();
-
-        // Send QueryWithParams INSERT, Query INSERT, QueryWithParams point SELECT, Query point SELECT:
-        // all 4 MUST immediately succeed via the OLTP-reserved slot and increment class="oltp"!
         for (cid, kind, payload) in [
             (
                 10u64,
@@ -6319,9 +5701,6 @@ mod tests {
             snap_after_oltp.analytics.admitted_total, snap_before_oltp.analytics.admitted_total,
             "RedWire OLTP operations must not charge class=\"analytics\""
         );
-
-        // Release held analytics permits and run aggregate QueryWithParams + Query:
-        // both MUST charge class="analytics"!
         drop(held_a1);
         drop(held_a2);
         let snap_before_agg = admission.metrics_snapshot();
@@ -6379,17 +5758,9 @@ mod tests {
     async fn b118a_redwire_read_only_session_enforces_fail_closed_and_isolates_rw_sibling() {
         let runtime =
             Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
-        runtime
-            .execute_query("CREATE TABLE rw_b118a (id INTEGER PRIMARY KEY, note TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO rw_b118a (id, note) VALUES (1, 'seed')")
-            .expect("seed row");
-        runtime
-            .execute_query("CREATE QUEUE rw_b118a_q")
-            .expect("create queue");
-
-        // 1. Read-only RedWire session (`Hello.read_only = true`).
+        runtime.exec("CREATE TABLE rw_b118a (id INTEGER PRIMARY KEY, note TEXT)");
+        runtime.exec("INSERT INTO rw_b118a (id, note) VALUES (1, 'seed')");
+        runtime.exec("CREATE QUEUE rw_b118a_q");
         let (mut ro_client, ro_server) = tokio::io::duplex(64 * 1024);
         let ro_rt = Arc::clone(&runtime);
         let ro_task =
@@ -6441,8 +5812,6 @@ mod tests {
             payload.extend_from_slice(&0u32.to_le_bytes());
             payload
         };
-
-        // Read operations succeed on the read-only session.
         ro_client
             .write_all(&encode_frame(
                 &build_request_frame(10, MessageKind::Ping, Vec::new()).unwrap(),
@@ -6453,7 +5822,6 @@ mod tests {
             read_frame_async(&mut ro_client).await.expect("pong").kind,
             MessageKind::Pong
         );
-
         ro_client
             .write_all(&encode_frame(
                 &build_request_frame(
@@ -6487,9 +5855,6 @@ mod tests {
                 .kind,
             MessageKind::Result
         );
-
-        // SQL writes, DDL, read-write transaction escalation, and binary write
-        // opcodes all fail closed with a read-only violation Error frame.
         let typed_insert_payload =
             reddb_wire::redwire::encode_typed_insert(&reddb_wire::redwire::TypedInsertRequest {
                 collection: "rw_b118a".into(),
@@ -6570,9 +5935,6 @@ mod tests {
                 "expected read-only error for frame {cid} ({kind:?}), got: {msg}"
             );
         }
-
-        // 2. Concurrent sibling read-write RedWire session writes cleanly while
-        //    the read-only session is still open.
         let (mut rw_client, rw_server) = tokio::io::duplex(64 * 1024);
         let rw_rt = Arc::clone(&runtime);
         let rw_task =
@@ -6619,8 +5981,6 @@ mod tests {
             read_frame_async(&mut rw_client).await.unwrap().kind,
             MessageKind::Result
         );
-
-        // Read-only session still sees the sibling write and still blocks writes.
         ro_client
             .write_all(&encode_frame(
                 &build_request_frame(
@@ -6636,10 +5996,7 @@ mod tests {
             read_frame_async(&mut ro_client).await.unwrap().kind,
             MessageKind::Result
         );
-
-        let rows = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM rw_b118a")
-            .expect("verify count");
+        let rows = runtime.exec("SELECT COUNT(*) AS n FROM rw_b118a");
         assert_eq!(
             rows.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(2))
@@ -6661,15 +6018,9 @@ mod tests {
     async fn b121_assert_read_only_queue_claim_rejected(kind: MessageKind, queue: &str) {
         let runtime =
             Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
-        runtime
-            .execute_query(&format!("CREATE QUEUE {queue}"))
-            .expect("create queue");
-        runtime
-            .execute_query(&format!("QUEUE GROUP CREATE {queue} workers"))
-            .expect("create group");
-        runtime
-            .execute_query(&format!("QUEUE PUSH {queue} 'seed'"))
-            .expect("seed queue");
+        runtime.exec(&format!("CREATE QUEUE {queue}"));
+        runtime.exec(&format!("QUEUE GROUP CREATE {queue} workers"));
+        runtime.exec(&format!("QUEUE PUSH {queue} 'seed'"));
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let rt = Arc::clone(&runtime);
@@ -6737,8 +6088,7 @@ mod tests {
             reply.kind
         };
         let pending = runtime
-            .execute_query(&format!("QUEUE PENDING {queue} GROUP workers"))
-            .expect("inspect pending")
+            .exec(&format!("QUEUE PENDING {queue} GROUP workers"))
             .result
             .records
             .len();
@@ -6751,11 +6101,9 @@ mod tests {
             .to_ascii_lowercase()
             .contains("read-only"));
         assert_eq!(pending, 0, "read-only opcode must not create a queue lease");
-        let available = runtime
-            .execute_query(&format!(
-                "QUEUE READ {queue} GROUP workers CONSUMER rw COUNT 1"
-            ))
-            .expect("read-write consumer claim");
+        let available = runtime.exec(&format!(
+            "QUEUE READ {queue} GROUP workers CONSUMER rw COUNT 1"
+        ));
         assert_eq!(available.result.records.len(), 1);
 
         client

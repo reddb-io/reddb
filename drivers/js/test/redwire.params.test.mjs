@@ -1,13 +1,3 @@
-/**
- * Pure-codec tests for the RedWire `QueryWithParams` payload encoder.
- *
- * The wire-format expectations here are pinned against
- * `crates/reddb-wire/src/value.rs` and
- * `crates/reddb-wire/src/query_with_params.rs`. Any drift on either
- * side breaks the conformance contract for #357 (and eventually the
- * cross-driver fixtures in #373).
- */
-
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -92,14 +82,11 @@ test('encodeValue: bool', () => {
 })
 
 test('encodeValue: integer number → Int (i64 LE)', () => {
-  // 1 → tag(0x02) + 0x01 0x00 ... 0x00 (8 bytes)
   assert.deepEqual(Array.from(encodeValue(1)), [0x02, 1, 0, 0, 0, 0, 0, 0, 0])
-  // -1 → tag(0x02) + all 0xFF
   assert.deepEqual(Array.from(encodeValue(-1)), [0x02, ...new Array(8).fill(0xff)])
 })
 
 test('encodeValue: bigint always Int', () => {
-  // 2^53 fits in i64; verify LE encoding.
   const enc = encodeValue(1n << 53n)
   assert.equal(enc[0], ValueTag.Int)
   const view = new DataView(enc.buffer, enc.byteOffset + 1, 8)
@@ -143,7 +130,6 @@ test('encodeValue: Uint8Array → Bytes', () => {
 })
 
 test('encodeValue: $bytes envelope → Bytes', () => {
-  // base64 "SGVsbG8=" → "Hello"
   const enc = encodeValue({ $bytes: 'SGVsbG8=' })
   assert.deepEqual(Array.from(enc), [0x05, 5, 0, 0, 0, 0x48, 0x65, 0x6c, 0x6c, 0x6f])
 })
@@ -186,7 +172,6 @@ test('encodeValue: number array → Vector (matches Float32Array path)', () => {
 })
 
 test('encodeValue: plain object → canonical Json', () => {
-  // canonical keys sorted alphabetically: {"a":1,"b":2}
   const enc = encodeValue({ b: 2, a: 1 })
   assert.equal(enc[0], ValueTag.Json)
   const view = new DataView(enc.buffer, enc.byteOffset + 1, 4)
@@ -196,7 +181,6 @@ test('encodeValue: plain object → canonical Json', () => {
 })
 
 test('encodeValue: multi-key envelope falls through to Json', () => {
-  // `{$bytes,foo}` is NOT a single-key envelope so it ships as Json.
   const enc = encodeValue({ $bytes: 'AA==', foo: 1 })
   assert.equal(enc[0], ValueTag.Json)
 })
@@ -208,7 +192,6 @@ test('encodeValue: Symbol rejects', () => {
 test('encodeQueryWithParams: empty params', () => {
   const sql = 'SELECT 1'
   const enc = encodeQueryWithParams(sql, [])
-  // u32 sql_len LE = 8, then 8 bytes utf-8, then u32 0 LE.
   assert.deepEqual(
     Array.from(enc.subarray(0, 4)),
     [8, 0, 0, 0],
@@ -220,19 +203,15 @@ test('encodeQueryWithParams: empty params', () => {
 
 test('encodeQueryWithParams: mixed params encoded back-to-back', () => {
   const enc = encodeQueryWithParams('Q', [42, 'x', null])
-  // header: sql_len=1, "Q", param_count=3
   assert.deepEqual(Array.from(enc.subarray(0, 4)), [1, 0, 0, 0])
   assert.equal(enc[4], 0x51) // 'Q'
   assert.deepEqual(Array.from(enc.subarray(5, 9)), [3, 0, 0, 0])
-  // first value: Int(42)
   assert.equal(enc[9], ValueTag.Int)
   const intView = new DataView(enc.buffer, enc.byteOffset + 10, 8)
   assert.equal(intView.getBigInt64(0, true), 42n)
-  // second value: Text("x") = tag(0x04) + u32(1) + 'x'
   assert.equal(enc[18], ValueTag.Text)
   assert.deepEqual(Array.from(enc.subarray(19, 23)), [1, 0, 0, 0])
   assert.equal(enc[23], 0x78) // 'x'
-  // third value: Null
   assert.equal(enc[24], ValueTag.Null)
   assert.equal(enc.length, 25)
 })

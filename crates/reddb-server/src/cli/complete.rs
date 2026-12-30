@@ -1,9 +1,3 @@
-/// Shell completion generation for the RedDB CLI.
-///
-/// Generates static completion scripts for bash, zsh, and fish shells,
-/// plus a dynamic `complete_partial` function for runtime tab-completion.
-///
-/// Supported shell targets for completion script generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
     Bash,
@@ -11,11 +5,6 @@ pub enum Shell {
     Fish,
 }
 
-/// Generate a full completion script for the given shell.
-///
-/// * `shell`        - Target shell.
-/// * `domains`      - `(name, aliases)` for each domain.
-/// * `global_flags` - `(long_name, optional_short)` for global flags.
 pub fn generate_completion_script(
     shell: Shell,
     domains: &[(String, Vec<String>)],
@@ -28,12 +17,6 @@ pub fn generate_completion_script(
     }
 }
 
-/// Complete partial input tokens at runtime.
-///
-/// * `tokens`  - Words typed so far.
-/// * `domains` - `domain_name -> [(resource_name, [verb_names])]`.
-///
-/// Returns candidate completions for the next position.
 pub fn complete_partial(
     tokens: &[&str],
     domains: &[(String, Vec<(String, Vec<String>)>)],
@@ -41,10 +24,7 @@ pub fn complete_partial(
     let domain_names: Vec<&str> = domains.iter().map(|(n, _)| n.as_str()).collect();
 
     match tokens.len() {
-        // No input yet: return all domain names.
         0 => domain_names.iter().map(|s| s.to_string()).collect(),
-
-        // Single partial token: filter matching domains.
         1 => {
             let prefix = tokens[0];
             domain_names
@@ -53,8 +33,6 @@ pub fn complete_partial(
                 .map(|d| d.to_string())
                 .collect()
         }
-
-        // Two tokens: domain given, complete the resource.
         2 => {
             let domain = tokens[0];
             let prefix = tokens[1];
@@ -71,8 +49,6 @@ pub fn complete_partial(
                 })
                 .unwrap_or_default()
         }
-
-        // Three tokens: domain + resource given, complete the verb.
         3 => {
             let domain = tokens[0];
             let prefix = tokens[2];
@@ -93,8 +69,6 @@ pub fn complete_partial(
                 })
                 .unwrap_or_default()
         }
-
-        // Four or more tokens: suggest flag names starting with --
         _ => {
             let last = *tokens.last().unwrap_or(&"");
             if let Some(prefix) = last.strip_prefix("--") {
@@ -117,10 +91,6 @@ pub fn complete_partial(
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bash completion
-// ---------------------------------------------------------------------------
 
 fn generate_bash(
     domains: &[(String, Vec<String>)],
@@ -174,10 +144,6 @@ complete -F _red_completions red
         domains = domain_word_list,
     )
 }
-
-// ---------------------------------------------------------------------------
-// Zsh completion
-// ---------------------------------------------------------------------------
 
 fn generate_zsh(
     domains: &[(String, Vec<String>)],
@@ -239,10 +205,6 @@ fn generate_zsh(
     out
 }
 
-// ---------------------------------------------------------------------------
-// Fish completion
-// ---------------------------------------------------------------------------
-
 fn generate_fish(
     domains: &[(String, Vec<String>)],
     global_flags: &[(&str, Option<char>)],
@@ -250,8 +212,6 @@ fn generate_fish(
     let mut out = String::with_capacity(1024);
 
     out.push_str("# Fish completions for red (reddb)\n\n");
-
-    // Global flags
     for (long, short) in global_flags {
         match short {
             Some(ch) => {
@@ -266,8 +226,6 @@ fn generate_fish(
         }
     }
     out.push('\n');
-
-    // Domain completions: only when no subcommand has been given yet
     out.push_str("# Command completions\n");
     for (name, _) in domains {
         out.push_str(&format!(
@@ -278,8 +236,6 @@ fn generate_fish(
     out.push_str("complete -c red -n '__fish_use_subcommand' -a help -d 'Show help'\n");
     out.push_str("complete -c red -n '__fish_use_subcommand' -a version -d 'Show version'\n");
     out.push('\n');
-
-    // Deeper completions via binary
     out.push_str("# Delegate deeper completions to the binary\n");
     out.push_str("complete -c red -n 'not __fish_use_subcommand' -a '(red --complete (commandline -cop) 2>/dev/null)'\n");
 
@@ -337,10 +293,6 @@ mod tests {
         ]
     }
 
-    // ----------------------------------------------------------------
-    // complete_partial tests
-    // ----------------------------------------------------------------
-
     #[test]
     fn test_complete_partial_domains() {
         let tree = sample_domain_tree();
@@ -392,7 +344,6 @@ mod tests {
     fn test_complete_partial_flags() {
         let tree = sample_domain_tree();
         let result = complete_partial(&["server", "grpc", "start", "--"], &tree);
-        // All global flags start with empty prefix after --
         assert!(result.contains(&"--help".to_string()));
         assert!(result.contains(&"--json".to_string()));
         assert!(result.contains(&"--verbose".to_string()));
@@ -404,10 +355,6 @@ mod tests {
         let result = complete_partial(&["unknown", ""], &tree);
         assert!(result.is_empty());
     }
-
-    // ----------------------------------------------------------------
-    // Bash completion script tests
-    // ----------------------------------------------------------------
 
     #[test]
     fn test_bash_completion_script() {
@@ -423,10 +370,6 @@ mod tests {
         assert!(script.contains("help version"));
     }
 
-    // ----------------------------------------------------------------
-    // Zsh completion script tests
-    // ----------------------------------------------------------------
-
     #[test]
     fn test_zsh_completion_script() {
         let script =
@@ -439,10 +382,6 @@ mod tests {
         assert!(script.contains("health"));
         assert!(script.contains("--help"));
     }
-
-    // ----------------------------------------------------------------
-    // Fish completion script tests
-    // ----------------------------------------------------------------
 
     #[test]
     fn test_fish_completion_script() {

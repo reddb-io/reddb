@@ -1,25 +1,3 @@
-//! Serverless object-storage recovery copies: WAL archive (RPO ≤ 5 s) and
-//! physical generations.
-//!
-//! While a lease-fenced writer runs, data and WAL live on its local disk and a
-//! commit is acknowledged once the local WAL is durable. The bucket only holds
-//! recovery copies:
-//!
-//! * immutable WAL segments, uploaded at most once per archive window (4 s by
-//!   default, so the recovery point stays within 5 s including the upload)
-//!   and only when new WAL exists, so an idle database issues no
-//!   object-store writes;
-//! * immutable physical generations — a checkpoint-consistent copy of every
-//!   file needed to reopen the store — published through `HEAD.json` CAS;
-//! * `HEAD.json`, which names the current generation, the stream LSN it
-//!   includes, and which writer claim (epoch) owns each later stream range.
-//!
-//! Uploads run on their own threads. They never hold the lease transition
-//! lock and never block commits; the commit path only appends to the local
-//! WAL. Restore downloads the generation, appends the archived frames after
-//! its stream LSN to the restored WAL, and lets normal crash recovery replay
-//! them. A missing, corrupted, or foreign segment fails the restore closed.
-
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,24 +12,15 @@ use crate::runtime::serverless_snapshot_publication::{
 use crate::storage::backend::{AtomicRemoteBackend, BackendError};
 use crate::storage::unified::store::WalArchiveTap;
 
-/// 4 s window + an upload (p90 ≈ 0.8 s measured São Paulo → R2) keeps the
-/// recovery point within 5 s.
 const DEFAULT_ARCHIVE_INTERVAL_MS: u64 = 4_000;
-/// Slack on top of the window for the in-flight upload.
 const UPLOAD_ALLOWANCE: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_PAUSE_ON_LAG_SECS: u64 = 30;
 const DEFAULT_GENERATION_WAL_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_GENERATION_INTERVAL_SECS: u64 = 6 * 60 * 60;
 const SHUTDOWN_FLUSH_ATTEMPTS: u32 = 20;
-/// Each boot adds a claim to `HEAD.json`; sleep publishes a generation once
-/// this many accumulate so the head stays small.
 const MAX_CLAIMS_WITHOUT_GENERATION: usize = 8;
 
-/// Whether lease-fenced paged stores use the generation + WAL archive
-/// protocol. Opt-in (`RED_SERVERLESS_WAL_ARCHIVE=true`): the first boot
-/// rewrites `HEAD.json` to format 2, which older binaries refuse, so the
-/// switch is one-way and must be chosen explicitly.
 pub fn archive_enabled() -> bool {
     std::env::var("RED_SERVERLESS_WAL_ARCHIVE")
         .ok()
@@ -66,20 +35,10 @@ pub fn archive_enabled() -> bool {
 
 #[derive(Debug, Clone)]
 pub struct ServerlessArchiveConfig {
-    /// Batch window: captured WAL is uploaded no later than this after the
-    /// oldest frame in the batch was captured (`RED_WAL_ARCHIVE_INTERVAL_MS`).
     pub interval: Duration,
-    /// Seal a batch early once it reaches this size
-    /// (`RED_WAL_ARCHIVE_MAX_SEGMENT_BYTES`).
     pub max_segment_bytes: u64,
-    /// Refuse writes while the archive lag exceeds this many seconds
-    /// (`RED_WAL_ARCHIVE_PAUSE_ON_LAG_SECS`, `0` disables).
     pub pause_on_lag_secs: u64,
-    /// Publish a new generation after this many archived WAL bytes
-    /// (`RED_SERVERLESS_GENERATION_WAL_BYTES`, `0` disables).
     pub generation_wal_bytes: u64,
-    /// Publish a new generation after this long if any WAL was archived
-    /// (`RED_SERVERLESS_GENERATION_INTERVAL_SECS`, `0` disables).
     pub generation_interval: Duration,
 }
 
@@ -115,32 +74,25 @@ impl ServerlessArchiveConfig {
         }
     }
 
-    /// Documented recovery-point bound: one batch window plus one upload
-    /// (5 s at the default window).
     pub fn lag_bound(&self) -> Duration {
         self.interval + UPLOAD_ALLOWANCE
     }
 }
 
-/// What a generation restore reconstructed in the local directory.
 #[derive(Debug, Clone)]
 pub struct RestoredStream {
     pub data_path: PathBuf,
     pub generation_wal_lsn: u64,
-    /// Last stream LSN appended to the restored WAL.
     pub last_lsn: u64,
-    /// Digest of the last fully replayed segment (the next segment's link).
     pub last_sha256: Option<[u8; 32]>,
     pub segments_replayed: u64,
     pub frames_replayed: u64,
     pub bytes_downloaded: u64,
     pub duration: Duration,
-    /// When the generation was made. The segments after it are newer.
     pub generation_created_at_ms: u64,
 }
 
 impl RestoredStream {
-    /// The local files already hold `head` through `end`.
     pub(crate) fn already_local(
         data_path: PathBuf,
         head: &reddb_file::ServerlessSnapshotHead,
@@ -163,7 +115,6 @@ impl RestoredStream {
     }
 }
 
-/// When the generation that `head` names was made, if that can be read.
 pub(crate) fn generation_created_at_ms(
     backend: &dyn AtomicRemoteBackend,
     head: &reddb_file::ServerlessSnapshotHead,
@@ -173,7 +124,6 @@ pub(crate) fn generation_created_at_ms(
     Some(manifest.created_at_ms)
 }
 
-/// Last stream LSN that the writer of `epoch` has archived.
 pub(crate) fn last_archived_lsn(
     backend: &dyn AtomicRemoteBackend,
     database_key: &str,
@@ -190,8 +140,6 @@ pub(crate) fn last_archived_lsn(
         .max())
 }
 
-/// First stream LSN after everything in the bucket. A new stream starts there,
-/// so that the segments it replaces are deleted with their generation.
 pub(crate) fn first_free_lsn(
     backend: &dyn AtomicRemoteBackend,
     database_key: &str,
@@ -212,10 +160,6 @@ pub(crate) fn first_free_lsn(
         .ok_or_else(|| "the archive stream LSN overflows".to_string())
 }
 
-/// Rebuild the local files of `head`'s generation in `target_dir` and append
-/// the archived WAL frames that follow it. The directory must not already
-/// contain the generation's files. Fails closed on any checksum, size, LSN,
-/// chain, or ownership mismatch; the caller must not open a partial restore.
 pub fn restore_generation(
     backend: &dyn AtomicRemoteBackend,
     head: &reddb_file::ServerlessSnapshotHead,
@@ -347,8 +291,6 @@ pub fn restore_generation(
                 continue;
             }
             if owned_end.is_some_and(|end| first >= end) {
-                // A stale writer kept uploading after its successor claimed
-                // the head. Those frames were never acknowledged as current.
                 break;
             }
             if first > expected {
@@ -430,14 +372,11 @@ fn download_bytes(backend: &dyn AtomicRemoteBackend, key: &str) -> Result<Option
     temp.read_bytes().map(Some).map_err(|err| err.to_string())
 }
 
-/// Counters and gauges exported on `/metrics`.
 #[derive(Debug, Default)]
 pub struct ServerlessArchiveMetrics {
     pub last_archived_lsn: AtomicU64,
     pub segments_uploaded_total: AtomicU64,
     pub bytes_uploaded_total: AtomicU64,
-    /// Object-store write requests (PUT) issued by the archive and
-    /// generation paths — the R2 "Class A" operations.
     pub put_requests_total: AtomicU64,
     pub upload_errors_total: AtomicU64,
     pub lag_over_bound_total: AtomicU64,
@@ -452,7 +391,6 @@ pub struct ServerlessArchiveMetrics {
     pub restore_frames: AtomicU64,
 }
 
-/// Point-in-time archive state.
 #[derive(Debug, Clone, Copy)]
 pub struct ServerlessArchiveStatus {
     pub epoch: u64,
@@ -474,21 +412,12 @@ pub struct ServerlessWalArchive {
     config: ServerlessArchiveConfig,
     pub metrics: ServerlessArchiveMetrics,
     stop: AtomicBool,
-    /// Serializes segment uploads between the archiver and shutdown flush.
     upload_lock: Mutex<()>,
-    /// Serializes generation publications.
     generation_lock: Mutex<()>,
     generation_request: (Mutex<bool>, Condvar),
     last_generation_at: Mutex<Instant>,
-    /// Writes that reach the data file outside the commit WAL (auth vault
-    /// pages). While one is not yet covered by a published generation, WAL
-    /// segments are held back: restoring later WAL on top of a generation
-    /// without that write would mix states the writer never had.
     out_of_wal_writes: AtomicU64,
     out_of_wal_covered: AtomicU64,
-    /// `(write number, first stream LSN that may depend on it)` for every
-    /// out-of-WAL write not yet covered by a generation. Segments that end
-    /// below the oldest entry's LSN keep uploading.
     out_of_wal_holds: Mutex<std::collections::VecDeque<(u64, u64)>>,
     over_bound: AtomicBool,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -507,7 +436,6 @@ impl ServerlessWalArchive {
     ) -> Self {
         let database_key = publication.database_key().to_string();
         let metrics = ServerlessArchiveMetrics::default();
-        // Everything before the start is in the generation of the claim.
         metrics
             .last_archived_lsn
             .store(start_lsn.saturating_sub(1), Ordering::Release);
@@ -560,11 +488,7 @@ impl ServerlessWalArchive {
         let _ = self.lease.set(lease);
     }
 
-    /// Record a durable write that bypassed the commit WAL and ask for a
-    /// generation that captures it.
     pub fn note_out_of_wal_write(&self) {
-        // Every frame captured before this point committed before the write;
-        // frames numbered from here on may depend on it.
         self.hold_from(self.tap.status().next_lsn);
         self.request_generation();
     }
@@ -575,7 +499,6 @@ impl ServerlessWalArchive {
         holds.push_back((write, first_dependent_lsn));
     }
 
-    /// Segments must end below this stream LSN to upload now.
     fn upload_floor(&self) -> u64 {
         self.out_of_wal_holds
             .lock()
@@ -601,7 +524,6 @@ impl ServerlessWalArchive {
             > self.out_of_wal_covered.load(Ordering::Acquire)
     }
 
-    /// Publish a generation now if an out-of-WAL write is not yet covered.
     pub fn publish_if_out_of_wal_pending(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         if self.out_of_wal_pending() {
             self.publish_generation(runtime)?;
@@ -627,8 +549,6 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// Stage and upload a generation under `prefix` without making it
-    /// current. Uploads run without any lease or store lock.
     pub(crate) fn stage_and_upload_generation(
         &self,
         runtime: &RedDBRuntime,
@@ -654,8 +574,6 @@ impl ServerlessWalArchive {
         let mut data_key = None;
         let mut total = 0u64;
         for file in &staged.files {
-            // A background generation yields to shutdown between files so
-            // the final WAL flush never waits for a whole store upload.
             if cancellable && self.stop.load(Ordering::Acquire) {
                 return Err(RedDBError::Internal(
                     "generation upload cancelled by shutdown".into(),
@@ -717,8 +635,6 @@ impl ServerlessWalArchive {
             .map_err(|err| RedDBError::Internal(format!("upload {key}: {err}")))
     }
 
-    /// Capture, upload, and make a generation current. Writers keep
-    /// committing while the files upload; the head CAS fences a successor.
     pub(crate) fn publish_generation(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         self.publish_generation_inner(runtime, false)
     }
@@ -744,17 +660,13 @@ impl ServerlessWalArchive {
             .map_err(|err| RedDBError::ReadOnly(err.to_string()))?;
         let archived_before = self.metrics.bytes_uploaded_total.load(Ordering::Acquire);
         if self.tap.discontinuity().is_some() {
-            // Frames the tap missed are only recoverable through a new
-            // generation; hold segments until one is published.
             runtime
                 .db()
                 .store()
                 .restart_wal_archive_after_discontinuity()
                 .map_err(|err| RedDBError::Internal(format!("restart WAL archive: {err}")))?;
-            // Segments sealed before the restart end below the skipped LSN.
             self.hold_from(self.tap.status().next_lsn.saturating_sub(1));
         }
-        // Out-of-WAL writes that completed before staging are in its copy.
         let out_of_wal_at_stage = self.out_of_wal_writes.load(Ordering::Acquire);
         let result = self.stage_and_upload_generation(runtime, sequence, cancellable);
         let (pointer, bytes) = match result {
@@ -792,7 +704,6 @@ impl ServerlessWalArchive {
                 self.metrics
                     .last_generation_duration_ms
                     .store(started.elapsed().as_millis() as u64, Ordering::Release);
-                // WAL archived while this generation uploaded is not in it.
                 let archived_during = self
                     .metrics
                     .bytes_uploaded_total
@@ -834,12 +745,6 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// Delete generations older than the one just superseded and the WAL
-    /// segments that only those older generations needed. The superseded
-    /// generation stays as a fallback. Only strictly older objects are ever
-    /// deleted, and only while this writer still holds the lease: a writer
-    /// that stalled past its TTL must not delete a successor's generation.
-    /// Best effort.
     fn collect_garbage(
         &self,
         previous: &reddb_file::ServerlessSnapshotHead,
@@ -894,8 +799,6 @@ impl ServerlessWalArchive {
         match self.backend.upload_if_absent(segment.file.path(), &key) {
             Ok(()) => Ok(()),
             Err(BackendError::PreconditionFailed(message)) => {
-                // An earlier attempt may have landed before its response was
-                // lost. Accept the key only if it holds these exact bytes.
                 let remote =
                     download_bytes(self.backend.as_ref(), &key).map_err(BackendError::Transport)?;
                 let remote_sha = remote
@@ -914,8 +817,6 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// One archive step: capture new durable WAL, seal a due batch, upload
-    /// sealed segments in order, and update lag accounting.
     fn archive_tick(&self, runtime: &RedDBRuntime, force_seal: bool) -> Result<(), String> {
         let _uploads = self.upload_lock.lock().expect("poisoned upload lock");
         let store = runtime.db().store();
@@ -931,8 +832,6 @@ impl ServerlessWalArchive {
                 self.request_generation();
             }
         }
-        // Seal one tick early so the oldest frame is uploaded within the
-        // window rather than up to one tick after it.
         let now = Instant::now() + self.tick();
         if let Err(err) = self.tap.seal_if_due(
             now,
@@ -1047,8 +946,6 @@ impl ServerlessWalArchive {
         {
             threads.push(handle);
         }
-        // Lag is evaluated on its own ticker so the pause engages even
-        // while an upload hangs inside the archiver thread.
         let archive = Arc::clone(self);
         let lag_runtime = runtime.clone();
         if let Ok(handle) = std::thread::Builder::new()
@@ -1134,8 +1031,6 @@ impl ServerlessWalArchive {
                     error = %err,
                     "periodic generation publication failed; retrying"
                 );
-                // Back off so a persistent failure does not checkpoint and
-                // copy the store in a tight loop.
                 let retry_at = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < retry_at && !self.stop.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(100));
@@ -1144,8 +1039,6 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// Stop the archiver and lag threads. The generation thread is only
-    /// signalled; it cancels between files and is joined after the flush.
     fn stop_archiver_threads(&self) {
         self.stop.store(true, Ordering::Release);
         self.generation_request.1.notify_all();
@@ -1155,9 +1048,6 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// The backup at a stop, made or refused, adds an entry to the event log in
-    /// the database after the flush. Without it in the archive, the stop would
-    /// not be clean.
     pub(crate) fn archive_last_writes(&self, runtime: &RedDBRuntime) {
         if let Err(err) = self.archive_tick(runtime, true) {
             tracing::warn!(
@@ -1168,10 +1058,7 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// Tell the data folder that the bucket holds everything in it. Without
-    /// this note the next start uploads the whole database again.
     pub(crate) fn note_clean_stop(&self, runtime: &RedDBRuntime) {
-        // Between that and now the server itself can have written something.
         if runtime.db().store().capture_wal_archive_frames().is_err() || self.out_of_wal_pending() {
             return;
         }
@@ -1203,11 +1090,6 @@ impl ServerlessWalArchive {
         }
     }
 
-    /// Graceful sleep/move: stop the background loops, seal and upload every
-    /// captured frame, and verify the archive reached the captured end. Only
-    /// then may the caller release the lease. A final generation is needed
-    /// only when the flush failed, an out-of-WAL write is still uncovered, or
-    /// the head has accumulated many writer claims since the last generation.
     pub(crate) fn flush_for_shutdown(&self, runtime: &RedDBRuntime) -> ShutdownFlush {
         self.stop_archiver_threads();
         let mut last_error = None;
@@ -1248,7 +1130,6 @@ impl ServerlessWalArchive {
     }
 }
 
-/// Outcome of the shutdown flush.
 #[derive(Debug)]
 pub(crate) struct ShutdownFlush {
     pub archived_lsn: Option<u64>,
@@ -1256,8 +1137,6 @@ pub(crate) struct ShutdownFlush {
     pub generation_needed: bool,
 }
 
-/// Generation ids `<epoch>/<sequence>-<nonce>` strictly older than
-/// `previous`. Newer ids (a successor's) and the previous one are kept.
 fn generation_gc_victims(keys: Vec<String>, previous: (u64, u64)) -> Vec<String> {
     keys.into_iter()
         .filter(|key| {
@@ -1269,7 +1148,6 @@ fn generation_gc_victims(keys: Vec<String>, previous: (u64, u64)) -> Vec<String>
         .collect()
 }
 
-/// Segments that end at or below the superseded generation's stream LSN.
 fn segment_gc_victims(keys: Vec<String>, previous_wal_lsn: u64) -> Vec<String> {
     keys.into_iter()
         .filter(|key| {
@@ -1279,14 +1157,12 @@ fn segment_gc_victims(keys: Vec<String>, previous_wal_lsn: u64) -> Vec<String> {
         .collect()
 }
 
-/// `(epoch, sequence)` of a generation id.
 fn parse_generation_id(id: &str) -> Option<(u64, u64)> {
     let (epoch, rest) = id.split_once('/')?;
     let (sequence, _nonce) = rest.split_once('-')?;
     Some((epoch.parse().ok()?, sequence.parse().ok()?))
 }
 
-/// `<epoch>/<sequence>-<nonce>` of a generation object key.
 fn generation_id_of(key: &str) -> Option<String> {
     const MARKER: &str = ".serverless/generations/";
     let rest = &key[key.rfind(MARKER)? + MARKER.len()..];
@@ -1304,15 +1180,12 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// One file of a staged generation.
 pub(crate) struct StagedGenerationFile {
     pub role: reddb_file::ServerlessGenerationFileRole,
-    /// Path relative to the data file's directory, `/`-separated.
     pub relative_path: String,
     pub path: PathBuf,
 }
 
-/// A checkpoint-consistent local copy of the store, removed on drop.
 pub(crate) struct StagedGeneration {
     pub files: Vec<StagedGenerationFile>,
     pub cut: crate::storage::unified::store::WalArchiveCut,
@@ -1352,8 +1225,6 @@ fn relative_slash_path(path: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// Files below the support or operational directory that are not needed to
-/// reopen the store: logs, caches, temporaries, and locks.
 fn skip_support_entry(name: &str, is_dir: bool, depth: usize) -> bool {
     if is_dir {
         return depth == 0 && matches!(name, "logs" | "cache");
@@ -1365,7 +1236,6 @@ fn skip_support_entry(name: &str, is_dir: bool, depth: usize) -> bool {
 }
 
 impl RedDBRuntime {
-    /// The serverless archive, when this runtime publishes generations.
     pub fn serverless_wal_archive(&self) -> Option<&Arc<ServerlessWalArchive>> {
         self.inner.serverless_wal_archive.get()
     }
@@ -1374,8 +1244,6 @@ impl RedDBRuntime {
         let _ = self.inner.serverless_wal_archive.set(archive);
     }
 
-    /// Stage a checkpoint-consistent copy of every file needed to reopen the
-    /// store. Writers are excluded only while the files are copied locally.
     pub(crate) fn stage_serverless_generation(&self) -> RedDBResult<StagedGeneration> {
         let data_path = self
             .inner
@@ -1414,8 +1282,6 @@ impl RedDBRuntime {
             },
             dir: dir.clone(),
         };
-        // A first checkpoint outside the publication lock lets writers commit
-        // between its staged batches; the second one under the lock is short.
         self.checkpoint_local()?;
         let io = |err: std::io::Error| RedDBError::Internal(err.to_string());
         {
@@ -1490,8 +1356,6 @@ impl RedDBRuntime {
         Ok(staged)
     }
 
-    /// Copy the paged main file through the pager's own handle (Windows
-    /// excludes reads through a second handle while the writer holds it).
     fn copy_main_data_file(&self, source: &Path, target: &Path) -> RedDBResult<()> {
         use reddb_file::VfsFile;
         let store = self.inner.db.snapshot().store();
@@ -1543,8 +1407,6 @@ fn copy_tree(
                 path.display()
             ));
         }
-        // The writer stages lease records and WAL uploads under <data>.red/tmp.
-        // They can disappear during the copy and must never enter a generation.
         if depth == 0
             && matches!(role, reddb_file::ServerlessGenerationFileRole::Support)
             && kind.is_dir()
@@ -1598,8 +1460,6 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    /// A generation whose WAL holds one frame (`gen`) and includes stream
-    /// LSNs through `wal_lsn`, owned by `epochs`.
     fn fixture(wal_lsn: u64, epochs: &[(u64, u64)]) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let database_key = root
@@ -1686,7 +1546,6 @@ mod tests {
         }
     }
 
-    /// Upload a segment whose frames are `f<lsn>`; returns its digest.
     fn segment(
         fixture: &Fixture,
         epoch: u64,
@@ -1736,9 +1595,9 @@ mod tests {
         let keys = vec![
             key(1, 2, "MANIFEST.json"),
             key(1, 2, "files/data.rdb"),
-            key(1, 5, "MANIFEST.json"),  // previous: kept
-            key(1, 7, "MANIFEST.json"),  // this writer's current: kept
-            key(9, 10, "MANIFEST.json"), // a successor's current: kept
+            key(1, 5, "MANIFEST.json"),
+            key(1, 7, "MANIFEST.json"),
+            key(9, 10, "MANIFEST.json"),
             key(9, 10, "files/data.rdb"),
             "db/main.rdb.serverless/generations/garbage".to_string(),
         ];
@@ -1775,10 +1634,8 @@ mod tests {
     fn restore_replays_only_frames_after_the_generation_across_epochs() {
         let fixture = fixture(3, &[(1, 1), (4, 7)]);
         let s1 = segment(&fixture, 1, 1, 2, None);
-        // Straddles the generation LSN: f3 is inside the generation already.
         let s2 = segment(&fixture, 1, 3, 4, Some(s1));
         let s3 = segment(&fixture, 1, 5, 6, Some(s2));
-        // A stale writer kept uploading after epoch 4 claimed LSN 7.
         segment(&fixture, 1, 7, 9, Some(s3));
         let s5 = segment(&fixture, 4, 7, 8, Some(s3));
         let target = tempfile::tempdir().unwrap();
@@ -1790,9 +1647,7 @@ mod tests {
             std::fs::read(target.path().join("data.rdb.red/snapshots/v.tv")).unwrap(),
             b"tv"
         );
-        // Same head into a populated directory refuses instead of doubling.
         assert!(restore_generation(&LocalBackend, &fixture.head, target.path()).is_err());
-        // A fresh directory reproduces the exact bytes.
         let again = tempfile::tempdir().unwrap();
         let second = restore_generation(&LocalBackend, &fixture.head, again.path()).unwrap();
         assert_eq!(restored_wal(&fixture, &second), "genf4f5f6f7f8");
@@ -1806,14 +1661,12 @@ mod tests {
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("gap between 2 and 5");
         assert!(err.contains("gap"), "{err}");
-
         let fx = fixture(0, &[(1, 1)]);
         segment(&fx, 1, 1, 2, None);
         segment(&fx, 1, 3, 4, Some([9u8; 32]));
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("chain mismatch");
         assert!(err.contains("link"), "{err}");
-
         let fx = fixture(0, &[(1, 1)]);
         segment(&fx, 1, 1, 2, None);
         let key = reddb_file::serverless_wal_segment_key(&fx.database_key, 1, 1, 2);
@@ -1824,16 +1677,12 @@ mod tests {
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("corruption");
         assert!(err.contains("checksum"), "{err}");
-
-        // An old epoch that stops before its successor's start is a gap too.
         let fx = fixture(0, &[(1, 1), (2, 5)]);
         let s1 = segment(&fx, 1, 1, 2, None);
         segment(&fx, 2, 5, 6, Some(s1));
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("epoch 1 ends at 2, epoch 2 starts at 5");
         assert!(err.contains("gap"), "{err}");
-
-        // A tampered generation file is refused.
         let fx = fixture(0, &[(1, 1)]);
         let generation = fx.head.generation.as_ref().unwrap();
         let data_key = generation

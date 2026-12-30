@@ -1,5 +1,3 @@
-//! Which order the keys of an index have on disk, for new indexes, for those
-//! of an older program, and for a folder that goes back to that program.
 use super::*;
 use crate::api::RedDBOptions;
 use crate::runtime::index_store::hash_index_key;
@@ -19,7 +17,6 @@ fn open(path: &Path) -> RedDBRuntime {
     .expect("runtime")
 }
 
-/// What a program does that does not know the order.
 fn as_before<T>(run: impl FnOnce() -> T) -> T {
     HASHED_KEYS_ONLY.set(true);
     let result = run();
@@ -52,7 +49,6 @@ fn create(runtime: &RedDBRuntime) {
     }
 }
 
-/// The rows -3 to `last` are there once, and a key can't be taken twice.
 fn check(runtime: &RedDBRuntime, last: i64, moment: &str) {
     for id in [-3, -1, 0, 1, last] {
         for filter in [format!("id = {id}"), format!("code = 'customer-{id:06}'")] {
@@ -78,15 +74,12 @@ fn check(runtime: &RedDBRuntime, last: i64, moment: &str) {
     assert_eq!(all as i64, last + 4, "{moment}");
 }
 
-/// The same, and no lookup had to read the table.
 fn check_by_index(runtime: &RedDBRuntime, last: i64, moment: &str) {
     let before = SCANNING_LOOKUPS.get();
     check(runtime, last, moment);
     assert_eq!(SCANNING_LOOKUPS.get(), before, "{moment}: read the table");
 }
 
-/// Whether the index on disk stores the key of a row in its order. The key
-/// must be there in one of the two forms.
 fn in_order(
     runtime: &RedDBRuntime,
     (table, index): (&str, &str),
@@ -121,7 +114,6 @@ fn key_index(runtime: &RedDBRuntime, table: &str) -> String {
     index.hash_lookup_name().into_owned()
 }
 
-/// The order of the primary key and of the unique index of `keyed`.
 fn orders(runtime: &RedDBRuntime) -> (bool, bool) {
     let id = key_index(runtime, "keyed");
     (
@@ -161,7 +153,6 @@ fn a_new_table_stores_its_keys_in_order() {
     run(&runtime, "ALTER TABLE keyed ADD COLUMN note TEXT");
     fill(&runtime, 601..=700);
     check(&runtime, 700, "with another column");
-    // The rows since the last checkpoint come from the log.
     drop(runtime);
     let runtime = open(&path);
     check(&runtime, 700, "after a replay");
@@ -205,7 +196,6 @@ fn an_index_of_an_older_program_keeps_its_keys() {
     check(&runtime, 600, "after a checkpoint");
     run(&runtime, "ALTER TABLE keyed ADD COLUMN note TEXT");
     fill(&runtime, 601..=700);
-    // An index that is new gets the new order, also in an old table.
     run(
         &runtime,
         "CREATE INDEX keyed_amount ON keyed (amount) USING HASH",
@@ -233,8 +223,6 @@ fn an_index_of_an_older_program_keeps_its_keys() {
     );
 }
 
-/// The older program does not know the order. It must not search the index in
-/// its own way and answer "no such row".
 #[test]
 fn an_older_program_answers_right_and_builds_its_own_index() {
     let directory = tempfile::tempdir().expect("directory");

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
 };
@@ -11,7 +12,7 @@ const CONNECTION: u64 = 9601;
 
 fn fixture(runtime: &RedDBRuntime) {
     set_current_connection_id(CONNECTION);
-    runtime.execute_query("CREATE GRAPH links").unwrap();
+    runtime.exec("CREATE GRAPH links");
     runtime.vcs_set_versioned("links", true).unwrap();
     let seed = runtime
         .db()
@@ -49,7 +50,6 @@ fn fixture(runtime: &RedDBRuntime) {
         .to(far)
         .save()
         .unwrap();
-    // Parallel edges and reverse cycles must not duplicate or inflate a result.
     runtime
         .db()
         .edge("links", "ABOUT")
@@ -147,11 +147,9 @@ fn relation_search_authorizes_both_endpoints_and_edges_before_expansion() {
         } else {
             "CREATE POLICY edges ON EDGES OF links USING (false)"
         };
-        runtime.execute_query(node_policy).unwrap();
-        runtime.execute_query(edge_policy).unwrap();
-        runtime
-            .execute_query("ALTER TABLE links ENABLE ROW LEVEL SECURITY")
-            .unwrap();
+        runtime.exec(node_policy);
+        runtime.exec(edge_policy);
+        runtime.exec("ALTER TABLE links ENABLE ROW LEVEL SECURITY");
         for vector in [false, true] {
             assert!(search(&runtime, vector, "ABOUT", vec![], 0.0)
                 .matches
@@ -173,9 +171,8 @@ fn relation_search_keeps_branch_and_transaction_snapshots() {
                 name: "test".into(),
                 email: "test@reddb.io".into(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
     runtime
@@ -192,9 +189,7 @@ fn relation_search_keeps_branch_and_transaction_snapshots() {
             force: false,
         })
         .unwrap();
-    runtime
-        .execute_query("DELETE FROM links WHERE label='ABOUT'")
-        .unwrap();
+    runtime.exec("DELETE FROM links WHERE label='ABOUT'");
     assert!(search(&runtime, false, "ABOUT", vec![], 0.0)
         .matches
         .is_empty());
@@ -209,12 +204,10 @@ fn relation_search_keeps_branch_and_transaction_snapshots() {
         labels(&search(&runtime, false, "ABOUT", vec![], 0.0)),
         ["bob"]
     );
-    runtime.execute_query("BEGIN").unwrap();
+    runtime.exec("BEGIN");
     set_current_connection_id(CONNECTION + 1);
-    runtime.execute_query("BEGIN").unwrap();
-    runtime
-        .execute_query("DELETE FROM links WHERE label='ABOUT'")
-        .unwrap();
+    runtime.exec("BEGIN");
+    runtime.exec("DELETE FROM links WHERE label='ABOUT'");
     assert!(search(&runtime, false, "ABOUT", vec![], 0.0)
         .matches
         .is_empty());
@@ -224,13 +217,13 @@ fn relation_search_keeps_branch_and_transaction_snapshots() {
         ["bob"]
     );
     set_current_connection_id(CONNECTION + 1);
-    runtime.execute_query("COMMIT").unwrap();
+    runtime.exec("COMMIT");
     set_current_connection_id(CONNECTION);
     assert_eq!(
         labels(&search(&runtime, false, "ABOUT", vec![], 0.0)),
         ["bob"]
     );
-    runtime.execute_query("COMMIT").unwrap();
+    runtime.exec("COMMIT");
     assert!(search(&runtime, false, "ABOUT", vec![], 0.0)
         .matches
         .is_empty());
