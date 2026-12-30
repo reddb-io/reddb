@@ -96,10 +96,12 @@ pub use read_coalescer::ReadCoalescerTelemetry;
 #[cfg(test)]
 mod caller_rights_tests;
 mod repair_slots;
+pub mod single_range_txn;
 mod snapshot_batches;
 mod snapshot_installs;
 mod voter_ops;
 pub use voter_ops::VoterStatusReport;
+pub mod strict_write;
 mod wal_recovery;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
