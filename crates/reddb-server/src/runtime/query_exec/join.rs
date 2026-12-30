@@ -350,6 +350,14 @@ fn stream_runtime_canonical_join_node(
                     "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
                 ));
             }
+            if child.operator == "join"
+                && !query.lateral
+                && join_own_columns::current().is_empty()
+                && matches!(canonical_join_type(child)?, JoinType::Cross)
+                && try_execute_expression_equi_join(runtime, db, child, query, &filter, output)?
+            {
+                return Ok(());
+            }
             let mut accepted = AcceptedRows {
                 db,
                 filter: &filter,
@@ -1246,6 +1254,553 @@ fn attach_join_aggregate_columns(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPR_EQUI_JOIN_HASH_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_expr_equi_join_hash_hits() {
+    EXPR_EQUI_JOIN_HASH_HITS.with(|hits| hits.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn expr_equi_join_hash_hits() -> u64 {
+    EXPR_EQUI_JOIN_HASH_HITS.with(Cell::get)
+}
+
+struct ExpressionEquiJoinPlan {
+    left_key_expr: Expr,
+    right_key_expr: Expr,
+    residual_filter: Option<Filter>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinExprSide {
+    Constant,
+    LeftOnly,
+    RightOnly,
+    MixedOrUnknown,
+}
+
+fn collect_join_relation_names(expr: &QueryExpr, out: &mut Vec<String>) {
+    match expr {
+        QueryExpr::Table(table) => {
+            if !table.table.is_empty() {
+                out.push(table.table.clone());
+            }
+            if let Some(alias) = &table.alias {
+                if !alias.is_empty() {
+                    out.push(alias.clone());
+                }
+            }
+        }
+        QueryExpr::Vector(vector) => {
+            out.push("vector".to_string());
+            if let Some(alias) = &vector.alias {
+                if !alias.is_empty() {
+                    out.push(alias.clone());
+                }
+            }
+        }
+        QueryExpr::Join(join) => {
+            collect_join_relation_names(&join.left, out);
+            collect_join_relation_names(&join.right, out);
+        }
+        _ => {}
+    }
+}
+
+fn declared_table_columns(db: &RedDB, expr: &QueryExpr) -> Option<Vec<String>> {
+    let QueryExpr::Table(table) = expr else {
+        return None;
+    };
+    if !matches!(
+        table.source,
+        None | Some(reddb_rql::ast::TableSource::Name(_))
+    ) {
+        return None;
+    }
+    let contract = db.collection_contract_arc(&table.table)?;
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE {
+        return None;
+    }
+    Some(
+        contract
+            .declared_columns
+            .iter()
+            .map(|col| col.name.clone())
+            .collect(),
+    )
+}
+
+fn combine_join_expr_side(left: JoinExprSide, right: JoinExprSide) -> JoinExprSide {
+    match (left, right) {
+        (JoinExprSide::Constant, other) | (other, JoinExprSide::Constant) => other,
+        (JoinExprSide::LeftOnly, JoinExprSide::LeftOnly) => JoinExprSide::LeftOnly,
+        (JoinExprSide::RightOnly, JoinExprSide::RightOnly) => JoinExprSide::RightOnly,
+        _ => JoinExprSide::MixedOrUnknown,
+    }
+}
+
+fn classify_join_expr_side(
+    expr: &Expr,
+    left_names: &[String],
+    right_names: &[String],
+    left_declared_cols: Option<&[String]>,
+    right_declared_cols: Option<&[String]>,
+    depth: u32,
+) -> JoinExprSide {
+    if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
+        return JoinExprSide::MixedOrUnknown;
+    }
+    match expr {
+        Expr::Literal { value, .. } => {
+            if matches!(value, Value::Secret(_)) {
+                JoinExprSide::MixedOrUnknown
+            } else {
+                JoinExprSide::Constant
+            }
+        }
+        Expr::Column { field, .. } => {
+            let FieldRef::TableColumn { table, column } = field else {
+                return JoinExprSide::MixedOrUnknown;
+            };
+            if column.is_empty() || column == "*" {
+                return JoinExprSide::MixedOrUnknown;
+            }
+            if !table.is_empty() {
+                let on_left = left_names
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(table));
+                let on_right = right_names
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(table));
+                match (on_left, on_right) {
+                    (true, false) => JoinExprSide::LeftOnly,
+                    (false, true) => JoinExprSide::RightOnly,
+                    _ => JoinExprSide::MixedOrUnknown,
+                }
+            } else if let (Some(lcols), Some(rcols)) = (left_declared_cols, right_declared_cols) {
+                let root = column.split('.').next().unwrap_or(column);
+                let on_left = lcols.iter().any(|c| c == root);
+                let on_right = rcols.iter().any(|c| c == root);
+                match (on_left, on_right) {
+                    (true, false) => JoinExprSide::LeftOnly,
+                    (false, true) => JoinExprSide::RightOnly,
+                    _ => JoinExprSide::MixedOrUnknown,
+                }
+            } else {
+                JoinExprSide::MixedOrUnknown
+            }
+        }
+        Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => classify_join_expr_side(
+            operand,
+            left_names,
+            right_names,
+            left_declared_cols,
+            right_declared_cols,
+            depth + 1,
+        ),
+        Expr::Cast { inner, .. } => classify_join_expr_side(
+            inner,
+            left_names,
+            right_names,
+            left_declared_cols,
+            right_declared_cols,
+            depth + 1,
+        ),
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            let left = classify_join_expr_side(
+                lhs,
+                left_names,
+                right_names,
+                left_declared_cols,
+                right_declared_cols,
+                depth + 1,
+            );
+            let right = classify_join_expr_side(
+                rhs,
+                left_names,
+                right_names,
+                left_declared_cols,
+                right_declared_cols,
+                depth + 1,
+            );
+            combine_join_expr_side(left, right)
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            if name == reddb_rql::ast::EXISTS_EXPR || reddb_rql::known_functions::answers_anew(name)
+            {
+                return JoinExprSide::MixedOrUnknown;
+            }
+            let mut side = JoinExprSide::Constant;
+            for arg in args {
+                let arg_side = classify_join_expr_side(
+                    arg,
+                    left_names,
+                    right_names,
+                    left_declared_cols,
+                    right_declared_cols,
+                    depth + 1,
+                );
+                side = combine_join_expr_side(side, arg_side);
+                if side == JoinExprSide::MixedOrUnknown {
+                    return side;
+                }
+            }
+            side
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            let mut side = JoinExprSide::Constant;
+            for (cond, val) in branches {
+                let cond_side = classify_join_expr_side(
+                    cond,
+                    left_names,
+                    right_names,
+                    left_declared_cols,
+                    right_declared_cols,
+                    depth + 1,
+                );
+                let val_side = classify_join_expr_side(
+                    val,
+                    left_names,
+                    right_names,
+                    left_declared_cols,
+                    right_declared_cols,
+                    depth + 1,
+                );
+                side = combine_join_expr_side(side, combine_join_expr_side(cond_side, val_side));
+                if side == JoinExprSide::MixedOrUnknown {
+                    return side;
+                }
+            }
+            if let Some(else_expr) = else_ {
+                let else_side = classify_join_expr_side(
+                    else_expr,
+                    left_names,
+                    right_names,
+                    left_declared_cols,
+                    right_declared_cols,
+                    depth + 1,
+                );
+                side = combine_join_expr_side(side, else_side);
+            }
+            side
+        }
+        Expr::InList { target, values, .. } => {
+            let mut side = classify_join_expr_side(
+                target,
+                left_names,
+                right_names,
+                left_declared_cols,
+                right_declared_cols,
+                depth + 1,
+            );
+            for value in values {
+                let val_side = classify_join_expr_side(
+                    value,
+                    left_names,
+                    right_names,
+                    left_declared_cols,
+                    right_declared_cols,
+                    depth + 1,
+                );
+                side = combine_join_expr_side(side, val_side);
+                if side == JoinExprSide::MixedOrUnknown {
+                    return side;
+                }
+            }
+            side
+        }
+        Expr::Between {
+            target, low, high, ..
+        } => {
+            let target_side = classify_join_expr_side(
+                target,
+                left_names,
+                right_names,
+                left_declared_cols,
+                right_declared_cols,
+                depth + 1,
+            );
+            let low_side = classify_join_expr_side(
+                low,
+                left_names,
+                right_names,
+                left_declared_cols,
+                right_declared_cols,
+                depth + 1,
+            );
+            let high_side = classify_join_expr_side(
+                high,
+                left_names,
+                right_names,
+                left_declared_cols,
+                right_declared_cols,
+                depth + 1,
+            );
+            combine_join_expr_side(target_side, combine_join_expr_side(low_side, high_side))
+        }
+        Expr::Parameter { .. } | Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => {
+            JoinExprSide::MixedOrUnknown
+        }
+    }
+}
+
+fn flatten_and_conjuncts<'a>(filter: &'a Filter, out: &mut Vec<&'a Filter>, depth: u32) -> bool {
+    if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
+        return false;
+    }
+    match filter {
+        Filter::And(left, right) => {
+            flatten_and_conjuncts(left, out, depth + 1)
+                && flatten_and_conjuncts(right, out, depth + 1)
+        }
+        other => {
+            out.push(other);
+            true
+        }
+    }
+}
+
+fn has_nested_outer_join(expr: &QueryExpr) -> bool {
+    match expr {
+        QueryExpr::Join(join) => {
+            !matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+                || has_nested_outer_join(join.left.as_ref())
+                || has_nested_outer_join(join.right.as_ref())
+        }
+        _ => false,
+    }
+}
+
+fn extract_expression_equi_join_plan(
+    db: &RedDB,
+    query: &JoinQuery,
+    filter: &Filter,
+) -> Option<ExpressionEquiJoinPlan> {
+    if has_nested_outer_join(query.left.as_ref()) || has_nested_outer_join(query.right.as_ref()) {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    if !flatten_and_conjuncts(filter, &mut conjuncts, 0) {
+        return None;
+    }
+
+    let mut left_names = Vec::new();
+    let mut right_names = Vec::new();
+    collect_join_relation_names(query.left.as_ref(), &mut left_names);
+    collect_join_relation_names(query.right.as_ref(), &mut right_names);
+    let left_declared = declared_table_columns(db, query.left.as_ref());
+    let right_declared = declared_table_columns(db, query.right.as_ref());
+
+    let mut selected: Option<(usize, Expr, Expr)> = None;
+    for (idx, conjunct) in conjuncts.iter().enumerate() {
+        let Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs,
+        } = conjunct
+        else {
+            continue;
+        };
+        if rhs.any_array_operand().is_some() {
+            continue;
+        }
+        let lhs_side = classify_join_expr_side(
+            lhs,
+            &left_names,
+            &right_names,
+            left_declared.as_deref(),
+            right_declared.as_deref(),
+            0,
+        );
+        let rhs_side = classify_join_expr_side(
+            rhs,
+            &left_names,
+            &right_names,
+            left_declared.as_deref(),
+            right_declared.as_deref(),
+            0,
+        );
+        match (lhs_side, rhs_side) {
+            (JoinExprSide::LeftOnly, JoinExprSide::RightOnly) => {
+                selected = Some((idx, lhs.clone(), rhs.clone()));
+                break;
+            }
+            (JoinExprSide::RightOnly, JoinExprSide::LeftOnly) => {
+                selected = Some((idx, rhs.clone(), lhs.clone()));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let (selected_idx, left_key_expr, right_key_expr) = selected?;
+    let mut residual_filter: Option<Filter> = None;
+    for (idx, conjunct) in conjuncts.into_iter().enumerate() {
+        if idx == selected_idx {
+            continue;
+        }
+        residual_filter = match residual_filter {
+            None => Some(conjunct.clone()),
+            Some(prev) => Some(Filter::And(Box::new(prev), Box::new(conjunct.clone()))),
+        };
+    }
+
+    Some(ExpressionEquiJoinPlan {
+        left_key_expr,
+        right_key_expr,
+        residual_filter,
+    })
+}
+
+fn try_execute_expression_equi_join(
+    runtime: &RedDBRuntime,
+    db: &RedDB,
+    join_node: &crate::storage::query::planner::CanonicalLogicalNode,
+    query: &JoinQuery,
+    filter: &Filter,
+    output: &mut dyn JoinOutput,
+) -> RedDBResult<bool> {
+    if join_node.children.len() != 2 {
+        return Ok(false);
+    }
+    let Some(plan) = extract_expression_equi_join_plan(db, query, filter) else {
+        return Ok(false);
+    };
+
+    let synthetic_left_query;
+    let left_query = match query.left.as_ref() {
+        QueryExpr::Table(table) => table,
+        QueryExpr::Vector(vector) => {
+            synthetic_left_query = TableQuery {
+                alias: vector.alias.clone(),
+                ..TableQuery::new("vector")
+            };
+            &synthetic_left_query
+        }
+        QueryExpr::Join(_) => {
+            synthetic_left_query = TableQuery::new("");
+            &synthetic_left_query
+        }
+        _ => return Ok(false),
+    };
+
+    let (left_table_name, left_table_alias, right_table_name, right_table_alias) =
+        runtime_join_table_context(query);
+
+    let mut left_records =
+        execute_runtime_canonical_expr_node(runtime, &join_node.children[0], query.left.as_ref())?;
+    let mut right_records =
+        execute_runtime_canonical_expr_node(runtime, &join_node.children[1], query.right.as_ref())?;
+    add_to_join_side(runtime, &query.left, &mut left_records)?;
+    add_to_join_side(runtime, &query.right, &mut right_records)?;
+    join_own_columns::fill_declared(&query.left, &mut left_records);
+    join_own_columns::fill_declared(&query.right, &mut right_records);
+
+    let projections = effective_join_projections(query);
+    if !query.group_by.is_empty()
+        || query.having.is_some()
+        || has_aggregate_projections(&projections)
+    {
+        let arguments = join_aggregate_arguments(query, &projections)?;
+        let group_output = JoinGroupOutput::compile(query, &projections)?;
+        if !query.group_by.is_empty()
+            || arguments
+                .iter()
+                .any(|input| input.expressions().next().is_some())
+        {
+            attach_join_aggregate_columns(
+                &join_aggregate_fields(&arguments, &query.group_by, &group_output),
+                &query.group_by,
+                &group_output,
+                db,
+                [
+                    (&mut left_records, left_table_name, left_table_alias),
+                    (&mut right_records, right_table_name, right_table_alias),
+                ],
+            )?;
+        }
+    }
+
+    let left_tables = [(left_table_name, left_table_alias)];
+    let right_tables = [(right_table_name, right_table_alias)];
+    let residual = plan.residual_filter.as_ref();
+    let handled = execute_runtime_expr_hash_join(
+        runtime,
+        left_query,
+        &left_records,
+        &right_records,
+        right_table_alias.or(right_table_name),
+        JoinType::Inner,
+        |left_record| {
+            super::super::expr_eval::try_evaluate_condition_expr_with_db(
+                Some(db),
+                &plan.left_key_expr,
+                left_record,
+                &left_tables,
+            )
+        },
+        |right_record| {
+            super::super::expr_eval::try_evaluate_condition_expr_with_db(
+                Some(db),
+                &plan.right_key_expr,
+                right_record,
+                &right_tables,
+            )
+        },
+        |merged| match residual {
+            None => Ok(true),
+            Some(residual_filter) => try_evaluate_runtime_join_filter_with_db(
+                Some(db),
+                merged,
+                residual_filter,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            ),
+        },
+        output,
+    )?;
+
+    if handled {
+        #[cfg(test)]
+        EXPR_EQUI_JOIN_HASH_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+        return Ok(true);
+    }
+    let mut accepted = AcceptedRows {
+        db,
+        filter,
+        tables: (
+            left_table_name,
+            left_table_alias,
+            right_table_name,
+            right_table_alias,
+        ),
+        output,
+    };
+    let sentinel = FieldRef::column("", "");
+    execute_runtime_nested_loop_join(
+        left_query,
+        &left_records,
+        left_table_name,
+        left_table_alias,
+        &sentinel,
+        &right_records,
+        right_table_name,
+        right_table_alias,
+        &sentinel,
+        JoinType::Cross,
+        &mut accepted,
+    )?;
+    Ok(true)
 }
 
 pub(crate) fn execute_runtime_canonical_join_base(
@@ -3566,4 +4121,121 @@ fn evaluate_runtime_join_filter_leaf(
         .and_then(runtime_value_text)
         .is_some_and(|value| value.contains(substring)),
     })
+}
+
+#[cfg(test)]
+mod expression_equi_join_tests {
+    use super::*;
+    use crate::{RedDBOptions, RedDBRuntime};
+    use std::time::Instant;
+
+    #[test]
+    fn expression_equi_join_json_extract_text_2000x2000_hash_join_and_nulls() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
+            .expect("in-memory runtime for expression equi-join test");
+
+        runtime
+            .execute_query("CREATE TABLE messages (id TEXT, grp INT)")
+            .expect("create messages table");
+        runtime
+            .execute_query("CREATE TABLE events (bid INT, payload_json TEXT, kind TEXT)")
+            .expect("create events table");
+        for batch_start in (0..2_000_usize).step_by(500) {
+            let mut rows = Vec::with_capacity(500);
+            for i in batch_start..(batch_start + 500) {
+                if i < 1_995 {
+                    rows.push(format!("('msg-{i}', {})", i % 10));
+                } else {
+                    rows.push(format!("(NULL, {})", i % 10));
+                }
+            }
+            let sql = format!("INSERT INTO messages (id, grp) VALUES {}", rows.join(", "));
+            runtime.execute_query(&sql).expect("seed messages batch");
+        }
+        for batch_start in (0..2_000_usize).step_by(500) {
+            let mut rows = Vec::with_capacity(500);
+            for i in batch_start..(batch_start + 500) {
+                let kind = if i % 2 == 0 { "keep" } else { "skip" };
+                let payload = if i < 1_500 {
+                    format!(r#"'{{"refId":"msg-{i}","seq":{i}}}'"#)
+                } else if i < 1_750 {
+                    r#"'{"other":"no_ref"}'"#.to_string()
+                } else {
+                    "NULL".to_string()
+                };
+                rows.push(format!("({i}, {payload}, '{kind}')"));
+            }
+            let sql = format!(
+                "INSERT INTO events (bid, payload_json, kind) VALUES {}",
+                rows.join(", ")
+            );
+            runtime.execute_query(&sql).expect("seed events batch");
+        }
+
+        reset_expr_equi_join_hash_hits();
+        let started = Instant::now();
+        let res = runtime
+            .execute_query(
+                "SELECT a.id AS aid, b.bid AS bid \
+                 FROM messages a \
+                 JOIN events b ON a.id = JSON_EXTRACT_TEXT(b.payload_json, '$.refId') \
+                 ORDER BY b.bid ASC",
+            )
+            .expect("expression equi-join query");
+        let elapsed_ms = started.elapsed().as_millis();
+
+        assert_eq!(
+            expr_equi_join_hash_hits(),
+            1,
+            "expression equi-join must execute via hash join"
+        );
+        assert_eq!(
+            res.result.records.len(),
+            1_500,
+            "exact 1,500 matches; NULL keys on both sides must never match"
+        );
+        for (i, rec) in res.result.records.iter().enumerate() {
+            assert_eq!(
+                rec.get("aid"),
+                Some(&Value::text(format!("msg-{i}"))),
+                "row {i} aid mismatch"
+            );
+            assert_eq!(
+                rec.get("bid"),
+                Some(&Value::Integer(i as i64)),
+                "row {i} bid mismatch"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms < 500,
+            "2,000 x 2,000 expression hash join must finish in milliseconds (took {elapsed_ms} ms)"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            elapsed_ms < 5_000,
+            "2,000 x 2,000 expression hash join must not stall O(N*M) (took {elapsed_ms} ms)"
+        );
+        reset_expr_equi_join_hash_hits();
+        let filtered = runtime
+            .execute_query(
+                "SELECT a.id AS aid, b.bid AS bid \
+                 FROM messages a \
+                 JOIN events b \
+                   ON JSON_EXTRACT_TEXT(b.payload_json, '$.refId') = a.id \
+                  AND b.kind = 'keep' \
+                 ORDER BY b.bid ASC",
+            )
+            .expect("reversed expression equi-join with residual predicate");
+        assert_eq!(expr_equi_join_hash_hits(), 1);
+        assert_eq!(filtered.result.records.len(), 750);
+        assert_eq!(
+            filtered.result.records[0].get("aid"),
+            Some(&Value::text("msg-0"))
+        );
+        assert_eq!(
+            filtered.result.records[749].get("aid"),
+            Some(&Value::text("msg-1498"))
+        );
+    }
 }

@@ -48,6 +48,7 @@ pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
 pub(super) use join::execute_runtime_join_query;
 pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFIX};
+pub(crate) use table::active_projected_columns_for_collection;
 pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 #[cfg(test)]
 pub(crate) use {aggregate::INDEXED_AGGREGATES, expression_residual::EXPRESSION_RESIDUAL_READS};

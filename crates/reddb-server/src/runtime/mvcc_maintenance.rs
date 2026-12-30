@@ -1854,7 +1854,7 @@ mod tests {
                 }
             }
             let file = std::fs::read(&wal).unwrap();
-            let at = records.next_record_lsn() as usize;
+            let at = records.frame_position_for_test() as usize;
             if at < file.len() {
                 torn_kinds.insert(file[at]);
             }

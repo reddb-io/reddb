@@ -328,7 +328,10 @@ impl PreparedRegistry {
         let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
         let (parsed, vectors) = super::impl_core::parse_for_binding(statement)?;
         let parsed = runtime.resolve_keyword_columns(parsed);
-        let mut indices = user_params::collect_indices(&parsed);
+        let mut indices = match &parsed {
+            QueryExpr::Explain(explain) => user_params::collect_indices(&explain.inner),
+            other => user_params::collect_indices(other),
+        };
         indices.extend(vectors.indices());
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
@@ -636,10 +639,21 @@ impl<'a> QueryRequestExecutor<'a> {
                     self.prepared.current(self.runtime, id)?
                 };
                 let expr = match prepared.binding {
-                    ParamBinding::UserPlaceholders => {
-                        user_params::bind_with_vectors(&prepared.shape, &prepared.vectors, &params)
-                            .map_err(|error| RedDBError::Query(error.to_string()))?
-                    }
+                    ParamBinding::UserPlaceholders => match &prepared.shape {
+                        QueryExpr::Explain(explain) => {
+                            let bound_inner = user_params::bind_with_vectors(
+                                &explain.inner,
+                                &prepared.vectors,
+                                &params,
+                            )
+                            .map_err(|error| RedDBError::Query(error.to_string()))?;
+                            QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
+                                inner: Box::new(bound_inner),
+                            })
+                        }
+                        other => user_params::bind_with_vectors(other, &prepared.vectors, &params)
+                            .map_err(|error| RedDBError::Query(error.to_string()))?,
+                    },
                     ParamBinding::AutoParameterizedLiterals if prepared.parameter_count == 0 => {
                         if !params.is_empty() {
                             return Err(RedDBError::Query(format!(

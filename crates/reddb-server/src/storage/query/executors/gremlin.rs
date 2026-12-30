@@ -110,7 +110,6 @@ impl GremlinExecutor {
                 _ => {}
             }
         }
-
         let mut found_source = false;
         for step in &traversal.steps {
             if !found_source && matches!(step, GremlinStep::V(_) | GremlinStep::E(_)) {

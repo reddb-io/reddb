@@ -137,6 +137,9 @@ pub struct ChangeRecord {
 }
 
 pub const RANGE_METRICS_KIND: &str = "timeseries:v14";
+pub const OP_DEDUP_SYSTEM_COLLECTION: &str = "red.cluster.op_dedup";
+pub const OP_DEDUP_ENTITY_KIND: &str = "op_dedup";
+const MAX_OP_DEDUP_PAYLOAD_BYTES: usize = 64 * 1024;
 
 impl ChangeRecord {
     fn wire_kind(&self) -> &str {
@@ -153,6 +156,10 @@ impl ChangeRecord {
             | ChangeOperation::CreateIndex => {
                 if self.range_id.is_some() && self.entity_kind == RANGE_METRICS_KIND {
                     RANGE_METRICS_KIND
+                } else if self.collection == OP_DEDUP_SYSTEM_COLLECTION
+                    && self.entity_kind == OP_DEDUP_ENTITY_KIND
+                {
+                    OP_DEDUP_ENTITY_KIND
                 } else {
                     public_item_kind(&self.entity_kind)
                 }
@@ -194,6 +201,71 @@ impl ChangeRecord {
         self.range_id = Some(range_id);
         self.ownership_epoch = Some(ownership_epoch);
         self
+    }
+
+    pub fn for_op_dedup(
+        lsn: u64,
+        timestamp_ms: u64,
+        target_collection: impl Into<String>,
+        range_id: u64,
+        client_op_id: &str,
+        encoded_record: Vec<u8>,
+    ) -> Self {
+        let target_collection = target_collection.into();
+        let key = format!("{range_id}/{target_collection}/op/{client_op_id}");
+        Self {
+            term: DEFAULT_REPLICATION_TERM,
+            lsn,
+            timestamp: timestamp_ms,
+            operation: ChangeOperation::Insert,
+            collection: OP_DEDUP_SYSTEM_COLLECTION.to_string(),
+            entity_id: 0,
+            entity_kind: OP_DEDUP_ENTITY_KIND.to_string(),
+            entity_bytes: Some(encoded_record),
+            metadata: Some(JsonValue::String(key)),
+            old_key: None,
+            publication: None,
+            refresh_records: None,
+            range_id: Some(range_id),
+            ownership_epoch: None,
+        }
+    }
+
+    pub fn is_op_dedup(&self) -> bool {
+        self.collection == OP_DEDUP_SYSTEM_COLLECTION && self.entity_kind == OP_DEDUP_ENTITY_KIND
+    }
+
+    pub fn op_dedup_payload(&self) -> Option<(&str, u64, &[u8])> {
+        if !self.is_op_dedup() || self.operation != ChangeOperation::Insert {
+            return None;
+        }
+        let key = self.metadata.as_ref()?.as_str()?;
+        let (range_str, rest) = key.split_once('/')?;
+        if range_str.is_empty()
+            || !range_str.bytes().all(|byte| byte.is_ascii_digit())
+            || (range_str.len() > 1 && range_str.starts_with('0'))
+        {
+            return None;
+        }
+        let parsed_range_id = range_str.parse::<u64>().ok()?;
+        if self.range_id != Some(parsed_range_id) {
+            return None;
+        }
+        let (target_collection, client_op_id) = rest.split_once("/op/")?;
+        if target_collection.is_empty()
+            || target_collection.contains('/')
+            || target_collection == OP_DEDUP_SYSTEM_COLLECTION
+            || target_collection.chars().any(char::is_control)
+            || client_op_id.is_empty()
+            || client_op_id.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let bytes = self.entity_bytes.as_deref()?;
+        if bytes.is_empty() || bytes.len() > MAX_OP_DEDUP_PAYLOAD_BYTES {
+            return None;
+        }
+        Some((target_collection, parsed_range_id, bytes))
     }
 
     pub fn to_json_value(&self) -> JsonValue {
@@ -1305,5 +1377,135 @@ mod tests {
             decoded_compact.ownership_epoch,
             decoded_json.ownership_epoch
         );
+    }
+
+    #[test]
+    fn op_dedup_record_round_trips_json_compact_and_binary_batch() {
+        let payload = vec![b'R', b'D', b'O', b'P', 1, 0xAA, 0xBB, 0xCC];
+        let record = ChangeRecord::for_op_dedup(
+            12,
+            1_700_000_000,
+            "orders",
+            7,
+            "op-sao-paulo/42",
+            payload.clone(),
+        )
+        .with_range_authority(7, 3)
+        .with_term(4);
+
+        assert!(record.is_op_dedup());
+        assert_eq!(
+            record.op_dedup_payload(),
+            Some(("orders", 7, payload.as_slice()))
+        );
+        assert!(!ChangeRecord::lacks_row(&record.encode()));
+        assert!(!ChangeRecord::lacks_row(&record.encode_compact()));
+
+        let json_decoded = ChangeRecord::decode(&record.encode()).expect("decode json");
+        let compact_decoded =
+            ChangeRecord::decode(&record.encode_compact()).expect("decode compact");
+        let binary_decoded =
+            ChangeRecord::decode_binary(&record.encode_binary()).expect("decode binary");
+        let batch_bytes = encode_change_batch_binary(std::slice::from_ref(&record));
+        let batch_decoded = decode_change_batch_binary(&batch_bytes)
+            .expect("decode batch")
+            .remove(0);
+        let tx = ChangeRecord::for_transaction(12, 1_700_000_000, vec![record.clone()]);
+        let tx_member_bytes = &tx.refresh_records.expect("tx members")[0];
+        let tx_decoded = ChangeRecord::decode(tx_member_bytes).expect("decode tx member");
+
+        for decoded in [
+            json_decoded,
+            compact_decoded,
+            binary_decoded,
+            batch_decoded,
+            tx_decoded,
+        ] {
+            assert!(decoded.is_op_dedup());
+            assert_eq!(
+                decoded.op_dedup_payload(),
+                Some(("orders", 7, payload.as_slice()))
+            );
+            assert_eq!(decoded.collection, OP_DEDUP_SYSTEM_COLLECTION);
+            assert_eq!(decoded.entity_kind, OP_DEDUP_ENTITY_KIND);
+            assert_eq!(decoded.term, 4);
+            assert_eq!(decoded.lsn, 12);
+            assert_eq!(decoded.range_id, Some(7));
+            assert_eq!(decoded.ownership_epoch, Some(3));
+        }
+    }
+
+    #[test]
+    fn op_dedup_payload_rejects_malformed_keys_mismatched_range_and_missing_bytes() {
+        let valid = ChangeRecord::for_op_dedup(5, 1_000, "orders", 7, "op-1", vec![1, 2, 3]);
+        assert!(valid.is_op_dedup());
+        assert_eq!(
+            valid.op_dedup_payload(),
+            Some(("orders", 7, &[1, 2, 3][..]))
+        );
+
+        let mut wrong_collection = valid.clone();
+        wrong_collection.collection = "orders".to_string();
+        assert!(!wrong_collection.is_op_dedup());
+        assert_eq!(wrong_collection.op_dedup_payload(), None);
+
+        let mut wrong_kind = valid.clone();
+        wrong_kind.entity_kind = "row".to_string();
+        assert!(!wrong_kind.is_op_dedup());
+        assert_eq!(wrong_kind.op_dedup_payload(), None);
+
+        let mut wrong_op = valid.clone();
+        wrong_op.operation = ChangeOperation::Delete;
+        assert_eq!(wrong_op.op_dedup_payload(), None);
+
+        let mut no_metadata = valid.clone();
+        no_metadata.metadata = None;
+        assert_eq!(no_metadata.op_dedup_payload(), None);
+
+        let mut non_string_metadata = valid.clone();
+        non_string_metadata.metadata = Some(serde_json::json!({"key": "7/orders/op/op-1"}));
+        assert_eq!(non_string_metadata.op_dedup_payload(), None);
+
+        for bad_key in [
+            "",
+            "abc/orders/op/op-1",
+            "07/orders/op/op-1",
+            "+7/orders/op/op-1",
+            "7//op/op-1",
+            "7/a/b/op/op-1",
+            "7/orders/op-1",
+            "7/orders/op/",
+            "7/red.cluster.op_dedup/op/op-1",
+            "7/orders/op/bad\nop",
+            "7/ord\ners/op/op-1",
+        ] {
+            let mut bad = valid.clone();
+            bad.metadata = Some(JsonValue::String(bad_key.to_string()));
+            assert_eq!(
+                bad.op_dedup_payload(),
+                None,
+                "malformed op-dedup key {bad_key:?} must fail closed"
+            );
+        }
+
+        let mut mismatched_range = valid.clone();
+        mismatched_range.range_id = Some(8);
+        assert_eq!(mismatched_range.op_dedup_payload(), None);
+
+        let mut missing_range = valid.clone();
+        missing_range.range_id = None;
+        assert_eq!(missing_range.op_dedup_payload(), None);
+
+        let mut missing_bytes = valid.clone();
+        missing_bytes.entity_bytes = None;
+        assert_eq!(missing_bytes.op_dedup_payload(), None);
+
+        let mut empty_bytes = valid.clone();
+        empty_bytes.entity_bytes = Some(Vec::new());
+        assert_eq!(empty_bytes.op_dedup_payload(), None);
+
+        let mut oversized_bytes = valid;
+        oversized_bytes.entity_bytes = Some(vec![0xAB; MAX_OP_DEDUP_PAYLOAD_BYTES + 1]);
+        assert_eq!(oversized_bytes.op_dedup_payload(), None);
     }
 }

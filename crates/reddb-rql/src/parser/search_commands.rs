@@ -104,7 +104,13 @@ impl<'a> Parser<'a> {
     fn parse_search_text(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
 
-        let query = self.parse_string()?;
+        let mut query_param: Option<usize> = None;
+        let query = if matches!(self.peek(), Token::Dollar | Token::Question) {
+            query_param = Some(self.parse_param_slot("SEARCH TEXT query")?);
+            String::new()
+        } else {
+            self.parse_string()?
+        };
         let collection = if self.consume(&Token::Collection)? || self.consume(&Token::In)? {
             Some(self.expect_ident()?)
         } else {
@@ -128,6 +134,7 @@ impl<'a> Parser<'a> {
             collection,
             limit,
             fuzzy,
+            query_param,
             limit_param,
         }))
     }
@@ -742,6 +749,7 @@ mod tests {
             collection,
             limit,
             fuzzy,
+            query_param,
             limit_param,
         }) = query
         else {
@@ -751,7 +759,61 @@ mod tests {
         assert_eq!(collection, Some("docs".to_string()));
         assert_eq!(limit, 0);
         assert!(fuzzy);
+        assert_eq!(query_param, None);
         assert_eq!(limit_param, Some(0));
+    }
+
+    #[test]
+    fn parses_search_text_with_bound_query_parameter() {
+        let query = parse_query("SEARCH TEXT $1 COLLECTION docs LIMIT 50");
+        let QueryExpr::SearchCommand(SearchCommand::Text {
+            query,
+            collection,
+            limit,
+            fuzzy,
+            query_param,
+            limit_param,
+        }) = query
+        else {
+            panic!("Expected SearchCommand::Text");
+        };
+        assert!(query.is_empty());
+        assert_eq!(collection, Some("docs".to_string()));
+        assert_eq!(limit, 50);
+        assert!(!fuzzy);
+        assert_eq!(query_param, Some(0));
+        assert_eq!(limit_param, None);
+
+        let query = parse_query("SEARCH TEXT $1 COLLECTION docs LIMIT $2 FUZZY");
+        let QueryExpr::SearchCommand(SearchCommand::Text {
+            query,
+            collection,
+            limit,
+            fuzzy,
+            query_param,
+            limit_param,
+        }) = query
+        else {
+            panic!("Expected parameterized SearchCommand::Text");
+        };
+        assert!(query.is_empty());
+        assert_eq!(collection, Some("docs".to_string()));
+        assert_eq!(limit, 0);
+        assert!(fuzzy);
+        assert_eq!(query_param, Some(0));
+        assert_eq!(limit_param, Some(1));
+
+        let query = parse_query("SEARCH TEXT ? IN docs LIMIT ?");
+        let QueryExpr::SearchCommand(SearchCommand::Text {
+            query_param,
+            limit_param,
+            ..
+        }) = query
+        else {
+            panic!("Expected positional SearchCommand::Text");
+        };
+        assert_eq!(query_param, Some(0));
+        assert_eq!(limit_param, Some(1));
     }
 
     #[test]

@@ -2003,6 +2003,7 @@ pub enum SearchCommand {
         collection: Option<String>,
         limit: usize,
         fuzzy: bool,
+        query_param: Option<usize>,
         limit_param: Option<usize>,
     },
     Hybrid {

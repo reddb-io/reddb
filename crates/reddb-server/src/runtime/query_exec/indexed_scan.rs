@@ -53,8 +53,14 @@ pub(crate) fn try_sorted_index_lookup(
             }
             try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
         }
-        Filter::And(left, right) => {
-            if let Some(ids) = try_composite_and_lookup(left, right, table, idx_store, limit)? {
+        Filter::And(_, _) => {
+            let Some(leaves) = flatten_and_conjuncts(filter) else {
+                return Ok(None);
+            };
+            let composite_limit = if leaves.len() == 2 { limit } else { None };
+            if let Some(ids) =
+                try_composite_and_lookup_leaves(&leaves, table, idx_store, composite_limit)?
+            {
                 return Ok(Some(ids));
             }
             if let Some(ids) =
@@ -62,24 +68,10 @@ pub(crate) fn try_sorted_index_lookup(
             {
                 return Ok(Some(ids));
             }
-            let left_ids = try_sorted_index_lookup_leaf(left, table, idx_store, None)?;
-            let right_ids = try_sorted_index_lookup_leaf(right, table, idx_store, None)?;
-            match (left_ids, right_ids) {
-                (Some(left), Some(right)) => {
-                    intersect_sorted_id_sets(idx_store, left, right, limit.unwrap_or(usize::MAX))
-                        .map(Some)
-                }
-                (Some(ids), None) | (None, Some(ids)) => Ok(Some(ids)),
-                (None, None) => match try_sorted_index_lookup(left, table, idx_store, None)? {
-                    Some(ids) => Ok(Some(ids)),
-                    None => match try_sorted_index_lookup(right, table, idx_store, None)? {
-                        Some(ids) => Ok(Some(ids)),
-                        None => {
-                            try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
-                        }
-                    },
-                },
+            if let Some(ids) = try_sorted_and_leaves(&leaves, table, idx_store, limit)? {
+                return Ok(Some(ids));
             }
+            try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
         }
         _ => Ok(None),
     }
@@ -159,14 +151,14 @@ fn range_filter_candidates(
     }
 }
 
-fn try_composite_and_lookup(
-    left: &Filter,
-    right: &Filter,
+fn try_composite_and_lookup_leaves(
+    leaves: &[&Filter],
     table: &str,
     idx_store: &IndexStore,
     limit: Option<usize>,
 ) -> CandidateResult {
-    let Some((columns, prefix, low, high)) = composite_lookup_parts(left, right, table, idx_store)
+    let Some((columns, prefix, low, high)) =
+        composite_lookup_parts_leaves(leaves, table, idx_store)
     else {
         return Ok(None);
     };
@@ -180,9 +172,8 @@ fn try_composite_and_lookup(
     )
 }
 
-fn composite_lookup_parts(
-    left: &Filter,
-    right: &Filter,
+fn composite_lookup_parts_leaves(
+    leaves: &[&Filter],
     table: &str,
     idx_store: &IndexStore,
 ) -> Option<(
@@ -194,13 +185,16 @@ fn composite_lookup_parts(
     use reddb_rql::ast::FieldRef;
     use reddb_types::CanonicalKey;
     let extract_eq = |f: &Filter| -> Option<(String, CanonicalKey)> {
-        let Filter::Compare {
-            field,
-            op: CompareOp::Eq,
-            value,
-        } = f
-        else {
-            return None;
+        let (field, value) = match f {
+            Filter::Compare {
+                field,
+                op: CompareOp::Eq,
+                value,
+            } => (field, value),
+            Filter::In { field, values } if values.len() == 1 && !values[0].is_null() => {
+                (field, &values[0])
+            }
+            _ => return None,
         };
         let col = match field {
             FieldRef::TableColumn { column, .. } => column.clone(),
@@ -226,7 +220,6 @@ fn composite_lookup_parts(
                     _ => return None,
                 };
                 let pivot = super::super::index_store::value_to_sorted_key(value)?;
-                use reddb_types::{CanonicalKey, CanonicalKeyFamily};
                 let (family, is_signed) = match &pivot {
                     CanonicalKey::Signed(f, _) => (*f, true),
                     CanonicalKey::Unsigned(f, _) => (*f, false),
@@ -265,20 +258,28 @@ fn composite_lookup_parts(
         }
     };
 
-    let (eq_col, eq_key, rng_col, rng_low, rng_high) =
-        match (extract_eq(left), extract_range(right)) {
-            (Some((ec, ek)), Some((rc, rl, rh))) => (ec, ek, rc, rl, rh),
-            _ => match (extract_eq(right), extract_range(left)) {
-                (Some((ec, ek)), Some((rc, rl, rh))) => (ec, ek, rc, rl, rh),
-                _ => return None,
-            },
-        };
-
-    let cols = vec![eq_col, rng_col];
-    if !idx_store.sorted.has_composite_index(table, &cols) {
+    let eqs: Vec<(String, CanonicalKey)> =
+        leaves.iter().filter_map(|leaf| extract_eq(leaf)).collect();
+    if eqs.is_empty() {
         return None;
     }
-    Some((cols, eq_key, rng_low, rng_high))
+    let ranges: Vec<(String, CanonicalKey, CanonicalKey)> = leaves
+        .iter()
+        .filter_map(|leaf| extract_range(leaf))
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+
+    for (eq_col, eq_key) in &eqs {
+        for (rng_col, rng_low, rng_high) in &ranges {
+            let cols = vec![eq_col.clone(), rng_col.clone()];
+            if idx_store.sorted.has_composite_index(table, &cols) {
+                return Some((cols, eq_key.clone(), rng_low.clone(), rng_high.clone()));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -820,6 +821,211 @@ fn try_composite_skip_scan_lookup(
     Ok(None)
 }
 
+fn resident_hash_leaf_hint(
+    leaf: &Filter,
+    table: &str,
+    idx_store: &IndexStore,
+    indices: &[super::super::index_store::RegisteredIndex],
+) -> Option<(bool, usize)> {
+    use super::super::index_store::IndexMethodKind;
+    let find_index = |column: &str| {
+        indices
+            .iter()
+            .filter(|idx| {
+                idx.columns.len() == 1
+                    && idx.columns.first().is_some_and(|c| c == column)
+                    && matches!(idx.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+            })
+            .min_by(|left, right| {
+                (!left.unique, !left.is_hash(), left.name.as_str()).cmp(&(
+                    !right.unique,
+                    !right.is_hash(),
+                    right.name.as_str(),
+                ))
+            })
+    };
+    match leaf {
+        Filter::Compare {
+            field: FieldRef::TableColumn { column, .. },
+            op: CompareOp::Eq,
+            value,
+        } => {
+            let idx = find_index(column)?;
+            let key = super::helpers::hash_lookup_key(value)?;
+            let count = idx_store
+                .hash
+                .lookup_resident_with(
+                    table,
+                    idx.hash_lookup_name().as_ref(),
+                    key.as_ref(),
+                    |ids| ids.len(),
+                )
+                .ok()??;
+            Some((idx.unique, count))
+        }
+        Filter::In {
+            field: FieldRef::TableColumn { column, .. },
+            values,
+        } => {
+            let idx = find_index(column)?;
+            if values
+                .iter()
+                .any(|v| super::helpers::hash_lookup_key(v).is_none())
+            {
+                return None;
+            }
+            let lookup_name = idx.hash_lookup_name();
+            let mut total = 0usize;
+            for value in values {
+                let key = super::helpers::hash_lookup_key(value)?;
+                let count = idx_store
+                    .hash
+                    .lookup_resident_with(table, lookup_name.as_ref(), key.as_ref(), |ids| {
+                        ids.len()
+                    })
+                    .ok()??;
+                total = total.saturating_add(count);
+            }
+            Some((idx.unique && values.len() == 1, total))
+        }
+        _ => None,
+    }
+}
+
+fn try_sorted_and_leaves(
+    leaves: &[&Filter],
+    table: &str,
+    idx_store: &IndexStore,
+    limit: Option<usize>,
+) -> CandidateResult {
+    let eq_in_count = leaves
+        .iter()
+        .filter(|leaf| {
+            matches!(
+                leaf,
+                Filter::Compare {
+                    op: CompareOp::Eq,
+                    ..
+                } | Filter::In { .. }
+            )
+        })
+        .count();
+
+    if eq_in_count <= 1 {
+        let mut collected: Vec<HashCandidates> = Vec::new();
+        let mut unindexed = 0usize;
+        for leaf in leaves {
+            match try_sorted_index_lookup_leaf(leaf, table, idx_store, None)? {
+                Some(ids) => {
+                    if ids.is_empty() {
+                        return Ok(Some(ids));
+                    }
+                    collected.push(ids);
+                }
+                None => unindexed += 1,
+            }
+        }
+        if collected.is_empty() {
+            return Ok(None);
+        }
+        if collected.len() == 1 {
+            return Ok(Some(collected.pop().expect("invariant: len == 1")));
+        }
+        let final_limit = if unindexed == 0 {
+            limit.unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        if collected.len() == 2 {
+            let right = collected.pop().expect("invariant: len == 2");
+            let left = collected.pop().expect("invariant: len == 2");
+            return intersect_sorted_id_sets(idx_store, left, right, final_limit).map(Some);
+        }
+        collected.sort_unstable_by_key(|ids| ids.len());
+        let mut iter = collected.into_iter();
+        let mut acc = iter.next().expect("invariant: len >= 3");
+        let remaining = iter.len();
+        for (idx, next) in iter.enumerate() {
+            let step_limit = if idx + 1 == remaining {
+                final_limit
+            } else {
+                usize::MAX
+            };
+            acc = intersect_sorted_id_sets(idx_store, acc, next, step_limit)?;
+            if acc.is_empty() {
+                return Ok(Some(acc));
+            }
+        }
+        return Ok(Some(acc));
+    }
+    let indices = idx_store.list_indices(table);
+    let mut ranked_leaves: Vec<(usize, &Filter, Option<(bool, usize)>)> = leaves
+        .iter()
+        .enumerate()
+        .map(|(pos, leaf)| {
+            let hint = resident_hash_leaf_hint(leaf, table, idx_store, &indices);
+            (pos, *leaf, hint)
+        })
+        .collect();
+
+    ranked_leaves.sort_by(
+        |(pos_l, _, hint_l), (pos_r, _, hint_r)| match (hint_l, hint_r) {
+            (Some((uniq_l, count_l)), Some((uniq_r, count_r))) => uniq_r
+                .cmp(uniq_l)
+                .then_with(|| count_l.cmp(count_r))
+                .then_with(|| pos_l.cmp(pos_r)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => pos_l.cmp(pos_r),
+        },
+    );
+
+    let mut acc: Option<HashCandidates> = None;
+    let mut skipped_huge_leaf = false;
+    let mut unindexed = 0usize;
+
+    for (_, leaf, hint) in ranked_leaves {
+        if let Some(ref current) = acc {
+            if current.is_empty() {
+                return Ok(acc);
+            }
+            if let Some((_, count)) = hint {
+                if current.len() <= 1 || count > current.len().saturating_mul(64).max(4096) {
+                    skipped_huge_leaf = true;
+                    continue;
+                }
+            } else if current.len() <= 1 {
+                skipped_huge_leaf = true;
+                continue;
+            }
+        }
+        match try_sorted_index_lookup_leaf(leaf, table, idx_store, None)? {
+            Some(ids) => {
+                if ids.is_empty() {
+                    return Ok(Some(ids));
+                }
+                acc = match acc {
+                    None => Some(ids),
+                    Some(prev) => Some(intersect_sorted_id_sets(idx_store, prev, ids, usize::MAX)?),
+                };
+            }
+            None => unindexed += 1,
+        }
+    }
+
+    if let Some(mut ids) = acc {
+        if unindexed == 0 && !skipped_huge_leaf {
+            if let Some(max_len) = limit {
+                if ids.len() > max_len {
+                    ids.truncate(max_len);
+                }
+            }
+        }
+        return Ok(Some(ids));
+    }
+    Ok(None)
+}
+
 fn try_sorted_index_lookup_leaf(
     filter: &Filter,
     table: &str,
@@ -1129,25 +1335,17 @@ pub(crate) fn extract_cross_index_predicates<'a>(
     table: &str,
     idx_store: &IndexStore,
 ) -> Option<(String, Vec<u8>, &'a Filter)> {
-    let Filter::And(left, right) = filter else {
+    if !matches!(filter, Filter::And(..)) {
         return None;
-    };
-    if is_range_filter_with_sorted_index(right, table, idx_store) {
-        if let Some((col, bytes)) = super::helpers::extract_index_candidate(left) {
-            if idx_store.find_hash_index_for_column(table, &col).is_some() {
-                return Some((col, bytes, right.as_ref()));
-            }
-        }
     }
-    if is_range_filter_with_sorted_index(left, table, idx_store) {
-        if let Some((col, bytes)) = super::helpers::extract_index_candidate(right) {
-            if idx_store.find_hash_index_for_column(table, &col).is_some() {
-                return Some((col, bytes, left.as_ref()));
-            }
-        }
-    }
-    extract_cross_index_predicates(left, table, idx_store)
-        .or_else(|| extract_cross_index_predicates(right, table, idx_store))
+    let leaves = flatten_and_conjuncts(filter)?;
+    let range_leaf = leaves
+        .iter()
+        .copied()
+        .find(|leaf| is_range_filter_with_sorted_index(leaf, table, idx_store))?;
+    let (bytes, idx) = super::helpers::find_equality_index(filter, table, idx_store)?;
+    let col = idx.columns.first()?.clone();
+    Some((col, bytes, range_leaf))
 }
 
 pub(crate) fn find_range_predicate_with_sorted_index<'a>(
@@ -1793,6 +1991,193 @@ mod tests {
         assert_eq!(
             seek_node.details.get("index").map(String::as_str),
             Some("idx_mvcc_code")
+        );
+    }
+
+    #[test]
+    fn three_way_and_does_not_drop_left_conjuncts_on_resident_btrees() {
+        let idx_store = IndexStore::new();
+        let entities: Vec<(EntityId, Vec<(String, Value)>)> = (1u64..=1_000)
+            .map(|id| {
+                (
+                    EntityId::new(id),
+                    vec![
+                        ("a".to_string(), Value::Integer(id as i64)),
+                        ("b".to_string(), Value::Integer((id % 20) as i64)),
+                        ("c".to_string(), Value::Integer((id % 2) as i64)),
+                    ],
+                )
+            })
+            .collect();
+        idx_store.sorted.build_index("tri", "a", &entities);
+        idx_store.sorted.build_index("tri", "b", &entities);
+        idx_store.sorted.build_index("tri", "c", &entities);
+        let left_nested = Filter::And(
+            Box::new(Filter::And(
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("tri", "a"),
+                    op: CompareOp::Gt,
+                    value: Value::Integer(990),
+                }),
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("tri", "b"),
+                    op: CompareOp::Le,
+                    value: Value::Integer(5),
+                }),
+            )),
+            Box::new(Filter::Compare {
+                field: FieldRef::column("tri", "c"),
+                op: CompareOp::Ge,
+                value: Value::Integer(0),
+            }),
+        );
+        let ids = try_sorted_index_lookup(&left_nested, "tri", &idx_store, None)
+            .expect("candidate admission")
+            .expect("3-way AND must intersect all sorted leaves");
+        assert_eq!(sort_ids(ids), vec![1000]);
+    }
+
+    #[test]
+    fn three_way_and_composite_lookup_matches_pair_inside_nested_and() {
+        let idx_store = IndexStore::new();
+        let columns = vec!["city".to_string(), "age".to_string()];
+        let entities = vec![
+            (
+                EntityId::new(1),
+                vec![
+                    ("city".to_string(), Value::text("NYC")),
+                    ("age".to_string(), Value::Integer(25)),
+                    ("status".to_string(), Value::text("active")),
+                ],
+            ),
+            (
+                EntityId::new(2),
+                vec![
+                    ("city".to_string(), Value::text("NYC")),
+                    ("age".to_string(), Value::Integer(35)),
+                    ("status".to_string(), Value::text("active")),
+                ],
+            ),
+            (
+                EntityId::new(3),
+                vec![
+                    ("city".to_string(), Value::text("NYC")),
+                    ("age".to_string(), Value::Integer(45)),
+                    ("status".to_string(), Value::text("cancelled")),
+                ],
+            ),
+        ];
+        idx_store
+            .sorted
+            .build_composite("people", &columns, &entities);
+
+        let filter = Filter::And(
+            Box::new(Filter::And(
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("people", "city"),
+                    op: CompareOp::Eq,
+                    value: Value::text("NYC"),
+                }),
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("people", "age"),
+                    op: CompareOp::Gt,
+                    value: Value::Integer(30),
+                }),
+            )),
+            Box::new(Filter::Compare {
+                field: FieldRef::column("people", "status"),
+                op: CompareOp::Ne,
+                value: Value::text("cancelled"),
+            }),
+        );
+        let ids = try_sorted_index_lookup(&filter, "people", &idx_store, Some(1))
+            .expect("candidate admission")
+            .expect("composite lookup must fire inside 3-way AND");
+        assert_eq!(sort_ids(ids), vec![2, 3]);
+    }
+
+    #[test]
+    fn cross_index_predicates_selects_most_selective_equality_across_nested_and() {
+        use crate::runtime::index_store::{IndexMethodKind, RegisteredIndex};
+
+        let idx_store = IndexStore::new();
+        let entities: Vec<(EntityId, Vec<(String, Value)>)> = (1u64..=200)
+            .map(|id| {
+                (
+                    EntityId::new(id),
+                    vec![
+                        (
+                            "aggregate_kind".to_string(),
+                            Value::text(if id % 2 == 0 { "thread" } else { "run" }),
+                        ),
+                        ("stream_id".to_string(), Value::Integer((id / 4) as i64)),
+                        ("stream_version".to_string(), Value::Integer(id as i64)),
+                    ],
+                )
+            })
+            .collect();
+        idx_store
+            .create_index(
+                "idx_a_kind",
+                "ev",
+                &["aggregate_kind".to_string()],
+                IndexMethodKind::Hash,
+                false,
+                &entities,
+            )
+            .expect("kind hash");
+        idx_store.register(RegisteredIndex {
+            name: "idx_a_kind".to_string(),
+            collection: "ev".to_string(),
+            columns: vec!["aggregate_kind".to_string()],
+            method: IndexMethodKind::Hash,
+            unique: false,
+        });
+        idx_store
+            .create_index(
+                "idx_z_stream",
+                "ev",
+                &["stream_id".to_string()],
+                IndexMethodKind::Hash,
+                false,
+                &entities,
+            )
+            .expect("stream hash");
+        idx_store.register(RegisteredIndex {
+            name: "idx_z_stream".to_string(),
+            collection: "ev".to_string(),
+            columns: vec!["stream_id".to_string()],
+            method: IndexMethodKind::Hash,
+            unique: false,
+        });
+        idx_store
+            .sorted
+            .build_index("ev", "stream_version", &entities);
+
+        let filter = Filter::And(
+            Box::new(Filter::And(
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("ev", "aggregate_kind"),
+                    op: CompareOp::Eq,
+                    value: Value::text("thread"),
+                }),
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("ev", "stream_id"),
+                    op: CompareOp::Eq,
+                    value: Value::Integer(7),
+                }),
+            )),
+            Box::new(Filter::Compare {
+                field: FieldRef::column("ev", "stream_version"),
+                op: CompareOp::Gt,
+                value: Value::Integer(0),
+            }),
+        );
+        let (col, _, _) = extract_cross_index_predicates(&filter, "ev", &idx_store)
+            .expect("cross-index predicates");
+        assert_eq!(
+            col, "stream_id",
+            "must select high-selectivity stream_id over low-selectivity aggregate_kind"
         );
     }
 }

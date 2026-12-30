@@ -326,7 +326,11 @@ impl RedDBRuntime {
                 }
             }
         }
-        if !is_volume_delta && self.revalidate_sealed_projections() {
+        if !is_volume_delta
+            && self.revalidate_sealed_projections(
+                super::impl_timeseries::ProjectionRefresh::Checkpoint,
+            )
+        {
             if self.inner.db.snapshot().is_paged()
                 && store.checkpoint_deferred_collections().is_empty()
             {

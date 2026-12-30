@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -395,6 +395,151 @@ pub fn execute_text_query(
 
 const SIMILAR_WORD_SCORE: f32 = 0.9;
 
+const CONTEXT_INDEX_HYDRATE_BATCH_SIZE: usize = 1024;
+
+const CONTEXT_INDEX_OVERFETCH_MULTIPLIER: usize = 4;
+const CONTEXT_INDEX_OVERFETCH_MIN: usize = 64;
+
+fn ensure_context_index_hydrated(
+    store: &Arc<UnifiedStore>,
+    manager: &super::super::manager::SegmentManager,
+    col_name: &str,
+    snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
+) -> Result<bool, ExecutionError> {
+    let context_index = store.context_index();
+    if context_index.is_collection_hydrated(col_name) {
+        return Ok(true);
+    }
+
+    let _hydrate_guard = context_index.lock_hydration();
+    if context_index.is_collection_hydrated(col_name) {
+        return Ok(true);
+    }
+
+    let physical_count = manager.count();
+    if context_index.collection_seen_count(col_name) >= physical_count {
+        context_index.mark_collection_hydrated(col_name);
+        return Ok(true);
+    }
+
+    let mut batch: Vec<UnifiedEntity> = Vec::with_capacity(CONTEXT_INDEX_HYDRATE_BATCH_SIZE);
+    RedDBRuntime::visit_search_rows(store, manager, snapshot, |entity| {
+        if snapshot.is_none() && entity.xmax != 0 {
+            return true;
+        }
+        batch.push(entity);
+        if batch.len() >= CONTEXT_INDEX_HYDRATE_BATCH_SIZE {
+            context_index.index_entities_if_absent(col_name, batch.iter());
+            batch.clear();
+        }
+        true
+    })
+    .map_err(|error| ExecutionError::new(error.to_string()))?;
+
+    if !batch.is_empty() {
+        context_index.index_entities_if_absent(col_name, batch.iter());
+    }
+
+    if snapshot.is_some_and(|ctx| ctx.writer_began_after(col_name)) {
+        return Ok(false);
+    }
+
+    context_index.mark_collection_hydrated(col_name);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_text_query_context_index(
+    query_str: &str,
+    limit: Option<usize>,
+    col_name: &str,
+    store: &Arc<UnifiedStore>,
+    manager: &super::super::manager::SegmentManager,
+    snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
+    stored: Option<&crate::runtime::StoredRows>,
+    allowed: &mut impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<Option<(Vec<ScoredMatch>, usize)>, ExecutionError> {
+    if limit == Some(0) {
+        return Ok(Some((Vec::new(), 0)));
+    }
+
+    if !ensure_context_index_hydrated(store, manager, col_name, snapshot)? {
+        return Ok(None);
+    }
+
+    let context_index = store.context_index();
+    let collection_filter = BTreeSet::from([col_name.to_string()]);
+    let target_matches = limit.unwrap_or(usize::MAX);
+    let mut fetch_count = match limit {
+        Some(n) => n
+            .saturating_mul(CONTEXT_INDEX_OVERFETCH_MULTIPLIER)
+            .max(CONTEXT_INDEX_OVERFETCH_MIN),
+        None => usize::MAX,
+    };
+
+    let mut visited: HashSet<EntityId> = HashSet::new();
+    let mut matches: Vec<ScoredMatch> = Vec::new();
+    let mut scanned = 0usize;
+
+    loop {
+        let hits = context_index.search_bm25(query_str, fetch_count, Some(&collection_filter));
+        let exhausted = hits.len() < fetch_count;
+
+        for hit in hits {
+            if !visited.insert(hit.entity_id) {
+                continue;
+            }
+            let Some(entity) = manager
+                .try_get(hit.entity_id, usize::MAX)
+                .map_err(|error| ExecutionError::new(error.to_string()))?
+            else {
+                continue;
+            };
+            scanned += 1;
+
+            let is_allowed = {
+                let row = stored.map(|stored| stored.read(&entity));
+                let row = row.as_deref().unwrap_or(&entity);
+                allowed(row)
+            };
+            if !is_allowed {
+                continue;
+            }
+
+            let score = hit.score;
+            matches.push(ScoredMatch {
+                entity,
+                score,
+                components: MatchComponents {
+                    text_relevance: Some(score),
+                    final_score: Some(score),
+                    ..Default::default()
+                },
+                path: None,
+            });
+
+            if matches.len() >= target_matches {
+                break;
+            }
+        }
+
+        if exhausted || matches.len() >= target_matches {
+            break;
+        }
+        let next_fetch = fetch_count.saturating_mul(CONTEXT_INDEX_OVERFETCH_MULTIPLIER);
+        if next_fetch == fetch_count {
+            break;
+        }
+        fetch_count = next_fetch;
+    }
+
+    if snapshot.is_some_and(|ctx| ctx.writer_began_after(col_name)) {
+        return Ok(None);
+    }
+
+    Ok(Some((matches, scanned)))
+}
+
 pub(crate) fn execute_text_query_filtered(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
@@ -414,8 +559,33 @@ pub(crate) fn execute_text_query_filtered(
         .unwrap_or_else(|| store.list_collections());
     let fields = query.fields.as_deref().filter(|fields| !fields.is_empty());
 
+    let query_eligible_for_context_index = !query.fuzzy
+        && fields.is_none()
+        && query.query.chars().any(char::is_alphanumeric)
+        && !super::super::context_index::tokenize_query(&query.query).is_empty();
+
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
+            if query_eligible_for_context_index
+                && store.context_index().is_collection_enabled(col_name)
+                && !snapshot.is_some_and(|ctx| ctx.index_is_behind(col_name))
+            {
+                if let Some((col_matches, col_scanned)) = execute_text_query_context_index(
+                    &query.query,
+                    query.limit,
+                    col_name,
+                    store,
+                    &manager,
+                    snapshot,
+                    stored,
+                    &mut allowed,
+                )? {
+                    scanned += col_scanned;
+                    matches.extend(col_matches);
+                    continue;
+                }
+            }
+
             let columns = fields.and_then(|_| manager.column_schema());
             RedDBRuntime::visit_search_rows(store, &manager, snapshot, |entity| {
                 scanned += 1;

@@ -41,6 +41,90 @@ pub fn validate_candidate(rql: &str) -> RedDBResult<ValidatedCandidate> {
     })
 }
 
+pub(super) fn bound_exploratory_select(
+    mut sql: String,
+    params: &[crate::json::Value],
+) -> RedDBResult<String> {
+    use crate::runtime::query_request::ParamValue;
+    use reddb_rql::{Lexer, Token};
+    const CAP: u64 = crate::runtime::ask_pipeline::DEFAULT_ROW_CAP as u64;
+    let outer_limit = |sql: &str| {
+        let parsed = reddb_rql::parser::parse(sql)
+            .map_err(|err| RedDBError::Query(format!("Invalid ASK exploration: {err}")))?;
+        Ok::<_, RedDBError>(match parsed.query {
+            QueryExpr::Table(t) => Some((t.limit, t.limit_param)),
+            QueryExpr::Join(j) => Some((j.limit, j.limit_param)),
+            _ => None,
+        })
+    };
+    let Some((limit, slot)) = outer_limit(&sql)? else {
+        return Ok(sql);
+    };
+    let invalid_limit = || {
+        RedDBError::Query(format!(
+            "ASK exploratory SELECT requires an output LIMIT of at most {CAP}"
+        ))
+    };
+    if let Some(slot) = slot {
+        let bound = params
+            .get(slot)
+            .and_then(|v| ParamValue::decode_json(v).ok());
+        let count = match bound {
+            Some(ParamValue::Int64(n)) => u64::try_from(n).ok(),
+            Some(ParamValue::UInt64(n)) => Some(n),
+            Some(ParamValue::Float64(n)) if n >= 0.0 && n.fract() == 0.0 => Some(n as u64),
+            _ => None,
+        };
+        return count
+            .filter(|&n| n <= CAP)
+            .map(|_| sql)
+            .ok_or_else(invalid_limit);
+    }
+    if limit.is_some_and(|n| n <= CAP) {
+        return Ok(sql);
+    }
+    let tokens = Lexer::new(&sql).tokenize().map_err(|_| invalid_limit())?;
+    let mut depth = 0usize;
+    let mut replacement = None;
+    for (i, item) in tokens.iter().enumerate() {
+        let count = match &item.token {
+            Token::LParen => {
+                depth += 1;
+                continue;
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ if depth != 0 => continue,
+            Token::Limit => tokens.get(i + 1),
+            Token::Ident(s) if s.eq_ignore_ascii_case("fetch") => {
+                match tokens.get(i + 1).map(|t| &t.token) {
+                    Some(Token::First) => tokens.get(i + 2),
+                    Some(Token::Ident(n)) if n.eq_ignore_ascii_case("next") => tokens.get(i + 2),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        if let Some(token) =
+            count.filter(|t| matches!(t.token, Token::Integer(_) | Token::String(_) | Token::All))
+        {
+            replacement = Some(token.start.offset as usize..token.end.offset as usize);
+            break;
+        }
+    }
+    if let Some(range) = replacement {
+        sql.replace_range(range, &CAP.to_string());
+    } else {
+        sql.push_str(&format!("\nLIMIT {CAP}"));
+    }
+    if outer_limit(&sql)? != Some((Some(CAP), None)) {
+        return Err(invalid_limit());
+    }
+    Ok(sql)
+}
+
 fn classify(query: &QueryExpr) -> (CandidateDisposition, &'static str) {
     use CandidateDisposition::{Mutating, ReadOnly};
     match query {

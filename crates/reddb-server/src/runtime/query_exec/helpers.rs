@@ -236,6 +236,152 @@ pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filte
     Some(filter)
 }
 
+const MAX_AND_CONJUNCTS: usize = 128;
+
+pub(crate) const HASH_SELECTIVITY_PROBE_CAP: usize = 256;
+
+const HASH_SELECTIVITY_PROBE_ADAPTIVE_CAP: usize = 2_048;
+
+pub(crate) enum HashConjunct<'a> {
+    Eq {
+        column: &'a str,
+        key: Vec<u8>,
+        value: &'a Value,
+    },
+    In {
+        column: &'a str,
+        values: &'a [Value],
+    },
+}
+
+impl<'a> HashConjunct<'a> {
+    #[inline]
+    pub(crate) fn column(&self) -> &'a str {
+        match self {
+            Self::Eq { column, .. } | Self::In { column, .. } => column,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_eq(&self) -> bool {
+        matches!(self, Self::Eq { .. })
+    }
+
+    #[inline]
+    pub(crate) fn key_count(&self) -> usize {
+        match self {
+            Self::Eq { .. } => 1,
+            Self::In { values, .. } => values.len(),
+        }
+    }
+}
+
+pub(crate) struct RankedHashCandidate<'a> {
+    pub(crate) conjunct: HashConjunct<'a>,
+    pub(crate) index: super::super::index_store::RegisteredIndex,
+    pub(crate) is_paged: bool,
+    pub(crate) is_unique_eq: bool,
+    pub(crate) exact_count: Option<usize>,
+    pub(crate) probe_lower_bound: usize,
+    pub(crate) estimated_rows: Option<f64>,
+    pub(crate) ast_order: usize,
+}
+
+impl RankedHashCandidate<'_> {
+    fn cmp_selectivity(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .is_unique_eq
+            .cmp(&self.is_unique_eq)
+            .then_with(|| match (self.exact_count, other.exact_count) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) if other.probe_lower_bound > 0 => std::cmp::Ordering::Less,
+                (None, Some(_)) if self.probe_lower_bound > 0 => std::cmp::Ordering::Greater,
+                (Some(left), None) => {
+                    if left <= 64 {
+                        std::cmp::Ordering::Less
+                    } else if let Some(right_est) = other.estimated_rows {
+                        (left as f64).total_cmp(&right_est)
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                }
+                (None, Some(right)) => {
+                    if right <= 64 {
+                        std::cmp::Ordering::Greater
+                    } else if let Some(left_est) = self.estimated_rows {
+                        left_est.total_cmp(&(right as f64))
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                }
+                (None, None) => match (self.estimated_rows, other.estimated_rows) {
+                    (Some(left), Some(right)) => left.total_cmp(&right),
+                    _ => std::cmp::Ordering::Equal,
+                },
+            })
+            .then_with(|| other.conjunct.is_eq().cmp(&self.conjunct.is_eq()))
+            .then_with(|| self.conjunct.key_count().cmp(&other.conjunct.key_count()))
+            .then_with(|| self.ast_order.cmp(&other.ast_order))
+    }
+}
+
+pub(crate) fn extract_all_hash_conjuncts<'a>(
+    filter: &'a reddb_rql::ast::Filter,
+    out: &mut Vec<HashConjunct<'a>>,
+) {
+    use reddb_rql::ast::{CompareOp, FieldRef, Filter};
+    let mut stack = Vec::with_capacity(8);
+    stack.push(filter);
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_AND_CONJUNCTS {
+            break;
+        }
+        match node {
+            Filter::And(left, right) => {
+                if stack.len() + 2 <= MAX_AND_CONJUNCTS {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+            Filter::Compare {
+                field: FieldRef::TableColumn { column, .. },
+                op: CompareOp::Eq,
+                value,
+            } => {
+                if let Some(key) = hash_lookup_key(value) {
+                    out.push(HashConjunct::Eq {
+                        column: column.as_str(),
+                        key: key.as_ref().to_vec(),
+                        value,
+                    });
+                }
+            }
+            Filter::In {
+                field: FieldRef::TableColumn { column, .. },
+                values,
+            } => {
+                if values.len() == 1 {
+                    if let Some(key) = hash_lookup_key(&values[0]) {
+                        out.push(HashConjunct::Eq {
+                            column: column.as_str(),
+                            key: key.as_ref().to_vec(),
+                            value: &values[0],
+                        });
+                    }
+                } else if values.iter().all(|v| hash_lookup_key(v).is_some()) {
+                    out.push(HashConjunct::In {
+                        column: column.as_str(),
+                        values: values.as_slice(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn extract_index_candidate(
     filter: &reddb_rql::ast::Filter,
 ) -> Option<(String, Vec<u8>)> {
@@ -256,13 +402,730 @@ pub(crate) fn extract_index_candidate(
     }
 }
 
+fn find_single_col_hash_in_list(
+    indices: &[super::super::index_store::RegisteredIndex],
+    column: &str,
+) -> Option<super::super::index_store::RegisteredIndex> {
+    use super::super::index_store::IndexMethodKind;
+    indices
+        .iter()
+        .filter(|index| {
+            index.columns.len() == 1
+                && index
+                    .columns
+                    .first()
+                    .is_some_and(|candidate| candidate == column)
+                && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+        })
+        .min_by(|left, right| {
+            let left_is_hash = matches!(left.method, IndexMethodKind::Hash);
+            let right_is_hash = matches!(right.method, IndexMethodKind::Hash);
+            (!left.unique, !left_is_hash, left.name.as_str()).cmp(&(
+                !right.unique,
+                !right_is_hash,
+                right.name.as_str(),
+            ))
+        })
+        .cloned()
+}
+
+fn select_best_equality_conjunct<'a>(
+    filter: &'a reddb_rql::ast::Filter,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+    count_search_telemetry: bool,
+) -> Option<(
+    &'a str,
+    Vec<u8>,
+    &'a Value,
+    super::super::index_store::RegisteredIndex,
+)> {
+    let mut all = Vec::new();
+    extract_all_hash_conjuncts(filter, &mut all);
+    let mut eq_only: Vec<(&'a str, Vec<u8>, &'a Value)> = Vec::new();
+    for item in all {
+        if let HashConjunct::Eq { column, key, value } = item {
+            eq_only.push((column, key, value));
+        }
+    }
+    if eq_only.is_empty() {
+        return None;
+    }
+    if eq_only.len() == 1 {
+        let (column, key, value) = eq_only.pop().expect("invariant: len == 1");
+        let index = if count_search_telemetry {
+            idx_store.find_hash_index_for_column(table, column)?
+        } else {
+            let indices = idx_store.list_indices(table);
+            find_single_col_hash_in_list(&indices, column)?
+        };
+        return Some((column, key, value, index));
+    }
+
+    let indices = (!count_search_telemetry).then(|| idx_store.list_indices(table));
+    let mut resolved = Vec::new();
+    for (ast_order, (column, key, value)) in eq_only.into_iter().enumerate() {
+        let index = match &indices {
+            Some(list) => find_single_col_hash_in_list(list, column),
+            None => idx_store.find_hash_index_for_column(table, column),
+        };
+        if let Some(index) = index {
+            resolved.push((ast_order, column, key, value, index));
+        }
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+    if resolved.len() == 1 {
+        let (_, column, key, value, index) = resolved.pop().expect("invariant: len == 1");
+        return Some((column, key, value, index));
+    }
+    if let Some(pos) = resolved.iter().position(|(_, _, _, _, idx)| idx.unique) {
+        let (_, column, key, value, index) = resolved.swap_remove(pos);
+        return Some((column, key, value, index));
+    }
+    let mut best_idx = 0usize;
+    let mut best_score = (u8::MAX, usize::MAX, 0usize, usize::MAX);
+    for (pos, (ast_order, column, key, value, index)) in resolved.iter().enumerate() {
+        let lookup_name = index.hash_lookup_name();
+        let exact_resident = idx_store
+            .hash
+            .index_handle(table, lookup_name.as_ref())
+            .and_then(|handle| handle.lookup_resident_with(key, |ids| ids.len()));
+        let score = if let Some(count) = exact_resident {
+            (0u8, count, 0usize, *ast_order)
+        } else if let Some((count, capped)) =
+            idx_store.probe_paged_btree_eq_count(table, column, value, HASH_SELECTIVITY_PROBE_CAP)
+        {
+            if !capped {
+                (0u8, count, 0usize, *ast_order)
+            } else {
+                (2u8, usize::MAX, 0usize, *ast_order)
+            }
+        } else if let Some(stats) = idx_store.hash.index_stats(table, lookup_name.as_ref()) {
+            (
+                1u8,
+                usize::MAX,
+                usize::MAX.saturating_sub(stats.distinct_keys),
+                *ast_order,
+            )
+        } else {
+            (2u8, usize::MAX, 0usize, *ast_order)
+        };
+        if score < best_score {
+            best_score = score;
+            best_idx = pos;
+        }
+    }
+    let (_, column, key, value, index) = resolved.swap_remove(best_idx);
+    Some((column, key, value, index))
+}
+
 pub(crate) fn find_equality_index(
     filter: &reddb_rql::ast::Filter,
     table: &str,
     idx_store: &super::super::index_store::IndexStore,
 ) -> Option<(Vec<u8>, super::super::index_store::RegisteredIndex)> {
-    let (column, key) = extract_index_candidate(filter)?;
-    Some((key, idx_store.find_hash_index_for_column(table, &column)?))
+    let (_, key, _, index) = select_best_equality_conjunct(filter, table, idx_store, true)?;
+    Some((key, index))
+}
+
+pub(crate) fn find_unique_hash_only_equality_index<'a>(
+    filter: &'a reddb_rql::ast::Filter,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+) -> Option<(
+    &'a str,
+    Vec<u8>,
+    &'a Value,
+    super::super::index_store::RegisteredIndex,
+)> {
+    let uniques = idx_store.unique_indexes(table);
+    let has_single_col_hash_unique = uniques.iter().any(|idx| {
+        idx.columns.len() == 1 && !idx_store.has_paged_btree_for_columns(table, &idx.columns)
+    });
+    if !has_single_col_hash_unique {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    extract_all_hash_conjuncts(filter, &mut conjuncts);
+    for conjunct in conjuncts {
+        let HashConjunct::Eq { column, key, value } = conjunct else {
+            continue;
+        };
+        if let Some(idx) = uniques.iter().find(|idx| {
+            idx.columns.len() == 1
+                && idx.columns[0] == column
+                && !idx_store.has_paged_btree_for_columns(table, &idx.columns)
+        }) {
+            return Some((column, key, value, idx.clone()));
+        }
+    }
+    None
+}
+
+fn paged_hash_hint_digests(
+    db: &RedDB,
+    table: &str,
+    column: &str,
+    raw_key: &[u8],
+) -> ([u8; 32], Option<[u8; 32]>) {
+    use crate::catalog::CollectionModel;
+    use reddb_types::DataType;
+    use sha2::{Digest, Sha256};
+
+    let pure: [u8; 32] = Sha256::digest(raw_key).into();
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return (pure, None);
+    };
+    if contract.declared_model != CollectionModel::TABLE {
+        return (pure, None);
+    }
+    let Some(declared) = contract
+        .declared_columns
+        .iter()
+        .find(|col| col.name == column)
+    else {
+        return (pure, None);
+    };
+    let Some(ty) = DataType::from_sql_name(&declared.data_type) else {
+        return (pure, None);
+    };
+    let mut ordered = pure;
+    let wrote = match ty {
+        DataType::Integer | DataType::BigInt => {
+            if let Ok(bytes) = <[u8; 8]>::try_from(raw_key) {
+                let flipped = u64::from_le_bytes(bytes) ^ (1u64 << 63);
+                ordered[..8].copy_from_slice(&flipped.to_be_bytes());
+                true
+            } else {
+                false
+            }
+        }
+        DataType::UnsignedInteger => {
+            if let Ok(bytes) = <[u8; 8]>::try_from(raw_key) {
+                ordered[..8].copy_from_slice(&u64::from_le_bytes(bytes).to_be_bytes());
+                true
+            } else {
+                false
+            }
+        }
+        DataType::Text => {
+            let n = raw_key.len().min(16);
+            ordered[..n].copy_from_slice(&raw_key[..n]);
+            ordered[n..16].fill(0);
+            true
+        }
+        DataType::Uuid => {
+            if raw_key.len() == 16 {
+                ordered[..16].copy_from_slice(raw_key);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if wrote && ordered != pure {
+        (ordered, Some(pure))
+    } else {
+        (pure, None)
+    }
+}
+
+fn probe_paged_hash_key_count(
+    db: &RedDB,
+    table: &str,
+    index: &super::super::index_store::RegisteredIndex,
+    column: &str,
+    raw_key: &[u8],
+    idx_store: &super::super::index_store::IndexStore,
+    cap: usize,
+) -> Option<(usize, bool)> {
+    let lookup_name = index.hash_lookup_name();
+    let handle = idx_store.hash.index_handle(table, lookup_name.as_ref())?;
+    if let Some(count) = handle.lookup_resident_with(raw_key, |ids| ids.len()) {
+        return Some((count.min(cap), count > cap));
+    }
+    let store = db.store();
+    let published_id = store.published_secondary_identity(table, &index.name)?;
+    let secondary = store.secondary_index_unfenced(table, &index.name, &published_id)?;
+    let (primary_digest, fallback_digest) = paged_hash_hint_digests(db, table, column, raw_key);
+
+    let count_digest = |digest: &[u8; 32]| -> Option<usize> {
+        let mut cursor = secondary.candidates(digest).ok()?;
+        let mut counted = 0usize;
+        while counted <= cap {
+            match cursor.next_id() {
+                Ok(Some(_)) => counted += 1,
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        Some(counted)
+    };
+
+    let mut counted = count_digest(&primary_digest)?;
+    if counted == 0 {
+        if let Some(fallback) = fallback_digest {
+            counted = count_digest(&fallback)?;
+        }
+    }
+    if counted == 0 && handle.try_contains_key(raw_key) == Some(true) {
+        return None;
+    }
+    Some((counted.min(cap), counted > cap))
+}
+
+fn probe_hash_conjunct_count(
+    db: &RedDB,
+    table: &str,
+    index: &super::super::index_store::RegisteredIndex,
+    is_paged: bool,
+    conjunct: &HashConjunct<'_>,
+    idx_store: &super::super::index_store::IndexStore,
+    cap: usize,
+) -> Option<(usize, bool)> {
+    let lookup_name = index.hash_lookup_name();
+    if !is_paged {
+        return match conjunct {
+            HashConjunct::Eq { key, .. } => {
+                let count = idx_store
+                    .hash
+                    .lookup_resident_with(table, lookup_name.as_ref(), key, |ids| ids.len())
+                    .ok()??;
+                Some((count, false))
+            }
+            HashConjunct::In { values, .. } => {
+                let mut seen = std::collections::HashSet::with_capacity(values.len());
+                let mut total = 0usize;
+                for value in *values {
+                    let key = hash_lookup_key(value)?;
+                    if !seen.insert(key.as_ref().to_vec()) {
+                        continue;
+                    }
+                    let count = idx_store
+                        .hash
+                        .lookup_resident_with(table, lookup_name.as_ref(), key.as_ref(), |ids| {
+                            ids.len()
+                        })
+                        .ok()??;
+                    total = total.saturating_add(count);
+                }
+                Some((total, false))
+            }
+        };
+    }
+
+    let has_paged_btree = idx_store.has_paged_btree_for_columns(table, &index.columns);
+    match conjunct {
+        HashConjunct::Eq { column, key, value } => {
+            if has_paged_btree {
+                idx_store.probe_paged_btree_eq_count(table, column, value, cap)
+            } else {
+                probe_paged_hash_key_count(db, table, index, column, key, idx_store, cap)
+            }
+        }
+        HashConjunct::In { column, values } => {
+            let mut seen = std::collections::HashSet::with_capacity(values.len());
+            let mut total = 0usize;
+            for value in *values {
+                let key = hash_lookup_key(value)?;
+                if !seen.insert(key.as_ref().to_vec()) {
+                    continue;
+                }
+                let remaining = cap.saturating_sub(total);
+                let (part, capped) = if has_paged_btree {
+                    idx_store.probe_paged_btree_eq_count(table, column, value, remaining)?
+                } else {
+                    probe_paged_hash_key_count(
+                        db,
+                        table,
+                        index,
+                        column,
+                        key.as_ref(),
+                        idx_store,
+                        remaining,
+                    )?
+                };
+                if capped {
+                    return Some((cap, true));
+                }
+                total = total.saturating_add(part);
+                if total > cap {
+                    return Some((cap, true));
+                }
+            }
+            Some((total, false))
+        }
+    }
+}
+
+fn stats_column_value(value: &Value) -> Option<crate::storage::query::planner::ColumnValue> {
+    use crate::storage::query::planner::ColumnValue;
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(ColumnValue::Int(*n)),
+        Value::UnsignedInteger(n) => i64::try_from(*n).ok().map(ColumnValue::Int),
+        Value::Float(f) if f.is_finite() => Some(ColumnValue::Float(*f)),
+        Value::Text(s) => Some(ColumnValue::Text(s.to_string())),
+        _ => None,
+    }
+}
+
+fn estimate_hash_conjunct_rows(
+    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    conjunct: &HashConjunct<'_>,
+) -> Option<f64> {
+    let table_stats = persisted.table.as_ref()?;
+    let row_count = table_stats.row_count.max(1) as f64;
+    let column = conjunct.column();
+    let col_stats = table_stats.columns.iter().find(|c| c.name == column);
+    let mcv = persisted.mcvs.get(column);
+
+    let single_selectivity = |value: &Value| -> Option<f64> {
+        if let (Some(mcv), Some(cv)) = (mcv, stats_column_value(value)) {
+            if let Some(freq) = mcv.frequency_of(&cv) {
+                return Some(freq.clamp(0.0, 1.0));
+            }
+            if let Some(col) = col_stats {
+                if col.distinct_count > 0 {
+                    let residual = (1.0 - mcv.total_frequency()).max(0.0);
+                    let non_mcv = col.distinct_count.saturating_sub(mcv.len() as u64).max(1);
+                    return Some((residual / non_mcv as f64).clamp(0.0, 1.0));
+                }
+            }
+        }
+        col_stats
+            .filter(|col| col.distinct_count > 0)
+            .map(|col| (1.0 / col.distinct_count as f64).clamp(0.0, 1.0))
+    };
+
+    match conjunct {
+        HashConjunct::Eq { value, .. } => single_selectivity(value).map(|s| row_count * s),
+        HashConjunct::In { values, .. } => {
+            if values.is_empty() {
+                return Some(0.0);
+            }
+            let mut total = 0.0f64;
+            let mut any = false;
+            for value in *values {
+                if let Some(sel) = single_selectivity(value) {
+                    total += sel;
+                    any = true;
+                }
+            }
+            any.then_some(row_count * total.min(1.0))
+        }
+    }
+}
+
+pub(crate) fn rank_hash_conjuncts<'a>(
+    db: &RedDB,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+    raw: Vec<HashConjunct<'a>>,
+    keys_max_paged: usize,
+    keys_max_resident: usize,
+) -> Vec<RankedHashCandidate<'a>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    let indices = idx_store.list_indices(table);
+    let mut candidates: Vec<RankedHashCandidate<'a>> = Vec::with_capacity(raw.len());
+    for (ast_order, conjunct) in raw.into_iter().enumerate() {
+        let Some(index) = find_single_col_hash_in_list(&indices, conjunct.column()) else {
+            continue;
+        };
+        let is_paged = idx_store
+            .hash
+            .is_paged(table, index.hash_lookup_name().as_ref());
+        if let HashConjunct::In { values, .. } = &conjunct {
+            let max_keys = if is_paged {
+                keys_max_paged
+            } else {
+                keys_max_resident
+            };
+            if values.len() > max_keys {
+                continue;
+            }
+        }
+        if let HashConjunct::Eq { column, key, .. } = &conjunct {
+            if candidates.iter().any(|existing| {
+                matches!(
+                    &existing.conjunct,
+                    HashConjunct::Eq {
+                        column: existing_col,
+                        key: existing_key,
+                        ..
+                    } if *existing_col == *column && existing_key == key
+                )
+            }) {
+                continue;
+            }
+        }
+        let is_unique_eq = index.unique && conjunct.is_eq();
+        candidates.push(RankedHashCandidate {
+            conjunct,
+            index,
+            is_paged,
+            is_unique_eq,
+            exact_count: None,
+            probe_lower_bound: 0,
+            estimated_rows: None,
+            ast_order,
+        });
+    }
+
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+
+    let has_unique_eq = candidates.iter().any(|c| c.is_unique_eq);
+    if !has_unique_eq {
+        for candidate in &mut candidates {
+            if let Some((count, capped)) = probe_hash_conjunct_count(
+                db,
+                table,
+                &candidate.index,
+                candidate.is_paged,
+                &candidate.conjunct,
+                idx_store,
+                HASH_SELECTIVITY_PROBE_CAP,
+            ) {
+                if capped {
+                    candidate.probe_lower_bound = HASH_SELECTIVITY_PROBE_CAP.saturating_add(1);
+                } else {
+                    candidate.exact_count = Some(count);
+                }
+            }
+        }
+
+        let any_small_exact = candidates.iter().any(|c| {
+            c.exact_count
+                .is_some_and(|n| n <= HASH_SELECTIVITY_PROBE_CAP)
+        });
+        let unresolved_count = candidates
+            .iter()
+            .filter(|c| c.exact_count.is_none())
+            .count();
+        if !any_small_exact && unresolved_count >= 2 {
+            let persisted =
+                crate::storage::query::planner::stats_catalog::load_table_stats(&db.store(), table);
+            let mut any_estimated = false;
+            for candidate in &mut candidates {
+                if let Some(est) = estimate_hash_conjunct_rows(&persisted, &candidate.conjunct) {
+                    candidate.estimated_rows = Some(est);
+                    any_estimated = true;
+                }
+            }
+            if !any_estimated {
+                for candidate in &mut candidates {
+                    if candidate.probe_lower_bound == 0 {
+                        continue;
+                    }
+                    if let Some((count, capped)) = probe_hash_conjunct_count(
+                        db,
+                        table,
+                        &candidate.index,
+                        candidate.is_paged,
+                        &candidate.conjunct,
+                        idx_store,
+                        HASH_SELECTIVITY_PROBE_ADAPTIVE_CAP,
+                    ) {
+                        if capped {
+                            candidate.probe_lower_bound =
+                                HASH_SELECTIVITY_PROBE_ADAPTIVE_CAP.saturating_add(1);
+                        } else {
+                            candidate.exact_count = Some(count);
+                            candidate.probe_lower_bound = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|left, right| left.cmp_selectivity(right));
+    candidates
+}
+
+pub(crate) fn rank_hash_candidates<'a>(
+    db: &RedDB,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+    filter: &'a reddb_rql::ast::Filter,
+    keys_max_paged: usize,
+    keys_max_resident: usize,
+) -> Vec<RankedHashCandidate<'a>> {
+    let mut raw = Vec::new();
+    extract_all_hash_conjuncts(filter, &mut raw);
+    rank_hash_conjuncts(db, table, idx_store, raw, keys_max_paged, keys_max_resident)
+}
+
+pub(crate) fn find_hash_in_conjunct<'a>(
+    filter: &'a reddb_rql::ast::Filter,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+) -> Option<(
+    &'a str,
+    &'a [Value],
+    super::super::index_store::RegisteredIndex,
+)> {
+    use reddb_rql::ast::{FieldRef, Filter};
+    match filter {
+        Filter::In {
+            field: FieldRef::TableColumn { column, .. },
+            values,
+        } => {
+            if values.is_empty() || values.iter().any(|v| hash_lookup_key(v).is_none()) {
+                return None;
+            }
+            let idx = idx_store.find_hash_index_for_column(table, column)?;
+            Some((column.as_str(), values.as_slice(), idx))
+        }
+        Filter::And(..) => {
+            let mut conjuncts = Vec::new();
+            extract_all_hash_conjuncts(filter, &mut conjuncts);
+            let indices = idx_store.list_indices(table);
+            for conjunct in conjuncts {
+                let HashConjunct::In { column, values } = conjunct else {
+                    continue;
+                };
+                if values.is_empty() {
+                    continue;
+                }
+                if let Some(idx) = find_single_col_hash_in_list(&indices, column) {
+                    return Some((column, values, idx));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn hash_only_conjunct_beats_paged_btree(
+    db: &RedDB,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+    filter: &reddb_rql::ast::Filter,
+) -> bool {
+    if !matches!(filter, reddb_rql::ast::Filter::And(..)) {
+        return false;
+    }
+    let indices = idx_store.list_indices(table);
+    let has_hash_only = indices.iter().any(|idx| {
+        idx.columns.len() == 1
+            && idx.is_hash()
+            && !idx_store.has_paged_btree_for_columns(table, &idx.columns)
+    });
+    if !has_hash_only {
+        return false;
+    }
+    let Some((btree_count, btree_capped)) =
+        idx_store.best_paged_btree_probe_count(table, filter, HASH_SELECTIVITY_PROBE_CAP)
+    else {
+        return false;
+    };
+    if !btree_capped && btree_count <= 1 {
+        return false;
+    }
+    let keys_max = db
+        .store()
+        .get_collection(table)
+        .map_or(0, |manager| manager.count() / 32)
+        .max(128);
+    let ranked = rank_hash_candidates(db, table, idx_store, filter, keys_max, keys_max.max(1024));
+    let Some(best_hash) = ranked.iter().find(|candidate| {
+        candidate.index.is_hash()
+            && !idx_store.has_paged_btree_for_columns(table, &candidate.index.columns)
+    }) else {
+        return false;
+    };
+    if best_hash.is_unique_eq {
+        return true;
+    }
+    match (best_hash.exact_count, btree_capped) {
+        (Some(_), true) => true,
+        (Some(hash_count), false) => hash_count < btree_count,
+        (None, true) => {
+            let Some(top) = ranked.first() else {
+                return false;
+            };
+            let Some(top_est) = top.estimated_rows else {
+                return false;
+            };
+            top.index.is_hash()
+                && !idx_store.has_paged_btree_for_columns(table, &top.index.columns)
+                && ranked.iter().any(|other| {
+                    idx_store.has_paged_btree_for_columns(table, &other.index.columns)
+                        && other.estimated_rows.is_some_and(|est| est > top_est)
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn has_hash_in_conjunct(
+    filter: &reddb_rql::ast::Filter,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+) -> bool {
+    if !matches!(
+        filter,
+        reddb_rql::ast::Filter::In { .. } | reddb_rql::ast::Filter::And(..)
+    ) {
+        return false;
+    }
+    let mut conjuncts = Vec::new();
+    extract_all_hash_conjuncts(filter, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return false;
+    }
+    let indices = idx_store.list_indices(table);
+    conjuncts.iter().any(|c| {
+        matches!(c, HashConjunct::In { .. })
+            && find_single_col_hash_in_list(&indices, c.column()).is_some()
+    })
+}
+
+pub(crate) fn lookup_hash_conjunct(
+    table: &str,
+    index: &super::super::index_store::RegisteredIndex,
+    is_paged: bool,
+    conjunct: &HashConjunct<'_>,
+    idx_store: &super::super::index_store::IndexStore,
+) -> Result<crate::storage::unified::hash_index::HashCandidates, crate::RedDBError> {
+    let lookup_name = index.hash_lookup_name();
+    match conjunct {
+        HashConjunct::Eq { key, .. } => idx_store
+            .hash_lookup(table, lookup_name.as_ref(), key)
+            .map_err(|err| crate::RedDBError::Internal(format!("hash index lookup failed: {err}"))),
+        HashConjunct::In { values, .. } => {
+            if values.is_empty() {
+                return Ok(Vec::new().into());
+            }
+            if !is_paged {
+                if let Some(ids) = idx_store
+                    .hash
+                    .lookup_union_owned(
+                        table,
+                        lookup_name.as_ref(),
+                        values.iter().map(|value| {
+                            hash_lookup_key(value).expect("invariant: validated IN hash keys")
+                        }),
+                    )
+                    .map_err(|err| {
+                        crate::RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
+                    })?
+                {
+                    return Ok(ids);
+                }
+            }
+            hash_in_lookup_by_key(table, lookup_name.as_ref(), values, idx_store)
+        }
+    }
 }
 
 fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Value)> {
@@ -286,15 +1149,13 @@ fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Va
     }
 }
 
-pub(crate) fn hash_miss_answers_filter(
+pub(crate) fn hash_column_literal_matches_declared_type(
     db: &RedDB,
     table: &str,
-    filter: &reddb_rql::ast::Filter,
+    column: &str,
+    literal: &Value,
 ) -> bool {
     use reddb_types::DataType;
-    let Some((column, literal)) = index_candidate_literal(filter) else {
-        return false;
-    };
     let Some(contract) = db.collection_contract_arc(table) else {
         return false;
     };
@@ -319,27 +1180,20 @@ pub(crate) fn hash_miss_answers_filter(
     )
 }
 
-pub(crate) fn hash_in_miss_answers_filter(
+pub(crate) fn hash_column_in_values_match_declared_type(
     db: &RedDB,
     table: &str,
-    filter: &reddb_rql::ast::Filter,
+    column: &str,
+    values: &[Value],
 ) -> bool {
-    use reddb_rql::ast::{FieldRef, Filter};
     use reddb_types::DataType;
-    let Filter::In {
-        field: FieldRef::TableColumn { column, .. },
-        values,
-    } = filter
-    else {
-        return false;
-    };
     let Some(contract) = db.collection_contract_arc(table) else {
         return false;
     };
     let Some(declared) = contract
         .declared_columns
         .iter()
-        .find(|declared| declared.name == *column)
+        .find(|declared| declared.name == column)
     else {
         return false;
     };
@@ -357,32 +1211,60 @@ pub(crate) fn hash_in_miss_answers_filter(
     })
 }
 
-pub(crate) fn extract_all_eq_candidates(
-    filter: &reddb_rql::ast::Filter,
-    out: &mut Vec<(String, Vec<u8>, reddb_types::Value)>,
-) {
-    use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-    match filter {
-        Filter::Compare {
-            field,
-            op: CompareOp::Eq,
-            value,
-        } => {
-            let col = match field {
-                FieldRef::TableColumn { column, .. } => column.clone(),
-                _ => return,
-            };
-            let Some(key) = hash_lookup_key(value) else {
-                return;
-            };
-            out.push((col, key.as_ref().to_vec(), value.clone()));
+pub(crate) fn hash_conjunct_miss_answers_filter(
+    db: &RedDB,
+    table: &str,
+    conjunct: &HashConjunct<'_>,
+) -> bool {
+    match conjunct {
+        HashConjunct::Eq { column, value, .. } => {
+            hash_column_literal_matches_declared_type(db, table, column, value)
         }
-        Filter::And(left, right) => {
-            extract_all_eq_candidates(left, out);
-            extract_all_eq_candidates(right, out);
+        HashConjunct::In { column, values } => {
+            hash_column_in_values_match_declared_type(db, table, column, values)
         }
-        _ => {}
     }
+}
+
+pub(crate) fn hash_miss_answers_filter(
+    db: &RedDB,
+    table: &str,
+    filter: &reddb_rql::ast::Filter,
+) -> bool {
+    if let Some(runtime) = db.runtime.get().and_then(|weak| weak.upgrade()) {
+        if let Some((column, _, literal, _)) =
+            select_best_equality_conjunct(filter, table, runtime.index_store_ref(), false)
+        {
+            return hash_column_literal_matches_declared_type(db, table, column, literal);
+        }
+    }
+    let Some((column, literal)) = index_candidate_literal(filter) else {
+        return false;
+    };
+    hash_column_literal_matches_declared_type(db, table, column, literal)
+}
+
+pub(crate) fn hash_in_miss_answers_filter(
+    db: &RedDB,
+    table: &str,
+    filter: &reddb_rql::ast::Filter,
+) -> bool {
+    use reddb_rql::ast::{FieldRef, Filter};
+    let Filter::In {
+        field: FieldRef::TableColumn { column, .. },
+        values,
+    } = filter
+    else {
+        return false;
+    };
+    hash_column_in_values_match_declared_type(db, table, column, values)
+}
+
+pub(crate) fn extract_all_eq_candidates<'a>(
+    filter: &'a reddb_rql::ast::Filter,
+    out: &mut Vec<HashConjunct<'a>>,
+) {
+    extract_all_hash_conjuncts(filter, out);
 }
 
 pub(crate) fn extract_zone_predicates(
@@ -778,26 +1660,49 @@ fn hash_eq_lookup(
             .lookup_union_owned(table, &name, keys)
             .map_err(|error| crate::RedDBError::Internal(error.to_string()));
     }
-    let Some((column, key)) = extract_index_candidate(filter) else {
-        return Ok(None);
-    };
-    let Some(index) = idx_store.find_hash_index_for_column(table, &column) else {
-        return Ok(None);
-    };
-    if resident_only {
+    if let Some((key, index)) = find_equality_index(filter, table, idx_store) {
+        if resident_only {
+            return idx_store
+                .hash
+                .lookup_union_owned(
+                    table,
+                    &index.hash_lookup_name(),
+                    std::iter::once(key.as_slice()),
+                )
+                .map_err(|error| crate::RedDBError::Internal(error.to_string()));
+        }
         return idx_store
-            .hash
-            .lookup_union_owned(
-                table,
-                &index.hash_lookup_name(),
-                std::iter::once(key.as_slice()),
-            )
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()));
+            .hash_lookup(table, &index.hash_lookup_name(), &key)
+            .map(Some)
+            .map_err(crate::RedDBError::Internal);
     }
-    idx_store
-        .hash_lookup(table, &index.hash_lookup_name(), &key)
-        .map(Some)
-        .map_err(crate::RedDBError::Internal)
+    if matches!(filter, Filter::And(..)) {
+        let mut conjuncts = Vec::new();
+        extract_all_hash_conjuncts(filter, &mut conjuncts);
+        for conjunct in conjuncts {
+            let HashConjunct::In { column, values } = conjunct else {
+                continue;
+            };
+            let Some(idx) = idx_store.find_hash_index_for_column(table, column) else {
+                continue;
+            };
+            let name = idx.hash_lookup_name();
+            let keys = values.iter().map(|value| {
+                hash_lookup_key(value).expect("invariant: every IN key was validated")
+            });
+            if let Some(ids) = idx_store
+                .hash
+                .lookup_union_owned(table, &name, keys)
+                .map_err(|error| crate::RedDBError::Internal(error.to_string()))?
+            {
+                return Ok(Some(ids));
+            }
+            if !resident_only && values.len() <= 128 {
+                return hash_in_lookup_by_key(table, &name, values, idx_store).map(Some);
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn hash_in_lookup_by_key(
@@ -807,7 +1712,9 @@ pub(crate) fn hash_in_lookup_by_key(
     idx_store: &super::super::index_store::IndexStore,
 ) -> Result<crate::storage::unified::hash_index::HashCandidates, crate::RedDBError> {
     let mut seen_keys = std::collections::HashSet::with_capacity(values.len());
-    let mut combined: Vec<EntityId> = Vec::with_capacity(values.len());
+    let mut parts: Vec<crate::storage::unified::hash_index::HashCandidates> =
+        Vec::with_capacity(values.len());
+    let mut total_ids = 0usize;
     for value in values {
         let key = hash_lookup_key(value).expect("invariant: validated IN hash keys");
         if !seen_keys.insert(key.as_ref().to_vec()) {
@@ -818,9 +1725,33 @@ pub(crate) fn hash_in_lookup_by_key(
             .map_err(|err| {
                 crate::RedDBError::Internal(format!("paged hash IN index lookup failed: {err}"))
             })?;
-        combined.extend_from_slice(&part);
+        if !part.is_empty() {
+            total_ids = total_ids.saturating_add(part.len());
+            parts.push(part);
+        }
     }
-    Ok(combined.into())
+    if total_ids == 0 {
+        return Ok(Vec::new().into());
+    }
+    if parts.len() == 1 {
+        return Ok(parts.pop().expect("invariant: single non-empty IN part"));
+    }
+    let mut combined =
+        idx_store.collect_candidates(parts.iter().flat_map(|part| part.iter().copied()))?;
+    drop(parts);
+    let slice = combined.as_mut_slice();
+    if slice.len() > 1 {
+        slice.sort_unstable_by_key(|id| id.raw());
+        let mut unique = 1usize;
+        for i in 1..slice.len() {
+            if slice[i] != slice[unique - 1] {
+                slice[unique] = slice[i];
+                unique += 1;
+            }
+        }
+        combined.truncate(unique);
+    }
+    Ok(combined)
 }
 
 pub(crate) fn try_resident_hash_eq_lookup(

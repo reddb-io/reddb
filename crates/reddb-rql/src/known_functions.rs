@@ -68,6 +68,7 @@ const UNCATALOGED: &[(&str, Again)] = {
         ("HYPERTABLE_CHUNKS_EXPIRING_WITHIN", Anew),
         ("HLL_COUNT", Same),
         ("TDIGEST_QUANTILE", Same),
+        ("JSON_TYPE", Same),
         ("MODEL_REGISTER", Anew),
         ("MODEL_DROP", Anew),
         ("RED.LCA", Anew),
@@ -190,6 +191,7 @@ const MAY_BE_NULL: &[&str] = &[
     "JSON_EXTRACT_PATH_TEXT",
     "JSONB_EXTRACT_PATH_TEXT",
     "JSON_SET",
+    "JSON_TYPE",
     "KV",
     "NULLIF",
     "PG_ADVISORY_LOCK",
@@ -307,6 +309,7 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
         "TIME_BUCKET" => return Some((1, 2)),
         "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE" => return Some((1, 1)),
         "JSON_ARRAY" | "JSON_OBJECT" => return None,
+        "JSON_ARRAY_LENGTH" | "JSON_TYPE" => return Some((1, 2)),
         "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT" => return Some((0, usize::MAX)),
         "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => return Some((2, usize::MAX)),
         "JSONB_TYPEOF" => return Some((1, 1)),
@@ -586,5 +589,28 @@ mod tests {
         let (_, unknown) = parse_stored("CREATE POLICY p ON t USING (n = 1)").unwrap();
         assert_eq!(unknown, None);
         assert!(parse_stored("CREATE POLICY p ON").is_err());
+    }
+
+    #[test]
+    fn sqlite_json_helpers_accept_expected_arities_and_reject_invalid() {
+        for sql in [
+            "SELECT JSON_VALID(raw) FROM t",
+            "SELECT JSON_TYPE(raw) FROM t",
+            "SELECT JSON_TYPE(raw, '$.a') FROM t",
+            "SELECT JSON_ARRAY_LENGTH(raw) FROM t",
+            "SELECT JSON_ARRAY_LENGTH(raw, '$.items') FROM t",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql).err());
+        }
+        for sql in [
+            "SELECT JSON_TYPE() FROM t",
+            "SELECT JSON_TYPE(raw, '$.a', 1) FROM t",
+            "SELECT JSON_ARRAY_LENGTH() FROM t",
+            "SELECT JSON_ARRAY_LENGTH(raw, '$.items', 1) FROM t",
+            "SELECT JSON_VALID() FROM t",
+            "SELECT JSON_VALID(raw, 1) FROM t",
+        ] {
+            assert!(parse(sql).is_err(), "{sql} should be rejected");
+        }
     }
 }

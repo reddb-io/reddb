@@ -440,6 +440,7 @@ pub(super) struct RuntimeBtreeIndex {
     runtime: Weak<RuntimeInner>,
     pub(super) collection: String,
     pub(super) name: String,
+    pub(super) unique: bool,
     pub(super) identity: SecondaryIndexIdentity,
     pub(super) old_entries: parking_lot::RwLock<Option<Arc<OldEntries>>>,
     pub(super) projection: Arc<BtreeProjection>,
@@ -1082,6 +1083,15 @@ fn exact_prefix_bound(column: &str, filter: &Filter) -> Option<(Vec<u8>, bool)> 
             value,
         } if candidate == column => {
             let key = encode_bound(value)?;
+            matches!(key[0], 2 | 3 | 4 | 6).then_some((key, true))
+        }
+        Filter::In {
+            field: FieldRef::TableColumn {
+                column: candidate, ..
+            },
+            values,
+        } if candidate == column && values.len() == 1 && !values[0].is_null() => {
+            let key = encode_bound(&values[0])?;
             matches!(key[0], 2 | 3 | 4 | 6).then_some((key, true))
         }
         Filter::IsNull(FieldRef::TableColumn {
@@ -2066,62 +2076,110 @@ impl RuntimeBtreeIndex {
                 *staged = None;
             }
         }
-        let cancel = super::query_budget::QueryCancellationHandle::capture();
-        for (position, entity_id) in candidates.into_iter().enumerate() {
-            if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
-                return Ok(Unfenced::Done(None));
-            }
-            let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
-                return Ok(Unfenced::Fenced);
-            };
-            let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
-            if required_bytes > read_bytes_max {
-                return Err(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            if matches!(entity.kind, EntityKind::TableRow { .. })
-                && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
-            {
-                return Ok(Unfenced::Fenced);
-            }
-            let Some(length) = self.projection.project(&entity, &mut key)? else {
-                continue;
-            };
-            let mut outside = false;
-            for scope in &range.families {
-                match scope.admits(&key[..length]) {
-                    Some(true) => {}
-                    Some(false) => {
-                        outside = true;
-                        break;
+        let projection_safe = !self.projection.is_document
+            && !self.projection.columns.is_empty()
+            && !self.projection.columns.iter().any(|c| c.contains('.'))
+            && !manager
+                .column_schema()
+                .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")));
+        let needed_owned: Option<Vec<String>> = if !projection_safe {
+            None
+        } else if staged.is_none() {
+            Some(self.projection.columns.clone())
+        } else {
+            super::query_exec::active_projected_columns_for_collection(&self.collection).map(
+                |mut active| {
+                    for col in &self.projection.columns {
+                        if !active.contains(col) {
+                            active.push(col.clone());
+                        }
                     }
-                    None => return Ok(Unfenced::Fenced),
+                    active
+                },
+            )
+        };
+        let needed_refs: Vec<&str> = needed_owned
+            .as_deref()
+            .map(|cols| cols.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+
+        let cancel = super::query_budget::QueryCancellationHandle::capture();
+        let mut early: Option<Unfenced> = None;
+        manager.try_visit_ids_projected(
+            &candidates,
+            read_bytes_max,
+            &needed_refs,
+            |position, entity_opt| {
+                if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
+                    early = Some(Unfenced::Done(None));
+                    return Ok(false);
                 }
-            }
-            if outside || !range.contains(&key[..length]) {
-                continue;
-            }
-            if ids.len() == ids_max {
-                return Err(StoreError::ReadLimitExceeded {
-                    required_bytes: read_bytes_max.saturating_add(std::mem::size_of::<EntityId>()),
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            ids.push(entity.id);
-            if let Some(batch) = staged {
-                retained = retained.saturating_add(
-                    required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
-                );
-                if retained <= batch.limit_bytes
-                    && matches!(entity.kind, EntityKind::TableRow { .. })
+                let Some(entity) = entity_opt else {
+                    early = Some(Unfenced::Fenced);
+                    return Ok(false);
+                };
+                let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
+                if required_bytes > read_bytes_max {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes: read_bytes_max,
+                    });
+                }
+                if matches!(entity.kind, EntityKind::TableRow { .. })
+                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
                 {
-                    batch.rows.push(entity);
-                } else {
+                    early = Some(Unfenced::Fenced);
+                    return Ok(false);
+                }
+                let Some(length) = self.projection.project(&entity, &mut key)? else {
+                    return Ok(true);
+                };
+                let mut outside = false;
+                for scope in &range.families {
+                    match scope.admits(&key[..length]) {
+                        Some(true) => {}
+                        Some(false) => {
+                            outside = true;
+                            break;
+                        }
+                        None => {
+                            early = Some(Unfenced::Fenced);
+                            return Ok(false);
+                        }
+                    }
+                }
+                if outside || !range.contains(&key[..length]) {
+                    return Ok(true);
+                }
+                if ids.len() == ids_max {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes: read_bytes_max
+                            .saturating_add(std::mem::size_of::<EntityId>()),
+                        limit_bytes: read_bytes_max,
+                    });
+                }
+                ids.push(entity.id);
+                let mut drop_staged = false;
+                if let Some(batch) = staged.as_mut() {
+                    retained = retained.saturating_add(
+                        required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
+                    );
+                    if retained <= batch.limit_bytes
+                        && matches!(entity.kind, EntityKind::TableRow { .. })
+                    {
+                        batch.rows.push(entity.into_owned());
+                    } else {
+                        drop_staged = true;
+                    }
+                }
+                if drop_staged {
                     *staged = None;
                 }
-            }
+                Ok(true)
+            },
+        )?;
+        if let Some(result) = early {
+            return Ok(result);
         }
         if staged.is_some() && self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
@@ -2266,47 +2324,6 @@ impl RuntimeBtreeIndex {
             )?;
             return Ok(found.map(|()| HashCandidates::owned(ids, Box::new(output))));
         }
-        let needs_scan = std::cell::Cell::new(false);
-        let mut accept = |entity: &UnifiedEntity| -> Result<(), StoreError> {
-            let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
-            if required_bytes > read_bytes_max {
-                return Err(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            if matches!(entity.kind, EntityKind::TableRow { .. })
-                && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
-            {
-                needs_scan.set(true);
-                return Ok(());
-            }
-            let Some(length) = self.projection.project(entity, &mut key)? else {
-                return Ok(());
-            };
-            for scope in &range.families {
-                match scope.admits(&key[..length]) {
-                    Some(true) => {}
-                    Some(false) => return Ok(()),
-                    None => {
-                        needs_scan.set(true);
-                        return Ok(());
-                    }
-                }
-            }
-            if range.contains(&key[..length]) {
-                if ids.len() == ids_max {
-                    return Err(StoreError::ReadLimitExceeded {
-                        required_bytes: read_bytes_max
-                            .saturating_add(std::mem::size_of::<EntityId>()),
-                        limit_bytes: read_bytes_max,
-                    });
-                }
-                ids.push(entity.id);
-            }
-            Ok(())
-        };
-
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
         let candidates_max = candidates_max(manager.count(), false);
         let mut counted = 0usize;
@@ -2354,6 +2371,10 @@ impl RuntimeBtreeIndex {
             })
             .peekable();
         let has_touched = !overlay.touched.is_empty();
+        let mut ordered_candidates = Vec::new();
+        ordered_candidates
+            .try_reserve(counted.min(ids_max))
+            .map_err(|error| StoreError::Serialization(error.to_string()))?;
         loop {
             let take_physical = match (physical, live.peek()) {
                 (Some((length, _)), Some((live_key, _))) => posting[..length] <= **live_key,
@@ -2371,18 +2392,122 @@ impl RuntimeBtreeIndex {
             } else {
                 live.next().expect("live candidate is present").1
             };
-            if let Some(entity) = manager.try_get(entity_id, read_bytes_max)? {
-                accept(&entity)?;
-            } else {
-                needs_scan.set(true);
+            if ordered_candidates.len() == ids_max {
+                return Err(StoreError::ReadLimitExceeded {
+                    required_bytes: counted
+                        .max(ids_max.saturating_add(1))
+                        .saturating_mul(std::mem::size_of::<EntityId>()),
+                    limit_bytes: read_bytes_max,
+                });
             }
+            ordered_candidates.push(entity_id);
         }
+        if ordered_candidates.is_empty() {
+            return Ok(Some(HashCandidates::owned(ids, Box::new(output))));
+        }
+        let mut sorted_ids = if preserve_index_order {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(ordered_candidates.len())
+                .map_err(|error| StoreError::Serialization(error.to_string()))?;
+            copy.extend_from_slice(&ordered_candidates);
+            copy
+        } else {
+            std::mem::take(&mut ordered_candidates)
+        };
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        let mut accepted = Vec::new();
+        accepted
+            .try_reserve_exact(sorted_ids.len())
+            .map_err(|error| StoreError::Serialization(error.to_string()))?;
+        accepted.resize(sorted_ids.len(), false);
+
+        let projection_safe = !self.projection.is_document
+            && !self.projection.columns.is_empty()
+            && !self.projection.columns.iter().any(|c| c.contains('.'))
+            && !manager
+                .column_schema()
+                .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")));
+        let needed_refs: Vec<&str> = if projection_safe {
+            self.projection.columns.iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+
+        let needs_scan = std::cell::Cell::new(false);
+        manager.try_visit_ids_projected(
+            &sorted_ids,
+            read_bytes_max,
+            &needed_refs,
+            |pos, entity_opt| {
+                let Some(entity) = entity_opt else {
+                    needs_scan.set(true);
+                    return Ok(false);
+                };
+                let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
+                if required_bytes > read_bytes_max {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes: read_bytes_max,
+                    });
+                }
+                if matches!(entity.kind, EntityKind::TableRow { .. })
+                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
+                {
+                    needs_scan.set(true);
+                    return Ok(false);
+                }
+                let Some(length) = self.projection.project(&entity, &mut key)? else {
+                    return Ok(true);
+                };
+                for scope in &range.families {
+                    match scope.admits(&key[..length]) {
+                        Some(true) => {}
+                        Some(false) => return Ok(true),
+                        None => {
+                            needs_scan.set(true);
+                            return Ok(false);
+                        }
+                    }
+                }
+                if range.contains(&key[..length]) {
+                    accepted[pos] = true;
+                }
+                Ok(true)
+            },
+        )?;
         if needs_scan.get() {
             return Ok(None);
         }
-        if !preserve_index_order {
-            ids.sort_unstable();
-            ids.dedup();
+        if preserve_index_order {
+            for entity_id in ordered_candidates {
+                if let Ok(pos) = sorted_ids.binary_search(&entity_id) {
+                    if accepted[pos] {
+                        if ids.len() == ids_max {
+                            return Err(StoreError::ReadLimitExceeded {
+                                required_bytes: read_bytes_max
+                                    .saturating_add(std::mem::size_of::<EntityId>()),
+                                limit_bytes: read_bytes_max,
+                            });
+                        }
+                        ids.push(entity_id);
+                    }
+                }
+            }
+        } else {
+            for (entity_id, keep) in sorted_ids.into_iter().zip(accepted) {
+                if keep {
+                    if ids.len() == ids_max {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes: read_bytes_max
+                                .saturating_add(std::mem::size_of::<EntityId>()),
+                            limit_bytes: read_bytes_max,
+                        });
+                    }
+                    ids.push(entity_id);
+                }
+            }
         }
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
@@ -2680,6 +2805,329 @@ impl RuntimeBtreeIndex {
 const IN_LOOKUP_VALUES_MIN: usize = 64;
 const IN_LOOKUP_ROWS_PER_VALUE: usize = 64;
 
+const SELECTIVITY_PROBE_POSTINGS_MAX: usize = 256;
+const SELECTIVITY_PROBE_POSTINGS_ADAPTIVE_MAX: usize = 2_048;
+
+#[derive(Clone, Copy, Debug)]
+struct BtreeChoiceRank {
+    is_unique_eq: bool,
+    exact_count: Option<usize>,
+    exceeds_cap: bool,
+    estimated_rows: Option<f64>,
+    ordered: bool,
+    is_range_choice: bool,
+    matched_columns: usize,
+    all_equality: bool,
+    index_columns_len: usize,
+}
+
+impl BtreeChoiceRank {
+    fn cmp_with_name(&self, self_name: &str, other: &Self, other_name: &str) -> std::cmp::Ordering {
+        other
+            .is_unique_eq
+            .cmp(&self.is_unique_eq)
+            .then_with(|| match (self.exact_count, other.exact_count) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => match (self.estimated_rows, other.estimated_rows) {
+                    (Some(left), Some(right)) => left.total_cmp(&right),
+                    _ => std::cmp::Ordering::Equal,
+                },
+            })
+            .then_with(|| other.ordered.cmp(&self.ordered))
+            .then_with(|| other.is_range_choice.cmp(&self.is_range_choice))
+            .then_with(|| other.matched_columns.cmp(&self.matched_columns))
+            .then_with(|| other.all_equality.cmp(&self.all_equality))
+            .then_with(|| other.index_columns_len.cmp(&self.index_columns_len))
+            .then_with(|| self_name.cmp(other_name))
+    }
+}
+
+enum RankedBtreeCandidate {
+    Range {
+        provider: Arc<RuntimeBtreeIndex>,
+        range: Range,
+        ordered: bool,
+        rank: BtreeChoiceRank,
+    },
+    InList {
+        provider: Arc<RuntimeBtreeIndex>,
+        column: String,
+        values: Vec<Value>,
+        ranges: Vec<Range>,
+        rank: BtreeChoiceRank,
+    },
+}
+
+impl RankedBtreeCandidate {
+    fn rank(&self) -> &BtreeChoiceRank {
+        match self {
+            Self::Range { rank, .. } | Self::InList { rank, .. } => rank,
+        }
+    }
+
+    fn rank_mut(&mut self) -> &mut BtreeChoiceRank {
+        match self {
+            Self::Range { rank, .. } | Self::InList { rank, .. } => rank,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Range { provider, .. } | Self::InList { provider, .. } => provider.name.as_str(),
+        }
+    }
+
+    fn provider(&self) -> &Arc<RuntimeBtreeIndex> {
+        match self {
+            Self::Range { provider, .. } | Self::InList { provider, .. } => provider,
+        }
+    }
+}
+
+fn btree_stats_column_value(value: &Value) -> Option<crate::storage::query::planner::ColumnValue> {
+    use crate::storage::query::planner::ColumnValue;
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(ColumnValue::Int(*n)),
+        Value::UnsignedInteger(n) => i64::try_from(*n).ok().map(ColumnValue::Int),
+        Value::Float(f) if f.is_finite() => Some(ColumnValue::Float(*f)),
+        Value::Text(s) => Some(ColumnValue::Text(s.to_string())),
+        _ => None,
+    }
+}
+
+fn estimate_eq_selectivity_from_stats(
+    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    column: &str,
+    value: &Value,
+) -> Option<f64> {
+    let col_stats = persisted
+        .table
+        .as_ref()
+        .and_then(|table| table.columns.iter().find(|c| c.name == column));
+    let mcv = persisted.mcvs.get(column);
+    if let (Some(mcv), Some(cv)) = (mcv, btree_stats_column_value(value)) {
+        if let Some(freq) = mcv.frequency_of(&cv) {
+            return Some(freq.clamp(0.0, 1.0));
+        }
+        if let Some(col) = col_stats {
+            if col.distinct_count > 0 {
+                let residual = (1.0 - mcv.total_frequency()).max(0.0);
+                let non_mcv_distinct = col.distinct_count.saturating_sub(mcv.len() as u64).max(1);
+                return Some((residual / non_mcv_distinct as f64).clamp(0.0, 1.0));
+            }
+        }
+    }
+    col_stats
+        .filter(|col| col.distinct_count > 0)
+        .map(|col| (1.0 / col.distinct_count as f64).clamp(0.0, 1.0))
+}
+
+fn filter_eq_literal_for_column<'a>(leaves: &[&'a Filter], column: &str) -> Option<&'a Value> {
+    leaves.iter().find_map(|leaf| match leaf {
+        Filter::Compare {
+            field: FieldRef::TableColumn {
+                column: candidate, ..
+            },
+            op: CompareOp::Eq,
+            value,
+        } if candidate == column => Some(value),
+        Filter::In {
+            field: FieldRef::TableColumn {
+                column: candidate, ..
+            },
+            values,
+        } if candidate == column && values.len() == 1 && !values[0].is_null() => Some(&values[0]),
+        _ => None,
+    })
+}
+
+fn estimate_range_rows_from_stats(
+    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    columns: &[String],
+    range: &Range,
+    leaves: &[&Filter],
+) -> Option<f64> {
+    let row_count = persisted.table.as_ref()?.row_count.max(1) as f64;
+    let exact_cols = if range.range_column {
+        range.matched_columns.saturating_sub(1)
+    } else {
+        range.matched_columns
+    };
+    let mut selectivity = 1.0f64;
+    let mut used_stats = false;
+    for col in columns.iter().take(exact_cols) {
+        if let Some(literal) = filter_eq_literal_for_column(leaves, col) {
+            if let Some(sel) = estimate_eq_selectivity_from_stats(persisted, col, literal) {
+                selectivity *= sel;
+                used_stats = true;
+            }
+        }
+    }
+    if range.range_column {
+        if let Some(range_col) = columns.get(exact_cols) {
+            let mut range_sel: Option<f64> = None;
+            if let Some(hist) = persisted.histograms.get(range_col) {
+                for leaf in leaves {
+                    match leaf {
+                        Filter::Between {
+                            field: FieldRef::TableColumn { column, .. },
+                            low,
+                            high,
+                        } if column == range_col => {
+                            let lo = btree_stats_column_value(low);
+                            let hi = btree_stats_column_value(high);
+                            let sel = hist.range_selectivity(lo.as_ref(), hi.as_ref());
+                            range_sel = Some(range_sel.map_or(sel, |cur| cur.min(sel)));
+                        }
+                        Filter::Compare {
+                            field: FieldRef::TableColumn { column, .. },
+                            op,
+                            value,
+                        } if column == range_col => {
+                            let cv = btree_stats_column_value(value);
+                            let sel = match op {
+                                CompareOp::Gt | CompareOp::Ge => {
+                                    hist.range_selectivity(cv.as_ref(), None)
+                                }
+                                CompareOp::Lt | CompareOp::Le => {
+                                    hist.range_selectivity(None, cv.as_ref())
+                                }
+                                _ => continue,
+                            };
+                            range_sel = Some(range_sel.map_or(sel, |cur| cur.min(sel)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(sel) = range_sel {
+                selectivity *= sel.clamp(0.0, 1.0);
+                used_stats = true;
+            } else if used_stats {
+                selectivity *= 0.25;
+            }
+        }
+    }
+    used_stats.then_some((row_count * selectivity).max(0.0))
+}
+
+fn estimate_in_rows_from_stats(
+    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    column: &str,
+    values: &[Value],
+) -> Option<f64> {
+    let row_count = persisted.table.as_ref()?.row_count.max(1) as f64;
+    let mut total_sel = 0.0f64;
+    let mut any_stats = false;
+    for value in values {
+        if let Some(sel) = estimate_eq_selectivity_from_stats(persisted, column, value) {
+            total_sel += sel;
+            any_stats = true;
+        }
+    }
+    any_stats.then_some((row_count * total_sel.min(1.0)).max(0.0))
+}
+
+fn execute_paged_btree_in_ranges(
+    provider: &RuntimeBtreeIndex,
+    ranges: &[Range],
+    rows_max: usize,
+    wide: bool,
+) -> crate::RedDBResult<(Option<HashCandidates>, bool)> {
+    let mut ids = Vec::new();
+    let mut parts = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let not_selective = std::cell::Cell::new(false);
+        match provider.lookup(range, false, wide, &not_selective, None)? {
+            Some(candidates) => {
+                ids.extend_from_slice(&candidates);
+                if ids.len() > rows_max {
+                    return Ok((None, true));
+                }
+                parts.push(candidates);
+            }
+            None => {
+                return Ok((None, not_selective.get()));
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok((Some(HashCandidates::owned(ids, Box::new(parts))), false))
+}
+
+impl RuntimeBtreeIndex {
+    fn is_unique_equality(&self, range: &Range) -> bool {
+        self.unique
+            && !range.range_column
+            && range.matched_columns == self.projection.columns.len()
+            && range.may_lack.is_empty()
+    }
+
+    fn probe_posting_count(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        range: &Range,
+        postings_max: usize,
+    ) -> Option<usize> {
+        if self.misses_rows(&range.may_lack) {
+            return None;
+        }
+        let (lower, upper) = (as_slices(&range.lower), as_slices(&range.upper));
+        if !admits_a_key(lower, upper) {
+            return Some(0);
+        }
+        let published = self.postings(store, manager, false)?;
+        let mut counted = 0usize;
+        let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
+        let mut cursor = published.ordered_range(lower, upper).ok()?;
+        while counted <= postings_max {
+            match cursor.next_posting(&mut posting) {
+                Ok(Some(_)) => counted += 1,
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        drop(cursor);
+        drop(published);
+        if counted <= postings_max {
+            let overlay = self.overlay.read();
+            if !overlay.scan_required.is_empty() {
+                return None;
+            }
+            for (_, ids) in overlay.postings.range::<[u8], _>((lower, upper)) {
+                counted = counted.saturating_add(ids.len());
+                if counted > postings_max {
+                    break;
+                }
+            }
+        }
+        Some(counted.min(postings_max.saturating_add(1)))
+    }
+
+    fn probe_in_posting_count(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        ranges: &[Range],
+        postings_max: usize,
+    ) -> Option<usize> {
+        let mut total = 0usize;
+        for range in ranges {
+            let remaining = postings_max.saturating_sub(total);
+            let count = self.probe_posting_count(store, manager, range, remaining)?;
+            total = total.saturating_add(count);
+            if total > postings_max {
+                return Some(postings_max.saturating_add(1));
+            }
+        }
+        Some(total)
+    }
+}
+
 const DISTINCT_ROWS_PER_GROUP: usize = 2;
 
 struct DistinctWalk<'a> {
@@ -2723,27 +3171,318 @@ impl BtreeCheckpoint {
 }
 
 impl IndexStore {
+    fn paged_btree_ranked_candidates(
+        &self,
+        collection: &str,
+        filter: &Filter,
+        order_by: &[OrderByClause],
+        include_in_lists: bool,
+        long_in: bool,
+    ) -> Vec<RankedBtreeCandidate> {
+        let providers: Vec<Arc<RuntimeBtreeIndex>> = self
+            .paged_btrees
+            .read()
+            .values()
+            .filter(|provider| provider.collection == collection)
+            .cloned()
+            .collect();
+        if providers.is_empty() {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<RankedBtreeCandidate> = Vec::new();
+        for provider in &providers {
+            if let Some(range) = Range::for_index(&provider.projection.columns, filter) {
+                let ordered = provider.supports_order(&range, order_by);
+                let rank = BtreeChoiceRank {
+                    is_unique_eq: provider.is_unique_equality(&range),
+                    exact_count: None,
+                    exceeds_cap: false,
+                    estimated_rows: None,
+                    ordered,
+                    is_range_choice: true,
+                    matched_columns: range.matched_columns,
+                    all_equality: !range.range_column,
+                    index_columns_len: provider.projection.columns.len(),
+                };
+                candidates.push(RankedBtreeCandidate::Range {
+                    provider: Arc::clone(provider),
+                    range,
+                    ordered,
+                    rank,
+                });
+            }
+        }
+
+        let leaves = conjuncts(filter);
+        if include_in_lists {
+            if let (Some(rows), Some(ref leaves)) =
+                (providers.first().and_then(|p| p.collection_rows()), &leaves)
+            {
+                let values_max = if long_in {
+                    (rows / IN_LOOKUP_ROWS_PER_VALUE).max(IN_LOOKUP_VALUES_MIN)
+                } else {
+                    IN_LOOKUP_VALUES_MIN
+                };
+                for leaf in leaves {
+                    if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
+                        continue;
+                    }
+                    let Some((field, values)) = equality_disjunction(leaf, values_max)
+                        .filter(|(_, values)| values.len() > 1)
+                    else {
+                        continue;
+                    };
+                    let FieldRef::TableColumn {
+                        column: field_col, ..
+                    } = field
+                    else {
+                        continue;
+                    };
+                    for provider in providers.iter().filter(|p| {
+                        p.projection.columns.first().map(String::as_str) == Some(field_col.as_str())
+                    }) {
+                        let mut ranges = Vec::with_capacity(values.len());
+                        let mut all_bound = true;
+                        for value in &values {
+                            let equal = Filter::Compare {
+                                field: field.clone(),
+                                op: CompareOp::Eq,
+                                value: value.clone(),
+                            };
+                            match Range::for_index(&provider.projection.columns, &equal) {
+                                Some(range) => ranges.push(range),
+                                None => {
+                                    all_bound = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !all_bound {
+                            continue;
+                        }
+                        fn lower_key(r: &Range) -> &[u8] {
+                            match &r.lower {
+                                Bound::Included(bytes) | Bound::Excluded(bytes) => bytes.as_slice(),
+                                Bound::Unbounded => &[],
+                            }
+                        }
+                        ranges.sort_by(|a, b| lower_key(a).cmp(lower_key(b)));
+                        ranges.dedup_by(|a, b| a.lower == b.lower && a.upper == b.upper);
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        let rank = BtreeChoiceRank {
+                            is_unique_eq: false,
+                            exact_count: None,
+                            exceeds_cap: false,
+                            estimated_rows: None,
+                            ordered: false,
+                            is_range_choice: false,
+                            matched_columns: 1,
+                            all_equality: true,
+                            index_columns_len: provider.projection.columns.len(),
+                        };
+                        candidates.push(RankedBtreeCandidate::InList {
+                            provider: Arc::clone(provider),
+                            column: field_col.clone(),
+                            values: values.clone(),
+                            ranges,
+                            rank,
+                        });
+                    }
+                }
+            }
+        }
+
+        if candidates.len() <= 1 {
+            return candidates;
+        }
+        let has_unique_eq = candidates.iter().any(|c| c.rank().is_unique_eq);
+        if !has_unique_eq {
+            let store_and_manager = candidates
+                .first()
+                .and_then(|c| c.provider().runtime.upgrade())
+                .and_then(|inner| {
+                    let store = inner.db.snapshot().store();
+                    let manager = store.get_collection(collection)?;
+                    Some((store, manager))
+                });
+            if let Some((store, manager)) = store_and_manager {
+                for candidate in &mut candidates {
+                    let probed = match candidate {
+                        RankedBtreeCandidate::Range {
+                            provider, range, ..
+                        } => provider.probe_posting_count(
+                            &store,
+                            &manager,
+                            range,
+                            SELECTIVITY_PROBE_POSTINGS_MAX,
+                        ),
+                        RankedBtreeCandidate::InList {
+                            provider, ranges, ..
+                        } => provider.probe_in_posting_count(
+                            &store,
+                            &manager,
+                            ranges,
+                            SELECTIVITY_PROBE_POSTINGS_MAX,
+                        ),
+                    };
+                    if let Some(count) = probed {
+                        if count <= SELECTIVITY_PROBE_POSTINGS_MAX {
+                            candidate.rank_mut().exact_count = Some(count);
+                        } else {
+                            candidate.rank_mut().exceeds_cap = true;
+                        }
+                    }
+                }
+                let any_exact = candidates.iter().any(|c| c.rank().exact_count.is_some());
+                let capped_count = candidates.iter().filter(|c| c.rank().exceeds_cap).count();
+                if !any_exact && capped_count >= 2 {
+                    let persisted = crate::storage::query::planner::stats_catalog::load_table_stats(
+                        &store, collection,
+                    );
+                    let mut any_estimated = false;
+                    if let Some(ref leaves) = leaves {
+                        for candidate in &mut candidates {
+                            let est = match candidate {
+                                RankedBtreeCandidate::Range {
+                                    provider, range, ..
+                                } => estimate_range_rows_from_stats(
+                                    &persisted,
+                                    &provider.projection.columns,
+                                    range,
+                                    leaves,
+                                ),
+                                RankedBtreeCandidate::InList { column, values, .. } => {
+                                    estimate_in_rows_from_stats(&persisted, column, values)
+                                }
+                            };
+                            if est.is_some() {
+                                any_estimated = true;
+                                candidate.rank_mut().estimated_rows = est;
+                            }
+                        }
+                    }
+                    if !any_estimated {
+                        for candidate in &mut candidates {
+                            if !candidate.rank().exceeds_cap {
+                                continue;
+                            }
+                            let probed = match candidate {
+                                RankedBtreeCandidate::Range {
+                                    provider, range, ..
+                                } => provider.probe_posting_count(
+                                    &store,
+                                    &manager,
+                                    range,
+                                    SELECTIVITY_PROBE_POSTINGS_ADAPTIVE_MAX,
+                                ),
+                                RankedBtreeCandidate::InList {
+                                    provider, ranges, ..
+                                } => provider.probe_in_posting_count(
+                                    &store,
+                                    &manager,
+                                    ranges,
+                                    SELECTIVITY_PROBE_POSTINGS_ADAPTIVE_MAX,
+                                ),
+                            };
+                            if let Some(count) = probed {
+                                if count <= SELECTIVITY_PROBE_POSTINGS_ADAPTIVE_MAX {
+                                    candidate.rank_mut().exact_count = Some(count);
+                                    candidate.rank_mut().exceeds_cap = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        candidates.sort_by(|left, right| {
+            left.rank()
+                .cmp_with_name(left.name(), right.rank(), right.name())
+        });
+        candidates
+    }
+
+    pub(crate) fn probe_paged_btree_eq_count(
+        &self,
+        collection: &str,
+        column: &str,
+        value: &Value,
+        postings_max: usize,
+    ) -> Option<(usize, bool)> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return None;
+        }
+        let provider = self
+            .paged_btrees
+            .read()
+            .values()
+            .find(|p| {
+                p.collection == collection
+                    && p.projection.columns.first().map(String::as_str) == Some(column)
+            })
+            .cloned()?;
+        let equal = Filter::Compare {
+            field: FieldRef::column("", column),
+            op: CompareOp::Eq,
+            value: value.clone(),
+        };
+        let range = Range::for_index(&provider.projection.columns, &equal)?;
+        let inner = provider.runtime.upgrade()?;
+        let store = inner.db.snapshot().store();
+        let manager = store.get_collection(collection)?;
+        let count = provider.probe_posting_count(&store, &manager, &range, postings_max)?;
+        Some((count.min(postings_max), count > postings_max))
+    }
+
+    pub(crate) fn best_paged_btree_probe_count(
+        &self,
+        collection: &str,
+        filter: &Filter,
+        postings_max: usize,
+    ) -> Option<(usize, bool)> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return None;
+        }
+        let candidates = self.paged_btree_ranked_candidates(collection, filter, &[], true, false);
+        let best = candidates.first()?;
+        if best.rank().is_unique_eq {
+            return Some((1, false));
+        }
+        if let Some(exact) = best.rank().exact_count {
+            return Some((exact.min(postings_max), exact > postings_max));
+        }
+        let inner = best.provider().runtime.upgrade()?;
+        let store = inner.db.snapshot().store();
+        let manager = store.get_collection(collection)?;
+        let count = match best {
+            RankedBtreeCandidate::Range {
+                provider, range, ..
+            } => provider.probe_posting_count(&store, &manager, range, postings_max)?,
+            RankedBtreeCandidate::InList {
+                provider, ranges, ..
+            } => provider.probe_in_posting_count(&store, &manager, ranges, postings_max)?,
+        };
+        Some((count.min(postings_max), count > postings_max))
+    }
+
     fn paged_btree_choices(
         &self,
         collection: &str,
         filter: &Filter,
     ) -> Vec<(Arc<RuntimeBtreeIndex>, Range)> {
-        let mut choices: Vec<_> = self
-            .paged_btrees
-            .read()
-            .values()
-            .filter(|provider| provider.collection == collection)
-            .filter_map(|provider| {
-                Range::for_index(&provider.projection.columns, filter)
-                    .map(|range| (Arc::clone(provider), range))
+        self.paged_btree_ranked_candidates(collection, filter, &[], false, false)
+            .into_iter()
+            .filter_map(|candidate| match candidate {
+                RankedBtreeCandidate::Range {
+                    provider, range, ..
+                } => Some((provider, range)),
+                RankedBtreeCandidate::InList { .. } => None,
             })
-            .collect();
-        choices.sort_by(|(left, left_range), (right, right_range)| {
-            (right_range.matched_columns, right.projection.columns.len())
-                .cmp(&(left_range.matched_columns, left.projection.columns.len()))
-                .then_with(|| left.name.cmp(&right.name))
-        });
-        choices
+            .collect()
     }
 
     pub(super) fn paged_btree_checkpoint(&self) -> BtreeCheckpoint {
@@ -2899,16 +3638,39 @@ impl IndexStore {
         if self.paged_btrees.read().is_empty() {
             return Ok(None);
         }
-        for (provider, range) in self.paged_btree_choices(collection, filter) {
-            let not_selective = std::cell::Cell::new(false);
-            match provider.lookup(&range, false, false, &not_selective, None)? {
-                Some(candidates) => return Ok(Some(candidates)),
-                None if not_selective.get() => {}
-                None => break,
+        let candidates = self.paged_btree_ranked_candidates(collection, filter, &[], true, true);
+        let rows_max = candidates
+            .first()
+            .and_then(|c| c.provider().collection_rows())
+            .map(|rows| candidates_max(rows, false));
+        for candidate in candidates {
+            match candidate {
+                RankedBtreeCandidate::Range {
+                    provider, range, ..
+                } => {
+                    let not_selective = std::cell::Cell::new(false);
+                    match provider.lookup(&range, false, false, &not_selective, None)? {
+                        Some(ids) => return Ok(Some(ids)),
+                        None if not_selective.get() => {}
+                        None => break,
+                    }
+                }
+                RankedBtreeCandidate::InList {
+                    provider, ranges, ..
+                } => {
+                    let Some(limit) = rows_max else {
+                        continue;
+                    };
+                    let (found, not_selective) =
+                        execute_paged_btree_in_ranges(&provider, &ranges, limit, false)?;
+                    if let Some(ids) = found {
+                        return Ok(Some(ids));
+                    }
+                    if !not_selective {
+                        break;
+                    }
+                }
             }
-        }
-        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, true, false)? {
-            return Ok(Some(ids));
         }
         self.paged_btree_skip_scan(collection, filter)
     }
@@ -3005,135 +3767,6 @@ impl IndexStore {
         Some(Err(()))
     }
 
-    fn paged_btree_in_lookup(
-        &self,
-        collection: &str,
-        filter: &Filter,
-        long: bool,
-        wide: bool,
-    ) -> crate::RedDBResult<Option<HashCandidates>> {
-        let Some(leaves) = conjuncts(filter) else {
-            return Ok(None);
-        };
-        let (rows, collection_providers) = {
-            let guard = self.paged_btrees.read();
-            let mut rows = None;
-            let mut providers = Vec::new();
-            for provider in guard.values() {
-                if provider.collection == collection {
-                    if rows.is_none() {
-                        rows = provider.collection_rows();
-                    }
-                    providers.push(Arc::clone(provider));
-                }
-            }
-            (rows, providers)
-        };
-        let Some(rows) = rows else {
-            return Ok(None);
-        };
-        let rows_max = candidates_max(rows, wide);
-        let values_max = if long {
-            (rows / IN_LOOKUP_ROWS_PER_VALUE).max(IN_LOOKUP_VALUES_MIN)
-        } else {
-            IN_LOOKUP_VALUES_MIN
-        };
-        for leaf in leaves {
-            if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
-                continue;
-            }
-            let Some((field, values)) =
-                equality_disjunction(leaf, values_max).filter(|(_, values)| !values.is_empty())
-            else {
-                continue;
-            };
-            let FieldRef::TableColumn {
-                column: field_col, ..
-            } = field
-            else {
-                continue;
-            };
-            let mut matching_providers: Vec<&Arc<RuntimeBtreeIndex>> = collection_providers
-                .iter()
-                .filter(|p| {
-                    p.projection.columns.first().map(String::as_str) == Some(field_col.as_str())
-                })
-                .collect();
-            if matching_providers.is_empty() {
-                continue;
-            }
-            matching_providers.sort_by(|left, right| {
-                right
-                    .projection
-                    .columns
-                    .len()
-                    .cmp(&left.projection.columns.len())
-                    .then_with(|| left.name.cmp(&right.name))
-            });
-            for provider in matching_providers {
-                let mut ranges = Vec::with_capacity(values.len());
-                let mut all_bound = true;
-                for value in &values {
-                    let equal = Filter::Compare {
-                        field: field.clone(),
-                        op: CompareOp::Eq,
-                        value: value.clone(),
-                    };
-                    match Range::for_index(&provider.projection.columns, &equal) {
-                        Some(range) => ranges.push(range),
-                        None => {
-                            all_bound = false;
-                            break;
-                        }
-                    }
-                }
-                if !all_bound {
-                    continue;
-                }
-                fn lower_key(r: &Range) -> &[u8] {
-                    match &r.lower {
-                        Bound::Included(bytes) | Bound::Excluded(bytes) => bytes.as_slice(),
-                        Bound::Unbounded => &[],
-                    }
-                }
-                ranges.sort_by(|a, b| lower_key(a).cmp(lower_key(b)));
-                ranges.dedup_by(|a, b| a.lower == b.lower && a.upper == b.upper);
-
-                let mut ids = Vec::new();
-                let mut parts = Vec::with_capacity(ranges.len());
-                let mut complete = true;
-                let mut any_not_selective = false;
-                for range in &ranges {
-                    let not_selective = std::cell::Cell::new(false);
-                    match provider.lookup(range, false, wide, &not_selective, None)? {
-                        Some(candidates) => {
-                            ids.extend_from_slice(&candidates);
-                            if ids.len() > rows_max {
-                                complete = false;
-                                break;
-                            }
-                            parts.push(candidates);
-                        }
-                        None => {
-                            any_not_selective = not_selective.get();
-                            complete = false;
-                            break;
-                        }
-                    }
-                }
-                if complete {
-                    ids.sort_unstable();
-                    ids.dedup();
-                    return Ok(Some(HashCandidates::owned(ids, Box::new(parts))));
-                }
-                if !any_not_selective {
-                    break;
-                }
-            }
-        }
-        Ok(None)
-    }
-
     pub(crate) fn paged_btree_distinct_groups(
         &self,
         collection: &str,
@@ -3210,15 +3843,41 @@ impl IndexStore {
         if self.paged_btrees.read().is_empty() {
             return Ok(None);
         }
-        for (provider, range) in self.paged_btree_choices(collection, filter) {
-            let not_selective = std::cell::Cell::new(false);
-            match provider.lookup(&range, false, true, &not_selective, None)? {
-                Some(candidates) => return Ok(Some(candidates)),
-                None if not_selective.get() => {}
-                None => break,
+        let candidates = self.paged_btree_ranked_candidates(collection, filter, &[], true, true);
+        let rows_max = candidates
+            .first()
+            .and_then(|c| c.provider().collection_rows())
+            .map(|rows| candidates_max(rows, true));
+        for candidate in candidates {
+            match candidate {
+                RankedBtreeCandidate::Range {
+                    provider, range, ..
+                } => {
+                    let not_selective = std::cell::Cell::new(false);
+                    match provider.lookup(&range, false, true, &not_selective, None)? {
+                        Some(ids) => return Ok(Some(ids)),
+                        None if not_selective.get() => {}
+                        None => break,
+                    }
+                }
+                RankedBtreeCandidate::InList {
+                    provider, ranges, ..
+                } => {
+                    let Some(limit) = rows_max else {
+                        continue;
+                    };
+                    let (found, not_selective) =
+                        execute_paged_btree_in_ranges(&provider, &ranges, limit, true)?;
+                    if let Some(ids) = found {
+                        return Ok(Some(ids));
+                    }
+                    if !not_selective {
+                        break;
+                    }
+                }
             }
         }
-        self.paged_btree_in_lookup(collection, filter, true, true)
+        Ok(None)
     }
 
     pub(super) fn paged_btree_lookup_with_rows(
@@ -3234,25 +3893,51 @@ impl IndexStore {
         if self.paged_btrees.read().is_empty() {
             return Ok((None, false));
         }
-        for (provider, range) in self.paged_btree_choices(collection, filter) {
-            let ordered = provider.supports_order(&range, order_by);
-            let not_selective = std::cell::Cell::new(false);
-            match provider.lookup_with_rows(
-                &range,
-                ordered,
-                false,
-                &not_selective,
-                None,
-                reuse.as_deref_mut(),
-                None,
-            )? {
-                Some(candidates) => return Ok((Some(candidates), ordered)),
-                None if not_selective.get() => {}
-                None => break,
+        let candidates =
+            self.paged_btree_ranked_candidates(collection, filter, order_by, true, false);
+        let rows_max = candidates
+            .first()
+            .and_then(|c| c.provider().collection_rows())
+            .map(|rows| candidates_max(rows, false));
+        for candidate in candidates {
+            match candidate {
+                RankedBtreeCandidate::Range {
+                    provider,
+                    range,
+                    ordered,
+                    ..
+                } => {
+                    let not_selective = std::cell::Cell::new(false);
+                    match provider.lookup_with_rows(
+                        &range,
+                        ordered,
+                        false,
+                        &not_selective,
+                        None,
+                        reuse.as_deref_mut(),
+                        None,
+                    )? {
+                        Some(ids) => return Ok((Some(ids), ordered)),
+                        None if not_selective.get() => {}
+                        None => break,
+                    }
+                }
+                RankedBtreeCandidate::InList {
+                    provider, ranges, ..
+                } => {
+                    let Some(limit) = rows_max else {
+                        continue;
+                    };
+                    let (found, not_selective) =
+                        execute_paged_btree_in_ranges(&provider, &ranges, limit, false)?;
+                    if let Some(ids) = found {
+                        return Ok((Some(ids), false));
+                    }
+                    if !not_selective {
+                        break;
+                    }
+                }
             }
-        }
-        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, false, false)? {
-            return Ok((Some(ids), false));
         }
         Ok((self.paged_btree_skip_scan(collection, filter)?, false))
     }
@@ -5371,6 +6056,7 @@ impl RedDBRuntime {
                 runtime: Arc::downgrade(&self.inner),
                 collection: index.collection.clone(),
                 name: index.name.clone(),
+                unique: index.unique,
                 identity,
                 old_entries: parking_lot::RwLock::new(old_entries),
                 projection,
@@ -6386,9 +7072,21 @@ mod tests {
         let (_directory, runtime, _options) = fixture();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         deny_scan(&runtime);
+        POINT_FETCHES.set(0);
+        let mut covered = ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5",
+        );
+        covered.sort_unstable();
+        assert_eq!(covered, vec![3, 4, 5]);
+        assert_eq!(
+            POINT_FETCHES.get(),
+            0,
+            "covering SELECT id should avoid heap fetches"
+        );
         for (end, expected_fetches) in [(5, 3), (8, 12)] {
             POINT_FETCHES.set(0);
-            let sql = format!("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
+            let sql = format!("SELECT id, payload FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, (3..=end).collect::<Vec<_>>());
@@ -6404,7 +7102,7 @@ mod tests {
             ("label LIKE 'key-0%'", (0..10).collect(), 20),
         ] {
             POINT_FETCHES.set(0);
-            let sql = format!("SELECT id FROM ordered_rows WHERE {filter}");
+            let sql = format!("SELECT id, payload FROM ordered_rows WHERE {filter}");
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, expected, "{sql}");
@@ -6873,7 +7571,14 @@ mod tests {
                 .expect("lookup")
                 .map(|candidates| candidates.len())
         };
-        runtime.exec("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE");
+        runtime
+            .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
+            .expect("declare");
+        assert!(runtime
+            .db()
+            .store()
+            .secondary_index_root("ordered_rows", "ordered_label_id")
+            .is_some());
         assert_eq!(lookup(&runtime), Some(1));
         runtime
             .db()
@@ -6887,7 +7592,13 @@ mod tests {
         drop(runtime);
 
         let runtime = open(&options);
-        assert_eq!(lookup(&runtime), None);
+        assert_eq!(
+            runtime
+                .db()
+                .store()
+                .secondary_index_root("ordered_rows", "ordered_label_id"),
+            None
+        );
         assert_eq!(
             ids(
                 &runtime,
@@ -6896,6 +7607,11 @@ mod tests {
             vec![5]
         );
         runtime.flush().expect("checkpoint");
+        assert!(runtime
+            .db()
+            .store()
+            .secondary_index_root("ordered_rows", "ordered_label_id")
+            .is_some());
         assert_eq!(lookup(&runtime), Some(1));
     }
 
@@ -9767,5 +10483,219 @@ mod tests {
             grouped.groups[2].1.sum,
             NumericSum::Int(base_sum_per_group + 5000)
         );
+    }
+
+    #[test]
+    fn paged_btree_selectivity_ranking_beats_alphabetical_order_and_in_lists() {
+        let directory = tempfile::tempdir().expect("skewed btree fixture dir");
+        let options = RedDBOptions::persistent(directory.path().join("skewed_btree.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+
+        for sql in [
+            "CREATE TABLE turn_items (
+                turn_item_id TEXT,
+                thread_id TEXT,
+                run_id TEXT,
+                node_id TEXT,
+                type TEXT,
+                status TEXT
+            )",
+            "CREATE INDEX idx_a_thread_id ON turn_items (thread_id) USING BTREE",
+            "CREATE INDEX idx_b_type ON turn_items (type) USING BTREE",
+            "CREATE INDEX idx_c_run_id ON turn_items (run_id) USING BTREE",
+            "CREATE INDEX idx_d_node_id ON turn_items (node_id) USING BTREE",
+            "CREATE UNIQUE INDEX idx_z_turn_item_id ON turn_items (turn_item_id) USING BTREE",
+            "CREATE TABLE orchestration_events (
+                event_id INTEGER,
+                aggregate_kind TEXT,
+                stream_id TEXT,
+                stream_version INTEGER
+            )",
+            "CREATE INDEX idx_a_aggregate_kind ON orchestration_events (aggregate_kind) USING BTREE",
+            "CREATE INDEX idx_z_stream_id ON orchestration_events (stream_id) USING BTREE",
+            "CREATE INDEX idx_z_stream_version ON orchestration_events (stream_version) USING BTREE",
+        ] {
+            seed.execute_query(sql).expect(sql);
+        }
+        for chunk_start in (0..2_000usize).step_by(200) {
+            let items = (chunk_start..chunk_start + 200)
+                .map(|i| {
+                    let thread = if i < 1_000 {
+                        "thread-hot".to_string()
+                    } else {
+                        format!("thread-{}", i / 5)
+                    };
+                    let item_type = if i < 5 {
+                        "run_interrupt_request"
+                    } else if i % 2 == 0 {
+                        "user_message"
+                    } else if i % 3 == 0 {
+                        "tool_call"
+                    } else if i % 5 == 0 {
+                        "assistant_message"
+                    } else {
+                        "text_delta"
+                    };
+                    let status = if i % 3 == 0 {
+                        "cancelled"
+                    } else if i % 2 == 0 {
+                        "completed"
+                    } else {
+                        "running"
+                    };
+                    format!(
+                        "('item-{i}', '{thread}', 'run-{}', 'node-{i}', '{item_type}', '{status}')",
+                        i / 5
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            seed.execute_query(&format!(
+                "INSERT INTO turn_items (turn_item_id, thread_id, run_id, node_id, type, status) VALUES {items}"
+            ))
+            .expect("insert turn_items");
+
+            let events = (chunk_start..chunk_start + 200)
+                .map(|i| {
+                    let kind = if i % 2 == 0 { "thread" } else { "run" };
+                    format!("({i}, '{kind}', 'stream-{}', {})", i / 5, (i % 5) + 1)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            seed.execute_query(&format!(
+                "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version) VALUES {events}"
+            ))
+            .expect("insert orchestration_events");
+        }
+        seed.checkpoint().expect("checkpoint seed");
+        drop(seed);
+
+        for phase in ["without_analyze", "with_analyze"] {
+            let runtime = open(&options);
+            runtime
+                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            if phase == "with_analyze" {
+                runtime
+                    .execute_query("ANALYZE turn_items")
+                    .expect("analyze turn_items");
+                runtime
+                    .execute_query("ANALYZE orchestration_events")
+                    .expect("analyze orchestration_events");
+                use crate::storage::query::planner::stats_provider::CatalogStatsProvider;
+                use crate::storage::query::planner::StatsProvider;
+                let db = runtime.db();
+                let stats_provider = CatalogStatsProvider::from_db(db.as_ref());
+                assert!(
+                    stats_provider
+                        .index_stats("turn_items", "thread_id")
+                        .is_some(),
+                    "ANALYZE must persist turn_items stats before NoScan"
+                );
+            }
+            deny_scan_table(&runtime, "turn_items");
+            deny_scan_table(&runtime, "orchestration_events");
+            let pk_filter = Filter::And(
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("turn_items", "thread_id"),
+                    op: reddb_rql::ast::CompareOp::Eq,
+                    value: Value::text("thread-hot"),
+                }),
+                Box::new(Filter::Compare {
+                    field: FieldRef::column("turn_items", "turn_item_id"),
+                    op: reddb_rql::ast::CompareOp::Eq,
+                    value: Value::text("item-42"),
+                }),
+            );
+            let choices = runtime
+                .index_store_ref()
+                .paged_btree_choices("turn_items", &pk_filter);
+            assert_eq!(
+                choices.first().expect("ranked choice").0.name,
+                "idx_z_turn_item_id",
+                "{phase}: UNIQUE equality must outrank alphabetical idx_a_thread_id"
+            );
+            POINT_FETCHES.set(0);
+            let p1 = runtime
+                .execute_query(
+                    "SELECT turn_item_id FROM turn_items
+                     WHERE thread_id = 'thread-hot'
+                       AND type = 'run_interrupt_request'
+                       AND status <> 'cancelled'",
+                )
+                .expect("pattern 1");
+            assert_eq!(p1.result.records.len(), 3, "{phase}: pattern 1 count");
+            assert!(
+                POINT_FETCHES.get() <= 20,
+                "{phase}: pattern 1 fetched {} rows (expected <= 20, not 1,000)",
+                POINT_FETCHES.get()
+            );
+            POINT_FETCHES.set(0);
+            let p2 = runtime
+                .execute_query(
+                    "SELECT turn_item_id FROM turn_items
+                     WHERE run_id IN ('run-2', 'run-3', 'run-4', 'run-5', 'run-6')
+                       AND thread_id = 'thread-hot'
+                       AND type = 'user_message'",
+                )
+                .expect("pattern 2");
+            assert!(
+                !p2.result.records.is_empty(),
+                "{phase}: pattern 2 non-empty"
+            );
+            assert!(
+                POINT_FETCHES.get() <= 60,
+                "{phase}: pattern 2 fetched {} rows (expected <= 60, not 1,000)",
+                POINT_FETCHES.get()
+            );
+            POINT_FETCHES.set(0);
+            let p3 = runtime
+                .execute_query(
+                    "SELECT turn_item_id FROM turn_items
+                     WHERE node_id IN ('node-42') AND thread_id = 'thread-hot'",
+                )
+                .expect("pattern 3");
+            assert_eq!(p3.result.records.len(), 1, "{phase}: pattern 3 count");
+            assert!(
+                POINT_FETCHES.get() <= 4,
+                "{phase}: pattern 3 fetched {} rows (expected <= 4)",
+                POINT_FETCHES.get()
+            );
+            POINT_FETCHES.set(0);
+            let p4 = runtime
+                .execute_query(
+                    "SELECT event_id, stream_version FROM orchestration_events
+                     WHERE aggregate_kind = 'thread' AND stream_id = 'stream-4'
+                     ORDER BY stream_version DESC LIMIT 1",
+                )
+                .expect("pattern 4");
+            assert_eq!(p4.result.records.len(), 1, "{phase}: pattern 4 count");
+            assert_eq!(
+                p4.result.records[0].get("stream_version"),
+                Some(&Value::Integer(5)),
+                "{phase}: pattern 4 max stream_version"
+            );
+            assert!(
+                POINT_FETCHES.get() <= 20,
+                "{phase}: pattern 4 fetched {} rows (expected <= 20, not 1,000)",
+                POINT_FETCHES.get()
+            );
+            POINT_FETCHES.set(0);
+            let p5 = runtime
+                .execute_query(
+                    "SELECT turn_item_id FROM turn_items
+                     WHERE thread_id = 'thread-hot' AND turn_item_id = 'item-42'
+                     LIMIT 1",
+                )
+                .expect("pattern 5");
+            assert_eq!(p5.result.records.len(), 1, "{phase}: pattern 5 count");
+            assert!(
+                POINT_FETCHES.get() <= 4,
+                "{phase}: pattern 5 fetched {} rows (expected <= 4)",
+                POINT_FETCHES.get()
+            );
+        }
     }
 }

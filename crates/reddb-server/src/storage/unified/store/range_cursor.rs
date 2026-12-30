@@ -10,55 +10,104 @@ pub(crate) struct RangeCursor {
 
 impl RangeCursor {
     const BINARY_MAGIC: [u8; 2] = *b"RC";
-    const BINARY_FLAG_NO_TAIL: u8 = 0;
-    const BINARY_FLAG_WITH_TAIL: u8 = 1;
+    const BINARY_FLAG_HAS_TAIL: u8 = 1 << 0;
+    const BINARY_FLAG_HAS_COMMITTED_LSN: u8 = 1 << 1;
+    const BINARY_KNOWN_FLAGS: u8 = Self::BINARY_FLAG_HAS_TAIL | Self::BINARY_FLAG_HAS_COMMITTED_LSN;
     const BINARY_HEADER_LEN: usize = 2 + 1 + 8 + 8 + 8;
+    const BINARY_TAIL_LEN: usize = 32;
+    const BINARY_COMMITTED_LSN_LEN: usize = 8;
 
     pub(super) fn key(collection: &str, range_id: u64) -> String {
         format!("{range_id}/{collection}")
     }
 
     pub(super) fn encode_binary(self) -> Vec<u8> {
-        let len = Self::BINARY_HEADER_LEN + if self.tail.is_some() { 32 } else { 0 };
-        let mut out = Vec::with_capacity(len);
+        self.encode_binary_v2(0)
+    }
+
+    pub(super) fn encode_binary_v2(self, committed_lsn: u64) -> Vec<u8> {
+        let has_tail = self.tail.is_some();
+        let has_committed = committed_lsn > 0;
+        let expected_len = Self::BINARY_HEADER_LEN
+            + usize::from(has_tail) * Self::BINARY_TAIL_LEN
+            + usize::from(has_committed) * Self::BINARY_COMMITTED_LSN_LEN;
+        let mut flags = 0u8;
+        if has_tail {
+            flags |= Self::BINARY_FLAG_HAS_TAIL;
+        }
+        if has_committed {
+            flags |= Self::BINARY_FLAG_HAS_COMMITTED_LSN;
+        }
+        let mut out = Vec::with_capacity(expected_len);
         out.extend_from_slice(&Self::BINARY_MAGIC);
-        out.push(if self.tail.is_some() {
-            Self::BINARY_FLAG_WITH_TAIL
-        } else {
-            Self::BINARY_FLAG_NO_TAIL
-        });
+        out.push(flags);
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.term.to_le_bytes());
         out.extend_from_slice(&self.lsn.to_le_bytes());
         if let Some(tail) = self.tail {
             out.extend_from_slice(&tail);
         }
+        if has_committed {
+            out.extend_from_slice(&committed_lsn.to_le_bytes());
+        }
+        assert_eq!(
+            out.len(),
+            expected_len,
+            "invariant: RangeCursor binary encoding length matches header and flags"
+        );
         out
     }
 
-    pub(super) fn decode_binary(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn decode_binary_v2(bytes: &[u8]) -> Option<(Self, u64)> {
         if bytes.len() < Self::BINARY_HEADER_LEN || bytes[..2] != Self::BINARY_MAGIC {
             return None;
         }
         let flags = bytes[2];
-        let tail = match flags {
-            Self::BINARY_FLAG_NO_TAIL if bytes.len() == Self::BINARY_HEADER_LEN => None,
-            Self::BINARY_FLAG_WITH_TAIL if bytes.len() == Self::BINARY_HEADER_LEN + 32 => {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&bytes[Self::BINARY_HEADER_LEN..]);
-                Some(hash)
-            }
-            _ => return None,
-        };
+        if (flags & !Self::BINARY_KNOWN_FLAGS) != 0 {
+            return None;
+        }
+        let has_tail = (flags & Self::BINARY_FLAG_HAS_TAIL) != 0;
+        let has_committed = (flags & Self::BINARY_FLAG_HAS_COMMITTED_LSN) != 0;
+        let expected_len = Self::BINARY_HEADER_LEN
+            + usize::from(has_tail) * Self::BINARY_TAIL_LEN
+            + usize::from(has_committed) * Self::BINARY_COMMITTED_LSN_LEN;
+        if bytes.len() != expected_len {
+            return None;
+        }
         let epoch = u64::from_le_bytes(bytes[3..11].try_into().ok()?);
         let term = u64::from_le_bytes(bytes[11..19].try_into().ok()?);
         let lsn = u64::from_le_bytes(bytes[19..27].try_into().ok()?);
-        Some(Self {
-            epoch,
-            term,
-            lsn,
-            tail,
-        })
+        let mut offset = Self::BINARY_HEADER_LEN;
+        let tail = if has_tail {
+            let mut hash = [0u8; Self::BINARY_TAIL_LEN];
+            hash.copy_from_slice(&bytes[offset..offset + Self::BINARY_TAIL_LEN]);
+            offset += Self::BINARY_TAIL_LEN;
+            Some(hash)
+        } else {
+            None
+        };
+        let committed_lsn = if has_committed {
+            u64::from_le_bytes(
+                bytes[offset..offset + Self::BINARY_COMMITTED_LSN_LEN]
+                    .try_into()
+                    .ok()?,
+            )
+        } else {
+            0
+        };
+        Some((
+            Self {
+                epoch,
+                term,
+                lsn,
+                tail,
+            },
+            committed_lsn,
+        ))
+    }
+
+    pub(super) fn decode_binary(bytes: &[u8]) -> Option<Self> {
+        Self::decode_binary_v2(bytes).map(|(cursor, _)| cursor)
     }
 
     pub(super) fn encode(self) -> String {
@@ -85,6 +134,16 @@ impl RangeCursor {
         })
     }
 }
+
+const _: () = assert!(RangeCursor::BINARY_HEADER_LEN == 27);
+const _: () = assert!(RangeCursor::BINARY_HEADER_LEN + RangeCursor::BINARY_TAIL_LEN == 59);
+const _: () = assert!(RangeCursor::BINARY_HEADER_LEN + RangeCursor::BINARY_COMMITTED_LSN_LEN == 35);
+const _: () = assert!(
+    RangeCursor::BINARY_HEADER_LEN
+        + RangeCursor::BINARY_TAIL_LEN
+        + RangeCursor::BINARY_COMMITTED_LSN_LEN
+        == 67
+);
 
 #[cfg(test)]
 mod tests {
@@ -171,5 +230,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.range_cursor("legacy_items", 3).unwrap(), Some(legacy));
+        assert_eq!(
+            store
+                .range_cursor_with_committed_lsn("legacy_items", 3)
+                .expect("read legacy text cursor"),
+            Some((legacy, 0))
+        );
+    }
+
+    #[test]
+    fn binary_cursor_v2_committed_lsn_roundtrips_and_preserves_legacy_v1_layout() {
+        for (lsn, expected_flag, expected_len) in [(41, 0x00u8, 27usize), (42, 0x01u8, 59usize)] {
+            let expected = cursor(lsn);
+            let encoded = expected.encode_binary_v2(0);
+            assert_eq!(encoded, expected.encode_binary());
+            assert_eq!(encoded[2], expected_flag);
+            assert_eq!(encoded.len(), expected_len);
+            assert_eq!(RangeCursor::decode_binary_v2(&encoded), Some((expected, 0)));
+            assert_eq!(RangeCursor::decode_binary(&encoded), Some(expected));
+        }
+        for (lsn, committed_lsn, expected_flag, expected_len) in
+            [(41, 39, 0x02u8, 35usize), (42, 42, 0x03u8, 67usize)]
+        {
+            let expected = cursor(lsn);
+            let encoded = expected.encode_binary_v2(committed_lsn);
+            assert_eq!(encoded[2], expected_flag);
+            assert_eq!(encoded.len(), expected_len);
+            assert_eq!(
+                RangeCursor::decode_binary_v2(&encoded),
+                Some((expected, committed_lsn))
+            );
+            assert_eq!(RangeCursor::decode_binary(&encoded), Some(expected));
+            assert_eq!(
+                RangeCursor::decode_binary_v2(&encoded[..encoded.len() - 1]),
+                None
+            );
+            let mut extended = encoded.clone();
+            extended.push(0);
+            assert_eq!(RangeCursor::decode_binary_v2(&extended), None);
+        }
+        let mut unknown_flag = cursor(41).encode_binary_v2(39);
+        unknown_flag[2] = 0x04;
+        assert_eq!(RangeCursor::decode_binary_v2(&unknown_flag), None);
+    }
+
+    #[test]
+    fn store_range_cursor_preserves_and_monotonically_advances_committed_lsn() {
+        let store = UnifiedStore::new();
+        assert_eq!(
+            store
+                .range_committed_lsn("orders", 7)
+                .expect("read initial committed_lsn"),
+            0
+        );
+        assert_eq!(
+            store
+                .stage_range_committed_lsn("orders", 7, 10)
+                .expect("advance absent cursor"),
+            0
+        );
+        store
+            .stage_range_cursor_with_committed_lsn("orders", 7, Some((cursor(42), 40)))
+            .expect("stage cursor v2");
+        assert_eq!(
+            store
+                .range_cursor_with_committed_lsn("orders", 7)
+                .expect("read cursor v2"),
+            Some((cursor(42), 40))
+        );
+        assert_eq!(
+            store
+                .range_committed_lsn("orders", 7)
+                .expect("read committed_lsn"),
+            40
+        );
+        store
+            .stage_range_cursor("orders", 7, Some(cursor(45)))
+            .expect("update cursor");
+        assert_eq!(
+            store
+                .range_cursor_with_committed_lsn("orders", 7)
+                .expect("read preserved committed_lsn"),
+            Some((cursor(45), 40))
+        );
+        assert_eq!(
+            store
+                .stage_range_committed_lsn("orders", 7, 30)
+                .expect("refuse regression"),
+            40
+        );
+        assert_eq!(
+            store
+                .stage_range_committed_lsn("orders", 7, 44)
+                .expect("advance committed_lsn"),
+            44
+        );
+        assert_eq!(
+            store
+                .stage_range_committed_lsn("orders", 7, 999)
+                .expect("clamp to applied lsn"),
+            45
+        );
+        assert_eq!(
+            store
+                .range_committed_lsn("orders", 7)
+                .expect("read clamped committed_lsn"),
+            45
+        );
+        store
+            .stage_range_cursor("orders", 7, None)
+            .expect("clear cursor");
+        assert_eq!(
+            store
+                .range_cursor_with_committed_lsn("orders", 7)
+                .expect("read cleared cursor"),
+            None
+        );
+        assert_eq!(
+            store
+                .range_committed_lsn("orders", 7)
+                .expect("read cleared committed_lsn"),
+            0
+        );
     }
 }

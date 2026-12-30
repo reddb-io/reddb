@@ -1,5 +1,9 @@
 use std::ops::Bound;
 
+use reddb_wire::routing::{hash_shard_key_to_slot, HASH_SLOT_COUNT};
+
+use crate::cluster::partitioning::hash_slot_to_bucket;
+
 #[derive(Debug, Clone)]
 pub enum PrunePredicate {
     And(Vec<PrunePredicate>),
@@ -122,12 +126,12 @@ pub fn prune_hash(
     let Some(value) = derive_single_eq(predicate, &partitioning.column) else {
         return children.iter().map(|c| c.name.clone()).collect();
     };
-    let hashed = hash_prune_value(&value);
+    let Some(slot) = hash_prune_value_slot(&value) else {
+        return children.iter().map(|c| c.name.clone()).collect();
+    };
     children
         .iter()
-        .filter(|child| {
-            child.modulus == 0 || (hashed % child.modulus as u64) == child.remainder as u64
-        })
+        .filter(|child| hash_child_matches_slot(child, slot))
         .map(|c| c.name.clone())
         .collect()
 }
@@ -432,21 +436,45 @@ fn derive_single_eq(predicate: &PrunePredicate, column: &str) -> Option<PruneVal
     }
 }
 
-fn hash_prune_value(v: &PruneValue) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut h = OFFSET;
-    let bytes: Vec<u8> = match v {
-        PruneValue::Int(i) => i.to_le_bytes().to_vec(),
-        PruneValue::Float(f) => f.to_le_bytes().to_vec(),
-        PruneValue::Text(s) => s.as_bytes().to_vec(),
-        PruneValue::Bool(b) => vec![*b as u8],
-    };
-    for b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(PRIME);
+fn prune_value_shard_key_bytes(value: &PruneValue) -> Option<Vec<u8>> {
+    match value {
+        PruneValue::Int(i) => Some(i.to_string().into_bytes()),
+        PruneValue::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            let canonical = if *f == 0.0 { 0.0 } else { *f };
+            Some(canonical.to_string().into_bytes())
+        }
+        PruneValue::Text(s) => Some(s.as_bytes().to_vec()),
+        PruneValue::Bool(b) => Some(if *b {
+            b"true".to_vec()
+        } else {
+            b"false".to_vec()
+        }),
     }
-    h
+}
+
+fn hash_prune_value_slot(value: &PruneValue) -> Option<u16> {
+    let bytes = prune_value_shard_key_bytes(value)?;
+    let slot = hash_shard_key_to_slot(&bytes);
+    assert!(slot < HASH_SLOT_COUNT);
+    Some(slot)
+}
+
+fn hash_child_matches_slot(child: &HashChild, slot: u16) -> bool {
+    if child.modulus == 0 {
+        return true;
+    }
+    match u16::try_from(child.modulus) {
+        Ok(modulus_u16) if modulus_u16 <= HASH_SLOT_COUNT => {
+            match hash_slot_to_bucket(slot, modulus_u16) {
+                Ok(bucket) => u32::from(bucket) == child.remainder,
+                Err(_) => true,
+            }
+        }
+        _ => (u64::from(slot) % u64::from(child.modulus)) == u64::from(child.remainder),
+    }
 }
 
 #[cfg(test)]
@@ -744,5 +772,252 @@ mod tests {
         ]);
         let kept = prune_range(&spec_range(), &children, &pred);
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
+    }
+
+    #[test]
+    fn hash_pruning_matches_canonical_blake3_golden_vectors() {
+        use reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS;
+
+        for &(raw_key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {
+            let Ok(text_key) = std::str::from_utf8(raw_key) else {
+                continue;
+            };
+            let value = PruneValue::Text(text_key.to_owned());
+            assert_eq!(
+                hash_prune_value_slot(&value),
+                Some(expected_slot),
+                "slot mismatch for golden vector {text_key:?}"
+            );
+
+            for modulus in [1u32, 3, 4, 7, 16, 64] {
+                let children: Vec<HashChild> = (0..modulus)
+                    .map(|remainder| HashChild {
+                        name: format!("h{remainder}"),
+                        modulus,
+                        remainder,
+                    })
+                    .collect();
+                let pred = PrunePredicate::Compare {
+                    column: "user_id".into(),
+                    op: PruneOp::Eq,
+                    value: value.clone(),
+                };
+                let kept = prune_hash(&spec_hash(), &children, &pred);
+                let modulus_u16 = u16::try_from(modulus).expect("test modulus fits u16");
+                let expected_bucket =
+                    hash_slot_to_bucket(expected_slot, modulus_u16).expect("valid bucket");
+                assert_eq!(
+                    kept,
+                    vec![format!("h{expected_bucket}")],
+                    "bucket mismatch for golden vector {text_key:?} with modulus {modulus}"
+                );
+            }
+        }
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Int(42)),
+            Some(b"42".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Int(-17)),
+            Some(b"-17".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Float(0.0)),
+            Some(b"0".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Float(-0.0)),
+            Some(b"0".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Float(3.5)),
+            Some(b"3.5".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Bool(true)),
+            Some(b"true".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Bool(false)),
+            Some(b"false".to_vec())
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Float(f64::NAN)),
+            None
+        );
+        assert_eq!(
+            prune_value_shard_key_bytes(&PruneValue::Float(f64::INFINITY)),
+            None
+        );
+        let children = vec![
+            HashChild {
+                name: "h0".to_owned(),
+                modulus: 2,
+                remainder: 0,
+            },
+            HashChild {
+                name: "h1".to_owned(),
+                modulus: 2,
+                remainder: 1,
+            },
+        ];
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pred = PrunePredicate::Compare {
+                column: "user_id".into(),
+                op: PruneOp::Eq,
+                value: PruneValue::Float(non_finite),
+            };
+            assert_eq!(prune_hash(&spec_hash(), &children, &pred), vec!["h0", "h1"]);
+        }
+        let slot_for_42 = hash_shard_key_to_slot(b"42");
+        let wide_modulus = u32::from(HASH_SLOT_COUNT) + 100;
+        let wide_children = vec![
+            HashChild {
+                name: "match".to_owned(),
+                modulus: wide_modulus,
+                remainder: u32::from(slot_for_42),
+            },
+            HashChild {
+                name: "miss".to_owned(),
+                modulus: wide_modulus,
+                remainder: u32::from(slot_for_42) + 1,
+            },
+            HashChild {
+                name: "zero_mod".to_owned(),
+                modulus: 0,
+                remainder: 0,
+            },
+        ];
+        let pred = PrunePredicate::Compare {
+            column: "user_id".into(),
+            op: PruneOp::Eq,
+            value: PruneValue::Int(42),
+        };
+        assert_eq!(
+            prune_hash(&spec_hash(), &wide_children, &pred),
+            vec!["match", "zero_mod"]
+        );
+    }
+
+    #[test]
+    fn hash_pruning_matches_partition_catalog_prune_for_query() {
+        use std::collections::BTreeSet;
+
+        use crate::cluster::partitioning::{
+            uniform_slot_bindings, CompositeKeyPrefix, CompositePartitionScheme,
+            LogicalPartitionId, PartitionCatalog, PartitionLevel, PartitionPredicates,
+        };
+        use crate::cluster::placement_policy::{
+            resolve_effective_policy, DurabilityFloor, PlacementPolicyLayer,
+        };
+
+        let bucket_count: u16 = 8;
+        let scheme = CompositePartitionScheme::new(vec![PartitionLevel::Hash {
+            column: "user_id".to_owned(),
+            bucket_count,
+        }])
+        .expect("invariant: valid hash scheme");
+        let mut catalog = PartitionCatalog::new(scheme);
+        let policy = resolve_effective_policy(
+            &PlacementPolicyLayer {
+                owner_regions: Some(BTreeSet::from(["us-east-1".to_owned()])),
+                replica_regions: Some(BTreeSet::from(["us-east-1".to_owned()])),
+                min_durability: Some(DurabilityFloor::RegionalQuorum),
+                min_replicas: Some(3),
+                ..PlacementPolicyLayer::default()
+            },
+            None,
+            None,
+        )
+        .expect("invariant: valid placement policy");
+        let start_range_id = 100u64;
+        let owners = vec!["n1".to_owned(), "n2".to_owned()];
+        let bindings = uniform_slot_bindings(bucket_count, start_range_id, &owners, 1)
+            .expect("invariant: uniform bindings");
+        catalog
+            .register_partition(
+                LogicalPartitionId::new("all").expect("pid"),
+                CompositeKeyPrefix {
+                    list_group: None,
+                    window_start_ns: None,
+                    window_end_ns: None,
+                    hash_slot: None,
+                },
+                policy,
+                bindings,
+            )
+            .expect("register hash partition");
+
+        let children: Vec<HashChild> = (0..u32::from(bucket_count))
+            .map(|remainder| HashChild {
+                name: format!("h{remainder}"),
+                modulus: u32::from(bucket_count),
+                remainder,
+            })
+            .collect();
+
+        let cases = [
+            PruneValue::Int(-7),
+            PruneValue::Int(0),
+            PruneValue::Int(42),
+            PruneValue::Int(1001),
+            PruneValue::Float(0.0),
+            PruneValue::Float(-0.0),
+            PruneValue::Float(1.5),
+            PruneValue::Text(String::new()),
+            PruneValue::Text("a".to_owned()),
+            PruneValue::Text("tenant-1".to_owned()),
+            PruneValue::Text("tenant-2".to_owned()),
+            PruneValue::Text("user:42".to_owned()),
+            PruneValue::Text("orders:1001".to_owned()),
+            PruneValue::Text("café".to_owned()),
+            PruneValue::Bool(true),
+            PruneValue::Bool(false),
+        ];
+
+        for value in cases {
+            let pred = PrunePredicate::Compare {
+                column: "user_id".into(),
+                op: PruneOp::Eq,
+                value: value.clone(),
+            };
+            let kept = prune_hash(&spec_hash(), &children, &pred);
+            assert_eq!(kept.len(), 1, "expected 1 kept partition for {value:?}");
+
+            let key_bytes =
+                prune_value_shard_key_bytes(&value).expect("finite test value has shard key bytes");
+            let plan = catalog
+                .prune_for_query(&PartitionPredicates {
+                    hash_eq: Some(key_bytes),
+                    ..PartitionPredicates::default()
+                })
+                .expect("catalog prune");
+            assert_eq!(plan.targets.len(), 1);
+            let expected_bucket = plan.targets[0].range_id - start_range_id;
+            assert_eq!(
+                kept,
+                vec![format!("h{expected_bucket}")],
+                "prune_hash diverged from PartitionCatalog::prune_for_query for {value:?}"
+            );
+        }
+        let zero_int = prune_hash(
+            &spec_hash(),
+            &children,
+            &PrunePredicate::Compare {
+                column: "user_id".into(),
+                op: PruneOp::Eq,
+                value: PruneValue::Int(0),
+            },
+        );
+        let neg_zero_float = prune_hash(
+            &spec_hash(),
+            &children,
+            &PrunePredicate::Compare {
+                column: "user_id".into(),
+                op: PruneOp::Eq,
+                value: PruneValue::Float(-0.0),
+            },
+        );
+        assert_eq!(zero_int, neg_zero_float);
     }
 }

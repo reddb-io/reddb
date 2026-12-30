@@ -228,6 +228,7 @@ pub(super) struct OwnedMemoryReservation {
     bytes: u64,
 }
 
+#[derive(Debug)]
 pub(crate) struct QueryBufferReservation {
     accounting: std::sync::Arc<crate::storage::memory_pools::MemoryAccounting>,
     bytes: u64,

@@ -155,6 +155,115 @@ fn json_path_get<'a>(
     Some(cur)
 }
 
+pub(super) fn json_valid_impl(input: &Value) -> Option<Value> {
+    match input {
+        Value::Null => Some(Value::Null),
+        Value::Text(text) => Some(Value::Boolean(
+            crate::json::from_str::<crate::json::Value>(text).is_ok(),
+        )),
+        Value::Json(bytes) => {
+            let valid = reddb_types::document_body_codec::decode_container_to_json(bytes).is_some()
+                || std::str::from_utf8(bytes)
+                    .ok()
+                    .is_some_and(|text| crate::json::from_str::<crate::json::Value>(text).is_ok());
+            Some(Value::Boolean(valid))
+        }
+        _ => Some(Value::Boolean(false)),
+    }
+}
+
+pub(super) fn json_array_length_impl(input: &Value, path: Option<&Value>) -> Option<Value> {
+    if input.is_null() {
+        return Some(Value::Null);
+    }
+    let Some(path) = path else {
+        if let Value::Array(values) = input {
+            return Some(Value::Integer(values.len() as i64));
+        }
+        let json = value_to_json(input)?;
+        return match json {
+            crate::json::Value::Array(items) => Some(Value::Integer(items.len() as i64)),
+            _ => Some(Value::Null),
+        };
+    };
+    if path.is_null() {
+        return Some(Value::Null);
+    }
+    let Value::Text(path_str) = path else {
+        return None;
+    };
+    let json = match input {
+        Value::Array(_) => value_as_json(input),
+        other => value_to_json(other)?,
+    };
+    let steps = parse_json_path(path_str)?;
+    let Some(target) = json_path_get(&json, &steps) else {
+        return Some(Value::Null);
+    };
+    match target {
+        crate::json::Value::Array(items) => Some(Value::Integer(items.len() as i64)),
+        _ => Some(Value::Null),
+    }
+}
+
+pub(super) fn json_type_impl(input: &Value, path: Option<&Value>) -> Option<Value> {
+    if input.is_null() {
+        return Some(Value::Null);
+    }
+    let Some(path) = path else {
+        if matches!(input, Value::Array(_)) {
+            return Some(Value::text("array"));
+        }
+        let json = value_to_json(input)?;
+        return Some(Value::text(sqlite_json_type_name(&json)));
+    };
+    if path.is_null() {
+        return Some(Value::Null);
+    }
+    let Value::Text(path_str) = path else {
+        return None;
+    };
+    let json = match input {
+        Value::Array(_) => value_as_json(input),
+        other => value_to_json(other)?,
+    };
+    let steps = parse_json_path(path_str)?;
+    let Some(target) = json_path_get(&json, &steps) else {
+        return Some(Value::Null);
+    };
+    Some(Value::text(sqlite_json_type_name(target)))
+}
+
+fn sqlite_json_type_name(value: &crate::json::Value) -> &'static str {
+    match value {
+        crate::json::Value::Null => "null",
+        crate::json::Value::Bool(true) => "true",
+        crate::json::Value::Bool(false) => "false",
+        crate::json::Value::Integer(_) => "integer",
+        crate::json::Value::Number(number) => {
+            if number.is_finite()
+                && number.fract() == 0.0
+                && *number >= i64::MIN as f64
+                && *number < 9_223_372_036_854_775_808.0
+            {
+                "integer"
+            } else {
+                "real"
+            }
+        }
+        crate::json::Value::Decimal(text) => {
+            if text.contains(['.', 'e', 'E']) {
+                "real"
+            } else {
+                "integer"
+            }
+        }
+        crate::json::Value::String(_) => "text",
+        crate::json::Value::Array(_) => "array",
+        crate::json::Value::Object(_) => "object",
+    }
+}
+
 pub(super) fn json_extract_impl(input: &Value, path: &Value, as_text: bool) -> Option<Value> {
     let path_str = match path {
         Value::Text(s) => s.clone(),
@@ -299,5 +408,92 @@ mod tests {
         assert_eq!(first.len(), 2);
         assert_eq!(grow_json_array(&mut first, 0, &mut remaining), Some(0));
         assert_eq!(remaining, 1, "an existing slot consumes no growth budget");
+    }
+
+    #[test]
+    fn sqlite_json_valid_type_and_array_length_semantics() {
+        assert_eq!(
+            json_valid_impl(&Value::text(r#"{"a":1}"#)),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(
+            json_valid_impl(&Value::text("not-json")),
+            Some(Value::Boolean(false))
+        );
+        assert_eq!(json_valid_impl(&Value::Null), Some(Value::Null));
+        assert_eq!(
+            json_valid_impl(&Value::Json(br#"[1,2]"#.to_vec())),
+            Some(Value::Boolean(true))
+        );
+
+        assert_eq!(
+            json_type_impl(&Value::text("null"), None),
+            Some(Value::text("null"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text("true"), None),
+            Some(Value::text("true"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text("false"), None),
+            Some(Value::text("false"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text("42"), None),
+            Some(Value::text("integer"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text("3.5"), None),
+            Some(Value::text("real"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text(r#""hello""#), None),
+            Some(Value::text("text"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text("[1,2]"), None),
+            Some(Value::text("array"))
+        );
+        assert_eq!(
+            json_type_impl(&Value::text(r#"{"k":1}"#), None),
+            Some(Value::text("object"))
+        );
+        assert_eq!(
+            json_type_impl(
+                &Value::text(r#"{"nested":{"flag":true,"vals":[1,2,3]}}"#),
+                Some(&Value::text("$.nested.flag"))
+            ),
+            Some(Value::text("true"))
+        );
+        assert_eq!(
+            json_type_impl(
+                &Value::text(r#"{"nested":{"flag":true}}"#),
+                Some(&Value::text("$.nested.missing"))
+            ),
+            Some(Value::Null)
+        );
+        assert_eq!(json_type_impl(&Value::Null, None), Some(Value::Null));
+
+        let payload = Value::text(r#"{"items":[10,20,30],"name":"x"}"#);
+        assert_eq!(
+            json_array_length_impl(&Value::text("[1,2,3,4]"), None),
+            Some(Value::Integer(4))
+        );
+        assert_eq!(
+            json_array_length_impl(&payload, Some(&Value::text("$.items"))),
+            Some(Value::Integer(3))
+        );
+        assert_eq!(
+            json_array_length_impl(&payload, Some(&Value::text("$.name"))),
+            Some(Value::Null)
+        );
+        assert_eq!(
+            json_array_length_impl(&payload, Some(&Value::text("$.missing"))),
+            Some(Value::Null)
+        );
+        assert_eq!(
+            json_array_length_impl(&Value::Null, None),
+            Some(Value::Null)
+        );
     }
 }

@@ -192,6 +192,69 @@ assert_grep 'value: "cluster"' "${TMP}/cluster.yaml"
 assert_grep 'name: RED_CLUSTER_HA_INTENT' "${TMP}/cluster.yaml"
 assert_grep 'smoke-reddb-cluster-0=http://smoke-reddb-cluster-0.smoke-reddb-cluster-headless.reddb-test.svc.cluster.local:55055' "${TMP}/cluster.yaml"
 
+# --- Regional failure-domain provisioning & fail-closed layout checks ---------
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3 \
+  --set cluster.spreadKey=zone \
+  --set cluster.region=us-east-1 \
+  --set 'cluster.zones={us-east-1a,us-east-1b,us-east-1c}' \
+  --set 'cluster.voters={smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-cluster-2}' \
+  --set cluster.topologySpreadPreset=zone >"${TMP}/cluster-regional.yaml"
+
+assert_grep 'name: REDDB_CLUSTER_SPREAD_KEY' "${TMP}/cluster-regional.yaml"
+assert_grep 'value: "zone"' "${TMP}/cluster-regional.yaml"
+assert_grep 'name: REDDB_CLUSTER_FAILURE_DOMAINS' "${TMP}/cluster-regional.yaml"
+assert_grep 'smoke-reddb-cluster-0=region=us-east-1,zone=us-east-1a;smoke-reddb-cluster-1=region=us-east-1,zone=us-east-1b;smoke-reddb-cluster-2=region=us-east-1,zone=us-east-1c' "${TMP}/cluster-regional.yaml"
+assert_grep 'name: REDDB_CLUSTER_VOTERS' "${TMP}/cluster-regional.yaml"
+assert_grep 'value: "smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-cluster-2"' "${TMP}/cluster-regional.yaml"
+assert_grep 'topologyKey: topology.kubernetes.io/zone' "${TMP}/cluster-regional.yaml"
+assert_grep 'whenUnsatisfiable: DoNotSchedule' "${TMP}/cluster-regional.yaml"
+assert_grep 'maxSkew: 1' "${TMP}/cluster-regional.yaml"
+
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.topologySpreadPreset=hostname >"${TMP}/cluster-host-spread.yaml"
+assert_grep 'topologyKey: kubernetes.io/hostname' "${TMP}/cluster-host-spread.yaml"
+assert_grep 'whenUnsatisfiable: DoNotSchedule' "${TMP}/cluster-host-spread.yaml"
+
+# Impossible regional / quorum layouts must fail closed at template time:
+assert_template_fails 'cluster.replicationFactor .* cannot exceed cluster.replicaCount' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=4
+assert_template_fails 'odd count of at least 3 voters' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set 'cluster.voters={smoke-reddb-cluster-0,smoke-reddb-cluster-1}'
+assert_template_fails 'odd count of at least 3 voters' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=5 \
+  --set 'cluster.voters={smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-cluster-2,smoke-reddb-cluster-3}'
+assert_template_fails 'requires at least 3 distinct cluster.zones' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3 \
+  --set cluster.spreadKey=zone \
+  --set 'cluster.zones={us-east-1a,us-east-1b}'
+assert_template_fails 'requires at least 3 distinct cluster.zones' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3 \
+  --set cluster.spreadKey=zone \
+  --set 'cluster.zones={us-east-1a,us-east-1a,us-east-1b}'
+assert_template_fails 'requires at least 3 distinct domains in cluster.failureDomains' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3 \
+  --set cluster.spreadKey=zone \
+  --set-string 'cluster.failureDomains=smoke-reddb-cluster-0=zone=z1;smoke-reddb-cluster-1=zone=z1;smoke-reddb-cluster-2=zone=z2'
+assert_template_fails 'requires cluster.zones' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3 \
+  --set cluster.spreadKey=zone
+
 # Optional PGWire + explicit REDDB_MEMORY_BUDGET
 assert_grep '--pg-bind' "${TMP}/cluster-pgwire.yaml"
 assert_grep '0.0.0.0:5432' "${TMP}/cluster-pgwire.yaml"

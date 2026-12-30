@@ -158,6 +158,11 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             host.unevaluated(true, format_args!("{op:?} of {:?}", value.data_type()))
         }
         Expr::BinaryOp { op, lhs, rhs, .. } => {
+            if op.is_distinctness_comparison() {
+                let left = evaluate(lhs)?.unwrap_or(Value::Null);
+                let right = evaluate(rhs)?.unwrap_or(Value::Null);
+                return apply_binop(host, *op, left, right);
+            }
             let left = resolved!(evaluate(lhs)?);
             if *op == BinOp::Eq {
                 if let Some(array) = rhs.any_array_operand() {
@@ -502,6 +507,17 @@ fn takes(name: &str, types: &[reddb_types::DataType]) -> bool {
 fn null_is_a_wrong_type(name: &str, arguments: &[Value], types: &[reddb_types::DataType]) -> bool {
     if matches!(name, "HLL_COUNT" | "TDIGEST_QUANTILE") {
         return !matches!(arguments.first(), Some(Value::Blob(_)));
+    }
+    if name == "JSON_ARRAY_LENGTH" && arguments.len() == 2 {
+        return !matches!(
+            types,
+            [
+                reddb_types::DataType::Text
+                    | reddb_types::DataType::Json
+                    | reddb_types::DataType::Array,
+                reddb_types::DataType::Text
+            ]
+        );
     }
     reddb_types::function_catalog::FUNCTION_CATALOG
         .iter()

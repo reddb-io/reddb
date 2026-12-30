@@ -275,19 +275,54 @@ impl RedDBRuntime {
             options.storage_profile.deploy_profile,
         );
         memory_shares.log_once();
-        let hardware_envelope = crate::utils::HardwareEnvelope::detect(
+        let embedded_single_file = options.storage_profile.deploy_profile
+            == crate::storage::DeployProfile::Embedded
+            && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+        let embedded_local_open = embedded_single_file
+            && options.replication.role == crate::replication::ReplicationRole::Standalone
+            && options.scratch_dir.is_none();
+        let force_fsync_probe = std::env::var("REDDB_ENABLE_EMBEDDED_FSYNC_PROBE")
+            .ok()
+            .is_some_and(|raw| crate::utils::hardware_envelope::parse_env_truthy(&raw));
+        let run_fsync_probe = options.mode.is_persistent()
+            && !options.read_only
+            && (!embedded_local_open || force_fsync_probe);
+        let (effective_vcpus, cpu_quota_source, physical_cpus) =
+            crate::utils::cgroup_cpu::resolve_effective_vcpus();
+        let storage_probe = match options.data_path.as_deref() {
+            Some(path) => {
+                reddb_file::fs_probe::StorageHardwareProbe::probe_path(path, run_fsync_probe)
+            }
+            None => reddb_file::fs_probe::StorageHardwareProbe::in_memory(),
+        };
+        let probed_fs_profile = options
+            .data_path
+            .is_some()
+            .then(|| storage_probe.fs.clone());
+        let hardware_envelope = crate::utils::HardwareEnvelope::from_parts(
+            effective_vcpus,
+            cpu_quota_source,
+            physical_cpus,
             memory_budget,
-            options.data_path.as_deref(),
-            options.mode.is_persistent() && !options.read_only,
+            storage_probe,
         );
         let auto_tuning_plan =
             hardware_envelope.derive_tuning_plan(options.storage_profile.deploy_profile);
         hardware_envelope.log_once(&auto_tuning_plan);
         if options.group_commit.window_ms == 0 && options.group_commit.window_us_override.is_none()
         {
-            options.group_commit.window_us_override = Some(auto_tuning_plan.group_commit_window_us);
-            if auto_tuning_plan.group_commit_window_us >= 1_000 {
-                options.group_commit.window_ms = auto_tuning_plan.group_commit_window_us / 1_000;
+            let effective_window_us = if embedded_local_open
+                && !run_fsync_probe
+                && hardware_envelope.storage_tier == reddb_file::fs_probe::StorageTier::Ssd
+                && probed_fs_profile.as_ref().is_some_and(|fs| fs.is_local)
+            {
+                0
+            } else {
+                auto_tuning_plan.group_commit_window_us
+            };
+            options.group_commit.window_us_override = Some(effective_window_us);
+            if effective_window_us >= 1_000 {
+                options.group_commit.window_ms = effective_window_us / 1_000;
             }
         }
         if options.wal_lanes.is_none() {
@@ -301,9 +336,6 @@ impl RedDBRuntime {
                 .clamp(1024 * 1024, crate::api::DEFAULT_ASYNC_RING_MAX_BYTES);
             options.group_commit.async_ring_max_bytes = budget_cap;
         }
-        let embedded_single_file = options.storage_profile.deploy_profile
-            == crate::storage::DeployProfile::Embedded
-            && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
         let claim_scratch = || -> RedDBResult<_> {
             Ok(match (&options.scratch_dir, &options.data_path) {
                 (Some(dir), Some(data_path)) => Some(
@@ -835,8 +867,9 @@ impl RedDBRuntime {
             .set_wal_replay_ready_at_ms(storage_ready_ms);
 
         if options.mode.is_persistent() {
-            if let Some(data_path) = options.data_path.as_deref() {
-                let fs_profile = reddb_file::FsProfile::probe_path(data_path);
+            if let (Some(data_path), Some(fs_profile)) =
+                (options.data_path.as_deref(), probed_fs_profile.as_ref())
+            {
                 tracing::info!(
                     target: "reddb::storage::fs",
                     path = %data_path.display(),
@@ -1169,6 +1202,32 @@ impl RedDBRuntime {
                 if !deploy_matches {
                     seed_storage_deploy_config(store.as_ref(), options.storage_profile);
                 }
+                let vcs_seeded = store
+                    .try_get_config("vcs.default_branch")
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !vcs_seeded {
+                    store.set_config_tree(
+                        crate::application::vcs_collections::CONFIG_NAMESPACE,
+                        &crate::json!({
+                            "default_branch": "main",
+                            "author": crate::json!({
+                                "name": "reddb",
+                                "email": "reddb@localhost"
+                            }),
+                            "protected_branches": crate::json!(["main"]),
+                            "closure": crate::json!({
+                                "enabled": true,
+                                "lazy": true
+                            }),
+                            "merge": crate::json!({
+                                "default_strategy": "auto",
+                                "fast_forward": true
+                            })
+                        }),
+                    );
+                }
                 let overlay_path = crate::runtime::config_overlay::config_file_path();
                 let _ = crate::runtime::config_overlay::apply_config_file(
                     store.as_ref(),
@@ -1200,34 +1259,6 @@ impl RedDBRuntime {
             for name in crate::application::vcs_collections::ALL {
                 let _ = store.get_or_create_collection(*name);
             }
-            let vcs_seeded = store
-                .try_get_config("vcs.default_branch")
-                .ok()
-                .flatten()
-                .is_some();
-            if !vcs_seeded {
-                let _ = store.with_batched_config_seed(|| {
-                    store.set_config_tree(
-                        crate::application::vcs_collections::CONFIG_NAMESPACE,
-                        &crate::json!({
-                            "default_branch": "main",
-                            "author": crate::json!({
-                                "name": "reddb",
-                                "email": "reddb@localhost"
-                            }),
-                            "protected_branches": crate::json!(["main"]),
-                            "closure": crate::json!({
-                                "enabled": true,
-                                "lazy": true
-                            }),
-                            "merge": crate::json!({
-                                "default_strategy": "auto",
-                                "fast_forward": true
-                            })
-                        }),
-                    )
-                });
-            }
         }
         {
             let store = runtime.inner.db.snapshot().store();
@@ -1238,7 +1269,7 @@ impl RedDBRuntime {
         let _ = crate::application::topology_collections::ensure(&runtime);
         runtime.prepare_paged_counts()?;
         runtime.list_chunks_of_recovered_rows();
-        runtime.revalidate_sealed_projections();
+        runtime.revalidate_sealed_projections(super::impl_timeseries::ProjectionRefresh::Reopen);
         if no_auth_boot {
             use crate::runtime::control_events::{
                 ActorRef, ControlEvent, ControlEventCtx, EventKind, Outcome,
@@ -2731,6 +2762,120 @@ mod b72c_reopen_tests {
         assert!(
             err.is_err(),
             "corrupted embedded snapshot slots must fail reopen"
+        );
+    }
+
+    #[test]
+    fn embedded_cold_open_skips_blocking_fsync_probe_and_preserves_config_invariants() {
+        let dir = tempfile::tempdir().expect("invariant: create cold temp dir");
+        let path = dir.path().join("cold_embedded.rdb");
+
+        {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path)
+                    .expect("invariant: embedded single-file options"),
+            )
+            .expect("invariant: open fresh embedded database");
+            assert_eq!(
+                rt.hardware_envelope().baseline_fsync_us,
+                0,
+                "embedded local open must skip blocking fsync micro-benchmark"
+            );
+            let probe_files: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("invariant: read temp dir")
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".reddb-hw-probe-")
+                })
+                .collect();
+            assert!(
+                probe_files.is_empty(),
+                "embedded open must not leave probe files behind: {probe_files:?}"
+            );
+            let store = rt.db().store();
+            for key in [
+                "system.os",
+                "system.pid",
+                "system.started_at",
+                "vcs.default_branch",
+                "storage.deploy.profile",
+            ] {
+                assert!(
+                    store
+                        .try_get_config(key)
+                        .expect("invariant: read config key")
+                        .is_some(),
+                    "expected boot config key '{key}' to be populated"
+                );
+            }
+
+            rt.execute_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+                .expect("invariant: create table");
+            rt.execute_query("INSERT INTO notes (id, body) VALUES (1, 'hello')")
+                .expect("invariant: insert row");
+            rt.flush().expect("invariant: flush embedded database");
+        }
+        {
+            let reopened = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path)
+                    .expect("invariant: reopen embedded options"),
+            )
+            .expect("invariant: reopen embedded database");
+            assert_eq!(
+                reopened.hardware_envelope().baseline_fsync_us,
+                0,
+                "embedded reopen must skip blocking fsync micro-benchmark"
+            );
+            let store = reopened.db().store();
+            assert!(
+                store
+                    .try_get_config("system.os")
+                    .expect("invariant: read system.os")
+                    .is_some(),
+                "system.os must persist across embedded reopen"
+            );
+            assert_eq!(
+                store
+                    .try_get_config("vcs.default_branch")
+                    .expect("invariant: read vcs.default_branch"),
+                Some(Value::text("main"))
+            );
+            let rows = reopened
+                .execute_query("SELECT body FROM notes WHERE id = 1")
+                .expect("invariant: query persisted row");
+            assert_eq!(rows.result.records.len(), 1);
+            assert_eq!(
+                rows.result.records[0].get("body"),
+                Some(&Value::text("hello"))
+            );
+        }
+
+        let artifact = crate::storage::EmbeddedRdbArtifact::open(&path)
+            .expect("invariant: open artifact after clean reopen");
+        assert_eq!(
+            artifact.manifest.wal_live_bytes, 0,
+            "clean embedded reopen without user writes must append zero WAL bytes"
+        );
+    }
+
+    #[test]
+    fn server_profile_open_retains_hardware_fsync_probe() {
+        let dir = tempfile::tempdir().expect("invariant: create server temp dir");
+        let path = dir.path().join("server_probe.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("invariant: server storage profile");
+        let rt = RedDBRuntime::with_options(options).expect("invariant: open server profile");
+        let env = rt.hardware_envelope();
+        assert!(
+            env.baseline_fsync_us > 0
+                || env.storage_tier == reddb_file::fs_probe::StorageTier::Tmpfs,
+            "non-embedded server profile must retain hardware fsync probe (env={env:?})"
         );
     }
 }

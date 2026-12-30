@@ -170,6 +170,42 @@ function normalizeQueryParams(args) {
   return args.map(serializeParam)
 }
 
+function extractRawQueryParams(args) {
+  if (args.length === 0) return undefined
+  if (args.length === 1 && Array.isArray(args[0])) return args[0]
+  return args
+}
+
+function isAskSql(sql) {
+  const len = sql.length
+  let i = 0
+  while (i < len) {
+    const c = sql.charCodeAt(i)
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12) {
+      i++
+      continue
+    }
+    if (c === 45 && i + 1 < len && sql.charCodeAt(i + 1) === 45) {
+      i += 2
+      while (i < len && sql.charCodeAt(i) !== 10) i++
+      continue
+    }
+    if (c === 47 && i + 1 < len && sql.charCodeAt(i + 1) === 42) {
+      i += 2
+      while (i + 1 < len && !(sql.charCodeAt(i) === 42 && sql.charCodeAt(i + 1) === 47)) i++
+      i = Math.min(i + 2, len)
+      continue
+    }
+    break
+  }
+  if (i + 3 > len) return false
+  const head = sql.slice(i, i + 3).toUpperCase()
+  if (head !== 'ASK') return false
+  if (i + 3 === len) return true
+  const next = sql.charCodeAt(i + 3)
+  return !((next >= 65 && next <= 90) || (next >= 97 && next <= 122) || (next >= 48 && next <= 57) || next === 95)
+}
+
 function bytesToBase64(value) {
   const bytes = value instanceof Uint8Array
     ? value
@@ -299,8 +335,16 @@ class TransactionHandle {
     return this.db.query(sql, ...params)
   }
 
+  querySync(sql, ...params) {
+    return this.db.querySync(sql, ...params)
+  }
+
   execute(sql, ...params) {
     return this.db.execute(sql, ...params)
+  }
+
+  executeSync(sql, ...params) {
+    return this.db.executeSync(sql, ...params)
   }
 
   insert(collection, payload) {
@@ -313,6 +357,40 @@ class TransactionHandle {
 
   async transaction() {
     throw nestedTransactionError()
+  }
+}
+
+export class PreparedStatement {
+  constructor(db, stmtId) {
+    this.db = db
+    this.stmtId = stmtId
+    this.closed = false
+  }
+
+  execute(...params) {
+    if (this.closed) {
+      return Promise.reject(
+        new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed'),
+      )
+    }
+    const rawParams = extractRawQueryParams(params)
+    return this.db.client.executePrepared(this.stmtId, rawParams, {
+      inTransaction: this.db.inTransaction,
+    })
+  }
+
+  executeSync(...params) {
+    if (this.closed) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
+    }
+    const rawParams = extractRawQueryParams(params)
+    return this.db.client.executePreparedSync(this.stmtId, rawParams)
+  }
+
+  close() {
+    if (this.closed) return false
+    this.closed = true
+    return this.db.client.releasePrepared(this.stmtId)
   }
 }
 
@@ -431,6 +509,10 @@ export class RedDB {
         new RedDBError('INVALID_ARGUMENT', 'query() requires a non-empty SQL string'),
       )
     }
+    if (this.client?.supportsDirectQuery && !isAskSql(sql)) {
+      const rawParams = extractRawQueryParams(params)
+      return this.client.queryDirect(sql, rawParams, { inTransaction: this.inTransaction })
+    }
     const wireParams = normalizeQueryParams(params)
     if (wireParams == null) {
       return this.client.call('query', { sql }).then(normalizeResult)
@@ -438,8 +520,40 @@ export class RedDB {
     return this.client.call('query', { sql, params: wireParams }).then(normalizeResult)
   }
 
+  querySync(sql, ...params) {
+    if (typeof sql !== 'string' || sql.trim().length === 0) {
+      throw new RedDBError('INVALID_ARGUMENT', 'querySync() requires a non-empty SQL string')
+    }
+    if (!this.client?.supportsDirectQuerySync) {
+      throw new RedDBError(
+        'UNSUPPORTED_TRANSPORT',
+        'querySync() requires the in-process native RedDB addon',
+      )
+    }
+    const rawParams = extractRawQueryParams(params)
+    return this.client.queryDirectSync(sql, rawParams)
+  }
+
   execute(sql, ...params) {
     return this.query(sql, ...params)
+  }
+
+  executeSync(sql, ...params) {
+    return this.querySync(sql, ...params)
+  }
+
+  prepare(sql) {
+    if (typeof sql !== 'string' || sql.trim().length === 0) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepare() requires a non-empty SQL string')
+    }
+    if (!this.client?.supportsPrepared) {
+      throw new RedDBError(
+        'UNSUPPORTED_TRANSPORT',
+        'prepare() requires the in-process native RedDB addon',
+      )
+    }
+    const stmtId = this.client.prepare(sql)
+    return new PreparedStatement(this, stmtId)
   }
 
   async insert(collection, payload) {

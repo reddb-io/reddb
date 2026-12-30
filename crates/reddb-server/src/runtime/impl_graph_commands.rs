@@ -574,8 +574,14 @@ impl RedDBRuntime {
                 collection,
                 limit,
                 fuzzy,
+                query_param,
                 limit_param,
             } => {
+                if query_param.is_some() {
+                    return Err(RedDBError::Query(
+                        "SEARCH TEXT $N query parameter was not bound before execution".to_string(),
+                    ));
+                }
                 if limit_param.is_some() {
                     return Err(RedDBError::Query(
                         "SEARCH TEXT LIMIT $N parameter was not bound before execution".to_string(),

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,7 @@ mod confirmed_writes;
 #[cfg(test)]
 pub(crate) mod deterministic_sim;
 mod failure_domains;
+mod identity_binding;
 mod managed;
 mod mirror_rebalance;
 mod read_coalescer;
@@ -933,6 +934,8 @@ pub struct ClusterPeerInfo {
     pub http_addr: String,
     pub redwire_addr: String,
     pub is_witness: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failure_domains: BTreeMap<String, String>,
 }
 
 impl ClusterPeerInfo {
@@ -948,6 +951,7 @@ impl ClusterPeerInfo {
             http_addr: normalize_http_url(&http_addr.into()),
             redwire_addr: redwire_addr.into(),
             is_witness: false,
+            failure_domains: BTreeMap::new(),
         }
     }
 
@@ -958,7 +962,13 @@ impl ClusterPeerInfo {
             http_addr: String::new(),
             redwire_addr: String::new(),
             is_witness: true,
+            failure_domains: BTreeMap::new(),
         }
+    }
+
+    pub fn with_failure_domains(mut self, failure_domains: BTreeMap<String, String>) -> Self {
+        self.failure_domains = failure_domains;
+        self
     }
 
     pub fn identity(&self) -> NodeIdentity {
@@ -998,6 +1008,9 @@ pub struct ClusterConfig {
     pub default_commit_policy: CommitPolicy,
     pub failover_unreachable_ms: u64,
     pub repair_after_ms: Option<u64>,
+    pub spread_key: Option<crate::cluster::failure_domain::SpreadLevel>,
+    pub allow_single_node_dev: bool,
+    pub failure_domains: BTreeMap<String, crate::cluster::failure_domain::FailureDomainMap>,
 }
 
 impl ClusterConfig {
@@ -1026,6 +1039,9 @@ impl ClusterConfig {
             default_commit_policy: CommitPolicy::Quorum,
             failover_unreachable_ms: 600,
             repair_after_ms: None,
+            spread_key: None,
+            allow_single_node_dev: false,
+            failure_domains: BTreeMap::new(),
         }
     }
 
@@ -1052,6 +1068,70 @@ impl ClusterConfig {
     pub fn with_failover_unreachable_ms(mut self, ms: u64) -> Self {
         self.failover_unreachable_ms = ms.max(120);
         self
+    }
+
+    pub fn with_spread_key(
+        mut self,
+        spread_key: crate::cluster::failure_domain::SpreadLevel,
+    ) -> Self {
+        self.spread_key = Some(spread_key);
+        self
+    }
+
+    pub fn with_allow_single_node_dev(mut self, allow: bool) -> Self {
+        self.allow_single_node_dev = allow;
+        self
+    }
+
+    pub fn with_failure_domains(
+        mut self,
+        domains: BTreeMap<String, crate::cluster::failure_domain::FailureDomainMap>,
+    ) -> Self {
+        for peer in &mut self.peers {
+            if let Some(fd) = domains.get(&peer.node_id) {
+                peer.failure_domains = fd.as_map().clone();
+            }
+        }
+        self.failure_domains = domains;
+        self
+    }
+
+    pub fn validate_layout(&self, voters: Option<&BTreeSet<String>>) -> Result<(), String> {
+        use crate::cluster::failure_domain::{
+            validate_cluster_layout, FailureDomainMap, LayoutConstraint, MemberLayoutView,
+        };
+
+        let mut views = Vec::with_capacity(self.peers.len());
+        for peer in &self.peers {
+            let failure_domains = if let Some(fd) = self.failure_domains.get(&peer.node_id) {
+                fd.clone()
+            } else if !peer.failure_domains.is_empty() {
+                FailureDomainMap::from_map(peer.failure_domains.clone()).map_err(|err| {
+                    format!("invalid failure domains for `{}`: {err}", peer.node_id)
+                })?
+            } else {
+                FailureDomainMap::default()
+            };
+            views.push(MemberLayoutView {
+                node_id: peer.node_id.clone(),
+                is_witness: peer.is_witness,
+                is_voter: voters.is_none_or(|set| set.contains(&peer.node_id)),
+                is_active: true,
+                is_draining: false,
+                grpc_addr: peer.grpc_addr.clone(),
+                failure_domains,
+            });
+        }
+        let constraint = LayoutConstraint {
+            replication_factor: self.replication_factor,
+            spread_key: self
+                .spread_key
+                .as_ref()
+                .map(|level| level.as_key().to_owned()),
+            require_distinct_voter_domains: voters.is_some(),
+            allow_single_node_dev: self.allow_single_node_dev,
+        };
+        validate_cluster_layout(&views, &constraint).map_err(|err| err.to_string())
     }
 
     pub fn from_env(
@@ -1171,6 +1251,37 @@ impl ClusterConfig {
                 cfg.failover_unreachable_ms = ms.max(120);
             }
         }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_SPREAD_KEY") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let level = crate::cluster::failure_domain::SpreadLevel::parse(trimmed)
+                    .map_err(|err| format!("REDDB_CLUSTER_SPREAD_KEY: {err}"))?;
+                cfg.spread_key = Some(level);
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let domains =
+                    crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(trimmed)
+                        .map_err(|err| format!("REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))?;
+                cfg = cfg.with_failure_domains(domains);
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_ALLOW_SINGLE_NODE_DEV") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.allow_single_node_dev = match trimmed.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(format!(
+                            "REDDB_CLUSTER_ALLOW_SINGLE_NODE_DEV: invalid boolean `{trimmed}`"
+                        ));
+                    }
+                };
+            }
+        }
         Ok(Some(cfg))
     }
 
@@ -1252,6 +1363,7 @@ pub fn parse_cluster_peers(raw: &str) -> Result<Vec<ClusterPeerInfo>, String> {
                 http_addr,
                 redwire_addr,
                 is_witness,
+                failure_domains: BTreeMap::new(),
             });
         } else {
             let (addr_part, is_witness) = match spec.rsplit_once('|') {
@@ -1557,6 +1669,14 @@ pub enum ClusterCatalogEvent {
     },
     SetTieringPolicy {
         policy: WireTieringPolicy,
+    },
+    RecordDdl {
+        collection: String,
+        sql: String,
+        shard_column: String,
+    },
+    DropDdl {
+        collection: String,
     },
 }
 
@@ -2614,7 +2734,9 @@ pub struct LiveClusterCoordinator {
     hypertable_time_buckets: RwLock<BTreeMap<String, u64>>,
     known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
-    failure_domains: FailureDomains,
+    failure_domains: RwLock<FailureDomains>,
+    pinned_entity_id_node_tag: AtomicU16,
+    bound_identity: OnceLock<reddb_file::ClusterNodeIdentityRecord>,
     managed: managed::Reconciliation,
     routing_policy: RwLock<RoutingPolicy>,
     forward_coordinator: ForwardCoordinator,
@@ -2698,6 +2820,32 @@ impl LiveClusterCoordinator {
         }
         let forward_coordinator = ForwardCoordinator::new(config.routing_policy);
         let routing_policy = RwLock::new(config.routing_policy);
+        let failure_domains = if !config.failure_domains.is_empty() {
+            FailureDomains::from_map(config.failure_domains.clone())
+        } else {
+            let mut from_peers = BTreeMap::new();
+            for peer in &config.peers {
+                if !peer.failure_domains.is_empty() {
+                    if let Ok(fd) = crate::cluster::failure_domain::FailureDomainMap::from_map(
+                        peer.failure_domains.clone(),
+                    ) {
+                        from_peers.insert(peer.node_id.clone(), fd);
+                    }
+                }
+            }
+            if !from_peers.is_empty() {
+                FailureDomains::from_map(from_peers)
+            } else {
+                FailureDomains::from_env().unwrap_or_else(|err| {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        error = %err,
+                        "invalid REDDB_CLUSTER_FAILURE_DOMAINS; using node placement"
+                    );
+                    FailureDomains::default()
+                })
+            }
+        };
 
         let coord = Arc::new(Self {
             config,
@@ -2711,7 +2859,9 @@ impl LiveClusterCoordinator {
             hypertable_time_buckets: RwLock::new(BTreeMap::new()),
             known_ddl_sqls: RwLock::new(BTreeMap::new()),
             peers: RwLock::new(peer_map),
-            failure_domains: FailureDomains::from_env(),
+            failure_domains: RwLock::new(failure_domains),
+            pinned_entity_id_node_tag: AtomicU16::new(0),
+            bound_identity: OnceLock::new(),
             managed: managed::Reconciliation::default(),
             routing_policy,
             forward_coordinator,
@@ -2851,10 +3001,11 @@ impl LiveClusterCoordinator {
         handle: tokio::runtime::Handle,
     ) -> Result<(), String> {
         if let Some(path) = runtime.db().options().data_path.as_deref() {
+            self.bind_durable_identity(path)?;
             self.snapshot_installs.load(path)?;
             self.restore_handoff_fences(path)?;
         }
-        let tag = self.config.entity_id_node_tag();
+        let tag = self.effective_entity_id_node_tag();
         runtime.db().store().set_cluster_entity_id_prefix(tag);
         let tuning = runtime.auto_tuning_plan();
         self.snapshot_apply_gate
@@ -2862,6 +3013,7 @@ impl LiveClusterCoordinator {
         let _ = self.runtime.set(runtime.clone());
         let _ = self.tokio_handle.set(handle);
         self.sync_from_supervisor_log();
+        self.replay_missing_persisted_ddls(&runtime);
         if runtime.db().options().data_path.is_some()
             && self.applied_cp_index.load(Ordering::Acquire) != 0
         {
@@ -2929,6 +3081,81 @@ impl LiveClusterCoordinator {
 
     pub fn catalog_snapshot(&self) -> ShardOwnershipCatalog {
         self.catalog.read().clone()
+    }
+
+    pub fn member_layout_views(&self) -> Vec<crate::cluster::failure_domain::MemberLayoutView> {
+        use crate::cluster::failure_domain::{FailureDomainMap, MemberLayoutView};
+
+        let peers = self.peers.read();
+        let domains = self.failure_domains.read();
+        peers
+            .values()
+            .map(|peer| {
+                let failure_domains = domains
+                    .get(&peer.node_id)
+                    .cloned()
+                    .or_else(|| FailureDomainMap::from_map(peer.failure_domains.clone()).ok())
+                    .unwrap_or_default();
+                MemberLayoutView {
+                    node_id: peer.node_id.clone(),
+                    is_witness: peer.is_witness,
+                    is_voter: self.supervisor.is_voter(&peer.node_id),
+                    is_active: true,
+                    is_draining: false,
+                    grpc_addr: peer.grpc_addr.clone(),
+                    failure_domains,
+                }
+            })
+            .collect()
+    }
+
+    pub fn known_ddl_collections(&self) -> Vec<String> {
+        self.sync_from_supervisor_log();
+        self.known_ddl_sqls.read().keys().cloned().collect()
+    }
+
+    fn replay_missing_persisted_ddls(&self, runtime: &RedDBRuntime) {
+        let ddls: Vec<(String, String)> = self
+            .known_ddl_sqls
+            .read()
+            .iter()
+            .map(|(coll, (sql, _))| (coll.clone(), sql.clone()))
+            .collect();
+        if ddls.is_empty() {
+            return;
+        }
+        let _guard = LocalExecGuard::enter();
+        for (collection, sql) in ddls {
+            let is_hypertable = sql.to_ascii_uppercase().contains("HYPERTABLE");
+            let already_exists = if is_hypertable {
+                runtime.db().hypertables().get(&collection).is_some()
+            } else {
+                runtime.db().store().get_collection(&collection).is_some()
+            };
+            if already_exists {
+                continue;
+            }
+            match runtime.execute_query_with_params(&sql, &[]) {
+                Ok(_) => {
+                    tracing::info!(
+                        target: "reddb::cluster",
+                        collection = %collection,
+                        "replayed persisted cluster DDL into local runtime"
+                    );
+                }
+                Err(err) => {
+                    let lower = err.to_string().to_ascii_lowercase();
+                    if !lower.contains("already exists") {
+                        tracing::warn!(
+                            target: "reddb::cluster",
+                            collection = %collection,
+                            error = %err,
+                            "failed to replay persisted cluster DDL"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn no_room_for_copy(&self) -> Option<String> {
@@ -3390,8 +3617,10 @@ impl LiveClusterCoordinator {
                     return;
                 }
                 let mut map = self.peers.write();
+                let mut domains = self.failure_domains.write();
                 for peer in peers {
                     self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
+                    domains.upsert_labels(&peer.node_id, &peer.failure_domains);
                     map.insert(peer.node_id.clone(), peer);
                 }
             }
@@ -3401,6 +3630,9 @@ impl LiveClusterCoordinator {
                     return;
                 }
                 self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
+                self.failure_domains
+                    .write()
+                    .upsert_labels(&peer.node_id, &peer.failure_domains);
                 self.peers.write().insert(peer.node_id.clone(), peer);
             }
             ClusterCatalogEvent::SplitRange { retained, moved } => {
@@ -3425,6 +3657,27 @@ impl LiveClusterCoordinator {
                 self.tiering_policies
                     .write()
                     .insert(policy.collection.clone(), policy);
+            }
+            ClusterCatalogEvent::RecordDdl {
+                collection,
+                sql,
+                shard_column,
+            } => {
+                if !collection.is_empty() && !sql.is_empty() {
+                    if !shard_column.is_empty() {
+                        self.shard_columns
+                            .write()
+                            .insert(collection.clone(), shard_column.clone());
+                    }
+                    self.known_ddl_sqls
+                        .write()
+                        .insert(collection, (sql, shard_column));
+                }
+            }
+            ClusterCatalogEvent::DropDdl { collection } => {
+                if !collection.is_empty() {
+                    self.known_ddl_sqls.write().remove(&collection);
+                }
             }
         }
     }
@@ -3847,6 +4100,15 @@ impl LiveClusterCoordinator {
                 m.insert("is_witness".into(), crate::json::Value::Bool(p.is_witness));
                 if self.supervisor.inventory_id().is_some() {
                     self.describe_placement(&p.node_id, &mut m);
+                } else {
+                    let labels = self.failure_domains.read().labels_for(&p.node_id);
+                    if !labels.is_empty() {
+                        let fd_map = labels
+                            .into_iter()
+                            .map(|(k, v)| (k, crate::json::Value::String(v)))
+                            .collect();
+                        m.insert("failure_domains".into(), crate::json::Value::Object(fd_map));
+                    }
                 }
                 crate::json::Value::Object(m)
             })
@@ -3975,6 +4237,10 @@ impl LiveClusterCoordinator {
             "node_id".into(),
             crate::json::Value::String(self.config.node_id.clone()),
         );
+        root.insert(
+            "entity_id_node_tag".into(),
+            crate::json::Value::Integer(i64::from(self.effective_entity_id_node_tag())),
+        );
         if self.supervisor.inventory_id().is_some() {
             self.describe_membership(&mut root);
         }
@@ -4102,6 +4368,12 @@ impl LiveClusterCoordinator {
         if let FailoverRanges { ranges } = proposal {
             let active = self.active_backfills.lock();
             let catalog = self.catalog.read();
+            let spread_key = self
+                .config
+                .spread_key
+                .as_ref()
+                .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+            let domains = self.failure_domains.read();
             for range in ranges {
                 let id = CollectionId::new(&range.collection).map_err(|e| e.to_string())?;
                 let current = catalog
@@ -4110,13 +4382,43 @@ impl LiveClusterCoordinator {
                 if current.version().value().checked_add(1) != Some(range.catalog_version) {
                     return Err("stale placement proposal".into());
                 }
-                if active.contains(&(range.owner_id, range.collection, range.range_id)) {
+                if active.contains(&(
+                    range.owner_id.clone(),
+                    range.collection.clone(),
+                    range.range_id,
+                )) {
                     return Err("cannot transfer ownership to an active backfill target".into());
+                }
+                if let Some(key) = spread_key {
+                    if range.hot_mirror_replicas.len() >= current.hot_mirror_replicas().len() {
+                        let mut seen_domains = BTreeSet::new();
+                        for holder in std::iter::once(range.owner_id.as_str())
+                            .chain(range.hot_mirror_replicas.iter().map(String::as_str))
+                        {
+                            let Some(val) = domains.domain_value(holder, key) else {
+                                return Err(format!(
+                                    "range update for `{}` range {} includes member `{holder}` without `{key}` failure domain",
+                                    range.collection, range.range_id
+                                ));
+                            };
+                            if !seen_domains.insert(val) {
+                                return Err(format!(
+                                    "range update for `{}` range {} co-locates replicas in `{key}={val}`",
+                                    range.collection, range.range_id
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             return Ok(Some(guard));
         }
         let members = self.peers.read().values().filter(|p| !p.is_witness).count();
+        let spread_key = self
+            .config
+            .spread_key
+            .as_ref()
+            .map(crate::cluster::failure_domain::SpreadLevel::as_key);
         match proposal {
             SetTieringPolicy { policy } => {
                 policy.validate()?;
@@ -4125,6 +4427,15 @@ impl LiveClusterCoordinator {
                         return Err(format!(
                             "replication_factor {rf} requires {rf} data members, only {members} configured"
                         ));
+                    }
+                    if let Some(key) = spread_key {
+                        crate::cluster::failure_domain::validate_collection_placement(
+                            &self.member_layout_views(),
+                            rf,
+                            Some(key),
+                            None,
+                        )
+                        .map_err(|err| err.to_string())?;
                     }
                     let id = CollectionId::new(&policy.collection).map_err(|e| e.to_string())?;
                     if self
@@ -4142,7 +4453,16 @@ impl LiveClusterCoordinator {
             EstablishCollection {
                 collection, ranges, ..
             } => {
-                let rf = self.initial_replication_factor(&collection, members);
+                let rf = if spread_key.is_some() {
+                    self.tiering_policies
+                        .read()
+                        .get(&collection)
+                        .and_then(|p| p.replication_factor)
+                        .map(usize::from)
+                        .unwrap_or_else(|| self.config.replication_factor.max(1))
+                } else {
+                    self.initial_replication_factor(&collection, members)
+                };
                 if rf > members
                     || ranges.iter().any(|r| {
                         usize::from(r.replication_factor) != rf
@@ -4152,6 +4472,35 @@ impl LiveClusterCoordinator {
                     return Err(format!(
                         "placement for `{collection}` must match replication_factor {rf} on the leader"
                     ));
+                }
+                if let Some(key) = spread_key {
+                    crate::cluster::failure_domain::validate_collection_placement(
+                        &self.member_layout_views(),
+                        rf,
+                        Some(key),
+                        None,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    let domains = self.failure_domains.read();
+                    for r in &ranges {
+                        let mut seen_domains = BTreeSet::new();
+                        for holder in std::iter::once(r.owner_id.as_str())
+                            .chain(r.hot_mirror_replicas.iter().map(String::as_str))
+                        {
+                            let Some(val) = domains.domain_value(holder, key) else {
+                                return Err(format!(
+                                    "placement for `{collection}` range {} includes member `{holder}` without `{key}` failure domain",
+                                    r.range_id
+                                ));
+                            };
+                            if !seen_domains.insert(val) {
+                                return Err(format!(
+                                    "placement for `{collection}` range {} co-locates replicas in `{key}={val}`",
+                                    r.range_id
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             _ => unreachable!(),
@@ -4255,12 +4604,41 @@ impl LiveClusterCoordinator {
             member_count.max(1)
         }
         .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
-        let rf = self.initial_replication_factor(collection, member_count);
+        let spread_key = self
+            .config
+            .spread_key
+            .as_ref()
+            .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+        let rf = if spread_key.is_some() {
+            self.tiering_policies
+                .read()
+                .get(collection)
+                .and_then(|p| p.replication_factor)
+                .map(usize::from)
+                .unwrap_or_else(|| self.config.replication_factor.max(1))
+        } else {
+            self.initial_replication_factor(collection, member_count)
+        };
         if rf > member_count {
             return Err(RedDBError::InvalidConfig(format!(
                 "replication_factor {rf} for `{collection}` exceeds {member_count} data members"
             )));
         }
+        let strict_views = if let Some(key) = spread_key {
+            let views = self.member_layout_views();
+            crate::cluster::failure_domain::validate_collection_placement(
+                &views,
+                rf,
+                Some(key),
+                None,
+            )
+            .map_err(|err| {
+                RedDBError::InvalidConfig(format!("cannot place `{collection}`: {err}"))
+            })?;
+            Some(views)
+        } else {
+            None
+        };
         let first_owner = self.catalog.read().range_count() % member_count;
         let mut wire_ranges = Vec::with_capacity(num_ranges);
         for idx in 0..num_ranges {
@@ -4274,25 +4652,43 @@ impl LiveClusterCoordinator {
             };
             let owner_idx = (first_owner + idx) % member_count;
             let owner_id = data_peers[owner_idx].node_id.clone();
-            let candidates = (1..member_count).map(|offset| {
-                data_peers[(owner_idx + offset) % member_count]
-                    .node_id
-                    .as_str()
-            });
-            let replicas = self.failure_domains.mirrors(&owner_id, candidates, rf - 1);
-            if idx == 0
-                && replicas.iter().enumerate().any(|(i, id)| {
-                    let prior = std::iter::once(owner_id.as_str())
-                        .chain(replicas[..i].iter().map(String::as_str));
-                    self.failure_domains.occupied(id, prior)
-                })
-            {
-                tracing::warn!(
-                    collection,
+            let replicas = if let (Some(key), Some(views)) = (spread_key, strict_views.as_deref()) {
+                crate::cluster::failure_domain::select_strict_spread_mirrors(
+                    &owner_id,
+                    views,
                     rf,
-                    "not enough distinct failure domains for all copies"
-                );
-            }
+                    Some(key),
+                    None,
+                )
+                .map_err(|err| {
+                    RedDBError::InvalidConfig(format!(
+                        "cannot satisfy strict `{key}` spread for `{collection}` range {}: {err}",
+                        idx + 1
+                    ))
+                })?
+            } else {
+                let candidates = (1..member_count).map(|offset| {
+                    data_peers[(owner_idx + offset) % member_count]
+                        .node_id
+                        .as_str()
+                });
+                let domains = self.failure_domains.read();
+                let chosen = domains.mirrors(&owner_id, candidates, rf - 1);
+                if idx == 0
+                    && chosen.iter().enumerate().any(|(i, id)| {
+                        let prior = std::iter::once(owner_id.as_str())
+                            .chain(chosen[..i].iter().map(String::as_str));
+                        domains.occupied(id, prior)
+                    })
+                {
+                    tracing::warn!(
+                        collection,
+                        rf,
+                        "not enough distinct failure domains for all copies"
+                    );
+                }
+                chosen
+            };
             wire_ranges.push(WireRangeOwnership {
                 collection: collection.to_string(),
                 range_id: (idx + 1) as u64,
@@ -4589,12 +4985,19 @@ impl LiveClusterCoordinator {
                 "join_member requires non-empty `node_id` and `grpc_addr`".into(),
             ));
         }
+        let normalized_id = peer.node_id.trim().to_string();
+        let failure_domains = if peer.failure_domains.is_empty() {
+            self.failure_domains.read().labels_for(&normalized_id)
+        } else {
+            peer.failure_domains
+        };
         let normalized = ClusterPeerInfo {
-            node_id: peer.node_id.trim().to_string(),
+            node_id: normalized_id,
             grpc_addr: normalize_http_url(&peer.grpc_addr),
             http_addr: normalize_http_url(&peer.http_addr),
             redwire_addr: peer.redwire_addr.trim().to_string(),
             is_witness: peer.is_witness,
+            failure_domains,
         };
         if self.supervisor.inventory_id().is_some() {
             self.check_inventory_peer(&normalized)
@@ -5483,13 +5886,27 @@ impl LiveClusterCoordinator {
                 for rep in &live_mirrors {
                     current_holders.insert(node_id_from_identity(rep));
                 }
+                let spread_key = self
+                    .config
+                    .spread_key
+                    .as_ref()
+                    .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+                let domains = self.failure_domains.read();
                 let candidate = live_data_ids
                     .iter()
                     .filter(|id| !current_holders.contains(*id))
+                    .filter(|id| match spread_key {
+                        Some(key) => {
+                            domains.domain_value(id, key).is_some()
+                                && !current_holders
+                                    .iter()
+                                    .any(|holder| domains.shares_spread_domain(holder, id, key))
+                        }
+                        None => true,
+                    })
                     .min_by_key(|id| {
                         (
-                            self.failure_domains
-                                .occupied(id, current_holders.iter().map(String::as_str)),
+                            domains.occupied(id, current_holders.iter().map(String::as_str)),
                             replica_load.get(*id).copied().unwrap_or(0),
                             id.as_str(),
                         )
@@ -12960,6 +13377,35 @@ impl LiveClusterCoordinator {
         Ok(merged)
     }
 
+    async fn persist_ddl_catalog_event(
+        self: &Arc<Self>,
+        event: ClusterCatalogEvent,
+    ) -> RedDBResult<()> {
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize DDL catalog event: {err}")))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose DDL catalog event: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "DDL catalog event not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.applied_cp_index.load(Ordering::Acquire) >= reply.index {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        self.apply_catalog_event(event);
+        Ok(())
+    }
+
     async fn broadcast_ddl_and_place(
         self: &Arc<Self>,
         collection: &str,
@@ -12973,6 +13419,12 @@ impl LiveClusterCoordinator {
         );
         self.ensure_collection_placed_with_options(collection, shard_column, time_bucket_ns)
             .await?;
+        self.persist_ddl_catalog_event(ClusterCatalogEvent::RecordDdl {
+            collection: collection.to_string(),
+            sql: sql.to_string(),
+            shard_column: shard_column.to_string(),
+        })
+        .await?;
         let remote_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -13089,6 +13541,24 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<()> {
         if parsed_definition(sql).is_some_and(|expr| drops_a_collection(&expr)) {
             self.known_ddl_sqls.write().remove(collection);
+            if !collection.is_empty() {
+                if let Err(err) = self
+                    .persist_ddl_catalog_event(ClusterCatalogEvent::DropDdl {
+                        collection: collection.to_string(),
+                    })
+                    .await
+                {
+                    if strict_peers {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection,
+                        %err,
+                        "failed to persist DropDdl in control-plane log"
+                    );
+                }
+            }
         }
         let remote_peers: Vec<ClusterPeerInfo> = self
             .peers

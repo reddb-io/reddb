@@ -691,6 +691,50 @@ impl UnifiedEntity {
         }
     }
     #[inline]
+    pub fn from_decoded(
+        id: EntityId,
+        kind: EntityKind,
+        data: EntityData,
+        created_at: u64,
+        updated_at: u64,
+        sequence_id: u64,
+    ) -> Self {
+        let field_bloom = compute_entity_field_bloom(&data);
+        Self::from_decoded_with_bloom(
+            id,
+            kind,
+            data,
+            created_at,
+            updated_at,
+            sequence_id,
+            field_bloom,
+        )
+    }
+    #[inline]
+    pub fn from_decoded_with_bloom(
+        id: EntityId,
+        kind: EntityKind,
+        data: EntityData,
+        created_at: u64,
+        updated_at: u64,
+        sequence_id: u64,
+        field_bloom: u64,
+    ) -> Self {
+        Self {
+            id,
+            logical_id_raw: 0,
+            kind,
+            created_at,
+            updated_at,
+            data,
+            sequence_id,
+            field_bloom,
+            xmin: 0,
+            xmax: 0,
+            aux: None,
+        }
+    }
+    #[inline]
     pub fn schema_field_bloom(schema: &[String]) -> u64 {
         schema
             .iter()
@@ -1191,5 +1235,52 @@ mod tests {
         assert_eq!(std::mem::offset_of!(UnifiedEntity, field_bloom), 24);
         assert_eq!(std::mem::offset_of!(UnifiedEntity, logical_id_raw), 32);
         assert!(std::mem::offset_of!(UnifiedEntity, logical_id_raw) + 8 <= 64);
+    }
+
+    #[test]
+    fn from_decoded_matches_new_semantics_without_clock_overwrite() {
+        let schema = Arc::new(vec!["id".to_string(), "thread_id".to_string()]);
+        let columnar_data = EntityData::Row(RowData {
+            columns: vec![Value::Integer(7), Value::text("t-1")],
+            named: None,
+            schema: Some(Arc::clone(&schema)),
+        });
+        let kind = EntityKind::TableRow {
+            table: Arc::from("messages"),
+            row_id: 7,
+        };
+        let decoded_columnar = UnifiedEntity::from_decoded(
+            EntityId::new(11),
+            kind.clone(),
+            columnar_data.clone(),
+            100,
+            200,
+            9,
+        );
+        let mut via_new = UnifiedEntity::new(EntityId::new(11), kind.clone(), columnar_data);
+        via_new.created_at = 100;
+        via_new.updated_at = 200;
+        via_new.sequence_id = 9;
+        assert_eq!(decoded_columnar, via_new);
+        assert_eq!(decoded_columnar.field_bloom, 0);
+
+        let named_data = EntityData::Row(RowData::with_names(
+            vec![Value::Integer(7), Value::text("t-1")],
+            vec!["id".to_string(), "thread_id".to_string()],
+        ));
+        let decoded_named = UnifiedEntity::from_decoded(
+            EntityId::new(12),
+            kind.clone(),
+            named_data.clone(),
+            300,
+            400,
+            10,
+        );
+        let mut via_new_named = UnifiedEntity::new(EntityId::new(12), kind, named_data);
+        via_new_named.created_at = 300;
+        via_new_named.updated_at = 400;
+        via_new_named.sequence_id = 10;
+        assert_eq!(decoded_named, via_new_named);
+        assert_ne!(decoded_named.field_bloom, 0);
     }
 }

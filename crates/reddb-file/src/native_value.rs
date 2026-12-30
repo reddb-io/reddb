@@ -316,6 +316,12 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         self.skip_value_after_tag(tag)
     }
     #[inline]
+    pub fn skip_value_and_tag(&mut self) -> RdbFileResult<u8> {
+        let tag = self.byte()?;
+        self.skip_value_after_tag(tag)?;
+        Ok(tag)
+    }
+    #[inline]
     pub fn read_aggregate_f64(&mut self) -> RdbFileResult<Option<f64>> {
         let tag = self.byte()?;
         match tag {
@@ -1391,5 +1397,232 @@ mod skip_and_project_tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn skip_value_matches_read_native_value_for_zstd_4kib_and_deep_arrays() {
+        let large_text =
+            Value::text("{\"thread_id\":\"t-1\",\"payload\":\"0123456789abcdef\"}".repeat(200));
+        let large_blob = Value::Blob(
+            (0..8192usize)
+                .map(|i| u8::try_from((i / 8) & 0x3F).expect("invariant: masked byte fits u8"))
+                .collect(),
+        );
+        let mut text_wire = Vec::new();
+        write_native_value(&mut text_wire, &large_text);
+        assert_eq!(
+            text_wire.first().copied(),
+            Some(0x85),
+            "expected >= 4 KiB text to encode with Zstd tag 0x85"
+        );
+        let mut blob_wire = Vec::new();
+        write_native_value(&mut blob_wire, &large_blob);
+        assert_eq!(
+            blob_wire.first().copied(),
+            Some(0x86),
+            "expected >= 4 KiB blob to encode with Zstd tag 0x86"
+        );
+        let mut deep_array = Value::Array(vec![
+            large_text.clone(),
+            large_blob.clone(),
+            Value::Integer(i64::MIN),
+            Value::UnsignedInteger(u64::MAX),
+        ]);
+        for _ in 0..24 {
+            deep_array = Value::Array(vec![deep_array, Value::Null]);
+        }
+        let compact_signed_varint = Value::Array(vec![
+            Value::Integer(-5),
+            Value::Integer(0),
+            Value::Integer(17),
+        ]);
+        let compact_unsigned_varint = Value::Array(vec![
+            Value::UnsignedInteger(0),
+            Value::UnsignedInteger(7),
+            Value::UnsignedInteger(128),
+        ]);
+        let compact_signed_fixed = Value::Array(vec![
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(i64::MIN + 1),
+        ]);
+        let compact_unsigned_fixed = Value::Array(vec![
+            Value::UnsignedInteger(u64::MAX),
+            Value::UnsignedInteger(u64::MAX - 1),
+            Value::UnsignedInteger(u64::MAX - 2),
+        ]);
+        let mut tag_check_writer = StorageValueWriter::default();
+        for (value, expected_tag) in [
+            (&compact_signed_varint, 0xdc_u8),
+            (&compact_unsigned_varint, 0xdd_u8),
+            (&compact_signed_fixed, 0xde_u8),
+            (&compact_unsigned_fixed, 0xdf_u8),
+        ] {
+            let mut probe = Vec::new();
+            tag_check_writer.write(&mut probe, value);
+            assert_eq!(probe.first().copied(), Some(expected_tag));
+        }
+        let samples = vec![
+            large_text,
+            large_blob,
+            deep_array,
+            compact_signed_varint,
+            compact_unsigned_varint,
+            compact_signed_fixed,
+            compact_unsigned_fixed,
+            Value::Array(Vec::new()),
+            Value::RowRef(Arc::from("rows"), 7),
+            Value::RowRef(Arc::from("rows"), u64::MAX),
+            Value::VectorRef(Arc::from("vecs"), 9),
+            Value::VectorRef(Arc::from("vecs"), u64::MAX),
+            Value::DocRef(Arc::from("docs"), 11),
+            Value::DocRef(Arc::from("docs"), u64::MAX),
+        ];
+
+        let mut writer = StorageValueWriter::default();
+        let mut raw_buf = Vec::new();
+        let mut compact_buf = Vec::new();
+        for value in &samples {
+            write_native_value(&mut raw_buf, value);
+            writer.write(&mut compact_buf, value);
+        }
+        let ref_names = writer.names();
+
+        for (label, buf, names) in [
+            ("raw", &raw_buf, &[][..]),
+            ("compact", &compact_buf, ref_names),
+        ] {
+            let mut pos_read = 0usize;
+            let mut pos_skip = 0usize;
+            let mut pos_skip_tag = 0usize;
+            for (idx, expected) in samples.iter().enumerate() {
+                let expected_tag = buf[pos_read];
+                let decoded = NativeReader::new(buf, &mut pos_read)
+                    .with_reference_names(names)
+                    .value()
+                    .unwrap_or_else(|e| panic!("{label} decode idx={idx} failed: {e}"));
+                assert_eq!(&decoded, expected, "{label} decode mismatch idx={idx}");
+
+                NativeReader::new(buf, &mut pos_skip)
+                    .with_reference_names(names)
+                    .skip_value()
+                    .unwrap_or_else(|e| panic!("{label} skip_value idx={idx} failed: {e}"));
+                assert_eq!(
+                    pos_skip, pos_read,
+                    "{label} skip_value offset mismatch idx={idx}"
+                );
+
+                let skipped_tag = NativeReader::new(buf, &mut pos_skip_tag)
+                    .with_reference_names(names)
+                    .skip_value_and_tag()
+                    .unwrap_or_else(|e| panic!("{label} skip_value_and_tag idx={idx} failed: {e}"));
+                assert_eq!(
+                    skipped_tag, expected_tag,
+                    "{label} skip_value_and_tag tag mismatch idx={idx}"
+                );
+                assert_eq!(
+                    pos_skip_tag, pos_read,
+                    "{label} skip_value_and_tag offset mismatch idx={idx}"
+                );
+            }
+            assert_eq!(pos_read, buf.len());
+            assert_eq!(pos_skip, buf.len());
+            assert_eq!(pos_skip_tag, buf.len());
+        }
+    }
+
+    #[test]
+    fn skip_value_matches_compact_inline_reference_tags() {
+        for tag in 0xd6_u8..=0xd8_u8 {
+            let mut inline_ref = vec![tag];
+            let name = b"inline_collection";
+            write_varu32(
+                &mut inline_ref,
+                u32::try_from(name.len()).expect("invariant: short test name"),
+            );
+            inline_ref.extend_from_slice(name);
+            crate::native_store::write_native_varu64(&mut inline_ref, 42);
+            let mut pos_read = 0usize;
+            let mut pos_skip = 0usize;
+            let _ = NativeReader::new(&inline_ref, &mut pos_read)
+                .value()
+                .expect("invariant: inline compact ref decodes");
+            let skipped_tag = NativeReader::new(&inline_ref, &mut pos_skip)
+                .skip_value_and_tag()
+                .expect("invariant: inline compact ref skips");
+            assert_eq!(skipped_tag, tag);
+            assert_eq!(pos_skip, pos_read);
+            assert_eq!(pos_skip, inline_ref.len());
+        }
+    }
+
+    #[test]
+    fn skip_value_never_decompresses_zstd_payloads() {
+        for compressed_tag in [0x85_u8, 0x86_u8] {
+            let mut buf = vec![compressed_tag];
+            write_varu32(&mut buf, 8192);
+            let garbage = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+            write_varu32(
+                &mut buf,
+                u32::try_from(garbage.len()).expect("invariant: short garbage frame"),
+            );
+            buf.extend_from_slice(&garbage);
+            let sentinel_offset = buf.len();
+            write_native_value(&mut buf, &Value::Integer(42));
+
+            let mut read_pos = 0usize;
+            assert!(
+                NativeReader::new(&buf, &mut read_pos).value().is_err(),
+                "full decode must reject corrupt zstd payload for tag {compressed_tag:#x}"
+            );
+
+            let mut skip_pos = 0usize;
+            let tag = NativeReader::new(&buf, &mut skip_pos)
+                .skip_value_and_tag()
+                .expect("invariant: skip_value must bypass zstd decompression");
+            assert_eq!(tag, compressed_tag);
+            assert_eq!(skip_pos, sentinel_offset);
+
+            let sentinel = NativeReader::new(&buf, &mut skip_pos)
+                .value()
+                .expect("invariant: sentinel after skipped zstd frame decodes");
+            assert_eq!(sentinel, Value::Integer(42));
+            assert_eq!(skip_pos, buf.len());
+        }
+    }
+
+    #[test]
+    fn skip_value_enforces_nesting_limit_and_rejects_truncation() {
+        let max_depth = usize::try_from(reddb_types::utils::json::JSON_MAX_NESTING_DEPTH)
+            .expect("invariant: nesting depth fits in usize");
+        let mut valid_nested = Vec::with_capacity(max_depth * 2 + 1);
+        for _ in 0..max_depth {
+            valid_nested.push(28);
+            valid_nested.push(1);
+        }
+        valid_nested.push(0);
+        let mut read_pos = 0usize;
+        let mut skip_pos = 0usize;
+        let _ = NativeReader::new(&valid_nested, &mut read_pos)
+            .value()
+            .expect("invariant: nesting at exact max depth decodes");
+        NativeReader::new(&valid_nested, &mut skip_pos)
+            .skip_value()
+            .expect("invariant: nesting at exact max depth skips");
+        assert_eq!(skip_pos, read_pos);
+        let mut too_deep = Vec::with_capacity((max_depth + 1) * 2 + 1);
+        for _ in 0..=max_depth {
+            too_deep.push(28);
+            too_deep.push(1);
+        }
+        too_deep.push(0);
+        assert!(NativeReader::new(&too_deep, &mut 0).value().is_err());
+        assert!(NativeReader::new(&too_deep, &mut 0).skip_value().is_err());
+        let mut trunc_zstd = vec![0x85];
+        write_varu32(&mut trunc_zstd, 4096);
+        write_varu32(&mut trunc_zstd, 32);
+        trunc_zstd.extend_from_slice(&[1, 2, 3]);
+        assert!(NativeReader::new(&trunc_zstd, &mut 0).skip_value().is_err());
+        assert!(NativeReader::new(&[0xfe], &mut 0).skip_value().is_err());
     }
 }

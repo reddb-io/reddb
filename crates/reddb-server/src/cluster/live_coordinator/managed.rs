@@ -8,9 +8,16 @@ mod observations;
 impl ClusterConfig {
     pub(crate) fn prepare_inventory(&self, sup: &mut SupervisorConfig) -> Result<String, String> {
         let voters = std::env::var("REDDB_CLUSTER_VOTERS").map_err(|e| e.to_string())?;
-        let domains = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS")
-            .map_err(|_| "managed clusters require REDDB_CLUSTER_FAILURE_DOMAINS")?;
-        let domains = FailureDomains::parse(&domains).ok_or("invalid failure domains")?;
+        let domains = if !self.failure_domains.is_empty() {
+            FailureDomains::from_map(self.failure_domains.clone())
+        } else {
+            let raw = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS")
+                .map_err(|_| "managed clusters require REDDB_CLUSTER_FAILURE_DOMAINS")?;
+            if raw.trim().is_empty() {
+                return Err("invalid failure domains".into());
+            }
+            FailureDomains::parse_strict(&raw)?
+        };
         self.validate_inventory(sup, &voters, &domains)
     }
 
@@ -20,13 +27,18 @@ impl ClusterConfig {
         voters: &str,
         domains: &FailureDomains,
     ) -> Result<String, String> {
+        use crate::cluster::failure_domain::{
+            validate_cluster_layout, LayoutConstraint, MemberLayoutView, SpreadLevel,
+            FAILURE_DOMAIN_KEY_HOST,
+        };
+
         let mut ids = BTreeSet::new();
         if !voters
             .split(',')
             .map(str::trim)
             .all(|id| !id.is_empty() && ids.insert(id))
             || ids.len() < 3
-            || ids.len() % 2 == 0
+            || ids.len().is_multiple_of(2)
         {
             return Err("use an odd number of at least three distinct control voters".into());
         }
@@ -42,42 +54,52 @@ impl ClusterConfig {
         {
             return Err("managed timing requires heartbeat < lease safety margin < lease window < failover and election timeout >= lease window".into());
         }
+        let effective_spread_key = self
+            .spread_key
+            .as_ref()
+            .map_or(FAILURE_DOMAIN_KEY_HOST, SpreadLevel::as_key);
         let mut inventory = BTreeMap::new();
-        let mut addresses = BTreeSet::new();
-        let mut voter_hosts = BTreeSet::new();
-        let mut disks = BTreeMap::new();
+        let mut layout_views = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
             let id = peer.node_id.as_str();
-            let host = domains
-                .host(id)
-                .ok_or_else(|| format!("missing host for {id}"))?;
+            let fd = domains
+                .get(id)
+                .ok_or_else(|| format!("missing failure domain for {id}"))?;
             if id.is_empty()
                 || id.starts_with("CN=")
                 || peer.is_witness
-                || host.is_empty()
                 || peer.grpc_addr.is_empty()
-                || !addresses.insert(&peer.grpc_addr)
-                || inventory.insert(id, (peer, domains.location(id))).is_some()
+                || inventory.insert(id, (peer, fd.as_map())).is_some()
             {
                 return Err(format!("invalid or duplicate data peer {id}"));
             }
-            if voters.contains(id) && !voter_hosts.insert(host) {
-                return Err("each control voter needs a different host".into());
-            }
-            if let Some(disk) = domains.disk(id) {
-                if disk.is_empty() || disks.insert(disk, host).is_some_and(|h| h != host) {
-                    return Err(format!("invalid or shared cross-host disk for {id}"));
-                }
-            }
+            layout_views.push(MemberLayoutView {
+                node_id: peer.node_id.clone(),
+                is_witness: peer.is_witness,
+                is_voter: voters.contains(id),
+                is_active: true,
+                is_draining: false,
+                grpc_addr: peer.grpc_addr.clone(),
+                failure_domains: fd.clone(),
+            });
         }
-        if voter_hosts.len() != voters.len() || !inventory.contains_key(self.node_id.as_str()) {
+        if !voters.iter().all(|id| inventory.contains_key(id))
+            || !inventory.contains_key(self.node_id.as_str())
+        {
             return Err("local member and all voters must be in the cluster inventory".into());
         }
-        if self.replication_factor > voter_hosts.len() {
+        if self.replication_factor > voters.len() {
             return Err(
                 "bootstrap voters must be able to satisfy the default replication factor".into(),
             );
         }
+        let constraint = LayoutConstraint {
+            replication_factor: self.replication_factor,
+            spread_key: Some(effective_spread_key.to_owned()),
+            require_distinct_voter_domains: true,
+            allow_single_node_dev: self.allow_single_node_dev,
+        };
+        validate_cluster_layout(&layout_views, &constraint).map_err(|err| err.to_string())?;
         let bytes = serde_json::to_vec(&(
             &self.cluster_id,
             &inventory,
@@ -86,6 +108,7 @@ impl ClusterConfig {
             self.ranges_per_collection,
             self.default_commit_policy.detail_label(),
             self.failover_unreachable_ms,
+            self.spread_key.as_ref().map(SpreadLevel::as_key),
             sup.heartbeat_interval_ms,
             sup.election_timeout_base_ms,
             sup.election_timeout_jitter_ms,
@@ -163,11 +186,20 @@ impl LiveClusterCoordinator {
             "control_voter".into(),
             Value::Bool(self.supervisor.is_voter(id)),
         );
-        if let Some(host) = self.failure_domains.host(id) {
+        let domains = self.failure_domains.read();
+        if let Some(host) = domains.host(id) {
             object.insert("host_id".into(), Value::String(host.to_string()));
         }
-        if let Some(disk) = self.failure_domains.disk(id) {
+        if let Some(disk) = domains.disk(id) {
             object.insert("disk_id".into(), Value::String(disk.to_string()));
+        }
+        let labels = domains.labels_for(id);
+        if !labels.is_empty() {
+            let map = labels
+                .into_iter()
+                .map(|(key, val)| (key, Value::String(val)))
+                .collect();
+            object.insert("failure_domains".into(), Value::Object(map));
         }
     }
 

@@ -16,8 +16,65 @@ use crate::storage::unified::{DeferredStoreWalActions, Metadata};
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedEntity, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
 
-pub(crate) use reddb_wire::replication::change_record::RANGE_METRICS_KIND;
+pub(crate) use reddb_wire::replication::change_record::{
+    OP_DEDUP_SYSTEM_COLLECTION, RANGE_METRICS_KIND,
+};
 pub(crate) const RANGE_METRICS_FORMAT: u32 = reddb_file::native_store::STORE_VERSION_V14;
+
+fn decode_and_verify_op_dedup_record<'a>(
+    record: &'a ChangeRecord,
+    range_fence: Option<&RangeAuthority>,
+) -> RedDBResult<(&'a str, u64, crate::cluster::op_dedup::OpDedupRecord)> {
+    let (target_collection, range_id, bytes) = record.op_dedup_payload().ok_or_else(|| {
+        RedDBError::InvalidOperation("invalid op-dedup replication record payload or key".into())
+    })?;
+    if let Some(fence) = range_fence {
+        if fence.range_id != range_id {
+            return Err(RedDBError::InvalidOperation(format!(
+                "op-dedup record range {range_id} does not match range fence {}",
+                fence.range_id
+            )));
+        }
+    }
+    let decoded = crate::cluster::op_dedup::decode_record(bytes).map_err(|err| {
+        RedDBError::InvalidOperation(format!("invalid op-dedup record checksum or codec: {err}"))
+    })?;
+    let expected_key = format!(
+        "{range_id}/{target_collection}/op/{}",
+        decoded.operation_id.client_op_id
+    );
+    if record.metadata.as_ref().and_then(|value| value.as_str()) != Some(expected_key.as_str()) {
+        return Err(RedDBError::InvalidOperation(
+            "op-dedup replication key does not match decoded client_op_id".into(),
+        ));
+    }
+    Ok((target_collection, range_id, decoded))
+}
+
+fn range_cursor_collection_for_record<'a>(
+    record: &'a ChangeRecord,
+    tx_members: Option<&'a [ChangeRecord]>,
+) -> &'a str {
+    if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
+        if let Some((target_collection, _, _)) = record.op_dedup_payload() {
+            return target_collection;
+        }
+    }
+    if record.operation == ChangeOperation::Transaction && record.collection.is_empty() {
+        if let Some(members) = tx_members {
+            for member in members {
+                if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
+                    if let Some((target_collection, _, _)) = member.op_dedup_payload() {
+                        return target_collection;
+                    }
+                } else if !member.collection.is_empty() {
+                    return member.collection.as_str();
+                }
+            }
+        }
+    }
+    record.collection.as_str()
+}
 
 pub(crate) type ReplicaProgressPublisher<'a> =
     dyn FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a;
@@ -1033,8 +1090,9 @@ impl LogicalChangeApplier {
             || (records.len() == 1 && position.is_none() && publish_progress.is_none())
         {
             if let Some(range_id) = position {
+                let tail_collection = range_cursor_collection_for_record(tail, None);
                 db.store()
-                    .stage_range_cursor(&tail.collection, range_id, None)
+                    .stage_range_cursor(tail_collection, range_id, None)
                     .map_err(|error| LogicalApplyError::Apply {
                         lsn: tail.lsn,
                         source: RedDBError::Internal(error.to_string()),
@@ -1136,13 +1194,28 @@ impl LogicalChangeApplier {
         let last_hash = expected_hash.unwrap_or_else(|| record_payload_hash(last_rec));
         let mut decoded_txs: Vec<Option<Vec<ChangeRecord>>> = Vec::with_capacity(to_apply.len());
         let mut all_members_plain = true;
+        let mut has_op_dedup = false;
         for rec in &to_apply {
             if rec.operation.is_catalog_create() {
                 all_members_plain = false;
                 decoded_txs.push(None);
+            } else if rec.collection == OP_DEDUP_SYSTEM_COLLECTION {
+                decode_and_verify_op_dedup_record(rec, range_fence).map_err(|source| {
+                    LogicalApplyError::Apply {
+                        lsn: rec.lsn,
+                        source,
+                    }
+                })?;
+                has_op_dedup = true;
+                decoded_txs.push(None);
             } else if rec.operation == ChangeOperation::Transaction {
-                match Self::decode_plain_dml_transaction_members(&store, rec) {
-                    Ok(Some(members)) => decoded_txs.push(Some(members)),
+                match Self::decode_plain_dml_transaction_members(&store, rec, range_fence) {
+                    Ok(Some(members)) => {
+                        has_op_dedup |= members
+                            .iter()
+                            .any(|member| member.collection == OP_DEDUP_SYSTEM_COLLECTION);
+                        decoded_txs.push(Some(members));
+                    }
                     Ok(None) => {
                         all_members_plain = false;
                         decoded_txs.push(None);
@@ -1204,9 +1277,13 @@ impl LogicalChangeApplier {
             let mut tx_xids: Vec<u64> = Vec::new();
             let mut undo = ReplayUndo {
                 track_insertions: has_plain_insert
-                    && (has_transaction || publish_progress.is_some()),
+                    && (has_transaction || has_op_dedup || publish_progress.is_some()),
                 ..Default::default()
             };
+            let cursor_collection = range_cursor_collection_for_record(
+                last_rec,
+                decoded_txs.last().and_then(|members| members.as_deref()),
+            );
             let mut prior_cursor = None;
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             if let Some(rt) = &runtime {
@@ -1264,14 +1341,14 @@ impl LogicalChangeApplier {
                     }
                 }
                 if let Some(range_id) = position {
-                    if !undo.replacements.is_empty() {
-                        let previous = store.range_cursor(&last_rec.collection, range_id).map_err(
-                            |error| LogicalApplyError::Apply {
+                    if !undo.replacements.is_empty() || undo.track_insertions {
+                        let previous = store
+                            .range_cursor_with_committed_lsn(cursor_collection, range_id)
+                            .map_err(|error| LogicalApplyError::Apply {
                                 lsn: last_rec.lsn,
                                 source: error.into(),
-                            },
-                        )?;
-                        prior_cursor = Some((range_id, previous));
+                            })?;
+                        prior_cursor = Some((cursor_collection, range_id, previous));
                     }
                     let cursor = last_rec.ownership_epoch.map(|epoch| RangeCursor {
                         epoch,
@@ -1280,7 +1357,7 @@ impl LogicalChangeApplier {
                         tail: Some(range_position_hash(last_rec)),
                     });
                     store
-                        .stage_range_cursor(&last_rec.collection, range_id, cursor)
+                        .stage_range_cursor(cursor_collection, range_id, cursor)
                         .map_err(|error| LogicalApplyError::Apply {
                             lsn: last_rec.lsn,
                             source: RedDBError::Internal(error.to_string()),
@@ -1329,11 +1406,15 @@ impl LogicalChangeApplier {
                             rt.invalidate_result_cache_for_table(coll);
                         }
                     }
-                    if let Some((range_id, cursor)) = prior_cursor {
+                    if let Some((cursor_collection, range_id, cursor)) = prior_cursor {
                         let _discard =
                             crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
                         store
-                            .stage_range_cursor(&last_rec.collection, range_id, cursor)
+                            .stage_range_cursor_with_committed_lsn(
+                                cursor_collection,
+                                range_id,
+                                cursor,
+                            )
                             .map_err(|error| LogicalApplyError::Apply {
                                 lsn: last_rec.lsn,
                                 source: error.into(),
@@ -1481,6 +1562,34 @@ impl LogicalChangeApplier {
             return Err(RedDBError::InvalidOperation(
                 "cannot apply logical changes to a read-only database".into(),
             ));
+        }
+        if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
+            let (target_collection, range_id, decoded) =
+                decode_and_verify_op_dedup_record(record, None)?;
+            let payload_bytes = record.entity_bytes.as_ref().map_or(0, |bytes| {
+                u64::try_from(bytes.len()).expect("invariant: usize fits u64")
+            });
+            let store = db.store();
+            let _storage_publication = if batch_ctx.is_none() {
+                Some(store.vault_publication_lock.lock())
+            } else {
+                None
+            };
+            if let Some(publish_progress) = publish_progress {
+                let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                store.stage_op_dedup_record(target_collection, range_id, &decoded)?;
+                let actions = capture.finish();
+                publish_progress(actions)?;
+            } else {
+                store.stage_op_dedup_record(target_collection, range_id, &decoded)?;
+            }
+            metrics
+                .bytes_applied_total
+                .fetch_add(payload_bytes, Ordering::Relaxed);
+            metrics
+                .records_applied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
         let payload_bytes: u64 = match record.operation {
             ChangeOperation::Insert | ChangeOperation::Update => record
@@ -2048,6 +2157,7 @@ impl LogicalChangeApplier {
     fn decode_plain_dml_transaction_members(
         store: &UnifiedStore,
         record: &ChangeRecord,
+        range_fence: Option<&RangeAuthority>,
     ) -> RedDBResult<Option<Vec<ChangeRecord>>> {
         let encoded = record
             .refresh_records
@@ -2072,6 +2182,10 @@ impl LogicalChangeApplier {
             }
         }
         for member in &members {
+            if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
+                let _ = decode_and_verify_op_dedup_record(member, range_fence)?;
+                continue;
+            }
             if !matches!(
                 member.operation,
                 ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
@@ -2141,6 +2255,10 @@ impl LogicalChangeApplier {
         }
         let store = db.store();
         for member in &members {
+            if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
+                let _ = decode_and_verify_op_dedup_record(member, None)?;
+                continue;
+            }
             if !matches!(
                 member.operation,
                 ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
@@ -2254,6 +2372,11 @@ fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
     hasher.update(&record.ownership_epoch.unwrap_or(u64::MAX).to_le_bytes());
     if let Some(bytes) = &record.entity_bytes {
         hasher.update(bytes);
+    }
+    if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
+        if let Some(key) = record.metadata.as_ref().and_then(|value| value.as_str()) {
+            hasher.update(key.as_bytes());
+        }
     }
     if let Some(records) = &record.refresh_records {
         hasher.update(&(records.len() as u64).to_le_bytes());
@@ -4351,6 +4474,187 @@ mod tests {
                 .records
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn range_batch_atomically_applies_op_dedup_records_and_rejects_tampered_payloads() {
+        use crate::cluster::op_dedup::{
+            compute_request_fingerprint, encode_record, OpDedupRecord, OpOutcomeSummary,
+            OperationId,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror_op_dedup.rdb");
+        let fence = RangeAuthority {
+            range_id: 4,
+            min_term: 2,
+            min_ownership_epoch: 3,
+        };
+        let make_user_row = |lsn: u64, entity_id: u64, format_version: u32| {
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(entity_id),
+                EntityKind::TableRow {
+                    table: Arc::from("users"),
+                    row_id: entity_id,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![Value::Integer(
+                        i64::try_from(entity_id).expect("test id fits i64"),
+                    )],
+                    vec!["id".to_string()],
+                )),
+            );
+            entity.sequence_id = lsn;
+            change_record_from_entity(
+                lsn,
+                10_000 + lsn,
+                ChangeOperation::Insert,
+                "users",
+                "row",
+                &entity,
+                format_version,
+                None,
+            )
+            .with_range_authority(4, 3)
+            .with_term(2)
+        };
+        let make_op_dedup = |op_id: &str, lsn: u64, payload: &[u8]| OpDedupRecord {
+            operation_id: OperationId::new(op_id, 10_000 + lsn).expect("valid test op"),
+            request_fingerprint_blake3: compute_request_fingerprint("users", 4, payload),
+            outcome: OpOutcomeSummary {
+                applied_lsn: lsn,
+                ownership_epoch: 3,
+                affected_rows: 1,
+                result_digest_blake3: *blake3::hash(&lsn.to_le_bytes()).as_bytes(),
+            },
+        };
+
+        let op1 = make_op_dedup("op-top-level", 2, b"row1");
+        let op2 = make_op_dedup("op-tx-envelope", 3, b"row2");
+        let op3_bad = make_op_dedup("op-tampered", 5, b"row3");
+
+        {
+            let db = RedDB::open(&path).expect("open db");
+            let fv = db.store().format_version();
+            let applier = LogicalChangeApplier::new(0);
+            let row1 = make_user_row(1, 101, fv);
+            let dedup1 = ChangeRecord::for_op_dedup(
+                2,
+                10_002,
+                "users",
+                4,
+                "op-top-level",
+                encode_record(&op1).expect("encode op1"),
+            )
+            .with_range_authority(4, 3)
+            .with_term(2);
+            let applied = applier
+                .apply_range_batch(&db, &[row1, dedup1], &fence)
+                .expect("top-level user_row + op_dedup batch applies");
+            assert_eq!(applied, 2);
+            assert_eq!(applier.last_applied_lsn(), 2);
+            assert!(db.store().get("users", EntityId::new(101)).is_some());
+            assert_eq!(
+                db.store()
+                    .load_range_op_dedup_table("users", 4)
+                    .expect("load op dedup")
+                    .get("op-top-level"),
+                Some(&op1)
+            );
+            assert_eq!(
+                db.store()
+                    .stage_range_committed_lsn("users", 4, 2)
+                    .expect("advance committed_lsn"),
+                2
+            );
+            let row2 = make_user_row(3, 102, fv);
+            let dedup2 = ChangeRecord::for_op_dedup(
+                3,
+                10_003,
+                "users",
+                4,
+                "op-tx-envelope",
+                encode_record(&op2).expect("encode op2"),
+            )
+            .with_range_authority(4, 3)
+            .with_term(2);
+            let tx_env = ChangeRecord::for_transaction(3, 10_003, vec![row2, dedup2])
+                .with_range_authority(4, 3)
+                .with_term(2);
+            let applied_tx = applier
+                .apply_range_batch(&db, &[tx_env], &fence)
+                .expect("transaction envelope with op_dedup applies");
+            assert_eq!(applied_tx, 1);
+            assert_eq!(applier.last_applied_lsn(), 3);
+            assert!(db.store().get("users", EntityId::new(102)).is_some());
+            assert_eq!(
+                db.store()
+                    .range_cursor_with_committed_lsn("users", 4)
+                    .expect("read v2 cursor")
+                    .map(|(cursor, committed)| (cursor.lsn, committed)),
+                Some((3, 2))
+            );
+            let row3 = make_user_row(4, 103, fv);
+            let mut tampered_bytes = encode_record(&op3_bad).expect("encode op3");
+            let last_idx = tampered_bytes.len() - 1;
+            tampered_bytes[last_idx] ^= 0x01;
+            let tampered_top = ChangeRecord::for_op_dedup(
+                5,
+                10_005,
+                "users",
+                4,
+                "op-tampered",
+                tampered_bytes.clone(),
+            )
+            .with_range_authority(4, 3)
+            .with_term(2);
+            assert!(
+                applier
+                    .apply_range_batch(&db, &[row3.clone(), tampered_top], &fence)
+                    .is_err(),
+                "tampered top-level op_dedup must fail closed"
+            );
+            assert_eq!(applier.last_applied_lsn(), 3);
+            assert!(
+                db.store().get("users", EntityId::new(103)).is_none(),
+                "failed batch must not apply accompanying user row"
+            );
+
+            let tampered_member =
+                ChangeRecord::for_op_dedup(4, 10_004, "users", 4, "op-tampered", tampered_bytes)
+                    .with_range_authority(4, 3)
+                    .with_term(2);
+            let tampered_tx = ChangeRecord::for_transaction(4, 10_004, vec![row3, tampered_member])
+                .with_range_authority(4, 3)
+                .with_term(2);
+            assert!(
+                applier
+                    .apply_range_batch(&db, &[tampered_tx], &fence)
+                    .is_err(),
+                "tampered op_dedup inside Transaction envelope must fail closed"
+            );
+            assert_eq!(applier.last_applied_lsn(), 3);
+            assert!(db.store().get("users", EntityId::new(103)).is_none());
+        }
+        let reopened = RedDB::open(&path).expect("reopen db");
+        assert!(reopened.store().get("users", EntityId::new(101)).is_some());
+        assert!(reopened.store().get("users", EntityId::new(102)).is_some());
+        assert!(reopened.store().get("users", EntityId::new(103)).is_none());
+        let table = reopened
+            .store()
+            .load_range_op_dedup_table("users", 4)
+            .expect("reload op dedup table");
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.get("op-top-level"), Some(&op1));
+        assert_eq!(table.get("op-tx-envelope"), Some(&op2));
+        assert_eq!(
+            reopened
+                .store()
+                .range_cursor_with_committed_lsn("users", 4)
+                .expect("read reopened cursor")
+                .map(|(cursor, committed)| (cursor.lsn, committed)),
+            Some((3, 2))
         );
     }
 }

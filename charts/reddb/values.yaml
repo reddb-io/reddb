@@ -453,6 +453,20 @@ cluster:
   commitPolicy: ""
   routingPolicy: ""
   failoverMs: ""
+  # Optional strict failure-domain spread key (e.g. "zone", "region", "rack", "host", "disk").
+  # Emits REDDB_CLUSTER_SPREAD_KEY and fails closed if distinct domains < replicationFactor.
+  spreadKey: ""
+  # Optional region label combined with cluster.zones when auto-generating REDDB_CLUSTER_FAILURE_DOMAINS.
+  region: ""
+  # Optional list of availability zones across which cluster pods are assigned (e.g. ["us-east-1a", "us-east-1b", "us-east-1c"]).
+  zones: []
+  # Optional explicit REDDB_CLUSTER_FAILURE_DOMAINS value overriding auto-generation from cluster.zones.
+  failureDomains: ""
+  # Optional explicit odd voter list (>= 3 members) emitted as REDDB_CLUSTER_VOTERS.
+  voters: []
+  # Built-in Kubernetes topologySpreadConstraints preset ("none" | "zone" | "hostname").
+  # Renders maxSkew: 1, whenUnsatisfiable: DoNotSchedule for the chosen topology key.
+  topologySpreadPreset: "none"
 
   resources:
     requests:

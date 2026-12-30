@@ -684,6 +684,8 @@ fn attach_env_supervisor(
 ) -> Result<RedDBGrpcServer, String> {
     let default_node_id = runtime.node_id();
     let managed = std::env::var_os("REDDB_CLUSTER_VOTERS").is_some();
+    let strict_layout_env = std::env::var_os("REDDB_CLUSTER_SPREAD_KEY").is_some()
+        || std::env::var_os("REDDB_CLUSTER_FAILURE_DOMAINS").is_some();
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
     match crate::cluster::ClusterConfig::from_env(
@@ -750,6 +752,9 @@ fn attach_env_supervisor(
             let inventory = if managed {
                 Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
             } else {
+                if cluster_cfg.spread_key.is_some() || !cluster_cfg.failure_domains.is_empty() {
+                    cluster_cfg.validate_layout(None)?;
+                }
                 None
             };
             require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
@@ -776,7 +781,7 @@ fn attach_env_supervisor(
         Ok(None) if managed => {
             return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into())
         }
-        Err(err) if managed => return Err(err),
+        Err(err) if managed || strict_layout_env => return Err(err),
         Ok(None) => {}
         Err(err) => {
             tracing::error!(
@@ -854,13 +859,24 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         "{}://{bind_addr}",
         if tls.is_some() { "https" } else { "http" }
     );
-    let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
+    let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
         &default_node_id,
         &default_advertise,
         crate::replication::FailoverProfile::BALANCED,
         true,
     )?
     .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
+    if let Ok(raw_domains) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") {
+        let trimmed = raw_domains.trim();
+        if !trimmed.is_empty() {
+            let domains =
+                crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(trimmed)
+                    .map_err(|err| format!("REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))?;
+            if let Some(local_fd) = domains.get(&sup_cfg.node_id) {
+                sup_cfg.failure_domains = local_fd.as_map().clone();
+            }
+        }
+    }
     crate::utils::check_protecting_switches()?;
     let no_auth = config.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
     let preset = config.bootstrap.resolved_preset_for_options()?;

@@ -918,15 +918,20 @@ fn dispatch_method(
                 return bulk_insert_graph(runtime, collection, &objects)
                     .map_err(|e| (error_code::QUERY_ERROR, e.to_string()));
             }
+            let rows: Vec<CreateRowInput> = objects
+                .iter()
+                .map(|obj| flat_payload_to_row_input(collection, obj))
+                .collect();
+            let explicit_identities = runtime.collect_explicit_identity_maxes(collection, &rows);
             let outputs = runtime
                 .create_rows_batch(CreateRowsBatchInput {
                     collection: collection.to_string(),
-                    rows: objects
-                        .iter()
-                        .map(|obj| flat_payload_to_row_input(collection, obj))
-                        .collect(),
+                    rows,
                     suppress_events: false,
                 })
+                .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
+            runtime
+                .advance_identity_counters_for_explicit_values(collection, &explicit_identities)
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
             let ids: Vec<Value> = outputs
                 .into_iter()

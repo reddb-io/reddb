@@ -93,6 +93,7 @@ fn is_json_function(expression: &Expr) -> bool {
             | "JSONB_TYPEOF"
             | "JSON_BUILD_ARRAY"
             | "JSON_BUILD_OBJECT"
+            | "JSON_TYPE"
             | "JSON_TYPEOF"
             | "JSON_ARRAY_LENGTH"
     )

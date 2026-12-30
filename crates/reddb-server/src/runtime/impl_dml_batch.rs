@@ -754,6 +754,10 @@ impl RedDBRuntime {
         else {
             return Ok(false);
         };
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return Ok(false);
+        }
         let store = self.db().store();
         if !store.can_group_row_updates()
             || store.config().group_commit.window_ms == 0
