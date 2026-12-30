@@ -28,8 +28,8 @@ issue "The nightly run is red", and the next green night closes it.
 Mixed changes combine the checks. A rename counts both the old and new path.
 The `Compile all tests` and `Tests` jobs still report their required results when
 no Rust work is needed. Unrecognized files keep the workspace compilation.
-`Tests` includes the existing kill and power cut tests. It takes about 35 minutes
-and starts when the PR is no draft. To run it on a branch before:
+`Tests` includes the existing kill and power cut tests. It starts when the PR
+is ready for review. To run it on a branch before then:
 
 ```sh
 gh workflow run quick-checks.yml --ref <branch> -f tests=true
@@ -206,16 +206,37 @@ the unit jobs fit, set the variable to `true` for the schedule. Unset it to
 restore the previous routing. Trial mode leaves the schedule unchanged.
 
 The organization runs selection, lint, version and contract checks, Helm,
-the validation sidecar, three unit partitions and test reporting. The four
-integration shards alone used 52–54 GiB each in run 52533340678. Keep them
-and the other heavy jobs on hosted runners until larger workers are verified.
+the validation sidecar, the unit build and its six partitions, and test reporting.
+Keep the integration shards and the other heavy jobs on hosted runners
+until larger workers are verified.
 The issue reporter stays hosted so a worker failure can still be reported.
 PRs and release publishing keep their existing runners.
 
-Each worker starts fresh. All seven partitions can restore Rust dependencies
-from Actions cache. Only integration shard 3 saves the shared snapshot because
-it also builds the persistent tests. The compiler cache has separate statistics
-in each job's `Show sccache stats` step.
+### Sharing Linux test binaries
+
+One Linux x64 job builds the library and binary tests. Six unit jobs fetch
+its Nextest archive by artifact ID, check its SHA-256 and run disjoint
+partitions. They use the same runner pool, workspace path and Nextest
+version as the build. If the one-day archive expires, rerun the workflow.
+
+Four hosted jobs start alongside the unit build. Each builds and runs
+only its share of the enabled integration targets. Cargo selects matching
+names across workspace packages, so targets with the same name stay on
+the same runner. Sharing one archive for these tests cost 11.47 GB per
+download in [the trial](https://github.com/reddb-io/reddb/actions/runs/52661492579).
+
+On the same Rust source, [the prior workflow](https://github.com/reddb-io/reddb/actions/runs/52656696575)
+took 33m 00s and [the split build](https://github.com/reddb-io/reddb/actions/runs/52668661672)
+took 22m 19s from the start of Quick checks to the end of Tests. Both
+reported the same 17,017 unique test IDs. Runner load and cache hits vary.
+
+The unit build and integration shards restore the same Rust dependencies.
+Only the first integration shard saves that cache outside pull requests.
+The separate MCU, doctest and persistence job uses its own cache.
+
+The report requires all ten partition results and the separate MCU,
+doctest and persistence checks. Windows, ARM, WebAssembly and release
+checks keep their own builds because the target or build profile differs.
 
 ### Contract and release runners
 
